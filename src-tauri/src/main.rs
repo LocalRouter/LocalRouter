@@ -158,6 +158,9 @@ async fn main() -> anyhow::Result<()> {
     if args.mcp_bridge {
         run_bridge_mode(args.client_id, args.url).await
     } else {
+        // Start the login-shell PATH probe now so it runs alongside startup
+        // instead of in front of the first MCP server or engine that needs it.
+        lr_utils::binary::warm_shell_env();
         run_gui_mode().await
     }
 }

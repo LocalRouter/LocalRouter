@@ -51,6 +51,16 @@ pub fn shell_env() -> HashMap<String, String> {
     lr_utils::binary::shell_env()
 }
 
+/// [`shell_env`] for async callers. The first call (and a retry after a
+/// fallback) waits on the login-shell probe, which can take seconds; running
+/// it on the blocking pool keeps that wait off the runtime's worker threads,
+/// which every server starting at launch would otherwise tie up together.
+pub async fn shell_env_async() -> HashMap<String, String> {
+    tokio::task::spawn_blocking(shell_env)
+        .await
+        .unwrap_or_else(|_| shell_env())
+}
+
 /// Notification handler with unique ID for removal
 #[derive(Clone)]
 pub struct NotificationHandler {
@@ -461,7 +471,7 @@ impl McpServerManager {
 
         // Build environment: shell env (PATH) -> config env -> auth env
         // Later entries override earlier ones, so user config takes precedence
-        let mut env = shell_env();
+        let mut env = shell_env_async().await;
 
         // Merge config environment variables
         for (key, value) in config_env {
@@ -796,7 +806,7 @@ impl McpServerManager {
             .parse_stdio_command()
             .map_err(AppError::Mcp)?;
 
-        let mut env = shell_env();
+        let mut env = shell_env_async().await;
         for (key, value) in config_env {
             env.insert(key, value);
         }

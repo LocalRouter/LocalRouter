@@ -18,24 +18,60 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 /// How long to wait for the login shell to print its PATH before giving up.
 ///
 /// A misconfigured profile can block forever (e.g. one that prompts for
-/// input); detection must not hang the app because of it.
+/// input); detection must not hang the app because of it. The limit is
+/// generous because a real profile (nvm, sdkman, asdf, …) can take several
+/// seconds on a cold start, and the app commonly starts right after login,
+/// when the disk cache is cold and every login item is starting at once.
 #[cfg(unix)]
-const SHELL_PATH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const SHELL_PATH_TIMEOUT: Duration = Duration::from_secs(20);
 
-static SHELL_ENV: RwLock<Option<HashMap<String, String>>> = RwLock::new(None);
+/// How long a fallback PATH (the login shell did not answer) is used before
+/// the login shell is asked again.
+const FALLBACK_RETRY_AFTER: Duration = Duration::from_secs(30);
+
+struct CachedEnv {
+    env: HashMap<String, String>,
+    /// The PATH is the user's real one: from the login shell on Unix, the
+    /// registry on Windows. A fallback PATH is only a stopgap.
+    authoritative: bool,
+    built_at: Instant,
+}
+
+impl CachedEnv {
+    fn is_fresh(&self) -> bool {
+        self.authoritative || self.built_at.elapsed() < FALLBACK_RETRY_AFTER
+    }
+}
+
+static SHELL_ENV: RwLock<Option<CachedEnv>> = RwLock::new(None);
+
+/// Serializes rebuilds, so callers that arrive together (every MCP server
+/// starting at launch) share one login-shell probe instead of each spawning
+/// their own.
+static REBUILD: Mutex<()> = Mutex::new(());
 
 /// Cached environment (currently just `PATH`) for locating and spawning
 /// user-installed tools.
+///
+/// When the login shell could not be asked, the result is a fallback that is
+/// used for [`FALLBACK_RETRY_AFTER`] and then probed again, so a slow first
+/// probe does not leave the app with a bare PATH until it restarts.
 pub fn shell_env() -> HashMap<String, String> {
-    if let Some(env) = SHELL_ENV.read().ok().and_then(|g| g.clone()) {
+    if let Some(env) = fresh_cached_env() {
         return env;
     }
-    refresh_shell_env()
+    let _rebuild = REBUILD.lock().unwrap_or_else(|e| e.into_inner());
+    // Another caller may have finished a rebuild while this one waited.
+    if let Some(env) = fresh_cached_env() {
+        return env;
+    }
+    rebuild_cache()
 }
 
 /// Rebuild the cached environment, e.g. after the user installed a tool
@@ -43,11 +79,21 @@ pub fn shell_env() -> HashMap<String, String> {
 /// PATH from the registry, which is where installers such as WinGet write it;
 /// the running process never sees those changes otherwise.
 pub fn refresh_shell_env() -> HashMap<String, String> {
-    let env = build_shell_env();
-    if let Ok(mut guard) = SHELL_ENV.write() {
-        *guard = Some(env.clone());
+    let _rebuild = REBUILD.lock().unwrap_or_else(|e| e.into_inner());
+    rebuild_cache()
+}
+
+/// Build the cache on a background thread, so the login-shell probe (which
+/// can take seconds) is under way before the first caller needs it.
+pub fn warm_shell_env() {
+    let spawned = std::thread::Builder::new()
+        .name("shell-env-probe".to_string())
+        .spawn(|| {
+            shell_env();
+        });
+    if let Err(e) = spawned {
+        tracing::debug!("Could not start the shell PATH probe thread: {e}");
     }
-    env
 }
 
 /// The user's login-shell `PATH`, falling back to the process `PATH`.
@@ -55,18 +101,85 @@ pub fn shell_path() -> Option<String> {
     shell_env().get("PATH").cloned()
 }
 
-fn build_shell_env() -> HashMap<String, String> {
+fn fresh_cached_env() -> Option<HashMap<String, String>> {
+    let guard = SHELL_ENV.read().ok()?;
+    let cached = guard.as_ref()?;
+    cached.is_fresh().then(|| cached.env.clone())
+}
+
+/// Callers must hold [`REBUILD`].
+fn rebuild_cache() -> HashMap<String, String> {
+    let (env, authoritative) = build_shell_env();
+    if !authoritative {
+        tracing::warn!(
+            "Login shell PATH unavailable; using a fallback PATH and retrying in {}s",
+            FALLBACK_RETRY_AFTER.as_secs()
+        );
+    }
+    if let Ok(mut guard) = SHELL_ENV.write() {
+        *guard = Some(CachedEnv {
+            env: env.clone(),
+            authoritative,
+            built_at: Instant::now(),
+        });
+    }
+    env
+}
+
+/// The environment, and whether its PATH is authoritative (see [`CachedEnv`]).
+fn build_shell_env() -> (HashMap<String, String>, bool) {
     let mut env = HashMap::new();
 
-    let path = login_shell_path()
-        .or_else(windows_registry_path)
-        .or_else(|| std::env::var("PATH").ok());
+    let (path, authoritative) = match login_shell_path().or_else(windows_registry_path) {
+        Some(path) => (Some(path), true),
+        None => (
+            fallback_path(std::env::var("PATH").ok(), &existing_fallback_dirs()),
+            false,
+        ),
+    };
 
     if let Some(path) = path {
         env.insert("PATH".to_string(), path);
     }
 
-    env
+    (env, authoritative)
+}
+
+/// `process_path` followed by each of `extra_dirs` it does not already list.
+///
+/// A GUI launch's process PATH (`/usr/bin:/bin:/usr/sbin:/sbin` on macOS)
+/// misses where package managers install, so a bare `npx` or a script whose
+/// `#!/usr/bin/env node` needs `node` would fail. Appending keeps the system
+/// directories first, as a login shell would.
+fn fallback_path(process_path: Option<String>, extra_dirs: &[PathBuf]) -> Option<String> {
+    let mut entries: Vec<PathBuf> = process_path
+        .as_deref()
+        .map(|p| std::env::split_paths(p).collect())
+        .unwrap_or_default();
+    for dir in extra_dirs {
+        if !entries.contains(dir) {
+            entries.push(dir.clone());
+        }
+    }
+    if entries.is_empty() {
+        return None;
+    }
+    std::env::join_paths(entries)
+        .ok()
+        .and_then(|p| p.into_string().ok())
+}
+
+/// The [`fallback_bin_dirs`] that exist here. Inside a Flatpak sandbox the
+/// PATH describes the host, whose directories we cannot check, so none are
+/// added there.
+fn existing_fallback_dirs() -> Vec<PathBuf> {
+    if crate::sandbox::current().needs_host_proxy() {
+        return Vec::new();
+    }
+    fallback_bin_dirs()
+        .into_iter()
+        .filter(|d| d.is_dir())
+        .collect()
 }
 
 /// Ask the user's login shell for its `PATH`.
@@ -257,9 +370,10 @@ fn wait_with_timeout(
 
 /// Directories tools commonly install into that a GUI PATH usually misses.
 ///
-/// Only used after both the process PATH and the login-shell PATH have failed,
-/// so this list is a safety net for the case where the shell probe itself
-/// could not run (locked-down `$SHELL`, container, sandbox).
+/// A safety net for when the shell probe could not answer (locked-down
+/// `$SHELL`, container, sandbox, a profile slower than the timeout): consulted
+/// by [`find_binary`] after both PATHs, and appended to the fallback PATH that
+/// [`shell_env`] hands to spawned processes.
 fn fallback_bin_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
 
@@ -491,6 +605,52 @@ mod tests {
         // PATH; a completely absent PATH would break every lookup.
         let env = shell_env();
         assert!(env.contains_key("PATH"), "shell_env() produced no PATH");
+    }
+
+    #[test]
+    fn fallback_path_appends_missing_dirs_after_process_path() {
+        let process = std::env::join_paths(["/usr/bin", "/bin"])
+            .unwrap()
+            .into_string()
+            .unwrap();
+        let extra = [
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/bin"),
+            PathBuf::from("/home/me/bin"),
+        ];
+        let path = fallback_path(Some(process), &extra).unwrap();
+        let entries: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        assert_eq!(
+            entries,
+            [
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/home/me/bin"),
+            ]
+        );
+    }
+
+    #[test]
+    fn fallback_path_without_process_path_uses_extra_dirs() {
+        let path = fallback_path(None, &[PathBuf::from("/opt/homebrew/bin")]).unwrap();
+        assert_eq!(path, "/opt/homebrew/bin");
+        assert_eq!(fallback_path(None, &[]), None);
+    }
+
+    #[test]
+    fn fallback_env_expires_but_authoritative_env_does_not() {
+        let old = Instant::now()
+            .checked_sub(FALLBACK_RETRY_AFTER + Duration::from_secs(1))
+            .expect("clock too close to its epoch");
+        let entry = |authoritative, built_at| CachedEnv {
+            env: HashMap::new(),
+            authoritative,
+            built_at,
+        };
+        assert!(entry(false, Instant::now()).is_fresh());
+        assert!(!entry(false, old).is_fresh());
+        assert!(entry(true, old).is_fresh());
     }
 
     #[test]

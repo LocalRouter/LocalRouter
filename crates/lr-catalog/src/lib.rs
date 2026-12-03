@@ -108,9 +108,19 @@ mod integration_tests {
             find_model("anthropic", "claude-opus-4").is_some(),
             "Should find Claude Opus"
         );
-        assert!(
-            find_model("google", "gemini-2.0-flash").is_some(),
-            "Should find Gemini"
+        // Likewise taken from the catalog: models.dev retired gemini-2.0-flash.
+        let gemini = models()
+            .iter()
+            .find(|m| {
+                m.id.strip_prefix("google/")
+                    .is_some_and(|name| name.starts_with("gemini-"))
+            })
+            .expect("the catalog has a Google Gemini model");
+        let gemini_name = gemini.id.trim_start_matches("google/");
+        assert_eq!(
+            find_model("google", gemini_name).map(|m| m.id),
+            Some(gemini.id),
+            "Should find Gemini {gemini_name}"
         );
     }
 

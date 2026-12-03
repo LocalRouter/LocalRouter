@@ -201,7 +201,7 @@ pub async fn discover_connection(
         // GUI launches do not inherit the user's terminal PATH. Match saved
         // server startup, including PATH for interpreters used by npx/uvx.
         // Explicit custom variables (including PATH) take precedence.
-        let mut process_env = lr_utils::binary::shell_env();
+        let mut process_env = crate::manager::shell_env_async().await;
         process_env.extend(env);
         let transport = StdioTransport::spawn_in(
             program.clone(),
