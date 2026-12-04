@@ -6,14 +6,18 @@
 - [x] Review test coverage for the LaunchAgent regression and add targeted coverage if needed.
 - [x] Reread the implementation for failed handoffs, duplicate instances and normal exit behavior.
 - [x] Sign, commit and push the validated changes.
-- [ ] Validate the source in hosted CI.
-- [ ] Release v0.0.198, monitor the release and downstream delivery, and verify published artifacts.
+- [x] Validate the initial source in hosted CI.
+- [x] Dispatch v0.0.198 and diagnose the packaging failure.
+- [x] Align the JavaScript and Rust Tauri versions and build a local macOS app bundle through the Tauri CLI.
+- [x] Verify release notes compare against the latest published version.
+- [x] Review, validate, sign and push the packaging fix.
+- [ ] Release v0.0.199, monitor downstream delivery and verify the published artifacts.
 
 Tauri 2.11.3 spawns the updated binary as a child of the old login-agent process. When the job exits, its replacement can be terminated before startup. Tauri 2.12.2 uses LaunchServices to launch the app in a separate job. Test with disposable macOS fixtures and leave the running installation available.
 
 ## Implementation and relaunch test
 
-The workspace requires Tauri 2.12.2 or later and resolves to 2.12.7.
+The workspace requires Tauri 2.12.2 or later within the 2.12 series and resolves to 2.12.7.
 The updater, autostart, and process plugins keep their existing versions.
 The idle timer calls `AppHandle::restart`, and the manual update uses the
 process plugin's `request_restart`. Both reach the same Tauri restart code.
@@ -41,3 +45,22 @@ process answered `/health`. The installed instance was outside both tests.
 - The desktop frontend built and all 161 frontend unit tests passed.
 - A dry run of the release workflow's version bump preserved Tauri 2.12.7
   in the lockfile.
+
+## Packaging recovery
+
+[v0.0.198](https://github.com/LocalRouter/LocalRouter/actions/runs/47396306370)
+created its tag, then the Tauri CLI rejected the 2.11 JavaScript API alongside
+the 2.12 Rust crate. Use v0.0.199 for the corrected build and compare its
+release notes against the published v0.0.197 release.
+
+An additional isolated desktop test completed the signed updater download,
+verification, installation and relaunch. The new process served `/health`
+after the old LaunchAgent exited.
+
+Tauri CLI created a local Apple Silicon app with the 2.12.5 JavaScript API.
+The app passed a strict code signature check and its binary returned the
+expected version after building with vendored libgit2. The release API
+compatibility test rejects the old JavaScript lockfiles. All seven packaging
+tests, all 161 frontend tests, and the website route checks passed. The
+release-notes override includes the relaunch fix when comparing against
+v0.0.197.

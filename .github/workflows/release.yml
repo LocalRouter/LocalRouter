@@ -12,6 +12,10 @@ on:
         required: false
         type: boolean
         default: false
+      previous_tag:
+        description: 'Override the previous release tag used in the release notes'
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -373,14 +377,23 @@ jobs:
         id: notes
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}
+          PREVIOUS_TAG: ${{ inputs.previous_tag }}
+          RELEASE_TAG: v${{ needs.version-bump.outputs.version }}
         run: |
           # Ensure we have the full tag history on shallow CI checkouts so
           # the previous-tag detection in the script sees every release.
           git fetch --prune --tags --unshallow 2>/dev/null || git fetch --prune --tags
 
-          bash scripts/generate-release-notes.sh \
-            "v${{ needs.version-bump.outputs.version }}" \
-            > release-notes.md
+          notes_args=("$RELEASE_TAG")
+          if [[ -n "$PREVIOUS_TAG" ]]; then
+            if [[ "$PREVIOUS_TAG" == "$RELEASE_TAG" ]] ||
+               ! git merge-base --is-ancestor "refs/tags/$PREVIOUS_TAG" "refs/tags/$RELEASE_TAG"; then
+              echo "::error::Release notes require an earlier tag in the release history"
+              exit 1
+            fi
+            notes_args+=(--prev "$PREVIOUS_TAG")
+          fi
+          bash scripts/generate-release-notes.sh "${notes_args[@]}" > release-notes.md
 
           echo "Release notes generated ($(wc -l < release-notes.md) lines)"
           echo "--- Preview ---"

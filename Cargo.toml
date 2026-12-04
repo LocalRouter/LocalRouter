@@ -165,7 +165,7 @@ keyring = { version = "3.6", features = ["apple-native", "windows-native", "linu
 urlencoding = "2.1"
 
 # Tauri
-tauri = { version = "2.12.2", features = ["tray-icon", "image-png"] }
+tauri = { version = "~2.12.2", features = ["tray-icon", "image-png"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-shell = "2.2"
 

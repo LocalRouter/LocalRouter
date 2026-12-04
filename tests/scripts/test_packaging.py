@@ -1,9 +1,11 @@
 """CPU-only packaging regressions using temporary repositories and fake tools."""
 
+import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
+import tomllib
 import unittest
 
 
@@ -11,6 +13,18 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class PackagingTests(unittest.TestCase):
+    def test_tauri_rust_and_js_versions_share_a_minor_release(self):
+        cargo_packages = tomllib.loads((ROOT / "Cargo.lock").read_text())["package"]
+        rust_version = next(package["version"] for package in cargo_packages if package["name"] == "tauri")
+        for lockfile in ("package-lock.json", "website/package-lock.json"):
+            with self.subTest(lockfile=lockfile):
+                packages = json.loads((ROOT / lockfile).read_text())["packages"]
+                js_version = packages["node_modules/@tauri-apps/api"]["version"]
+                self.assertEqual(
+                    rust_version.split(".")[:2], js_version.split(".")[:2],
+                    f"Tauri {rust_version} and @tauri-apps/api {js_version} are incompatible",
+                )
+
     def test_unsigned_flatpak_writes_both_install_files(self):
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
