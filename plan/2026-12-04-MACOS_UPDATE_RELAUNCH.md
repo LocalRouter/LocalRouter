@@ -11,7 +11,7 @@
 - [x] Align the JavaScript and Rust Tauri versions and build a local macOS app bundle through the Tauri CLI.
 - [x] Verify release notes compare against the latest published version.
 - [x] Review, validate, sign and push the packaging fix.
-- [ ] Release v0.0.199, monitor downstream delivery and verify the published artifacts.
+- [x] Release v0.0.199, monitor downstream delivery and verify the published artifacts.
 
 Tauri 2.11.3 spawns the updated binary as a child of the old login-agent process. When the job exits, its replacement can be terminated before startup. Tauri 2.12.2 uses LaunchServices to launch the app in a separate job. Test with disposable macOS fixtures and leave the running installation available.
 
@@ -64,3 +64,24 @@ compatibility test rejects the old JavaScript lockfiles. All seven packaging
 tests, all 161 frontend tests, and the website route checks passed. The
 release-notes override includes the relaunch fix when comparing against
 v0.0.197.
+
+## Published v0.0.199
+
+- [Hosted CI](https://github.com/LocalRouter/LocalRouter/actions/runs/47398870747)
+  passed on signed source commit `40b5f8a6`. Tag `v0.0.199` points to
+  `1ae0886f`, whose parent is that source commit.
+- The [release workflow](https://github.com/LocalRouter/LocalRouter/actions/runs/47398881132)
+  succeeded after retrying the Apple Silicon job that GitHub cancelled while
+  it was queued. The [GitHub release](https://github.com/LocalRouter/LocalRouter/releases/tag/v0.0.199)
+  contains 32 nonempty assets, including both Snap and both Flatpak builds.
+  The Nix pin updated. Package-manager repository publication is disabled in
+  the workflow.
+- Verified the public updater manifest, SHA-256 digests and detached
+  updater signatures for all five platforms. Both macOS apps passed
+  strict code signature and stapled notarization checks. The published Apple
+  Silicon binary reported `localrouter 0.0.199`.
+- [Docker](https://github.com/LocalRouter/LocalRouter/actions/runs/47416124716)
+  passed both startup checks. GHCR's `0.0.199`, `v0.0.199`, and `latest`
+  tags resolve to the same image index with amd64 and arm64 images.
+- The automatic [website deployment](https://github.com/LocalRouter/LocalRouter/actions/runs/47398847614)
+  succeeded. The public home page responded after deployment.
