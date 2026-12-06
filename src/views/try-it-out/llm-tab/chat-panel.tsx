@@ -36,10 +36,10 @@ interface Message {
   isError?: boolean
 }
 
-interface ModelParameters {
-  temperature: number
+export interface ModelParameters {
+  temperature: number | null
   maxTokens: number
-  topP: number
+  topP: number | null
   frequencyPenalty: number
   presencePenalty: number
   seed: number | null
@@ -272,6 +272,11 @@ export function ChatPanel({
       if (parameters.repetitionPenalty !== null) optionalParams.repetition_penalty = parameters.repetitionPenalty
       if (parameters.reasoningEffort !== null) optionalParams.reasoning_effort = parameters.reasoningEffort
 
+      const samplingParams = {
+        temperature: parameters.temperature ?? undefined,
+        top_p: parameters.topP ?? undefined,
+      }
+
       let completionTokens = 0
       let promptTokens = 0
       let reasoningTokens: number | undefined
@@ -283,9 +288,8 @@ export function ChatPanel({
             model: selectedModel,
             messages: apiMessages,
             stream: true,
-            temperature: parameters.temperature,
+            ...samplingParams,
             max_tokens: parameters.maxTokens,
-            top_p: parameters.topP,
             frequency_penalty: parameters.frequencyPenalty,
             presence_penalty: parameters.presencePenalty,
             stream_options: { include_usage: true },
@@ -360,8 +364,7 @@ export function ChatPanel({
           stream: true,
           store: true,
           previous_response_id: lastResponseIdRef.current,
-          temperature: parameters.temperature,
-          top_p: parameters.topP,
+          ...samplingParams,
           max_output_tokens: parameters.maxTokens,
           ...(parameters.reasoningEffort !== null && {
             reasoning: { effort: parameters.reasoningEffort },
@@ -451,9 +454,8 @@ export function ChatPanel({
             model: selectedModel,
             prompt,
             stream: true,
-            temperature: parameters.temperature,
+            ...samplingParams,
             max_tokens: parameters.maxTokens,
-            top_p: parameters.topP,
             frequency_penalty: parameters.frequencyPenalty,
             presence_penalty: parameters.presencePenalty,
             ...optionalParams,

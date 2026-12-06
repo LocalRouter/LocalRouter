@@ -7,6 +7,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/Card"
 import { Button } from "@/components/ui/Button"
 import { Label } from "@/components/ui/label"
+import { Checkbox } from "@/components/ui/checkbox"
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { Slider } from "@/components/ui/Slider"
 import {
@@ -30,7 +31,7 @@ import { cn } from "@/lib/utils"
 import { createOpenAIClient } from "@/lib/openai-client"
 import { ReplayPanel } from "./replay-panel"
 import type { ReplayInput } from "@/types/tauri-commands"
-import { ChatPanel } from "./chat-panel"
+import { ChatPanel, type ModelParameters } from "./chat-panel"
 import { ImagesPanel } from "./images-panel"
 import { SearchPanel } from "./search-panel"
 import { DocumentsPanel } from "./documents-panel"
@@ -100,18 +101,6 @@ interface Model {
   id: string
   object: string
   owned_by: string
-}
-
-interface ModelParameters {
-  temperature: number
-  maxTokens: number
-  topP: number
-  frequencyPenalty: number
-  presencePenalty: number
-  seed: number | null
-  topK: number | null
-  repetitionPenalty: number | null
-  reasoningEffort: string | null
 }
 
 // DEPRECATED: "strategy" mode hidden - 1:1 client-to-strategy relationship
@@ -367,9 +356,9 @@ export function LlmTab({ initialReplay, initialMode, initialProvider, initialCli
   // Model parameters
   const [showParameters, setShowParameters] = useState(false)
   const [parameters, setParameters] = useState<ModelParameters>({
-    temperature: 1.0,
+    temperature: null,
     maxTokens: 2048,
-    topP: 1.0,
+    topP: null,
     frequencyPenalty: 0,
     presencePenalty: 0,
     seed: null,
@@ -870,20 +859,36 @@ export function LlmTab({ initialReplay, initialMode, initialProvider, initialCli
             </CollapsibleTrigger>
             <CollapsibleContent className="pt-4">
               <div className="grid grid-cols-3 gap-x-6 gap-y-4">
-                {/* Row 1: Temperature, Max Tokens, Top P */}
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between">
-                    <Label className="text-sm">Temperature</Label>
-                    <span className="text-sm text-muted-foreground">{parameters.temperature.toFixed(2)}</span>
+                {([
+                  { key: "temperature", label: "Temperature", max: 2 },
+                  { key: "topP", label: "Top P", max: 1 },
+                ] as const).map(({ key, label, max }) => (
+                  <div key={key} className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <Label className="flex items-center gap-2 text-sm">
+                        <Checkbox
+                          checked={parameters[key] !== null}
+                          onCheckedChange={(checked) => setParameters(p => ({
+                            ...p, [key]: checked === true ? 1 : null,
+                          }))}
+                        />
+                        {label}
+                      </Label>
+                      <span className="text-sm text-muted-foreground">
+                        {parameters[key]?.toFixed(2) ?? "Provider default"}
+                      </span>
+                    </div>
+                    <Slider
+                      aria-label={label}
+                      disabled={parameters[key] === null}
+                      value={[parameters[key] ?? 1]}
+                      onValueChange={(values: number[]) => setParameters(p => ({ ...p, [key]: values[0] }))}
+                      min={0}
+                      max={max}
+                      step={0.01}
+                    />
                   </div>
-                  <Slider
-                    value={[parameters.temperature]}
-                    onValueChange={(values: number[]) => setParameters(p => ({ ...p, temperature: values[0] }))}
-                    min={0}
-                    max={2}
-                    step={0.01}
-                  />
-                </div>
+                ))}
                 <div className="space-y-2">
                   <div className="flex items-center justify-between">
                     <Label className="text-sm">Max Tokens</Label>
@@ -895,19 +900,6 @@ export function LlmTab({ initialReplay, initialMode, initialProvider, initialCli
                     min={1}
                     max={8192}
                     step={1}
-                  />
-                </div>
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between">
-                    <Label className="text-sm">Top P</Label>
-                    <span className="text-sm text-muted-foreground">{parameters.topP.toFixed(2)}</span>
-                  </div>
-                  <Slider
-                    value={[parameters.topP]}
-                    onValueChange={(values: number[]) => setParameters(p => ({ ...p, topP: values[0] }))}
-                    min={0}
-                    max={1}
-                    step={0.01}
                   />
                 </div>
 

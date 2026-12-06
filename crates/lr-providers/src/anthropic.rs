@@ -176,6 +176,92 @@ impl AnthropicProvider {
         (thinking, max_tokens, temperature)
     }
 
+    /// Anthropic's newer Claude models use provider-controlled sampling.
+    fn supports_sampling(model: &str) -> bool {
+        let Some(model) = model.strip_prefix("claude-") else {
+            return true;
+        };
+        let mut parts = model.split(['-', '.']);
+        match parts.next() {
+            Some("fable" | "mythos") => false,
+            Some("opus" | "sonnet" | "haiku") => {
+                let major = parts.next().and_then(|part| part.parse::<u8>().ok());
+                // A date suffix on a major-only model is not a minor version.
+                let minor = parts.next().and_then(|part| part.parse::<u8>().ok());
+                major.is_none_or(|major| (major, minor.unwrap_or(0)) < (4, 7))
+            }
+            _ => true,
+        }
+    }
+
+    fn completion_request(request: CompletionRequest, stream: bool) -> AppResult<AnthropicRequest> {
+        let (system, messages) = Self::convert_messages(&request.messages)?;
+
+        // Convert tools and tool_choice from OpenAI format to Anthropic format.
+        // Anthropic has no native "none" mode — strip tools entirely to prevent tool use.
+        let (tools, tool_choice) = if request
+            .tool_choice
+            .as_ref()
+            .is_some_and(|tc| tc.is_none_mode())
+        {
+            (None, None)
+        } else {
+            let tools = request.tools.as_ref().map(|openai_tools| {
+                openai_tools
+                    .iter()
+                    .map(|t| AnthropicTool {
+                        name: t.function.name.clone(),
+                        description: t.function.description.clone(),
+                        input_schema: t.function.parameters.clone(),
+                    })
+                    .collect()
+            });
+            let tool_choice = request.tool_choice.as_ref().and_then(|tc| match tc {
+                super::ToolChoice::Auto(s) => match s.as_str() {
+                    "auto" => Some(AnthropicToolChoice {
+                        choice_type: "auto".to_string(),
+                        name: None,
+                    }),
+                    "required" => Some(AnthropicToolChoice {
+                        choice_type: "any".to_string(),
+                        name: None,
+                    }),
+                    _ => None,
+                },
+                super::ToolChoice::Specific { function, .. } => Some(AnthropicToolChoice {
+                    choice_type: "tool".to_string(),
+                    name: Some(function.name.clone()),
+                }),
+            });
+            (tools, tool_choice)
+        };
+
+        let (thinking, max_tokens, temperature) = Self::thinking_params(&request);
+        let (temperature, top_p) = if Self::supports_sampling(&request.model) {
+            // Older Claude models accept only one of temperature and top_p.
+            // With extended thinking, only top_p in [0.95, 1] is supported.
+            let top_p = request.top_p.filter(|p| {
+                temperature.is_none() && (thinking.is_none() || (0.95..=1.0).contains(p))
+            });
+            (temperature, top_p)
+        } else {
+            (None, None)
+        };
+        Ok(AnthropicRequest {
+            model: request.model,
+            messages,
+            system,
+            max_tokens,
+            temperature,
+            top_p,
+            stop_sequences: request.stop,
+            stream: Some(stream),
+            tools,
+            tool_choice,
+            thinking,
+        })
+    }
+
     fn convert_messages(
         messages: &[ChatMessage],
     ) -> AppResult<(Option<String>, Vec<AnthropicMessage>)> {
@@ -588,61 +674,7 @@ impl ModelProvider for AnthropicProvider {
     }
 
     async fn complete(&self, request: CompletionRequest) -> AppResult<CompletionResponse> {
-        let (system, messages) = Self::convert_messages(&request.messages)?;
-
-        // Convert tools and tool_choice from OpenAI format to Anthropic format.
-        // Anthropic has no native "none" mode — strip tools entirely to prevent tool use.
-        let (tools, tool_choice) = if request
-            .tool_choice
-            .as_ref()
-            .is_some_and(|tc| tc.is_none_mode())
-        {
-            (None, None)
-        } else {
-            let tools = request.tools.as_ref().map(|openai_tools| {
-                openai_tools
-                    .iter()
-                    .map(|t| AnthropicTool {
-                        name: t.function.name.clone(),
-                        description: t.function.description.clone(),
-                        input_schema: t.function.parameters.clone(),
-                    })
-                    .collect()
-            });
-            let tool_choice = request.tool_choice.as_ref().and_then(|tc| match tc {
-                super::ToolChoice::Auto(s) => match s.as_str() {
-                    "auto" => Some(AnthropicToolChoice {
-                        choice_type: "auto".to_string(),
-                        name: None,
-                    }),
-                    "required" => Some(AnthropicToolChoice {
-                        choice_type: "any".to_string(),
-                        name: None,
-                    }),
-                    _ => None,
-                },
-                super::ToolChoice::Specific { function, .. } => Some(AnthropicToolChoice {
-                    choice_type: "tool".to_string(),
-                    name: Some(function.name.clone()),
-                }),
-            });
-            (tools, tool_choice)
-        };
-
-        let (thinking, max_tokens, temperature) = Self::thinking_params(&request);
-        let anthropic_request = AnthropicRequest {
-            model: request.model.clone(),
-            messages,
-            system,
-            max_tokens,
-            temperature,
-            top_p: request.top_p,
-            stop_sequences: request.stop,
-            stream: Some(false),
-            tools,
-            tool_choice,
-            thinking,
-        };
+        let anthropic_request = Self::completion_request(request, false)?;
 
         let response = self
             .client
@@ -764,61 +796,7 @@ impl ModelProvider for AnthropicProvider {
         &self,
         request: CompletionRequest,
     ) -> AppResult<Pin<Box<dyn Stream<Item = AppResult<CompletionChunk>> + Send>>> {
-        let (system, messages) = Self::convert_messages(&request.messages)?;
-
-        // Convert tools and tool_choice from OpenAI format to Anthropic format.
-        // Anthropic has no native "none" mode — strip tools entirely to prevent tool use.
-        let (tools, tool_choice) = if request
-            .tool_choice
-            .as_ref()
-            .is_some_and(|tc| tc.is_none_mode())
-        {
-            (None, None)
-        } else {
-            let tools = request.tools.as_ref().map(|openai_tools| {
-                openai_tools
-                    .iter()
-                    .map(|t| AnthropicTool {
-                        name: t.function.name.clone(),
-                        description: t.function.description.clone(),
-                        input_schema: t.function.parameters.clone(),
-                    })
-                    .collect()
-            });
-            let tool_choice = request.tool_choice.as_ref().and_then(|tc| match tc {
-                super::ToolChoice::Auto(s) => match s.as_str() {
-                    "auto" => Some(AnthropicToolChoice {
-                        choice_type: "auto".to_string(),
-                        name: None,
-                    }),
-                    "required" => Some(AnthropicToolChoice {
-                        choice_type: "any".to_string(),
-                        name: None,
-                    }),
-                    _ => None,
-                },
-                super::ToolChoice::Specific { function, .. } => Some(AnthropicToolChoice {
-                    choice_type: "tool".to_string(),
-                    name: Some(function.name.clone()),
-                }),
-            });
-            (tools, tool_choice)
-        };
-
-        let (thinking, max_tokens, temperature) = Self::thinking_params(&request);
-        let anthropic_request = AnthropicRequest {
-            model: request.model.clone(),
-            messages,
-            system,
-            max_tokens,
-            temperature,
-            top_p: request.top_p,
-            stop_sequences: request.stop,
-            stream: Some(true),
-            tools,
-            tool_choice,
-            thinking,
-        };
+        let anthropic_request = Self::completion_request(request, true)?;
 
         let response = self
             .client
@@ -843,7 +821,7 @@ impl ModelProvider for AnthropicProvider {
             )));
         }
 
-        let model = request.model.clone();
+        let model = anthropic_request.model;
         let stream = crate::sse_lines::line_batches(response.bytes_stream());
 
         // Shared state for streaming
@@ -1975,6 +1953,99 @@ data: {\"type\":\"message_stop\"}\n\
             .await
             .unwrap();
         collect(stream).await
+    }
+
+    #[tokio::test]
+    async fn translated_messages_send_only_supported_sampling_parameters() {
+        use crate::openai_compatible::stream_usage::test_support::*;
+
+        let response = serde_json::json!({
+            "id": "msg_01",
+            "model": "claude-sonnet-4-5",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "Hello"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 25, "output_tokens": 15}
+        });
+        // Values are exactly representable as f32 so JSON equality is exact.
+        let cases = [
+            (
+                "claude-sonnet-4-5-20250929",
+                Some(0.0),
+                Some(0.5),
+                None,
+                Some(0.0),
+                None,
+            ),
+            (
+                "claude-opus-4-20250514",
+                None,
+                Some(0.5),
+                None,
+                None,
+                Some(0.5),
+            ),
+            ("claude-sonnet-4-6", None, Some(0.5), None, None, Some(0.5)),
+            ("claude-opus-4-7", Some(0.5), Some(0.5), None, None, None),
+            ("claude-sonnet-5", Some(0.5), Some(0.5), None, None, None),
+            ("claude-fable-5", Some(1.0), Some(1.0), None, None, None),
+            ("claude-mythos-preview", Some(0.5), None, None, None, None),
+            (
+                "claude-sonnet-4-6",
+                Some(0.5),
+                Some(0.5),
+                Some("low"),
+                None,
+                None,
+            ),
+            (
+                "claude-sonnet-4-6",
+                Some(0.5),
+                Some(1.0),
+                Some("low"),
+                None,
+                Some(1.0),
+            ),
+            ("claude-haiku-4-5", None, None, None, None, None),
+        ];
+
+        for stream in [false, true] {
+            for (model, temperature, top_p, effort, want_temperature, want_top_p) in cases {
+                let server = if stream {
+                    sse_server("/messages", TEXT_TURN_SSE.to_string()).await
+                } else {
+                    stream_server("/messages", response.to_string(), "application/json").await
+                };
+                let provider =
+                    AnthropicProvider::with_base_url("test-key".into(), server.uri()).unwrap();
+                let mut request = stream_request(model);
+                request.stream = stream;
+                request.temperature = temperature;
+                request.top_p = top_p;
+                request.reasoning_effort = effort.map(str::to_owned);
+                if stream {
+                    assert!(!collect(provider.stream_complete(request).await.unwrap())
+                        .await
+                        .is_empty());
+                } else {
+                    provider.complete(request).await.unwrap();
+                }
+
+                let body = received_body(&server).await;
+                assert_eq!(body["model"], model);
+                assert_eq!(body["stream"], stream);
+                assert_eq!(
+                    body.get("temperature"),
+                    want_temperature.map(serde_json::Value::from).as_ref(),
+                    "{model}, stream={stream}, {body}",
+                );
+                assert_eq!(
+                    body.get("top_p"),
+                    want_top_p.map(serde_json::Value::from).as_ref(),
+                    "{model}, stream={stream}, {body}",
+                );
+            }
+        }
     }
 
     #[tokio::test]
