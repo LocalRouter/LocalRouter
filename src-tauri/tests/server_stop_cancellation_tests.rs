@@ -112,12 +112,16 @@ fn create_test_client(id: &str, strategy_id: &str) -> Client {
     client
 }
 
-/// Boot the real HTTP server with the mock upstream registered as an
-/// openai-compatible provider. Returns (base_url, bearer secret, shutdown
-/// token) — cancelling the token is exactly what the Stop button does.
+/// Boot the gateway with a mock OpenAI-compatible provider and both transports.
 async fn start_test_server(
     upstream_url: String,
-) -> (String, String, tokio_util::sync::CancellationToken) {
+    scheme: &str,
+) -> (
+    String,
+    String,
+    reqwest::Client,
+    tokio_util::sync::CancellationToken,
+) {
     let test_client = create_test_client("test-api-key", "default");
     let strategy = Strategy::new("Default".to_string());
 
@@ -163,8 +167,25 @@ async fn start_test_server(
     ));
     let client_manager = Arc::new(ClientManager::new(vec![test_client]));
     let token_store = Arc::new(TokenStore::new());
+    let cert_dir = tempfile::tempdir().unwrap();
+    let tls = server::generate_gateway_certificate(cert_dir.path(), vec![], None).unwrap();
+    let localrouter::config::GatewayTlsConfig::Pem {
+        trust_certificate_path: Some(ca_path),
+        ..
+    } = &tls
+    else {
+        panic!("generated HTTPS should provide a CA");
+    };
+    let ca = reqwest::Certificate::from_pem(&std::fs::read(ca_path).unwrap()).unwrap();
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .add_root_certificate(ca)
+        .build()
+        .unwrap();
     let server_config = server::ServerConfig {
         host: "127.0.0.1".to_string(),
+        additional_hosts: vec![],
+        tls,
         port: 0,
         enable_cors: true,
     };
@@ -184,17 +205,20 @@ async fn start_test_server(
     .await
     .expect("Failed to start test server");
 
-    let base_url = format!("http://127.0.0.1:{}", actual_port);
+    let base_url = format!("{scheme}://127.0.0.1:{actual_port}");
     let secret = state.get_internal_test_secret();
     sleep(Duration::from_millis(200)).await;
 
-    (base_url, secret, shutdown)
+    (base_url, secret, http, shutdown)
 }
 
 /// Open a streaming completion through the gateway, read the first chunk to
 /// prove the upstream stream is established, and return the pending response.
-async fn open_streaming_completion(base_url: &str, secret: &str) -> reqwest::Response {
-    let client = reqwest::Client::new();
+async fn open_streaming_completion(
+    client: &reqwest::Client,
+    base_url: &str,
+    secret: &str,
+) -> reqwest::Response {
     let response = client
         .post(format!("{}/v1/chat/completions", base_url))
         .bearer_auth(secret)
@@ -218,9 +242,9 @@ async fn open_streaming_completion(base_url: &str, secret: &str) -> reqwest::Res
 async fn test_server_stop_cancels_upstream_stream_during_silence() {
     let disconnected = Arc::new(AtomicBool::new(false));
     let upstream_url = spawn_mock_upstream(disconnected.clone()).await;
-    let (base_url, secret, shutdown) = start_test_server(upstream_url).await;
+    let (base_url, secret, http, shutdown) = start_test_server(upstream_url, "https").await;
 
-    let mut response = open_streaming_completion(&base_url, &secret).await;
+    let mut response = open_streaming_completion(&http, &base_url, &secret).await;
 
     // Read the first SSE chunk: the pipeline is live end-to-end
     let first = timeout(Duration::from_secs(10), response.chunk())
@@ -263,9 +287,9 @@ async fn test_server_stop_cancels_upstream_stream_during_silence() {
 async fn test_client_disconnect_cancels_upstream_stream_during_silence() {
     let disconnected = Arc::new(AtomicBool::new(false));
     let upstream_url = spawn_mock_upstream(disconnected.clone()).await;
-    let (base_url, secret, _shutdown) = start_test_server(upstream_url).await;
+    let (base_url, secret, http, _shutdown) = start_test_server(upstream_url, "http").await;
 
-    let mut response = open_streaming_completion(&base_url, &secret).await;
+    let mut response = open_streaming_completion(&http, &base_url, &secret).await;
     let _ = timeout(Duration::from_secs(10), response.chunk())
         .await
         .expect("first chunk within 10s");

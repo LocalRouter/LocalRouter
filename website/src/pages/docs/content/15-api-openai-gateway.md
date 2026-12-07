@@ -10,6 +10,36 @@ Requests without a valid token receive a `401 Unauthorized` response.
 
 All endpoints below are served at the root path (e.g., `GET /models`). The `/v1` prefix is also accepted for compatibility with clients that include it (e.g., `GET /v1/models`). Both the OpenAI gateway and MCP gateway share the same root — their endpoints do not conflict.
 
+### Connecting over Tailscale or a local network
+
+In **Settings → General → Network Settings**, keep **Loopback** selected and
+select the addresses you want to use from other devices. For Tailscale, select
+the address reported by `tailscale ip -4`. Choose **Enable HTTPS on the gateway
+port** to serve HTTPS on the same TCP port as local HTTP. The default port is
+`3625`. HTTPS is required for remote connections unless you also select
+**Allow unencrypted HTTP from other devices**.
+
+- **Tailscale certificate.** Enable MagicDNS and HTTPS certificates in your
+  tailnet DNS settings. Run `tailscale cert <machine.tailnet.ts.net>` on the
+  LocalRouter host, then select the resulting certificate and private key in
+  LocalRouter. Enter the full DNS name in **HTTPS hostname or IP**. A client
+  on the tailnet can use `https://<machine.tailnet.ts.net>:3625/v1` with its
+  LocalRouter client secret. Tailscale's certificate covers that DNS name.
+  Renew exported certificates before expiry and restart the gateway after
+  replacing the files. Tailscale publishes certificate names to public
+  Certificate Transparency logs.
+- **Existing certificate.** Choose a PEM certificate chain and corresponding
+  PEM key. Use a DNS name or IP included in the certificate when you connect.
+- **Local certificate.** Select the gateway addresses, enter the DNS name or IP
+  clients will use, and click **Generate local certificate**. Copy the displayed
+  CA certificate to each client and trust it in the client or its trust store.
+  The private key stays on the LocalRouter host. Regeneration creates a fresh
+  CA, which clients must trust again.
+
+Click **Save & Restart**. Local integrations can keep using
+`http://127.0.0.1:3625`. The native HTTPS listener uses the actual socket peer
+for LocalRouter’s loopback-only routes.
+
 <!-- @entry openai-models -->
 
 `GET /models` returns a list of all models available to the authenticated client, filtered by the client's strategy permissions. The response follows the OpenAI models list format with `id`, `object`, `created`, and `owned_by` fields.

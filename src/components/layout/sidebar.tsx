@@ -776,7 +776,7 @@ export function Sidebar({ activeView, activeSubTab, onViewChange, dynamicGroups 
                       : healthState.server_running
                         ? `Running · :${healthState.server_port}`
                         : healthState.server_error
-                          ? `Port ${healthState.server_port} unavailable`
+                          ? 'Gateway failed to start'
                           : 'Server stopped'}
                   </span>
                 )}
@@ -795,7 +795,7 @@ export function Sidebar({ activeView, activeSubTab, onViewChange, dynamicGroups 
                     {healthState?.server_running
                       ? `Running on ${healthState.server_host ?? '…'}:${healthState.server_port ?? '…'}`
                       : healthState?.server_error
-                        ? `Could not start on ${healthState.server_host ?? '…'}:${healthState.server_port ?? '…'}`
+                        ? 'Gateway failed to start'
                         : 'Stopped — LLM API & MCP gateway are offline'}
                   </span>
                 </div>
@@ -806,7 +806,7 @@ export function Sidebar({ activeView, activeSubTab, onViewChange, dynamicGroups 
                       onClick={() => onViewChange('settings', 'general')}
                       className="font-medium underline underline-offset-2"
                     >
-                      Change port
+                      Open network settings
                     </button>
                   </div>
                 )}

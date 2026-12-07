@@ -111,6 +111,44 @@ fn validate_server_config(config: &AppConfig) -> AppResult<()> {
         return Err(AppError::Config("Server host cannot be empty".to_string()));
     }
 
+    if !server.additional_hosts.is_empty() {
+        let mut seen = std::collections::HashSet::new();
+        for host in server.listen_hosts() {
+            let ip = host
+                .parse::<std::net::IpAddr>()
+                .map_err(|_| AppError::Config(format!("Invalid server listen address: {host}")))?;
+            let ip = ip.to_canonical();
+            if ip.is_unspecified() {
+                return Err(AppError::Config(
+                    "All Interfaces must be selected on its own".to_string(),
+                ));
+            }
+            if !seen.insert(ip) {
+                return Err(AppError::Config(format!(
+                    "Duplicate server listen address: {host}"
+                )));
+            }
+        }
+    }
+
+    if let crate::GatewayTlsConfig::Pem {
+        certificate_path,
+        private_key_path,
+        ..
+    } = &server.tls
+    {
+        if !certificate_path.is_absolute() || !private_key_path.is_absolute() {
+            return Err(AppError::Config(
+                "Choose absolute paths for the HTTPS certificate and private key".to_string(),
+            ));
+        }
+        if !matches!(server.host.as_str(), "127.0.0.1" | "0.0.0.0") {
+            return Err(AppError::Config(
+                "Keep Loopback as the primary address (or select All Interfaces) when HTTPS is enabled so desktop connections can use local HTTP".to_string(),
+            ));
+        }
+    }
+
     // Validate port is in valid range (1-65535)
     if server.port == 0 {
         return Err(AppError::Config(
@@ -671,6 +709,24 @@ mod tests {
         let mut config = AppConfig::default();
         config.server.host = String::new();
         assert!(validate_config(&config).is_err());
+    }
+
+    #[test]
+    fn validates_multiple_listen_addresses() {
+        let mut config = AppConfig::default();
+        config.server.additional_hosts = vec!["100.64.0.10".to_string()];
+        assert!(validate_config(&config).is_ok());
+
+        for invalid in ["0.0.0.0", "::", "127.0.0.1", "::ffff:127.0.0.1", "en0"] {
+            config.server.additional_hosts = vec![invalid.to_string()];
+            assert!(validate_config(&config).is_err(), "accepted {invalid}");
+        }
+
+        config.server.host = "0.0.0.0".to_string();
+        config.server.additional_hosts = vec!["100.64.0.10".to_string()];
+        assert!(validate_config(&config).is_err());
+        config.server.additional_hosts.clear();
+        assert!(validate_config(&config).is_ok());
     }
 
     #[test]

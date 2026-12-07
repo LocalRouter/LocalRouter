@@ -2240,6 +2240,8 @@ export interface HealthCacheState {
  */
 export interface ServerConfigInfo {
   host: string
+  listen_hosts: string[]
+  tls: GatewayTlsConfig
   port: number
   actual_port?: number | null
   /** Why the server failed to start on host:port (for example, the port is in use). */
@@ -2254,6 +2256,18 @@ export interface ServerConfigInfo {
   /** How long a large body waits for room in the budget, in milliseconds (0 to 60000). */
   large_body_wait_ms: number
 }
+
+/** Rust: crates/lr-config/src/types.rs - GatewayTlsConfig */
+export type GatewayTlsConfig =
+  | { mode: 'off' }
+  | {
+      mode: 'pem'
+      certificate_path: string
+      private_key_path: string
+      hostname: string | null
+      trust_certificate_path: string | null
+      allow_remote_http: boolean
+    }
 
 /**
  * Available runtimes detected on the system.
@@ -3460,6 +3474,8 @@ export interface UpdateLoggingConfigParams {
 /** Params for update_server_config */
 export interface UpdateServerConfigParams {
   host?: string | null
+  listenHosts?: string[] | null
+  tls?: GatewayTlsConfig | null
   port?: number | null
   enableCors?: boolean | null
   /** Native API request-body limit in bytes; applies without a restart. */
@@ -3470,6 +3486,12 @@ export interface UpdateServerConfigParams {
   largeBodyBudgetBytes?: number | null
   /** Large-body wait in milliseconds; applies without a restart. */
   largeBodyWaitMs?: number | null
+}
+
+/** Params for generate_gateway_tls_certificate */
+export interface GenerateGatewayTlsCertificateParams {
+  listenHosts: string[]
+  hostname: string | null
 }
 
 // =============================================================================

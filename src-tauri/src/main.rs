@@ -625,14 +625,7 @@ async fn run_gui_mode() -> anyhow::Result<()> {
     let server_manager = Arc::new(ServerManager::new());
 
     // Get server config from configuration
-    let server_config = {
-        let config = config_manager.get();
-        server::ServerConfig {
-            host: config.server.host.clone(),
-            port: config.server.port,
-            enable_cors: config.server.enable_cors,
-        }
-    };
+    let server_config = server::ServerConfig::from(&config_manager.get().server);
 
     // Start the server (tray_graph_manager will be added later in setup())
     if let Err(e) = server_manager
@@ -1934,25 +1927,16 @@ async fn run_gui_mode() -> anyhow::Result<()> {
             {
                 let config_manager = config_manager.clone();
                 let app_handle = app.handle().clone();
-                let listen_address = |config: &lr_config::AppConfig| {
-                    (
-                        config.server.host.clone(),
-                        config.server.port,
-                        config.server.enable_cors,
-                    )
-                };
-                let applied = Arc::new(parking_lot::Mutex::new(listen_address(
-                    &config_manager.get(),
-                )));
+                let applied = parking_lot::Mutex::new(server::ServerConfig::from(
+                    &config_manager.get().server,
+                ));
                 app.listen("config-changed", move |_event| {
-                    let current = listen_address(&config_manager.get());
                     let mut applied = applied.lock();
+                    let current = server::ServerConfig::from(&config_manager.get().server);
                     if *applied != current {
-                        info!(
-                            "Server listen address changed to {}:{}; restarting server",
-                            current.0, current.1
-                        );
+                        info!("Gateway network settings changed; restarting server");
                         *applied = current;
+                        drop(applied);
                         let _ = app_handle.emit("server-restart-requested", ());
                     }
                 });
@@ -1976,16 +1960,6 @@ async fn run_gui_mode() -> anyhow::Result<()> {
             app.listen("server-restart-requested", move |_event| {
                 info!("Server restart requested");
 
-                // Get current server configuration
-                let server_config = {
-                    let config = config_manager_clone.get();
-                    server::ServerConfig {
-                        host: config.server.host.clone(),
-                        port: config.server.port,
-                        enable_cors: config.server.enable_cors,
-                    }
-                };
-
                 // Restart the server (spawn async task)
                 let server_manager_clone2 = server_manager_clone.clone();
                 let app_router_clone2 = app_router_clone.clone();
@@ -2001,6 +1975,8 @@ async fn run_gui_mode() -> anyhow::Result<()> {
 
                 tokio::spawn(async move {
                     use tauri::Emitter;
+
+                    let server_config = server::ServerConfig::from(&config_manager_clone2.get().server);
 
                     // Update health cache and emit stopped status before restart
                     if let Some(ref health_cache) = health_cache_clone {
@@ -2039,16 +2015,17 @@ async fn run_gui_mode() -> anyhow::Result<()> {
                             let _ = app_handle.emit("server-restart-completed", ());
                         }
                         Err(e) => {
-                            error!("Failed to restart server: {}", e);
+                            let message = format!("{e:#}");
+                            error!("Failed to restart server: {message}");
                             if let Some(ref health_cache) = health_cache_clone {
                                 health_cache.update_server_start_failed(
                                     server_config.host.clone(),
                                     server_config.port,
-                                    e.to_string(),
+                                    message.clone(),
                                 );
                             }
                             let _ = app_handle.emit("server-status-changed", "stopped");
-                            let _ = app_handle.emit("server-restart-failed", e.to_string());
+                            let _ = app_handle.emit("server-restart-failed", message);
                         }
                     }
                 });
@@ -2746,6 +2723,7 @@ async fn run_gui_mode() -> anyhow::Result<()> {
             // Server configuration commands
             ui::commands::get_server_config,
             ui::commands::update_server_config,
+            ui::commands::generate_gateway_tls_certificate,
             ui::commands::restart_server,
             // Monitoring & statistics commands
             // Metrics commands

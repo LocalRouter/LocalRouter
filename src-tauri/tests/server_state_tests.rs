@@ -49,6 +49,8 @@ fn dependencies() -> ServerDependencies {
 fn server_config() -> ServerConfig {
     ServerConfig {
         host: "127.0.0.1".to_string(),
+        additional_hosts: vec![],
+        tls: Default::default(),
         port: 0,
         enable_cors: false,
     }

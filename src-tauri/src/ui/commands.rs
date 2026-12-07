@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use lr_config::{ConfigManager, SkillsConfig};
+use lr_config::{ConfigManager, GatewayTlsConfig, SkillsConfig};
 use lr_monitoring::logger::AccessLogger;
 use lr_providers::registry::ProviderRegistry;
 use lr_server::ServerManager;
@@ -99,6 +99,8 @@ pub async fn get_server_config(
     let actual_port = server_manager.get_actual_port();
     Ok(ServerConfigInfo {
         host: config.server.host.clone(),
+        listen_hosts: config.server.listen_hosts().map(str::to_owned).collect(),
+        tls: config.server.tls.clone(),
         port: config.server.port,
         actual_port,
         start_error: server_manager.get_start_error(),
@@ -113,7 +115,9 @@ pub async fn get_server_config(
 /// Update server configuration
 ///
 /// # Arguments
-/// * `host` - Host/interface to listen on (e.g., "127.0.0.1", "0.0.0.0")
+/// * `host` - Replace the selection with a single host.
+/// * `listen_hosts` - Addresses to listen on, with loopback preferred as the primary address.
+/// * `tls` - Inbound HTTPS certificate and plaintext policy.
 /// * `port` - Port number to listen on
 /// * `enable_cors` - Whether to enable CORS
 /// * `max_request_body_bytes` - Native API request-body limit in bytes
@@ -135,6 +139,8 @@ pub async fn get_server_config(
 #[allow(clippy::too_many_arguments)]
 pub async fn update_server_config(
     host: Option<String>,
+    listen_hosts: Option<Vec<String>>,
+    tls: Option<GatewayTlsConfig>,
     port: Option<u16>,
     enable_cors: Option<bool>,
     max_request_body_bytes: Option<u64>,
@@ -143,10 +149,34 @@ pub async fn update_server_config(
     large_body_wait_ms: Option<u64>,
     config_manager: State<'_, ConfigManager>,
 ) -> Result<(), String> {
+    let selection = if let Some(mut hosts) = listen_hosts {
+        if host.is_some() || hosts.is_empty() {
+            return Err("Select one or more network interfaces".to_string());
+        }
+        if let Some(loopback) = hosts.iter().position(|host| host == "127.0.0.1") {
+            hosts[..=loopback].rotate_right(1);
+        }
+        let additional_hosts = hosts.split_off(1);
+        Some((hosts.remove(0), additional_hosts))
+    } else {
+        host.map(|host| (host, Vec::new()))
+    };
+
+    if let Some(candidate @ GatewayTlsConfig::Pem { .. }) = tls.clone() {
+        tokio::task::spawn_blocking(move || lr_server::load_gateway_tls(&candidate))
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| format!("{error:#}"))?;
+    }
+
     config_manager
         .update(|config| {
-            if let Some(host) = host {
+            if let Some((host, additional_hosts)) = selection {
                 config.server.host = host;
+                config.server.additional_hosts = additional_hosts;
+            }
+            if let Some(tls) = tls {
+                config.server.tls = tls;
             }
             if let Some(port) = port {
                 config.server.port = port;
@@ -173,6 +203,23 @@ pub async fn update_server_config(
     config_manager.save().await.map_err(|e| e.to_string())
 }
 
+/// Generate a dedicated local CA and server certificate for the gateway.
+#[tauri::command]
+pub async fn generate_gateway_tls_certificate(
+    listen_hosts: Vec<String>,
+    hostname: Option<String>,
+) -> Result<GatewayTlsConfig, String> {
+    let parent = lr_utils::paths::config_dir()
+        .map_err(|error| error.to_string())?
+        .join("gateway-tls");
+    tokio::task::spawn_blocking(move || {
+        lr_server::generate_gateway_certificate(&parent, listen_hosts, hostname)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| format!("{error:#}"))
+}
+
 /// Restart the web server
 ///
 /// Stops the current server and starts a new one with the current configuration.
@@ -191,6 +238,8 @@ pub async fn restart_server(app: tauri::AppHandle) -> Result<(), String> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerConfigInfo {
     pub host: String,
+    pub listen_hosts: Vec<String>,
+    pub tls: GatewayTlsConfig,
     pub port: u16,
     pub actual_port: Option<u16>,
     /// Why the server failed to start on `host:port` (for example, the port
@@ -244,18 +293,17 @@ pub async fn get_network_interfaces() -> Result<Vec<NetworkInterface>, String> {
 
     // Try to get system interfaces
     if let Ok(addrs) = if_addrs::get_if_addrs() {
+        let mut seen = std::collections::HashSet::new();
         for iface in addrs {
             if iface.is_loopback() {
                 continue; // Skip loopback, we already added it
             }
 
-            let ip = iface.ip().to_string();
-
             // Only include IPv4 addresses
-            if iface.ip().is_ipv4() {
+            if iface.ip().is_ipv4() && seen.insert(iface.ip()) {
                 interfaces.push(NetworkInterface {
                     name: iface.name.clone(),
-                    ip,
+                    ip: iface.ip().to_string(),
                     is_loopback: false,
                 });
             }

@@ -108,12 +108,11 @@ pub(crate) fn build_tray_menu<R: Runtime, M: Manager<R>>(
             ("127.0.0.1".to_string(), 3625, false, false)
         };
 
-    // 1. LocalRouter header (shows IP:port when server is running, or the
-    // port it could not use)
+    // 1. LocalRouter header shows the primary address when running.
     let header_text = if is_server_running {
         format!("LocalRouter on {}:{}", host, port)
     } else if start_failed {
-        format!("LocalRouter: port {} unavailable", port)
+        "LocalRouter: gateway failed to start".to_string()
     } else {
         "LocalRouter".to_string()
     };

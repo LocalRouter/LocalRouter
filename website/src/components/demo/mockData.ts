@@ -1215,6 +1215,8 @@ export const mockData = {
 
   serverConfig: {
     host: "127.0.0.1",
+    listen_hosts: ["127.0.0.1"],
+    tls: { mode: "off" } as import('@app/types/tauri-commands').GatewayTlsConfig,
     port: 3625,
     cors_origins: ["*"],
     max_connections: 100,
@@ -1225,9 +1227,10 @@ export const mockData = {
   },
 
   networkInterfaces: [
-    { name: "lo0", ip: "127.0.0.1", is_loopback: true },
+    { name: "All Interfaces", ip: "0.0.0.0", is_loopback: false },
+    { name: "Loopback", ip: "127.0.0.1", is_loopback: true },
     { name: "en0", ip: "192.168.1.105", is_loopback: false },
-    { name: "en1", ip: "10.0.0.50", is_loopback: false },
+    { name: "tailscale0", ip: "100.64.0.10", is_loopback: false },
   ],
 
   skills: [

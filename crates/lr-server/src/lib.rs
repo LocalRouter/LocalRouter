@@ -22,7 +22,9 @@ pub use manager::{ServerManager, ServerStatus};
 
 mod body_limits;
 mod content_scan;
+mod gateway_tls;
 mod secret_placeholders;
+pub use gateway_tls::{generate_gateway_certificate, load_gateway_tls};
 pub use secret_placeholders::attach_monitor as attach_secret_monitor;
 
 use std::net::SocketAddr;
@@ -59,9 +61,11 @@ use self::state::AppState;
 pub struct BoundServerPort(pub u16);
 
 /// Web server configuration
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
     pub host: String,
+    pub additional_hosts: Vec<String>,
+    pub tls: lr_config::GatewayTlsConfig,
     pub port: u16,
     pub enable_cors: bool,
 }
@@ -70,13 +74,27 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             host: "127.0.0.1".to_string(),
+            additional_hosts: Vec::new(),
+            tls: lr_config::GatewayTlsConfig::Off,
             port: 8080,
             enable_cors: true,
         }
     }
 }
 
-/// The server could not listen on its configured address.
+impl From<&lr_config::ServerConfig> for ServerConfig {
+    fn from(config: &lr_config::ServerConfig) -> Self {
+        Self {
+            host: config.host.clone(),
+            additional_hosts: config.additional_hosts.clone(),
+            tls: config.tls.clone(),
+            port: config.port,
+            enable_cors: config.enable_cors,
+        }
+    }
+}
+
+/// The server could not listen on one of its configured addresses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerBindError {
     pub host: String,
@@ -98,6 +116,9 @@ impl ServerBindError {
                 "Port {port} on {host} is not available: access denied ({error}). \
                  Another program may be using it, or the system reserves it. \
                  Choose a different port in Settings → General."
+            ),
+            std::io::ErrorKind::AddrNotAvailable => format!(
+                "Address {host} is unavailable. Connect its network interface and restart +                 the server, or remove the address in Settings → General."
             ),
             _ => format!(
                 "Could not listen on {host}:{port}: {error}. \
@@ -169,14 +190,38 @@ pub async fn start_server(
     Ok((state, handle, port, shutdown))
 }
 
-/// Serve `state` over HTTP on `config`'s host and port. Fails with a
-/// [`ServerBindError`] when that port cannot be bound. Serving the same state again after a stop keeps everything wired
-/// into it, so a restart only replaces the listener.
+/// Serve `state` over HTTP on every configured address, all on the same port.
+/// If a bind fails, none of the listeners are kept. Restarting with the same
+/// state keeps the gateway and its dependencies intact.
 pub async fn serve_state(
     config: ServerConfig,
     state: AppState,
 ) -> anyhow::Result<(tokio::task::JoinHandle<()>, u16, CancellationToken)> {
-    info!("Starting web server on {}:{}", config.host, config.port);
+    let tls_config = config.tls.clone();
+    let tls = tokio::task::spawn_blocking(move || load_gateway_tls(&tls_config)).await??;
+    let (hostname, allow_remote_http) = match &config.tls {
+        lr_config::GatewayTlsConfig::Pem {
+            hostname,
+            allow_remote_http,
+            ..
+        } => (
+            hostname.as_deref().map(Arc::<str>::from),
+            *allow_remote_http,
+        ),
+        lr_config::GatewayTlsConfig::Off => (None, false),
+    };
+    // Bind every selected address before starting any server tasks. If port
+    // zero was requested, reuse the first socket's OS-assigned port.
+    let mut port = config.port;
+    let mut listeners = Vec::new();
+    for host in std::iter::once(&config.host).chain(&config.additional_hosts) {
+        let ip = host.parse::<std::net::IpAddr>()?;
+        let listener = TcpListener::bind(SocketAddr::from((ip, port)))
+            .await
+            .map_err(|e| ServerBindError::new(host, port, &e))?;
+        port = listener.local_addr()?.port();
+        listeners.push(listener);
+    }
 
     // Shutdown signal: cancelling this stops the accept loop (graceful
     // shutdown) AND kills any in-flight request/stream via the kill-switch
@@ -190,26 +235,21 @@ pub async fn serve_state(
         batch_shutdown.cancelled().await;
         batch_runtime.cancel_all_workers();
     });
-    let app = build_app(state.clone(), config.enable_cors, shutdown.clone());
-
-    // Bind exactly the configured port. Never fall back to another one: a
-    // client configured for this port would otherwise reach whatever else
-    // holds it (often another LocalRouter with different client keys).
-    let host_ip = config.host.parse::<std::net::IpAddr>()?;
-    let listener = TcpListener::bind(SocketAddr::from((host_ip, config.port)))
-        .await
-        .map_err(|e| ServerBindError::new(&config.host, config.port, &e))?;
-
-    // Port zero asks the OS for an ephemeral port. Publish the actual bound
-    // port so callers can connect to it and health status stays accurate.
-    let port = listener.local_addr()?.port();
-    let app = app.layer(axum::Extension(BoundServerPort(port)));
+    let app = build_app(
+        state.clone(),
+        config.enable_cors,
+        shutdown.clone(),
+        hostname,
+    )
+    .layer(axum::Extension(BoundServerPort(port)))
+    .layer(axum::middleware::from_fn(gateway_tls::set_peer));
     if let Some(relay) = &state.push_relay {
         relay.set_local_base_url(format!("http://127.0.0.1:{port}"));
     }
 
-    info!("Web server listening on http://{}:{}", config.host, port);
-    info!("OpenAI-compatible endpoints available at:");
+    for listener in &listeners {
+        info!(address = ?listener.local_addr(), "Gateway listening");
+    }
 
     // Idle clients cannot drive reconnection themselves once tools disappear.
     let recovery_gateway = state.mcp_gateway.clone();
@@ -269,20 +309,27 @@ pub async fn serve_state(
         }
     });
 
-    // Start server. Graceful shutdown stops accepting new connections when the
-    // token is cancelled; the kill-switch middleware terminates in-flight
-    // requests/streams so Stop is immediate rather than draining.
+    // Keep the listener futures in one task so stopping it releases them all.
     let shutdown_for_serve = shutdown.clone();
     let handle = tokio::spawn(async move {
-        if let Err(e) = axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move { shutdown_for_serve.cancelled().await })
-        .await
-        {
-            error!("Server error: {}", e);
-        }
+        futures::future::join_all(listeners.into_iter().map(|listener| {
+            let app = app.clone();
+            let shutdown = shutdown_for_serve.clone();
+            let tls = tls.clone();
+            async move {
+                let listener = gateway_tls::GatewayListener::new(listener, tls, allow_remote_http);
+                if let Err(e) = axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<gateway_tls::GatewayConnection>(),
+                )
+                .with_graceful_shutdown(shutdown.cancelled_owned())
+                .await
+                {
+                    error!("Server error: {}", e);
+                }
+            }
+        }))
+        .await;
     });
 
     Ok((handle, port, shutdown))
@@ -298,7 +345,12 @@ const IMAGE_UPLOAD_LIMIT: usize = 50 * 1024 * 1024;
 /// `shutdown` drives the kill-switch middleware: when cancelled (server Stop),
 /// in-flight requests are aborted and streaming response bodies stop emitting,
 /// instead of being allowed to run to completion.
-fn build_app(state: AppState, enable_cors: bool, shutdown: CancellationToken) -> Router {
+fn build_app(
+    state: AppState,
+    enable_cors: bool,
+    shutdown: CancellationToken,
+    hostname: Option<Arc<str>>,
+) -> Router {
     // Build MCP routes with client auth middleware
     // MCP routes: unified gateway at root (/) and /mcp
     // GET returns SSE if Accept: text/event-stream, otherwise API info
@@ -618,7 +670,10 @@ fn build_app(state: AppState, enable_cors: bool, shutdown: CancellationToken) ->
     router = router.layer(axum::middleware::from_fn(security_headers_middleware));
 
     // Add DNS rebinding protection
-    router = router.layer(axum::middleware::from_fn(host_validation_middleware));
+    router = router.layer(axum::middleware::from_fn_with_state(
+        hostname,
+        host_validation_middleware,
+    ));
 
     // Add CORS if enabled
     if enable_cors {
@@ -765,9 +820,13 @@ async fn serve_openapi_yaml() -> impl IntoResponse {
 
 /// DNS rebinding protection middleware
 ///
-/// Validates the Host header against expected localhost values to prevent
-/// DNS rebinding attacks where an attacker's domain resolves to 127.0.0.1.
-async fn host_validation_middleware(req: Request, next: Next) -> Response {
+/// Prevent DNS rebinding by allowing loopback, the socket's destination IP,
+/// and the administrator's explicitly configured certificate hostname.
+async fn host_validation_middleware(
+    axum::extract::State(hostname): axum::extract::State<Option<Arc<str>>>,
+    req: Request,
+    next: Next,
+) -> Response {
     use middleware::error::ApiErrorResponse;
 
     if let Some(host) = req.headers().get(header::HOST) {
@@ -779,9 +838,25 @@ async fn host_validation_middleware(req: Request, next: Next) -> Response {
             .and_then(|host| host.parse::<axum::http::uri::Authority>().ok())
             .is_some_and(|authority| {
                 let host = authority.host();
+                let unbracketed = host
+                    .strip_prefix('[')
+                    .and_then(|host| host.strip_suffix(']'))
+                    .unwrap_or(host);
+                let local = req
+                    .extensions()
+                    .get::<ConnectInfo<gateway_tls::GatewayConnection>>()
+                    .and_then(|ConnectInfo(info)| info.local);
                 let valid_host = host.eq_ignore_ascii_case("localhost")
                     || host == "127.0.0.1"
-                    || host == "[::1]";
+                    || host == "[::1]"
+                    || hostname
+                        .as_deref()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(unbracketed))
+                    || local.is_some_and(|addr| {
+                        unbracketed
+                            .parse::<std::net::IpAddr>()
+                            .is_ok_and(|ip| ip.to_canonical() == addr.ip().to_canonical())
+                    });
                 let valid_authority = authority.as_str() == host
                     || authority
                         .as_str()
@@ -935,9 +1010,9 @@ mod host_validation_tests {
     use tower::ServiceExt;
 
     async fn request(host: Option<HeaderValue>) -> StatusCode {
-        let app = Router::new()
-            .route("/", get(|| async { "ok" }))
-            .layer(axum::middleware::from_fn(host_validation_middleware));
+        let app = Router::new().route("/", get(|| async { "ok" })).layer(
+            axum::middleware::from_fn_with_state(None::<Arc<str>>, host_validation_middleware),
+        );
         let mut request = Request::builder().uri("/").body(Body::empty()).unwrap();
         if let Some(host) = host {
             request.headers_mut().insert(header::HOST, host);

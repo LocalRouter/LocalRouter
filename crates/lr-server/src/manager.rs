@@ -94,7 +94,7 @@ impl ServerManager {
         // Stop any existing server first
         if *self.status.read() == ServerStatus::Running {
             info!("Stopping existing server before restart");
-            self.stop().await;
+            self.stop_locked().await;
 
             // Give the OS time to release the port
             tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
@@ -120,11 +120,10 @@ impl ServerManager {
             }
         };
 
-        let host = config.host.clone();
         let (handle, actual_port, shutdown_token) = match serve_state(config, state.clone()).await {
             Ok(served) => served,
             Err(e) => {
-                *self.start_error.write() = Some(e.to_string());
+                *self.start_error.write() = Some(format!("{e:#}"));
                 return Err(e);
             }
         };
@@ -137,12 +136,16 @@ impl ServerManager {
         *self.shutdown_token.write() = Some(shutdown_token);
         *self.status.write() = ServerStatus::Running;
 
-        info!("Listening on {}:{}", host, actual_port);
         Ok(())
     }
 
     /// Stop the web server
     pub async fn stop(&self) {
+        let _stopping = self.start_lock.lock().await;
+        self.stop_locked().await;
+    }
+
+    async fn stop_locked(&self) {
         if *self.status.read() == ServerStatus::Stopped {
             info!("Server is already stopped");
             return;
@@ -160,8 +163,10 @@ impl ServerManager {
         }
 
         // Abort the server task as a backstop (in case it's wedged).
-        if let Some(handle) = self.server_handle.write().take() {
+        let handle = self.server_handle.write().take();
+        if let Some(handle) = handle {
             handle.abort();
+            let _ = handle.await;
         }
 
         // Hide the state from `get_state` while stopped; `built_state` keeps

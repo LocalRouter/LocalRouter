@@ -1514,14 +1514,37 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
   // ============================================================================
   // Server Configuration
   // ============================================================================
-  'get_server_config': (): import('@app/types/tauri-commands').ServerConfigInfo => ({ host: mockData.serverConfig.host, port: mockData.serverConfig.port, actual_port: mockData.healthCache.server_running ? mockData.serverConfig.port : null, start_error: null, enable_cors: true, max_request_body_bytes: mockData.serverConfig.max_request_body_bytes, large_body_threshold_bytes: mockData.serverConfig.large_body_threshold_bytes, large_body_budget_bytes: mockData.serverConfig.large_body_budget_bytes, large_body_wait_ms: mockData.serverConfig.large_body_wait_ms }),
+  'get_server_config': (): import('@app/types/tauri-commands').ServerConfigInfo => ({
+    ...mockData.serverConfig,
+    actual_port: mockData.healthCache.server_running ? mockData.serverConfig.port : null,
+    start_error: null,
+    enable_cors: true,
+  }),
   'update_server_config': (args?: import('@app/types/tauri-commands').UpdateServerConfigParams) => {
+    if (args?.listenHosts?.length) {
+      const hosts = args.listenHosts
+      mockData.serverConfig.host = hosts.includes('127.0.0.1') ? '127.0.0.1' : hosts[0]
+      mockData.serverConfig.listen_hosts = [mockData.serverConfig.host, ...hosts.filter(host => host !== mockData.serverConfig.host)]
+    } else if (typeof args?.host === 'string') {
+      mockData.serverConfig.host = args.host
+      mockData.serverConfig.listen_hosts = [args.host]
+    }
+    if (typeof args?.port === 'number') mockData.serverConfig.port = args.port
+    if (args?.tls) mockData.serverConfig.tls = args.tls
     if (typeof args?.maxRequestBodyBytes === 'number') mockData.serverConfig.max_request_body_bytes = args.maxRequestBodyBytes
     if (typeof args?.largeBodyThresholdBytes === 'number') mockData.serverConfig.large_body_threshold_bytes = args.largeBodyThresholdBytes
     if (typeof args?.largeBodyBudgetBytes === 'number') mockData.serverConfig.large_body_budget_bytes = args.largeBodyBudgetBytes
     if (typeof args?.largeBodyWaitMs === 'number') mockData.serverConfig.large_body_wait_ms = args.largeBodyWaitMs
     return null
   },
+  'generate_gateway_tls_certificate': (args?: import('@app/types/tauri-commands').GenerateGatewayTlsCertificateParams): import('@app/types/tauri-commands').GatewayTlsConfig => ({
+    mode: 'pem',
+    certificate_path: '/demo/gateway-tls/certificate.pem',
+    private_key_path: '/demo/gateway-tls/key.pem',
+    trust_certificate_path: '/demo/gateway-tls/ca.pem',
+    hostname: args?.hostname ?? null,
+    allow_remote_http: false,
+  }),
   'restart_server': () => {
     toast.success('Server restarted (demo)')
     return null

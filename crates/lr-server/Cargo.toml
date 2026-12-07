@@ -10,6 +10,10 @@ description = "Axum HTTP server, routes, middleware, and OpenAPI for LocalRouter
 [dependencies]
 zeroize = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rcgen = "0.14"
+time = "0.3"
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 sha2 = { workspace = true }
 lr-batches = { workspace = true }

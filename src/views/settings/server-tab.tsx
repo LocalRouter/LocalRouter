@@ -6,17 +6,13 @@ import { toast } from "sonner"
 import { Copy, RotateCcw, Server } from "lucide-react"
 import { Button } from "@/components/ui/Button"
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/Card"
+import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/Input"
 import { Label } from "@/components/ui/label"
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/Select"
 import { Alert, AlertDescription } from "@/components/ui/alert"
+import { GatewayTlsSettings } from "./gateway-tls-settings"
 import type {
+  NetworkInterface,
   ServerConfigInfo,
   SetMaxCodingSessionsParams,
   UpdateServerConfigParams,
@@ -48,12 +44,6 @@ function largeBodyEdit(config: ServerConfigInfo): LargeBodyEdit {
   }
 }
 
-interface NetworkInterface {
-  name: string
-  ip: string
-  is_loopback: boolean
-}
-
 interface ServerTabProps {
   hideResourceLimits?: boolean
 }
@@ -61,6 +51,8 @@ interface ServerTabProps {
 export function ServerTab({ hideResourceLimits }: ServerTabProps = {}) {
   const [config, setConfig] = useState<ServerConfig>({
     host: "127.0.0.1",
+    listen_hosts: ["127.0.0.1"],
+    tls: { mode: "off" },
     port: 3625,
     start_error: null,
     enable_cors: true,
@@ -73,7 +65,6 @@ export function ServerTab({ hideResourceLimits }: ServerTabProps = {}) {
   const [isUpdating, setIsUpdating] = useState(false)
   const [isRestarting, setIsRestarting] = useState(false)
   const [networkInterfaces, setNetworkInterfaces] = useState<NetworkInterface[]>([])
-  const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false)
   const [executablePath, setExecutablePath] = useState<string>("")
   const [maxCodingSessions, setMaxCodingSessions] = useState<number>(10)
   const [editMaxCodingSessions, setEditMaxCodingSessions] = useState<number>(10)
@@ -89,14 +80,36 @@ export function ServerTab({ hideResourceLimits }: ServerTabProps = {}) {
     loadExecutablePath()
     loadMaxCodingSessions()
     const listeners = ['server-status-changed', 'config-changed'].map(event => listenSafe(event, () => { void invoke<ServerConfig>('get_server_config').then(setConfig).catch(console.error) }))
-    return () => listeners.forEach(l => l.cleanup())
+    window.addEventListener("focus", loadNetworkInterfaces)
+    return () => {
+      listeners.forEach(l => l.cleanup())
+      window.removeEventListener("focus", loadNetworkInterfaces)
+    }
   }, [])
 
-  useEffect(() => {
-    const changed =
-      editConfig.host !== config.host || editConfig.port !== config.port
-    setHasUnsavedChanges(changed)
-  }, [editConfig, config])
+  const selectedHosts = editConfig.listen_hosts
+  const hostsChanged =
+    selectedHosts.length !== config.listen_hosts.length ||
+    selectedHosts.some(host => !config.listen_hosts.includes(host))
+  const tlsChanged = JSON.stringify(editConfig.tls) !== JSON.stringify(config.tls)
+  const hasUnsavedChanges = hostsChanged || tlsChanged || editConfig.port !== config.port
+  const hasLocalHttp = selectedHosts.includes("127.0.0.1") || selectedHosts.includes("0.0.0.0")
+  const canSave = selectedHosts.length > 0 && (
+    editConfig.tls.mode === "off" ||
+    (hasLocalHttp && Boolean(editConfig.tls.certificate_path.trim() && editConfig.tls.private_key_path.trim()))
+  )
+
+  const setInterfaceSelected = (ip: string, checked: boolean) => {
+    setEditConfig(current => {
+      const hosts = current.listen_hosts
+      if (!checked) return { ...current, listen_hosts: hosts.filter(host => host !== ip) }
+      if (ip === "0.0.0.0") return { ...current, listen_hosts: [ip] }
+      return {
+        ...current,
+        listen_hosts: [...hosts.filter(host => host !== "0.0.0.0" && host !== "::"), ip],
+      }
+    })
+  }
 
   const loadConfig = async () => {
     try {
@@ -210,16 +223,17 @@ export function ServerTab({ hideResourceLimits }: ServerTabProps = {}) {
 
   const updateConfig = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (!canSave) return
     setIsUpdating(true)
 
     try {
       await invoke("update_server_config", {
-        host: editConfig.host,
+        listenHosts: hostsChanged ? selectedHosts : undefined,
         port: editConfig.port,
-        enableCors: true,
-      })
+        tls: tlsChanged ? editConfig.tls : undefined,
+      } satisfies UpdateServerConfigParams)
 
-      // Changing the host or port restarts the server on the new address.
+      // The app restarts the listener after a network settings change.
       await new Promise((resolve) => setTimeout(resolve, 1500))
       const restarted = await loadConfig()
 
@@ -255,7 +269,18 @@ export function ServerTab({ hideResourceLimits }: ServerTabProps = {}) {
     toast.success("Copied to clipboard")
   }
 
-  const serverUrl = `http://${config.host}:${config.actual_port ?? config.port}`
+  const endpointUrl = (scheme: "http" | "https", host: string) => {
+    const urlHost = host.includes(":") ? `[${host}]` : host
+    return `${scheme}://${urlHost}:${config.actual_port ?? config.port}`
+  }
+  const serverUrls = config.tls.mode === "off"
+    ? config.listen_hosts.map(host => endpointUrl("http", host))
+    : [
+        ...(config.tls.allow_remote_http ? config.listen_hosts : ["127.0.0.1"]).map(host => endpointUrl("http", host)),
+        ...(config.tls.hostname ? [config.tls.hostname] : config.listen_hosts.map(host => host === "0.0.0.0" ? "127.0.0.1" : host))
+          .map(host => endpointUrl("https", host)),
+      ]
+  const unavailableHosts = selectedHosts.filter(host => !networkInterfaces.some(iface => iface.ip === host))
 
   return (
     <div className="space-y-6">
@@ -271,19 +296,15 @@ export function ServerTab({ hideResourceLimits }: ServerTabProps = {}) {
         <CardContent className="space-y-4">
           <div className="flex items-center justify-between">
             <div className="space-y-1">
-              <p className="text-xs text-muted-foreground">OpenAI & MCP Endpoint</p>
-              <div className="flex items-center gap-2">
-                <code className="text-sm font-mono bg-muted px-2 py-1 rounded">
-                  {serverUrl}
-                </code>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => copyToClipboard(serverUrl)}
-                >
-                  <Copy className="h-3 w-3" />
-                </Button>
-              </div>
+              <p className="text-xs text-muted-foreground">OpenAI & MCP Endpoints</p>
+              {serverUrls.map(url => (
+                <div key={url} className="flex items-center gap-2">
+                  <code className="text-sm font-mono bg-muted px-2 py-1 rounded">{url}</code>
+                  <Button variant="ghost" size="sm" aria-label={`Copy ${url}`} onClick={() => copyToClipboard(url)}>
+                    <Copy className="h-3 w-3" />
+                  </Button>
+                </div>
+              ))}
             </div>
             <Button
               variant="outline"
@@ -299,8 +320,7 @@ export function ServerTab({ hideResourceLimits }: ServerTabProps = {}) {
           {config.start_error && (
             <Alert variant="destructive">
               <AlertDescription className="text-xs">
-                The server is not running. {config.start_error} Change the port
-                below, then save to start the server on it.
+                The server is not running. {config.start_error}
               </AlertDescription>
             </Alert>
           )}
@@ -319,9 +339,7 @@ export function ServerTab({ hideResourceLimits }: ServerTabProps = {}) {
           {/* HTTP/SSE Connection */}
           <div className="p-3 bg-muted rounded-lg space-y-2">
             <p className="text-xs font-medium">HTTP/SSE Endpoint</p>
-            <code className="text-xs font-mono block">
-              http://{config.host}:{config.actual_port ?? config.port}
-            </code>
+            {serverUrls.map(url => <code key={url} className="text-xs font-mono block">{url}</code>)}
             <p className="text-xs text-muted-foreground">
               Include <code className="bg-background px-1 rounded">Authorization: Bearer &lt;client_secret&gt;</code> header
             </p>
@@ -358,26 +376,27 @@ export function ServerTab({ hideResourceLimits }: ServerTabProps = {}) {
         <CardContent>
           <form onSubmit={updateConfig} className="space-y-4">
             <div className="grid gap-4 sm:grid-cols-2">
-              <div className="space-y-2">
-                <Label htmlFor="network-interface">Network Interface</Label>
-                <Select
-                  value={editConfig.host}
-                  onValueChange={(value) =>
-                    setEditConfig({ ...editConfig, host: value })
-                  }
-                >
-                  <SelectTrigger id="network-interface">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {networkInterfaces.map((iface) => (
-                      <SelectItem key={iface.ip} value={iface.ip}>
-                        {iface.name} ({iface.ip})
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
+              <fieldset className="space-y-2" aria-describedby="network-interfaces-help">
+                <legend className="text-sm font-medium">Network Interfaces</legend>
+                {networkInterfaces.map(iface => (
+                  <label key={iface.ip} className="flex items-center gap-2 text-sm">
+                    <Checkbox checked={selectedHosts.includes(iface.ip)} onCheckedChange={checked => setInterfaceSelected(iface.ip, checked === true)} />
+                    {iface.name} ({iface.ip})
+                  </label>
+                ))}
+                {unavailableHosts.map(ip => (
+                  <label key={ip} className="flex items-center gap-2 text-sm">
+                    <Checkbox checked onCheckedChange={checked => setInterfaceSelected(ip, checked === true)} />
+                    {ip} (not listed)
+                  </label>
+                ))}
+                <p id="network-interfaces-help" className="text-xs text-muted-foreground">
+                  Select one or more addresses. For Tailscale, select the address shown by <code>tailscale ip -4</code>. All Interfaces selects every IPv4 interface.
+                </p>
+                {selectedHosts.length === 0 && (
+                  <p className="text-xs text-destructive">Select at least one network interface.</p>
+                )}
+              </fieldset>
 
               <div className="space-y-2">
                 <Label htmlFor="port">Port</Label>
@@ -391,6 +410,15 @@ export function ServerTab({ hideResourceLimits }: ServerTabProps = {}) {
                 />
               </div>
             </div>
+
+            <GatewayTlsSettings
+              tls={editConfig.tls}
+              listenHosts={selectedHosts}
+              onChange={tls => setEditConfig(current => ({ ...current, tls }))}
+            />
+            {editConfig.tls.mode === "pem" && !hasLocalHttp && (
+              <p className="text-xs text-destructive">Select Loopback to keep local desktop connections available.</p>
+            )}
 
             <div className="p-3 bg-blue-500/10 border border-blue-500/20 rounded-lg">
               <p className="text-xs text-blue-600 dark:text-blue-400">
@@ -407,7 +435,7 @@ export function ServerTab({ hideResourceLimits }: ServerTabProps = {}) {
             )}
 
             <div className="flex gap-2">
-              <Button type="submit" size="sm" disabled={isUpdating || !hasUnsavedChanges}>
+              <Button type="submit" size="sm" disabled={isUpdating || !hasUnsavedChanges || !canSave}>
                 {isUpdating ? "Updating..." : "Save & Restart"}
               </Button>
               <Button

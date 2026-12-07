@@ -237,6 +237,8 @@ async fn start_with(mut client: lr_config::Client, provider: Option<String>) -> 
     let (state, _handle, port, _shutdown) = localrouter::server::start_server(
         localrouter::server::ServerConfig {
             host: "127.0.0.1".into(),
+            additional_hosts: vec![],
+            tls: Default::default(),
             port: 0,
             enable_cors: false,
         },

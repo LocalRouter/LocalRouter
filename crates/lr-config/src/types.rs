@@ -1309,8 +1309,16 @@ impl Default for StreamingConfig {
 /// Server configuration
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ServerConfig {
-    /// Server host address
+    /// Primary listen address, also used by local client configuration.
     pub host: String,
+
+    /// Additional addresses on which to serve the same gateway and port.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_hosts: Vec<String>,
+
+    /// Optional inbound HTTPS settings for the gateway.
+    #[serde(default, skip_serializing_if = "GatewayTlsConfig::is_off")]
+    pub tls: GatewayTlsConfig,
 
     /// Server port
     pub port: u16,
@@ -1344,6 +1352,30 @@ pub struct ServerConfig {
     /// At most [`MAX_LARGE_BODY_WAIT_MS`].
     #[serde(default = "default_large_body_wait_ms")]
     pub large_body_wait_ms: u64,
+}
+
+/// A PEM certificate and key for gateway HTTPS on the configured port.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum GatewayTlsConfig {
+    #[default]
+    Off,
+    Pem {
+        certificate_path: std::path::PathBuf,
+        private_key_path: std::path::PathBuf,
+        #[serde(default)]
+        hostname: Option<String>,
+        #[serde(default)]
+        trust_certificate_path: Option<std::path::PathBuf>,
+        #[serde(default)]
+        allow_remote_http: bool,
+    },
+}
+
+impl GatewayTlsConfig {
+    pub fn is_off(&self) -> bool {
+        matches!(self, Self::Off)
+    }
 }
 
 /// Default large-body threshold (8 MiB).
@@ -1398,6 +1430,10 @@ fn default_max_request_body_bytes() -> u64 {
 }
 
 impl ServerConfig {
+    pub fn listen_hosts(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.host.as_str()).chain(self.additional_hosts.iter().map(String::as_str))
+    }
+
     /// The configured native API body limit, clamped to the supported range
     /// so a value that bypassed validation can never disable the limit.
     pub fn request_body_limit(&self) -> usize {
@@ -5125,6 +5161,8 @@ impl Default for ServerConfig {
 
         Self {
             host: "127.0.0.1".to_string(),
+            additional_hosts: Vec::new(),
+            tls: GatewayTlsConfig::Off,
             port: default_port,
             enable_cors: true,
             max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,

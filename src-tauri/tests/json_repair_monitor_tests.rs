@@ -51,6 +51,8 @@ async fn start(upstream: &MockServer) -> (String, AppState) {
     let (state, _handle, port, _shutdown) = server::start_server(
         server::ServerConfig {
             host: "127.0.0.1".to_string(),
+            additional_hosts: vec![],
+            tls: Default::default(),
             port: 0,
             enable_cors: false,
         },
