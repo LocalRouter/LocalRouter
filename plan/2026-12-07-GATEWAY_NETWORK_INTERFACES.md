@@ -10,7 +10,7 @@
 - [x] Review test coverage for multiple sockets, excluded interfaces, bind failure and restart. Verify loopback and Tailscale with an isolated configuration.
 - [x] Reread the implementation for bugs and run the applicable workspace and frontend checks.
 - [x] Sign, commit and push validated changes.
-- [ ] Dispatch and monitor CI, the application release and downstream publication.
+- [x] Dispatch and monitor CI, the application release and downstream publication.
 
 The default remains loopback. Selecting a Tailscale IPv4 address with loopback leaves the LAN address unbound. If an address is unavailable at startup or restart, the settings report the failed address and the gateway remains stopped until the selection is corrected or the interface returns and the gateway is restarted.
 
@@ -39,3 +39,26 @@ The Host check now decodes the socket information in the existing middleware,
 keeping the gateway's original middleware depth. Workspace Clippy and all
 116 targeted tests passed after this change. The isolated macOS app passed
 the Tailscale and loopback smoke test again.
+
+
+## Publication
+
+[LocalRouter v0.0.202](https://github.com/LocalRouter/LocalRouter/releases/tag/v0.0.202)
+ships the gateway changes and the provider endpoint relay commit that landed on
+master before release. [Hosted CI](https://github.com/LocalRouter/LocalRouter/actions/runs/47920345000)
+passed on source commit `1162b648`, including the native Messages MCP
+regression and the same-port HTTP/HTTPS test on Linux. The tag points to
+version-bump commit `f60d979f`, whose parent is that source commit.
+
+The [release workflow](https://github.com/LocalRouter/LocalRouter/actions/runs/47925525027)
+published 32 nonempty assets, including both Snap and both Flatpak packages,
+and updated the Nix pin. All five updater signatures and asset hashes matched.
+Both macOS bundles passed signature and notarization validation. The Apple
+Silicon binary reported `localrouter 0.0.202`. The package-manager publication
+job is disabled in the workflow.
+
+[Docker](https://github.com/LocalRouter/LocalRouter/actions/runs/47930534865)
+passed native startup verification on amd64 and arm64. The `0.0.202`,
+`v0.0.202`, and `latest` tags resolve to the same multi-architecture image.
+The [gateway setup guide](https://localrouter.ai/docs/api-openai-gateway/)
+is live.
