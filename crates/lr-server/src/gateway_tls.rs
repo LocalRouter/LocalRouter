@@ -11,9 +11,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use axum::{
-    extract::{connect_info::Connected, ConnectInfo, Request},
-    middleware::Next,
-    response::Response,
+    extract::connect_info::Connected,
     serve::{IncomingStream, Listener},
 };
 use futures::{stream::FuturesUnordered, Future, StreamExt};
@@ -162,6 +160,7 @@ type Handshake = Pin<Box<dyn Future<Output = io::Result<Accepted>> + Send>>;
 pub(crate) struct GatewayListener {
     tcp: TcpListener,
     acceptor: Option<TlsAcceptor>,
+    hostname: Option<Arc<str>>,
     allow_remote_http: bool,
     pending: FuturesUnordered<Handshake>,
 }
@@ -170,11 +169,13 @@ impl GatewayListener {
     pub(crate) fn new(
         tcp: TcpListener,
         tls: Option<Arc<rustls::ServerConfig>>,
+        hostname: Option<Arc<str>>,
         allow_remote_http: bool,
     ) -> Self {
         Self {
             tcp,
             acceptor: tls.map(TlsAcceptor::from),
+            hostname,
             allow_remote_http,
             pending: FuturesUnordered::new(),
         }
@@ -188,7 +189,7 @@ impl Listener for GatewayListener {
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         let Some(acceptor) = &self.acceptor else {
             let (tcp, peer) = Listener::accept(&mut self.tcp).await;
-            let addresses = GatewayConnection::from_socket(&tcp, peer);
+            let addresses = GatewayConnection::from_socket(&tcp, peer, self.hostname.clone());
             return (Box::new(tcp), addresses);
         };
         loop {
@@ -203,7 +204,7 @@ impl Listener for GatewayListener {
                     if self.pending.len() < MAX_PENDING_HANDSHAKES =>
                 {
                     let acceptor = acceptor.clone();
-                    let addresses = GatewayConnection::from_socket(&tcp, peer);
+                    let addresses = GatewayConnection::from_socket(&tcp, peer, self.hostname.clone());
                     let allow_http = self.allow_remote_http || peer.ip().to_canonical().is_loopback();
                     self.pending.push(Box::pin(async move {
                         let io = tokio::time::timeout(
@@ -223,6 +224,7 @@ impl Listener for GatewayListener {
         Ok(GatewayConnection {
             peer: addr,
             local: Some(addr),
+            hostname: self.hostname.clone(),
         })
     }
 }
@@ -250,13 +252,15 @@ async fn negotiate(
 pub(crate) struct GatewayConnection {
     pub(crate) peer: SocketAddr,
     pub(crate) local: Option<SocketAddr>,
+    pub(crate) hostname: Option<Arc<str>>,
 }
 
 impl GatewayConnection {
-    fn from_socket(tcp: &TcpStream, peer: SocketAddr) -> Self {
+    fn from_socket(tcp: &TcpStream, peer: SocketAddr, hostname: Option<Arc<str>>) -> Self {
         Self {
             peer,
             local: tcp.local_addr().ok(),
+            hostname,
         }
     }
 }
@@ -265,17 +269,4 @@ impl Connected<IncomingStream<'_, GatewayListener>> for GatewayConnection {
     fn connect_info(stream: IncomingStream<'_, GatewayListener>) -> Self {
         stream.remote_addr().clone()
     }
-}
-
-// The HTTP and HTTPS acceptors both provide the real socket peer to the
-// existing authentication and logging middleware.
-pub(crate) async fn set_peer(mut request: Request, next: Next) -> Response {
-    if let Some(ConnectInfo(addresses)) = request
-        .extensions()
-        .get::<ConnectInfo<GatewayConnection>>()
-        .cloned()
-    {
-        request.extensions_mut().insert(ConnectInfo(addresses.peer));
-    }
-    next.run(request).await
 }

@@ -997,7 +997,7 @@ async fn localrouter_direct_preview_uses_only_the_existing_internal_test_credent
             ..Default::default()
         }));
     let token = state.internal_test_secret.clone();
-    let app = crate::build_app(state, false, CancellationToken::new(), None);
+    let app = crate::build_app(state, false, CancellationToken::new());
     let request = |method, path: &str, peer: &str| {
         Request::builder()
             .method(method)

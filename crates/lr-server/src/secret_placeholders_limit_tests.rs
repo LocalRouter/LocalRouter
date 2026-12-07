@@ -294,12 +294,7 @@ async fn unreadable_body_is_refused_not_forwarded_as_a_prefix() {
 async fn unauthenticated_oversized_request_is_refused_by_auth_first() {
     let root = tempfile::tempdir().unwrap();
     let state = boundary_tests::built_state(root.path());
-    let app = crate::build_app(
-        state,
-        false,
-        tokio_util::sync::CancellationToken::new(),
-        None,
-    );
+    let app = crate::build_app(state, false, tokio_util::sync::CancellationToken::new());
     let response = app
         .oneshot(
             Request::builder()

@@ -235,14 +235,8 @@ pub async fn serve_state(
         batch_shutdown.cancelled().await;
         batch_runtime.cancel_all_workers();
     });
-    let app = build_app(
-        state.clone(),
-        config.enable_cors,
-        shutdown.clone(),
-        hostname,
-    )
-    .layer(axum::Extension(BoundServerPort(port)))
-    .layer(axum::middleware::from_fn(gateway_tls::set_peer));
+    let app = build_app(state.clone(), config.enable_cors, shutdown.clone())
+        .layer(axum::Extension(BoundServerPort(port)));
     if let Some(relay) = &state.push_relay {
         relay.set_local_base_url(format!("http://127.0.0.1:{port}"));
     }
@@ -316,8 +310,10 @@ pub async fn serve_state(
             let app = app.clone();
             let shutdown = shutdown_for_serve.clone();
             let tls = tls.clone();
+            let hostname = hostname.clone();
             async move {
-                let listener = gateway_tls::GatewayListener::new(listener, tls, allow_remote_http);
+                let listener =
+                    gateway_tls::GatewayListener::new(listener, tls, hostname, allow_remote_http);
                 if let Err(e) = axum::serve(
                     listener,
                     app.into_make_service_with_connect_info::<gateway_tls::GatewayConnection>(),
@@ -345,12 +341,7 @@ const IMAGE_UPLOAD_LIMIT: usize = 50 * 1024 * 1024;
 /// `shutdown` drives the kill-switch middleware: when cancelled (server Stop),
 /// in-flight requests are aborted and streaming response bodies stop emitting,
 /// instead of being allowed to run to completion.
-fn build_app(
-    state: AppState,
-    enable_cors: bool,
-    shutdown: CancellationToken,
-    hostname: Option<Arc<str>>,
-) -> Router {
+fn build_app(state: AppState, enable_cors: bool, shutdown: CancellationToken) -> Router {
     // Build MCP routes with client auth middleware
     // MCP routes: unified gateway at root (/) and /mcp
     // GET returns SSE if Accept: text/event-stream, otherwise API info
@@ -670,10 +661,7 @@ fn build_app(
     router = router.layer(axum::middleware::from_fn(security_headers_middleware));
 
     // Add DNS rebinding protection
-    router = router.layer(axum::middleware::from_fn_with_state(
-        hostname,
-        host_validation_middleware,
-    ));
+    router = router.layer(axum::middleware::from_fn(host_validation_middleware));
 
     // Add CORS if enabled
     if enable_cors {
@@ -822,17 +810,28 @@ async fn serve_openapi_yaml() -> impl IntoResponse {
 ///
 /// Prevent DNS rebinding by allowing loopback, the socket's destination IP,
 /// and the administrator's explicitly configured certificate hostname.
-async fn host_validation_middleware(
-    axum::extract::State(hostname): axum::extract::State<Option<Arc<str>>>,
-    req: Request,
-    next: Next,
-) -> Response {
+async fn host_validation_middleware(mut req: Request, next: Next) -> Response {
     use middleware::error::ApiErrorResponse;
+
+    if !prepare_gateway_request(&mut req) {
+        return ApiErrorResponse::forbidden("Invalid Host header").into_response();
+    }
+    next.run(req).await
+}
+
+fn prepare_gateway_request(req: &mut Request) -> bool {
+    // Use the real socket peer for existing authentication and logging.
+    let connection = req
+        .extensions_mut()
+        .remove::<ConnectInfo<gateway_tls::GatewayConnection>>();
+    if let Some(ConnectInfo(info)) = &connection {
+        req.extensions_mut().insert(ConnectInfo(info.peer));
+    }
 
     if let Some(host) = req.headers().get(header::HOST) {
         // Parse the authority rather than splitting on ':': IPv6 loopback
         // contains colons, and malformed header bytes must not bypass the check.
-        let allowed = host
+        return host
             .to_str()
             .ok()
             .and_then(|host| host.parse::<axum::http::uri::Authority>().ok())
@@ -842,16 +841,13 @@ async fn host_validation_middleware(
                     .strip_prefix('[')
                     .and_then(|host| host.strip_suffix(']'))
                     .unwrap_or(host);
-                let local = req
-                    .extensions()
-                    .get::<ConnectInfo<gateway_tls::GatewayConnection>>()
-                    .and_then(|ConnectInfo(info)| info.local);
+                let info = connection.as_ref().map(|ConnectInfo(info)| info);
+                let local = info.and_then(|info| info.local);
+                let hostname = info.and_then(|info| info.hostname.as_deref());
                 let valid_host = host.eq_ignore_ascii_case("localhost")
                     || host == "127.0.0.1"
                     || host == "[::1]"
-                    || hostname
-                        .as_deref()
-                        .is_some_and(|name| name.eq_ignore_ascii_case(unbracketed))
+                    || hostname.is_some_and(|name| name.eq_ignore_ascii_case(unbracketed))
                     || local.is_some_and(|addr| {
                         unbracketed
                             .parse::<std::net::IpAddr>()
@@ -868,12 +864,9 @@ async fn host_validation_middleware(
                         });
                 valid_host && valid_authority
             });
-        if !allowed {
-            return ApiErrorResponse::forbidden("Invalid Host header").into_response();
-        }
     }
-    // If no Host header, allow (some clients don't send it)
-    next.run(req).await
+    // Some local clients omit Host.
+    true
 }
 
 /// Security headers middleware
@@ -1010,9 +1003,9 @@ mod host_validation_tests {
     use tower::ServiceExt;
 
     async fn request(host: Option<HeaderValue>) -> StatusCode {
-        let app = Router::new().route("/", get(|| async { "ok" })).layer(
-            axum::middleware::from_fn_with_state(None::<Arc<str>>, host_validation_middleware),
-        );
+        let app = Router::new()
+            .route("/", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn(host_validation_middleware));
         let mut request = Request::builder().uri("/").body(Body::empty()).unwrap();
         if let Some(host) = host {
             request.headers_mut().insert(header::HOST, host);

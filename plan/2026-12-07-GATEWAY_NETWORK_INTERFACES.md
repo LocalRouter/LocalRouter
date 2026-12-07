@@ -31,3 +31,11 @@ settings reload. The website demo exercised selecting interfaces, generating
 a certificate, and copying URLs. The initial workspace run hit a skills
 archive lease test failure in unchanged code. The test and its crate passed
 on rerun.
+
+The workspace retry passed 6,068 tests with the separately verified lease test
+excluded. The v0.0.201 release build was cancelled before publication after
+Linux CI showed a stack overflow in the native Messages MCP integration test.
+The Host check now decodes the socket information in the existing middleware,
+keeping the gateway's original middleware depth. Workspace Clippy and all
+116 targeted tests passed after this change. The isolated macOS app passed
+the Tailscale and loopback smoke test again.
