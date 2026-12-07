@@ -1,6 +1,6 @@
 # Native realtime WebSocket sessions
 
-Enable **Allow realtime sessions** in a client's Settings. LocalRouter relays
+LocalRouter relays
 native JSON text/audio events to configured public OpenAI API-key or LLM Gateway
 instances. Other OpenAI-compatible instances and ChatGPT OAuth do not imply
 realtime support. Use an explicit qualified model, such as `openai/gpt-realtime`

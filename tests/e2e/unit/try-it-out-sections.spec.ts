@@ -31,23 +31,23 @@ test('unknown and failed capability lookups keep panels discoverable; known deni
 
 test('native path support is authoritative even when the older feature matrix omits it', () => {
   const report = { paths: paths({ ocr: 'supported', videos: 'partial', realtime: 'supported' }), features: features([]) }
-  const visible = ids(visibleTryItOutSections({ localClient: true, candidates: [report], nativeOperations: ['ocr', 'video', 'realtime'] }))
+  const visible = ids(visibleTryItOutSections({ localClient: true, candidates: [report] }))
   expect(visible).toEqual(expect.arrayContaining(['ocr', 'videos', 'realtime']))
   expect(visible).not.toContain('rerank')
 })
 
-test('known client grants hide native operations and search even with unknown provider data', () => {
-  const visible = ids(visibleTryItOutSections({ localClient: true, candidates: [undefined], nativeOperations: [], upstreamTools: { allowed_tools: ['web_fetch'], default_search_model: null, max_tool_calls: 2 } }))
-  for (const section of ['ocr', 'rerank', 'videos', 'realtime', 'search']) expect(visible).not.toContain(section)
+test('native operations and search are available when provider support is unknown', () => {
+  const visible = ids(visibleTryItOutSections({ localClient: true, candidates: [undefined] }))
+  for (const section of ['ocr', 'rerank', 'videos', 'realtime', 'search']) expect(visible).toContain(section)
   expect(visible).toEqual(expect.arrayContaining(['files', 'replay', 'batches', 'documents']))
 })
 
 test('native panels use any eligible provider independently of the selected chat provider', () => {
   const chat = { paths: paths() }
   const video = { paths: paths({ videos: 'supported' }) }
-  expect(ids(visibleTryItOutSections({ localClient: true, selected: chat, candidates: [chat, video], nativeOperations: ['video'] }))).toContain('videos')
-  expect(ids(visibleTryItOutSections({ localClient: true, selected: video, candidates: [chat], nativeOperations: ['video'] }))).not.toContain('videos')
-  expect(ids(visibleTryItOutSections({ localClient: true, candidates: [chat, undefined], nativeOperations: ['video'] }))).toContain('videos')
+  expect(ids(visibleTryItOutSections({ localClient: true, selected: chat, candidates: [chat, video] }))).toContain('videos')
+  expect(ids(visibleTryItOutSections({ localClient: true, selected: video, candidates: [chat] }))).not.toContain('videos')
+  expect(ids(visibleTryItOutSections({ localClient: true, candidates: [chat, undefined] }))).toContain('videos')
 })
 
 test('direct and wrapped connections exclude local client workflows', () => {

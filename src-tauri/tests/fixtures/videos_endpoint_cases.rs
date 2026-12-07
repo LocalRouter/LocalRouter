@@ -15,10 +15,6 @@ fn upstream(mock: &MockServer) -> Upstream {
         vec![("base_url", mock.uri()), ("api_key", "fixture".into())],
     )
 }
-fn allow(c: &mut AppConfig) {
-    allow_replay_fixture(c);
-    c.clients[0].security.native_operations = vec![lr_config::NativeOperation::Video];
-}
 fn input() -> Value {
     json!({"model":"gw/native-video","prompt":"A quiet river","seconds":"4"})
 }
@@ -62,7 +58,8 @@ async fn videos_concurrent_retries_dispatch_once_and_job_fees_are_not_poll_charg
         .expect(1)
         .mount(&mock)
         .await;
-    let (base, secret, state) = start_replay_test_server(vec![upstream(&mock)], allow, true).await;
+    let (base, secret, state) =
+        start_replay_test_server(vec![upstream(&mock)], allow_replay_fixture, true).await;
     let body = input();
     let (a, b) = tokio::join!(
         create(&base, &secret, "intent-one", &body),
@@ -143,7 +140,8 @@ async fn videos_ambiguous_create_retains_unknown_intent_and_never_retries_or_can
         .expect(1)
         .mount(&mock)
         .await;
-    let (base, secret, _) = start_replay_test_server(vec![upstream(&mock)], allow, true).await;
+    let (base, secret, _) =
+        start_replay_test_server(vec![upstream(&mock)], allow_replay_fixture, true).await;
     let response = create(&base, &secret, "ambiguous", &input()).await;
     assert!(response.status().is_server_error());
     assert_eq!(response.headers()["x-should-retry"], "false");
@@ -184,11 +182,6 @@ async fn videos_validate_permissions_inputs_and_unsupported_budgets_before_nativ
         .await;
     let (base, secret, state) =
         start_replay_test_server(vec![upstream(&mock)], allow_replay_fixture, true).await;
-    assert_eq!(
-        create(&base, &secret, "disabled", &input()).await.status(),
-        400
-    );
-    state.config_manager.update(allow).unwrap();
     assert_eq!(
         post(&base, "/videos", &secret, &input()).await.status(),
         400
@@ -253,7 +246,8 @@ async fn videos_sdk_multipart_and_live_schema_preserve_text_fields_and_explicit_
         .expect(1)
         .mount(&mock)
         .await;
-    let (base, secret, _) = start_replay_test_server(vec![upstream(&mock)], allow, true).await;
+    let (base, secret, _) =
+        start_replay_test_server(vec![upstream(&mock)], allow_replay_fixture, true).await;
     let form = reqwest::multipart::Form::new()
         .text("model", "gw/native-video")
         .text("prompt", prompt)
@@ -288,7 +282,7 @@ async fn videos_sdk_multipart_and_live_schema_preserve_text_fields_and_explicit_
     mock.verify().await;
 }
 #[tokio::test]
-async fn videos_job_binding_and_current_grant_are_rechecked_before_status_io() {
+async fn videos_job_binding_and_current_privacy_are_rechecked_before_status_io() {
     let mock = mock().await;
     Mock::given(method("POST"))
         .and(path("/videos"))
@@ -305,7 +299,8 @@ async fn videos_job_binding_and_current_grant_are_rechecked_before_status_io() {
         .expect(0)
         .mount(&mock)
         .await;
-    let (base, secret, state) = start_replay_test_server(vec![upstream(&mock)], allow, true).await;
+    let (base, secret, state) =
+        start_replay_test_server(vec![upstream(&mock)], allow_replay_fixture, true).await;
     let job: Value = create(&base, &secret, "binding", &input())
         .await
         .json()
@@ -314,10 +309,13 @@ async fn videos_job_binding_and_current_grant_are_rechecked_before_status_io() {
     let route = format!("/videos/{}", job["id"].as_str().unwrap());
     state
         .config_manager
-        .update(|c| c.clients[0].security.native_operations.clear())
+        .update(|c| c.clients[0].security.privacy.local_only = true)
         .unwrap();
     assert_eq!(get(&base, &secret, &route).await.status(), 400);
-    state.config_manager.update(allow).unwrap();
+    state
+        .config_manager
+        .update(|c| c.clients[0].security.privacy.local_only = false)
+        .unwrap();
     state.provider_registry.remove_provider("gw").unwrap();
     state
         .provider_registry
@@ -348,7 +346,7 @@ async fn videos_request_quota_counts_unknown_dispatch_but_not_idempotent_replay_
     let (base, secret, _) = start_replay_test_server(
         vec![upstream(&mock)],
         |c| {
-            allow(c);
+            allow_replay_fixture(c);
             c.strategies[0].rate_limits = vec![lr_config::StrategyRateLimit {
                 limit_type: lr_config::RateLimitType::Requests,
                 value: 1.0,

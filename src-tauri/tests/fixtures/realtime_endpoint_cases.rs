@@ -61,10 +61,6 @@ fn upstream(mock: &NativeRealtime) -> Upstream {
         ],
     )
 }
-fn allow(c: &mut AppConfig) {
-    allow_replay_fixture(c);
-    c.clients[0].security.native_operations = vec![lr_config::NativeOperation::Realtime];
-}
 type Ws =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 async fn connect(base: &str, secret: &str) -> Ws {
@@ -112,7 +108,8 @@ async fn mint_ticket(base: &str, secret: &str) -> Value {
 async fn realtime_relays_real_native_events_cancellation_and_deduplicated_usage_without_exposing_keys(
 ) {
     let mock = native().await;
-    let (base, secret, state) = start_replay_test_server(vec![upstream(&mock)], allow, true).await;
+    let (base, secret, state) =
+        start_replay_test_server(vec![upstream(&mock)], allow_replay_fixture, true).await;
     let mut socket = connect(&base, &secret).await;
     // SDKs may send events immediately after opening. They must wait in the
     // socket until native setup is acknowledged rather than bypassing caps.
@@ -215,7 +212,8 @@ async fn realtime_relays_real_native_events_cancellation_and_deduplicated_usage_
 #[tokio::test]
 async fn realtime_browser_ticket_is_one_use_model_pinned_and_cannot_authenticate_other_routes() {
     let mock = native().await;
-    let (base, secret, _) = start_replay_test_server(vec![upstream(&mock)], allow, true).await;
+    let (base, secret, _) =
+        start_replay_test_server(vec![upstream(&mock)], allow_replay_fixture, true).await;
     let ticket = mint_ticket(&base, &secret).await;
     let spec: Value = reqwest::get(format!("{base}/openapi.json"))
         .await
@@ -272,19 +270,23 @@ async fn realtime_browser_ticket_is_one_use_model_pinned_and_cannot_authenticate
     assert_eq!(mock.connections.load(Ordering::SeqCst), 1);
 }
 #[tokio::test]
-async fn realtime_current_grant_and_secret_rotation_close_established_sockets_without_reconnecting()
-{
+async fn realtime_current_privacy_and_secret_rotation_close_established_sockets_without_reconnecting(
+) {
     let mock = native().await;
-    let (base, secret, state) = start_replay_test_server(vec![upstream(&mock)], allow, true).await;
+    let (base, secret, state) =
+        start_replay_test_server(vec![upstream(&mock)], allow_replay_fixture, true).await;
     let mut socket = connect(&base, &secret).await;
     event(&mut socket, "session.updated").await;
     state
         .config_manager
-        .update(|c| c.clients[0].security.native_operations.clear())
+        .update(|c| c.clients[0].security.privacy.local_only = true)
         .unwrap();
     let closed = event_allow_error(&mut socket).await;
     assert_eq!(closed["error"]["code"], "session_closed");
-    state.config_manager.update(allow).unwrap();
+    state
+        .config_manager
+        .update(|c| c.clients[0].security.privacy.local_only = false)
+        .unwrap();
     let mut socket = connect(&base, &secret).await;
     event(&mut socket, "session.updated").await;
     let id = state.config_manager.get().clients[0].id.clone();
@@ -312,23 +314,10 @@ async fn event_allow_error(socket: &mut Ws) -> Value {
     .unwrap()
 }
 #[tokio::test]
-async fn realtime_rejects_model_escape_binary_frames_missing_grants_and_unverified_budgets() {
+async fn realtime_rejects_model_escape_binary_frames_and_unverified_budgets() {
     let mock = native().await;
     let (base, secret, state) =
         start_replay_test_server(vec![upstream(&mock)], allow_replay_fixture, true).await;
-    assert_eq!(
-        post(
-            &base,
-            "/v1/realtime/client_secrets",
-            &secret,
-            &json!({"session":{"type":"realtime","model":"gw/native-realtime"}})
-        )
-        .await
-        .status(),
-        400
-    );
-    assert_eq!(mock.connections.load(Ordering::SeqCst), 0);
-    state.config_manager.update(allow).unwrap();
     let mut socket = connect(&base, &secret).await;
     event(&mut socket, "session.updated").await;
     socket
@@ -398,7 +387,8 @@ async fn realtime_rejects_model_escape_binary_frames_missing_grants_and_unverifi
 #[tokio::test]
 async fn realtime_concurrency_and_provider_binding_are_enforced_without_reconnects() {
     let mock = native().await;
-    let (base, secret, state) = start_replay_test_server(vec![upstream(&mock)], allow, true).await;
+    let (base, secret, state) =
+        start_replay_test_server(vec![upstream(&mock)], allow_replay_fixture, true).await;
     let mut one = connect(&base, &secret).await;
     event(&mut one, "session.updated").await;
     let mut two = connect(&base, &secret).await;
@@ -460,7 +450,7 @@ async fn realtime_handshake_failure_never_retries_or_follows_credential_redirect
                 "llmgateway",
                 vec![("base_url", source.uri()), ("api_key", "fixture".into())],
             )],
-            allow,
+            allow_replay_fixture,
             true,
         )
         .await;
@@ -479,7 +469,7 @@ async fn realtime_request_quota_counts_active_connections_before_allowing_anothe
     let (base, secret, _) = start_replay_test_server(
         vec![upstream(&mock)],
         |c| {
-            allow(c);
+            allow_replay_fixture(c);
             c.strategies[0].rate_limits = vec![lr_config::StrategyRateLimit {
                 limit_type: lr_config::RateLimitType::Requests,
                 value: 2.0,

@@ -71,8 +71,6 @@ fn cases() -> Vec<(&'static str, Value)> {
     ]
 }
 
-/// A state whose client may use every route: native operations and ranked
-/// search enabled.
 fn admitted(action: lr_config::SecretScanAction) -> (tempfile::TempDir, AppState) {
     let root = tempfile::tempdir().unwrap();
     let state = super::boundary_tests::state(root.path());
@@ -80,13 +78,6 @@ fn admitted(action: lr_config::SecretScanAction) -> (tempfile::TempDir, AppState
         .config_manager
         .update(|config| {
             config.secret_scanning.action = action;
-            let security = &mut config.clients[0].security;
-            security.native_operations = vec![
-                lr_config::NativeOperation::Rerank,
-                lr_config::NativeOperation::Ocr,
-                lr_config::NativeOperation::Video,
-            ];
-            security.upstream_tools.allowed_tools = vec![lr_config::UpstreamToolKind::WebSearch];
         })
         .unwrap();
     (root, state)

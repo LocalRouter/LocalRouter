@@ -1,6 +1,6 @@
 # Client privacy and credential controls
 
-Client Settings provides independent local execution, no-retention and metadata-only monitor controls. Defaults preserve existing behavior. Profiles narrow normal model permissions; they do not authorize providers or models.
+Existing client configuration supports independent local execution, no-retention and metadata-only monitor controls. Defaults preserve existing behavior. Profiles narrow normal model permissions; they do not authorize providers or models.
 
 Local execution requires a LocalRouter-managed embedded process, or a reviewed local-execution declaration on a configured loopback endpoint. An address, provider name or machine on the LAN is not proof of local inference.
 

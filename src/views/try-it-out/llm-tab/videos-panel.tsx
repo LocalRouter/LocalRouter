@@ -104,9 +104,7 @@ export function VideosPanel({
   return (
     <div className="space-y-4 overflow-y-auto h-full pr-2">
       <p className="text-sm text-muted-foreground">
-        Create an asynchronous video with an explicit provider/model. Enable
-        Allow video generation in client Settings first. Provider fees may
-        apply; native cancellation is unavailable for these mappings.
+        Generate a video with the selected provider and model. Provider fees may apply.
       </p>
       <div className="space-y-2">
         <Label htmlFor="video-model">Video model</Label>

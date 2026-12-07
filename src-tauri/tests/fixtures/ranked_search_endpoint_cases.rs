@@ -17,8 +17,6 @@ fn upstream(mock: &MockServer) -> Upstream {
 }
 fn allow(config: &mut AppConfig) {
     allow_replay_fixture(config);
-    config.clients[0].security.upstream_tools.allowed_tools =
-        vec![lr_config::UpstreamToolKind::WebSearch];
     config.clients[0]
         .security
         .upstream_tools
@@ -28,7 +26,7 @@ fn result() -> Value {
     json!({"id":"search-upstream","model":"perplexity/perplexity-search","results":[{"title":"Primary source","url":"https://example.com/source","snippet":"Untrusted retrieved text","date":"2026-10-15"}],"server_time":"0.02"})
 }
 #[tokio::test]
-async fn ranked_search_uses_explicit_client_default_and_keeps_unknown_fees_and_request_quotas() {
+async fn ranked_search_relays_explicit_models_and_saved_defaults_with_request_quotas() {
     let mock = mock().await;
     Mock::given(method("POST"))
         .and(path("/search"))
@@ -43,7 +41,7 @@ async fn ranked_search_uses_explicit_client_default_and_keeps_unknown_fees_and_r
     let (base, secret, state) = start_replay_test_server(
         vec![upstream(&mock)],
         |config| {
-            allow(config);
+            allow_replay_fixture(config);
             config.strategies[0].rate_limits = vec![localrouter::config::StrategyRateLimit {
                 limit_type: localrouter::config::RateLimitType::Requests,
                 value: 2.0,
@@ -54,14 +52,14 @@ async fn ranked_search_uses_explicit_client_default_and_keeps_unknown_fees_and_r
         true,
     )
     .await;
-    for endpoint in ["/v1/search", "/search"] {
-        let response = post(
-            &base,
-            endpoint,
-            &secret,
-            &json!({"query":"source","max_results":2}),
-        )
-        .await;
+    let explicit =
+        json!({"model":"gw/perplexity/perplexity-search","query":"source","max_results":2});
+    let implicit = json!({"query":"source","max_results":2});
+    for (endpoint, request) in [("/v1/search", &explicit), ("/search", &implicit)] {
+        if endpoint == "/search" {
+            state.config_manager.update(allow).unwrap();
+        }
+        let response = post(&base, endpoint, &secret, request).await;
         let status = response.status();
         let body: Value = response.json().await.unwrap();
         assert_eq!(status, 200, "{body}");
@@ -112,8 +110,6 @@ async fn ranked_search_rejects_permissions_privacy_missing_defaults_and_unsuppor
     let (base, secret, state) =
         start_replay_test_server(vec![upstream(&mock)], allow_replay_fixture, true).await;
     let body = json!({"model":"gw/perplexity/perplexity-search","query":"source"});
-    assert_eq!(post(&base, "/search", &secret, &body).await.status(), 400);
-    state.config_manager.update(allow).unwrap();
     for extra in [
         json!({"search_type":"people"}),
         json!({"model":"gw/sonar"}),

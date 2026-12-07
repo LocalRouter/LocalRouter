@@ -1,4 +1,4 @@
-import type { ApiPathSupport, NativeOperation, ProviderFeatureSupport, SupportLevel, UpstreamToolsPolicy } from '@/types/tauri-commands'
+import type { ApiPathSupport, ProviderFeatureSupport, SupportLevel } from '@/types/tauri-commands'
 
 export const TRY_IT_OUT_SECTIONS = [
   { id: 'chat', label: 'Chat', common: true },
@@ -57,22 +57,17 @@ export function modelProviders(model: string, providers: string[], cached: { id:
   return [...new Set(cached.filter(item => item.id === model && providers.includes(item.provider)).map(item => item.provider))]
 }
 
-export function visibleTryItOutSections({ localClient, selected, candidates, nativeOperations, upstreamTools }: {
+export function visibleTryItOutSections({ localClient, selected, candidates }: {
   localClient: boolean
   selected?: ProviderSupport
   // Undefined entries represent unresolved models/failed lookups, never known denial.
   candidates: (ProviderSupport | undefined)[]
-  nativeOperations?: NativeOperation[]
-  upstreamTools?: UpstreamToolsPolicy
 }) {
   const anyProvider = (section: TryItOutSection) => candidates.length === 0 || candidates.some(report => providerSectionAvailable(section, report))
   return TRY_IT_OUT_SECTIONS.filter(({ id }) => {
     if (id === 'files' || id === 'replay') return localClient
     if (id === 'search' || id === 'documents' || id === 'batches' || id === 'ocr' || id === 'rerank' || id === 'videos' || id === 'realtime') {
       if (!localClient) return false
-      const operation = id === 'videos' ? 'video' : id
-      if ((operation === 'ocr' || operation === 'rerank' || operation === 'video' || operation === 'realtime') && nativeOperations && !nativeOperations.includes(operation)) return false
-      if (id === 'search' && upstreamTools && !upstreamTools.allowed_tools.includes('web_search')) return false
       return anyProvider(id)
     }
     return providerSectionAvailable(id, selected)

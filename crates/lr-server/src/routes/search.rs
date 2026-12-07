@@ -34,11 +34,10 @@ pub async fn search(
     if request.model.is_none() {
         request.model = policy.default_search_model;
     }
-    let model = request.model.clone().ok_or_else(|| {
-        ApiErrorResponse::bad_request(
-            "Provide a qualified search model or configure a client search default",
-        )
-    })?;
+    let model = request
+        .model
+        .clone()
+        .ok_or_else(|| ApiErrorResponse::bad_request("Provide a qualified search model"))?;
     let (provider, upstream_model) = model
         .split_once('/')
         .map(|(provider, model)| (provider.to_owned(), model.to_owned()))

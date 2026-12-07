@@ -73,9 +73,7 @@ export function RerankPanel({
   return (
     <div className="space-y-4 overflow-y-auto h-full pr-2">
       <p className="text-sm text-muted-foreground">
-        Score supplied candidate documents against a query. Enable Allow rerank
-        in client Settings first. No documents are fetched implicitly; provider
-        fees may apply.
+        Rank the documents you supply by relevance to a query. Provider fees may apply.
       </p>
       <div className="space-y-2">
         <Label htmlFor="rerank-model">Rerank model</Label>

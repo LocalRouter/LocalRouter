@@ -177,9 +177,7 @@ export function RealtimePanel({
   return (
     <div className="space-y-4 overflow-y-auto h-full pr-2">
       <p className="text-sm text-muted-foreground">
-        Enable Allow realtime sessions in client Settings. Connect to an
-        explicit provider/model. Native audio uses base64 JSON events through
-        the same API; this panel sends text.
+        Open a realtime session with the selected provider and model. This panel sends text.
       </p>
       <div className="space-y-2">
         <Label htmlFor="realtime-model">Realtime model</Label>

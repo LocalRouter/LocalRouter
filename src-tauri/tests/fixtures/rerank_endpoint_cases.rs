@@ -15,10 +15,6 @@ fn upstream(mock: &MockServer) -> Upstream {
         vec![("base_url", mock.uri()), ("api_key", "fixture".into())],
     )
 }
-fn allow(config: &mut AppConfig) {
-    allow_replay_fixture(config);
-    config.clients[0].security.native_operations = vec![lr_config::NativeOperation::Rerank];
-}
 fn input() -> Value {
     json!({"model":"gw/qwen3-reranker-8b","query":"source query","documents":["first source","second source"],"top_n":2,"return_documents":true})
 }
@@ -29,7 +25,8 @@ fn result() -> Value {
 async fn rerank_preserves_native_order_original_sources_and_units_on_both_authenticated_aliases() {
     let mock = mock().await;
     Mock::given(method("POST")).and(path("/rerank")).and(header("x-no-fallback","true")).and(body_partial_json(json!({"model":"qwen3-reranker-8b","query":"source query","documents":["first source","second source"],"top_n":2}))).respond_with(ResponseTemplate::new(200).set_body_json(result())).expect(2).mount(&mock).await;
-    let (base, secret, state) = start_replay_test_server(vec![upstream(&mock)], allow, true).await;
+    let (base, secret, state) =
+        start_replay_test_server(vec![upstream(&mock)], allow_replay_fixture, true).await;
     for endpoint in ["/v1/rerank", "/rerank"] {
         let response = post(&base, endpoint, &secret, &input()).await;
         let status = response.status();
@@ -60,27 +57,15 @@ async fn rerank_preserves_native_order_original_sources_and_units_on_both_authen
     mock.verify().await;
 }
 #[tokio::test]
-async fn rerank_requires_a_distinct_live_grant_and_bounds_before_io() {
+async fn rerank_requires_valid_bounds_before_io() {
     let mock = mock().await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(500))
         .expect(0)
         .mount(&mock)
         .await;
-    let (base, secret, state) = start_replay_test_server(
-        vec![upstream(&mock)],
-        |c| {
-            allow_replay_fixture(c);
-            c.clients[0].security.native_operations = vec![lr_config::NativeOperation::Ocr];
-        },
-        true,
-    )
-    .await;
-    assert_eq!(
-        post(&base, "/rerank", &secret, &input()).await.status(),
-        400
-    );
-    state.config_manager.update(allow).unwrap();
+    let (base, secret, _) =
+        start_replay_test_server(vec![upstream(&mock)], allow_replay_fixture, true).await;
     for patch in [
         json!({"documents":[]}),
         json!({"query":""}),
@@ -95,14 +80,6 @@ async fn rerank_requires_a_distinct_live_grant_and_bounds_before_io() {
             .extend(patch.as_object().unwrap().clone());
         assert_eq!(post(&base, "/rerank", &secret, &body).await.status(), 400);
     }
-    state
-        .config_manager
-        .update(|c| c.clients[0].security.native_operations.clear())
-        .unwrap();
-    assert_eq!(
-        post(&base, "/rerank", &secret, &input()).await.status(),
-        400
-    );
     mock.verify().await;
 }
 #[tokio::test]
@@ -113,7 +90,8 @@ async fn rerank_rejects_strict_privacy_and_unverified_cost_or_token_ceilings() {
         .expect(0)
         .mount(&mock)
         .await;
-    let (base, secret, state) = start_replay_test_server(vec![upstream(&mock)], allow, true).await;
+    let (base, secret, state) =
+        start_replay_test_server(vec![upstream(&mock)], allow_replay_fixture, true).await;
     for limit_type in [
         lr_config::RateLimitType::Cost,
         lr_config::RateLimitType::InputTokens,
@@ -174,7 +152,7 @@ async fn invalid_native_rankings_do_not_retry_and_consume_one_request_quota() {
     let (base, secret, _) = start_replay_test_server(
         vec![upstream(&mock)],
         |c| {
-            allow(c);
+            allow_replay_fixture(c);
             c.strategies[0].rate_limits = vec![lr_config::StrategyRateLimit {
                 limit_type: lr_config::RateLimitType::Requests,
                 value: 1.0,
@@ -197,7 +175,8 @@ async fn invalid_native_rankings_do_not_retry_and_consume_one_request_quota() {
 #[tokio::test]
 async fn rerank_alias_requires_auth_and_openapi_registers_the_native_contract() {
     let mock = mock().await;
-    let (base, _, _) = start_replay_test_server(vec![upstream(&mock)], allow, true).await;
+    let (base, _, _) =
+        start_replay_test_server(vec![upstream(&mock)], allow_replay_fixture, true).await;
     assert_eq!(
         reqwest::Client::new()
             .post(format!("{base}/rerank"))
@@ -237,7 +216,7 @@ async fn cancelled_rerank_dispatch_keeps_request_quota_and_does_not_replay() {
     let (_, _, state) = start_replay_test_server(
         vec![upstream(&mock)],
         |c| {
-            allow(c);
+            allow_replay_fixture(c);
             c.strategies[0].rate_limits = vec![lr_config::StrategyRateLimit {
                 limit_type: lr_config::RateLimitType::Requests,
                 value: 1.0,

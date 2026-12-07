@@ -82,11 +82,10 @@ impl Router {
         if request.model.is_none() {
             request.model = policy.default_search_model;
         }
-        let model = request.model.as_deref().ok_or_else(|| {
-            AppError::InvalidParams(
-                "Provide a qualified search model or configure a client search default".into(),
-            )
-        })?;
+        let model = request
+            .model
+            .as_deref()
+            .ok_or_else(|| AppError::InvalidParams("Provide a qualified search model".into()))?;
         let (provider, model) = Self::parse_model_string(model);
         if provider.is_empty() || provider == "localrouter" || model.is_empty() {
             return Err(AppError::InvalidParams(

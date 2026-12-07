@@ -1,18 +1,18 @@
 # Provider search and web fetch
 
-Client Settings → Provider search and web fetch grants explicit permission for
-retrieval executed upstream. Both permissions default off. These permissions
-are independent of client-owned function tools and LocalRouter MCP permissions.
+Clients can send explicit provider search and fetch tools to a compatible model
+they can access. LocalRouter delegates tool call limits by default and applies
+stricter request and saved limits where the provider supports them.
 
 Chat Completions and Responses accept the following typed tools:
 
 | Gateway | Tool | Supported local cap |
 | --- | --- | --- |
-| OpenRouter | `openrouter:web_search` | `max_tool_calls`, narrowed by current client settings |
+| OpenRouter | `openrouter:web_search` | `max_tool_calls`, narrowed by a configured client cap |
 | OpenRouter | `openrouter:web_fetch` | Same per-request cap |
 | LLM Gateway | `web_search` | Provider-managed only; no verified global cap mapping |
 
-For example, with OpenRouter configured as `gateway` and search enabled:
+For example, with OpenRouter configured as `gateway`:
 
 ```json
 {
@@ -31,8 +31,7 @@ LLM Gateway additionally supports `tool_choice: {"type":"web_search"}`.
 
 The request cap and current client cap intersect. A caller cannot raise the
 configured cap. The cap applies to each upstream HTTP request, not an entire
-conversation across client requests. LLM Gateway requires deliberately selecting
-provider-managed call limits; requesting a local cap there fails before IO.
+conversation across client requests. LLM Gateway uses provider-managed call limits. A requested or configured local cap fails before dispatch.
 
 Supported engine parameters follow verified gateway mappings. Native/automatic
 search rejects options that native providers can ignore. Firecrawl rejects
@@ -82,9 +81,9 @@ Primary contracts reviewed 2026-10-15:
 ## Ranked Search API
 
 `POST /v1/search` and `/search` return ranked page records rather than generated
-answers. They require the same explicit client web-search grant. Configure a
-qualified default ranked search model in Client Settings, or provide one per call.
-A default is a preference and never grants model access.
+answers. Provide a qualified search model, or use a saved
+`security.upstream_tools.default_search_model` from the client configuration.
+The model must be allowed for the client in either case.
 
 For a configured direct Perplexity instance named `perplexity-account`:
 
@@ -136,7 +135,7 @@ boundary include `x-should-retry: false`; Try It Out also disables SDK retries.
 Try It Out → Search uses client mode, an explicit model or its client default, and
 shows ranked sources separately from model-written answers. The website's result
 fixture is clearly labeled as a demo and makes no external search request. It uses
-fake local demo credentials and the saved demo search permission/privacy settings.
+fake local demo credentials and honors demo privacy settings.
 
 Primary ranked-search contracts and billing basis:
 

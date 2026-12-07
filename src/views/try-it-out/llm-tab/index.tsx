@@ -52,10 +52,6 @@ import type {
   GetApiPathSupportParams,
   GetProviderFeatureSupportParams,
   ProviderFeatureSupport,
-  NativeOperation,
-  UpstreamToolsPolicy,
-  GetClientNativeOperationsParams,
-  GetClientUpstreamToolsParams,
 } from "@/types/tauri-commands"
 
 import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger, DropdownMenuRadioGroup, DropdownMenuRadioItem } from "@/components/ui/dropdown-menu"
@@ -619,27 +615,9 @@ export function LlmTab({ initialReplay, initialMode, initialProvider, initialCli
     return () => { cancelled = true }
   }, [supportKey])
 
-  const [permissionSnapshot, setPermissionSnapshot] = useState<{ clientId: string; nativeOperations?: NativeOperation[]; upstreamTools?: UpstreamToolsPolicy } | null>(null)
-  useEffect(() => {
-    if (!localClient) return
-    let cancelled = false
-    void Promise.allSettled([
-      invoke<NativeOperation[]>("get_client_native_operations", { clientId: selectedClientId } satisfies GetClientNativeOperationsParams),
-      invoke<UpstreamToolsPolicy>("get_client_upstream_tools", { clientId: selectedClientId } satisfies GetClientUpstreamToolsParams),
-    ]).then(([operations, tools]) => {
-      if (!cancelled) setPermissionSnapshot({
-        clientId: selectedClientId,
-        nativeOperations: operations.status === "fulfilled" ? operations.value : undefined,
-        upstreamTools: tools.status === "fulfilled" ? tools.value : undefined,
-      })
-    })
-    return () => { cancelled = true }
-  }, [localClient, selectedClientId])
-  const permissions = localClient && permissionSnapshot?.clientId === selectedClientId ? permissionSnapshot : undefined
   const visibleSections = visibleTryItOutSections({
     localClient, selected: selectedSupport,
     candidates: candidateNames.map(name => name ? reports[name] : undefined),
-    nativeOperations: permissions?.nativeOperations, upstreamTools: permissions?.upstreamTools,
   })
   const navigation = sectionNavigation(visibleSections, activeSubtab)
   const availableSection = navigation.selected?.id ?? ""

@@ -62,7 +62,7 @@ pub async fn bound_transport(
 ) -> ApiResult<VideoTransport> {
     state
         .router
-        .authorize_native_resource(client, lr_config::NativeOperation::Video, &job.model)
+        .authorize_native_resource(client, &job.model)
         .map_err(ApiErrorResponse::from)?;
     let provider = state
         .provider_registry

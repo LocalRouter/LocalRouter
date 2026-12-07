@@ -75,9 +75,7 @@ export function SearchPanel({
   return (
     <div className="space-y-4 overflow-y-auto h-full pr-2">
       <p className="text-sm text-muted-foreground">
-        Ranked page results, separate from model-written answers. Use client
-        mode with web search enabled. Provider request fees are reported as
-        unknown when absent.
+        Get ranked results from a search provider. Provider request fees may apply.
       </p>
       <div className="space-y-2">
         <Label htmlFor="ranked-search-model">

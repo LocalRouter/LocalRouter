@@ -1,5 +1,5 @@
 import { mockData } from '../components/demo/mockData'
-import { mockNativeOperations, mockUpstreamTools, mockClientPrivacy, mockClientSecurity, mockClientSecrets } from '../components/demo/mockClientPolicies'
+import { mockClientPrivacy, mockClientSecurity, mockClientSecrets } from '../components/demo/mockClientPolicies'
 // Stub for openai package in demo mode
 // Bundled fixtures only; API operations without a demo fixture remain unavailable.
 
@@ -211,7 +211,6 @@ class OpenAI {
         const id = decodeURIComponent(url.pathname.split('/')[2] ?? '')
         const job = demoVideos.get(id)
         if (!job || job.owner !== client.id) throw new DemoApiError(404, 'Video not found')
-        if (!mockNativeOperations.get(client.id)?.includes('video')) throw new DemoApiError(400, 'Video access is disabled for this demo client')
         if (url.pathname.endsWith('/content')) throw new DemoError()
         const privacy = mockClientPrivacy.get(client.id)
         if (privacy?.local_only || privacy?.no_retention) throw new DemoApiError(400, 'Strict privacy does not permit native video access')
@@ -228,7 +227,6 @@ class OpenAI {
       if (opts?.signal?.aborted) throw new DOMException('Cancelled', 'AbortError')
       if (path.replace(/\/+$/, '') === '/realtime/client_secrets') {
         const client = nativeDemoClient(this.apiKey)
-        if (!mockNativeOperations.get(client.id)?.includes('realtime')) throw new DemoApiError(400, 'Enable Allow realtime sessions for this demo client in Settings')
         const privacy = mockClientPrivacy.get(client.id)
         if (privacy?.local_only || privacy?.no_retention) throw new DemoApiError(400, 'Strict privacy does not permit native realtime sessions')
         const body = opts?.body as { session?: { type?: string; model?: string } } | undefined
@@ -238,7 +236,6 @@ class OpenAI {
       }
       if (path.replace(/\/+$/, '') === '/videos') {
         const client = nativeDemoClient(this.apiKey)
-        if (!mockNativeOperations.get(client.id)?.includes('video')) throw new DemoApiError(400, 'Enable Allow video generation for this demo client in Settings')
         const privacy = mockClientPrivacy.get(client.id)
         if (privacy?.local_only || privacy?.no_retention) throw new DemoApiError(400, 'Strict privacy does not permit native video generation')
         const body = opts?.body as { model?: string; prompt?: string; seconds?: number | string; size?: string } | undefined
@@ -261,7 +258,6 @@ class OpenAI {
         const client = mockData.clients.find(client => client.id === clientId)
         const security = clientId ? mockClientSecurity.get(clientId) : null
         if (!client?.enabled || security?.hasCredential === false || (security?.expiry && Date.now() >= Date.parse(security.expiry))) throw new DemoApiError(401, 'Demo client credential is inactive')
-        if (!mockNativeOperations.get(client.id)?.includes('rerank')) throw new DemoApiError(400, 'Enable Allow rerank for this demo client in Settings')
         const privacy = mockClientPrivacy.get(client.id)
         if (privacy?.local_only || privacy?.no_retention) throw new DemoApiError(400, 'Strict privacy does not permit this native rerank chain')
         const body = opts?.body as { model?: string; query?: string; documents?: string[]; top_n?: number; return_documents?: boolean }
@@ -276,7 +272,6 @@ class OpenAI {
         const client = mockData.clients.find(client => client.id === clientId)
         const security = clientId ? mockClientSecurity.get(clientId) : null
         if (!client?.enabled || security?.hasCredential === false || (security?.expiry && Date.now() >= Date.parse(security.expiry))) throw new DemoApiError(401, 'Demo client credential is inactive')
-        if (!mockNativeOperations.get(client.id)?.includes('ocr')) throw new DemoApiError(400, 'Enable Allow OCR for this demo client in Settings')
         const privacy = mockClientPrivacy.get(client.id)
         if (privacy?.local_only || privacy?.no_retention) throw new DemoApiError(400, 'Strict privacy does not permit this native OCR chain')
         const body = opts?.body as { model?: string; pages?: number[] | string }
@@ -302,15 +297,13 @@ class OpenAI {
         const client = mockData.clients.find(client => client.id === clientId)
         const security = clientId ? mockClientSecurity.get(clientId) : null
         if (!client?.enabled || security?.hasCredential === false || (security?.expiry && Date.now() >= Date.parse(security.expiry))) throw new DemoApiError(401, 'Demo client credential is inactive')
-        const policy = mockUpstreamTools.get(client.id)
-        if (!policy?.allowed_tools.includes('web_search')) throw new DemoApiError(400, 'Enable web search for this demo client in Settings')
         const privacy = mockClientPrivacy.get(client.id)
         if (privacy?.local_only || privacy?.no_retention) throw new DemoApiError(400, 'Strict privacy does not permit this upstream search chain')
 
         const body = opts?.body as { query?: unknown; model?: string; search_type?: unknown } | undefined
         if (!body || typeof body.query !== 'string' || !body.query.trim()) throw new DemoApiError(400, 'Provide a nonempty search query')
-        const model = body.model || policy.default_search_model
-        if (!model) throw new DemoApiError(400, 'Provide a qualified search model or configure a client search default')
+        const model = body.model
+        if (!model) throw new DemoApiError(400, 'Provide a qualified search model')
         if (body.search_type !== undefined && !['web', 'fast', 'people'].includes(String(body.search_type))) throw new DemoApiError(400, 'Unsupported search type')
         const downstream = model.slice(model.indexOf('/') + 1)
         const mode = body.search_type ?? (downstream === 'perplexity/perplexity-search-fast' ? 'fast' : 'web')

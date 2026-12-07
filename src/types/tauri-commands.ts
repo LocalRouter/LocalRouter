@@ -298,16 +298,6 @@ export interface ProviderPrivacyAssessment {
 }
 /** Rust: src-tauri/src/ui/commands_clients.rs - ClientPrivacyProvider */
 export interface ClientPrivacyProvider { instance_name: string; enabled: boolean; assessment: ProviderPrivacyAssessment }
-/** Rust: crates/lr-config/src/client_security.rs - NativeOperation */
-export type NativeOperation = 'ocr' | 'rerank' | 'video' | 'realtime'
-
-/** Rust: crates/lr-config/src/upstream_tools.rs - UpstreamToolsPolicy */
-export interface UpstreamToolsPolicy {
-  default_search_model: string | null
-  allowed_tools: ('web_search' | 'web_fetch')[]
-  max_tool_calls: number | null
-}
-
 /** Rust: src-tauri/src/ui/commands_clients.rs - ClientPrivacyStatus */
 export interface ClientPrivacyStatus {
   local_only: boolean
@@ -5269,21 +5259,6 @@ export interface AttestProviderPrivacyParams { instanceName: string; localExecut
 export interface GetNamedRouteParams { strategyId:string }
 /** Params for mutate_named_route */
 export interface MutateNamedRouteParams { strategyId:string; expectedFingerprint:string; operation:NamedRouteAction }
-
-/** Params for get_client_upstream_tools */
-export interface GetClientUpstreamToolsParams { clientId: string }
-/** Params for set_client_upstream_tools */
-export interface SetClientUpstreamToolsParams {
-  defaultSearchModel: string | null
-  clientId: string
-  allowedTools: ('web_search' | 'web_fetch')[]
-  maxToolCalls: number | null
-}
-
-/** Params for get_client_native_operations */
-export interface GetClientNativeOperationsParams { clientId: string }
-/** Params for set_client_native_operations */
-export interface SetClientNativeOperationsParams { clientId: string; allowedOperations: NativeOperation[] }
 
 /** Params for show_approval_popup; Tauri injects the invoking window. */
 export type ShowApprovalPopupParams = Record<string, never>

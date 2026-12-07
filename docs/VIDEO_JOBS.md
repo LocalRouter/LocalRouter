@@ -1,7 +1,7 @@
 # Native video jobs
 
 `POST /v1/videos` (also `/videos`) creates a native asynchronous video job.
-Enable **Allow video generation** in the client's Settings. Supply an explicit
+Supply an explicit
 configured `provider/model`, text `prompt`, `seconds` and an `Idempotency-Key`
 header. JSON and text-only OpenAI SDK multipart forms are supported.
 
@@ -25,7 +25,7 @@ client's recorded jobs, without enumerating the upstream account. Explicit
 `GET /v1/videos/{id}` refreshes native status (at most once per second).
 `GET /v1/videos/{id}/content` downloads completed MP4 bytes, with single byte
 ranges and a 128 MiB transfer limit. No provider URLs or credentials are returned.
-Status and content access require the current video grant, permitted model and
+Status and content access require a currently permitted model and
 original provider origin/credential binding. Another client cannot adopt a job
 by guessing its local or native ID.
 

@@ -16,17 +16,11 @@ fn upstream(mock: &MockServer) -> Upstream {
         vec![("base_url", mock.uri()), ("api_key", "fixture".into())],
     )
 }
-fn allow(config: &mut AppConfig) {
-    allow_replay_fixture(config);
-    config.clients[0].security.upstream_tools.allowed_tools =
-        vec![lr_config::UpstreamToolKind::WebSearch];
-    config.clients[0].security.upstream_tools.max_tool_calls = None;
-}
 fn chat() -> Value {
     json!({"model":"gw/test","messages":[{"role":"user","content":"Find a source"}],"tools":[{"type":"web_search"}]})
 }
 #[tokio::test]
-async fn server_tools_require_explicit_current_permission_and_verified_limits_before_io() {
+async fn server_tools_require_verified_limits_before_io() {
     let mock = gateway().await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(500))
@@ -35,20 +29,19 @@ async fn server_tools_require_explicit_current_permission_and_verified_limits_be
         .await;
     let (base, secret, state) =
         start_replay_test_server(vec![upstream(&mock)], allow_replay_fixture, true).await;
-    let response = post(&base, "/v1/chat/completions", &secret, &chat()).await;
-    assert_eq!(response.status(), 400);
-    assert!(response.text().await.unwrap().contains("not enabled"));
     state
         .config_manager
         .update(|config| {
-            allow(config);
             config.clients[0].security.upstream_tools.max_tool_calls = Some(8);
         })
         .unwrap();
     let response = post(&base, "/v1/chat/completions", &secret, &chat()).await;
     assert_eq!(response.status(), 400);
     assert!(response.text().await.unwrap().contains("step-cap"));
-    state.config_manager.update(allow).unwrap();
+    state
+        .config_manager
+        .update(|config| config.clients[0].security.upstream_tools.max_tool_calls = None)
+        .unwrap();
     let mut injected = chat();
     injected["extensions"] = json!({"_localrouter_server_tools":{"tools":[]}});
     assert_eq!(
@@ -68,7 +61,6 @@ async fn server_tools_require_explicit_current_permission_and_verified_limits_be
     state
         .config_manager
         .update(|config| {
-            allow(config);
             config.strategies[0].free_tier_only = true;
         })
         .unwrap();
@@ -82,11 +74,7 @@ async fn server_tools_require_explicit_current_permission_and_verified_limits_be
         .config_manager
         .update(|config| {
             config.strategies[0].free_tier_only = false;
-            config.clients[0]
-                .security
-                .upstream_tools
-                .allowed_tools
-                .clear();
+            config.clients[0].security.privacy.local_only = true;
         })
         .unwrap();
     assert_eq!(
@@ -127,7 +115,8 @@ async fn server_search_preserves_normal_and_streaming_citations_across_chat_and_
         .expect(2)
         .mount(&mock)
         .await;
-    let (base, secret, _) = start_replay_test_server(vec![upstream(&mock)], allow, true).await;
+    let (base, secret, _) =
+        start_replay_test_server(vec![upstream(&mock)], allow_replay_fixture, true).await;
     for endpoint in ["/v1/chat/completions", "/v1/responses"] {
         for stream in [false, true] {
             let mut body = if endpoint.ends_with("responses") {

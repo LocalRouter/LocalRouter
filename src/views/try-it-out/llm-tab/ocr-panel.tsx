@@ -98,9 +98,8 @@ export function OcrPanel({
   return (
     <div className="space-y-4 overflow-y-auto h-full pr-2">
       <p className="text-sm text-muted-foreground">
-        Extract selected pages into text. Enable Allow OCR in client Settings
-        first. OCR sends the selected file to the provider when you press
-        Extract pages; page fees may apply.
+        Extract pages into text. The selected file is sent to the provider
+        when you press Extract pages. Page fees may apply.
       </p>
       <div className="space-y-2">
         <Label htmlFor="ocr-model">OCR model</Label>

@@ -110,12 +110,6 @@ fn context_size(value: &Option<String>) -> bool {
         .is_none_or(|value| matches!(value, "low" | "medium" | "high"))
 }
 impl ServerToolDefinition {
-    pub fn family(&self) -> lr_config::UpstreamToolKind {
-        match self {
-            Self::OpenRouterWebFetch { .. } => lr_config::UpstreamToolKind::WebFetch,
-            _ => lr_config::UpstreamToolKind::WebSearch,
-        }
-    }
     pub fn wire_type(&self) -> &'static str {
         match self {
             Self::OpenRouterWebSearch { .. } => "openrouter:web_search",
@@ -264,15 +258,6 @@ impl ServerToolsContext {
                 "Provider-executed tools have no verified mapping for strict privacy profiles",
             ));
         }
-        if self
-            .tools
-            .iter()
-            .any(|tool| !policy.allowed_tools.contains(&tool.definition.family()))
-        {
-            return Err(invalid(
-                "Provider-executed tool is not enabled for this client",
-            ));
-        }
         if has_cost_ceiling || free_only {
             return Err(invalid("Provider-executed tools have unknown maximum fees and cannot satisfy cost-limited or free-only routing"));
         }
@@ -329,7 +314,7 @@ impl ServerToolsContext {
             tool.definition.validate_protocol(protocol)?;
         }
         if protocol == ServerToolsProtocol::LlmGateway && effective_cap.is_some() {
-            return Err(invalid("This gateway has no verified global server-tool step-cap mapping; choose provider-managed limits explicitly"));
+            return Err(invalid("This gateway has no verified global server-tool step-cap mapping; remove the requested or configured step cap to use provider-managed limits"));
         }
         let mut tools = body
             .get("tools")
@@ -425,14 +410,12 @@ mod tests {
         assert!(normalized[1].get("start_index").is_none());
     }
     #[test]
-    fn authorization_is_explicit_current_and_never_assumes_unknown_fees_are_free() {
+    fn authorization_relays_by_default_and_never_assumes_unknown_fees_are_free() {
         let mut request = request();
         let privacy = lr_config::ClientPrivacyConfig::default();
         let mut policy = lr_config::UpstreamToolsPolicy::default();
-        assert!(request.authorize(&policy, &privacy, false, false).is_err());
-        policy
-            .allowed_tools
-            .push(lr_config::UpstreamToolKind::WebSearch);
+        request.authorize(&policy, &privacy, false, false).unwrap();
+        assert_eq!(request.policy_max_tool_calls, None);
         policy.max_tool_calls = Some(1);
         request.authorize(&policy, &privacy, false, false).unwrap();
         let function = json!({"type":"function","function":{"name":"f"}});
@@ -460,15 +443,6 @@ mod tests {
         let decoded: ServerToolsContext =
             serde_json::from_value(serde_json::to_value(&request).unwrap()).unwrap();
         assert_eq!(decoded.policy_max_tool_calls, None);
-        policy.allowed_tools.clear();
-        assert!(request
-            .authorize(
-                &policy,
-                &lr_config::ClientPrivacyConfig::default(),
-                false,
-                false
-            )
-            .is_err());
     }
     #[test]
     fn client_functions_keep_their_order_and_limits_only_narrow() {

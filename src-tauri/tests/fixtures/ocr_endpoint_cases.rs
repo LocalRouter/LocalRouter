@@ -15,10 +15,6 @@ fn upstream(mock: &MockServer) -> Upstream {
         vec![("base_url", mock.uri()), ("api_key", "fixture".into())],
     )
 }
-fn allow(config: &mut AppConfig) {
-    allow_replay_fixture(config);
-    config.clients[0].security.native_operations = vec![lr_config::NativeOperation::Ocr];
-}
 fn input() -> Value {
     json!({"model":"gw/mistral-ocr-latest","filename":"source.pdf","document":{"type":"document_url","document_url":"data:application/pdf;base64,JVBERi0xLjc="},"pages":[0]})
 }
@@ -26,20 +22,15 @@ fn result() -> Value {
     json!({"model":"mistral-ocr-latest","pages":[{"index":0,"markdown":"# Extracted source\n![untrusted](https://example.com/image.png)","images":[],"dimensions":{"dpi":200}}],"usage_info":{"pages_processed":1,"doc_size_bytes":8}})
 }
 #[tokio::test]
-async fn ocr_requires_an_explicit_current_grant_and_valid_bounded_page_selection_before_io() {
+async fn ocr_requires_valid_bounded_page_selection_before_io() {
     let mock = mock().await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(500))
         .expect(0)
         .mount(&mock)
         .await;
-    let (base, secret, state) =
+    let (base, secret, _) =
         start_replay_test_server(vec![upstream(&mock)], allow_replay_fixture, true).await;
-    assert_eq!(
-        post(&base, "/v1/ocr", &secret, &input()).await.status(),
-        400
-    );
-    state.config_manager.update(allow).unwrap();
     for pages in [json!([]), json!([0, 0]), json!("0-20"), json!([10000])] {
         let mut body = input();
         body["pages"] = pages;
@@ -60,7 +51,8 @@ async fn ocr_requires_an_explicit_current_grant_and_valid_bounded_page_selection
 async fn ocr_native_wire_preserves_source_page_provenance_and_unknown_fees_on_both_aliases() {
     let mock = mock().await;
     Mock::given(method("POST")).and(path("/ocr")).and(header("x-no-fallback","true")).and(body_partial_json(json!({"model":"mistral-ocr-latest","pages":[0],"document":input()["document"],"include_image_base64":false,"image_limit":0}))).respond_with(ResponseTemplate::new(200).set_body_json(result())).expect(2).mount(&mock).await;
-    let (base, secret, _) = start_replay_test_server(vec![upstream(&mock)], allow, true).await;
+    let (base, secret, _) =
+        start_replay_test_server(vec![upstream(&mock)], allow_replay_fixture, true).await;
     for endpoint in ["/v1/ocr", "/ocr"] {
         let response = post(&base, endpoint, &secret, &input()).await;
         let status = response.status();
@@ -89,14 +81,15 @@ async fn ocr_native_wire_preserves_source_page_provenance_and_unknown_fees_on_bo
     mock.verify().await;
 }
 #[tokio::test]
-async fn ocr_privacy_free_only_and_live_revocation_cannot_dispatch() {
+async fn ocr_privacy_and_free_only_cannot_dispatch() {
     let mock = mock().await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(500))
         .expect(0)
         .mount(&mock)
         .await;
-    let (base, secret, state) = start_replay_test_server(vec![upstream(&mock)], allow, true).await;
+    let (base, secret, state) =
+        start_replay_test_server(vec![upstream(&mock)], allow_replay_fixture, true).await;
     for privacy in [
         lr_config::ClientPrivacyConfig {
             local_only: true,
@@ -121,14 +114,6 @@ async fn ocr_privacy_free_only_and_live_revocation_cannot_dispatch() {
         })
         .unwrap();
     assert_eq!(post(&base, "/ocr", &secret, &input()).await.status(), 400);
-    state
-        .config_manager
-        .update(|c| {
-            c.strategies[0].free_tier_only = false;
-            c.clients[0].security.native_operations.clear();
-        })
-        .unwrap();
-    assert_eq!(post(&base, "/ocr", &secret, &input()).await.status(), 400);
     mock.verify().await;
 }
 #[tokio::test]
@@ -143,7 +128,7 @@ async fn ocr_ambiguous_failure_is_not_retryable_and_consumes_one_request_quota()
     let (base, secret, _) = start_replay_test_server(
         vec![upstream(&mock)],
         |c| {
-            allow(c);
+            allow_replay_fixture(c);
             c.strategies[0].rate_limits = vec![lr_config::StrategyRateLimit {
                 limit_type: lr_config::RateLimitType::Requests,
                 value: 1.0,
@@ -163,7 +148,8 @@ async fn ocr_ambiguous_failure_is_not_retryable_and_consumes_one_request_quota()
 #[tokio::test]
 async fn ocr_aliases_are_authenticated_and_live_openapi_registers_the_operation() {
     let mock = mock().await;
-    let (base, _, _) = start_replay_test_server(vec![upstream(&mock)], allow, true).await;
+    let (base, _, _) =
+        start_replay_test_server(vec![upstream(&mock)], allow_replay_fixture, true).await;
     assert_eq!(
         reqwest::Client::new()
             .post(format!("{base}/ocr"))
@@ -203,7 +189,7 @@ async fn cancelled_ocr_dispatch_consumes_its_request_quota_without_replaying_the
     let (_, _, state) = start_replay_test_server(
         vec![upstream(&mock)],
         |c| {
-            allow(c);
+            allow_replay_fixture(c);
             c.strategies[0].rate_limits = vec![lr_config::StrategyRateLimit {
                 limit_type: lr_config::RateLimitType::Requests,
                 value: 1.0,
@@ -253,7 +239,7 @@ async fn ocr_rejects_configured_cost_limits_before_native_dispatch() {
     let (base, secret, _) = start_replay_test_server(
         vec![upstream(&mock)],
         |c| {
-            allow(c);
+            allow_replay_fixture(c);
             c.strategies[0].rate_limits = vec![lr_config::StrategyRateLimit {
                 limit_type: lr_config::RateLimitType::Cost,
                 value: 1.0,
@@ -280,7 +266,7 @@ async fn opaque_ocr_with_secret_scan_forwards_to_provider_and_records_coverage_w
     let (base, secret, state) = start_replay_test_server(
         vec![upstream(&mock)],
         |c| {
-            allow(c);
+            allow_replay_fixture(c);
             c.secret_scanning.action = lr_config::SecretScanAction::Ask;
         },
         true,

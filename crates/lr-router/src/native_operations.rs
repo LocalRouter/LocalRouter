@@ -80,11 +80,6 @@ impl Router {
         operation: NativeOperation,
     ) -> AppResult<Strategy> {
         let (client, strategy) = self.validate_client_and_strategy(client_id)?;
-        if !client.security.native_operations.contains(&operation) {
-            return Err(AppError::InvalidParams(
-                "This native operation is not enabled for the client".into(),
-            ));
-        }
         if client.security.privacy.restricted() {
             return Err(AppError::InvalidParams(
                 "This native operation has no verified local-only/no-retention transport".into(),
@@ -227,13 +222,10 @@ impl Router {
     pub fn authorize_native_resource(
         &self,
         client_id: &str,
-        operation: NativeOperation,
         qualified_model: &str,
     ) -> AppResult<()> {
         let (client, strategy) = self.validate_client_and_strategy(client_id)?;
-        if !client.security.native_operations.contains(&operation)
-            || client.security.privacy.restricted()
-        {
+        if client.security.privacy.restricted() {
             return Err(AppError::InvalidParams(
                 "Native resource access is disabled by the current client policy".into(),
             ));

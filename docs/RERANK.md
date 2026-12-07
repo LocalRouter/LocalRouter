@@ -1,8 +1,6 @@
 # Native rerank
 
-Enable **Client Settings → Document operations → Allow rerank**. This is a
-separate default-off grant; allowing OCR or web search does not enable rerank.
-Normal model permissions, credential lifetime and request quotas still apply.
+Requests use the client’s allowed models and configured limits.
 
 `POST /v1/rerank` (also `/rerank`) accepts caller-provided text candidates:
 

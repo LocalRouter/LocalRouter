@@ -22,7 +22,7 @@ import type { DismissedSecret, SecretRuleMetadata, MarkRedactedSecretNotSecretPa
 import { mockIPC, mockWindows, clearMocks } from '@tauri-apps/api/mocks'
 import { emit } from '@tauri-apps/api/event'
 import type { InvokeArgs } from '@tauri-apps/api/core'
-import type { ShowApprovalPopupResult, NativeOperation, GetClientNativeOperationsParams, SetClientNativeOperationsParams, UpstreamToolsPolicy, GetClientUpstreamToolsParams, SetClientUpstreamToolsParams, AutoModelConfig, NamedRouteStatus, NamedRouteVersions, RouteSnapshot, GetNamedRouteParams, MutateNamedRouteParams, ClientPrivacyStatus, GetClientPrivacyParams, SetClientPrivacyParams, AttestProviderPrivacyParams, ClientSecurityStatus, GetClientSecurityParams, SetClientSecurityParams, RevokeClientCredentialsParams, ApiPathSupport, McpConnectionDiscovery, SkillSourceInfo, UpdateMcpServerParams } from '@app/types/tauri-commands'
+import type { ShowApprovalPopupResult, AutoModelConfig, NamedRouteStatus, NamedRouteVersions, RouteSnapshot, GetNamedRouteParams, MutateNamedRouteParams, ClientPrivacyStatus, GetClientPrivacyParams, SetClientPrivacyParams, AttestProviderPrivacyParams, ClientSecurityStatus, GetClientSecurityParams, SetClientSecurityParams, RevokeClientCredentialsParams, ApiPathSupport, McpConnectionDiscovery, SkillSourceInfo, UpdateMcpServerParams } from '@app/types/tauri-commands'
 import type { CancelElicitationParams, ElicitationDetails, GetElicitationDetailsParams, GetSamplingApprovalDetailsParams, SamplingApprovalDetails, ServerStatus, SubmitElicitationResponseParams, SubmitSamplingApprovalParams } from '@app/types/tauri-commands'
 import { toast } from 'sonner'
 import { mockReplay } from './mockReplay'
@@ -30,7 +30,7 @@ import { mockData } from './mockData'
 import { clientPush, mockClaudeCodeTransport, mockClientPushSettings, mockPendingPushApprovals, mockPushRelayConfig, mockPushSourcesFor, mockPushStatusFor, mockReceivesPush } from './mockPushRelay'
 import type { ClaudeCodeMcpSetup, ClientPushSettings, McpServerPushStatus, PendingPushApproval, PushChannelPreview, PushRelayConfig, PushSourceInfo, PushTestEventResult } from '@app/types/tauri-commands'
 
-import { mockNativeOperations, mockUpstreamTools, mockClientPrivacy, mockClientSecurity, mockClientSecrets } from './mockClientPolicies'
+import { mockClientPrivacy, mockClientSecurity, mockClientSecrets } from './mockClientPolicies'
 import { routingPolicyIssue } from '@app/components/strategy/routing-policy-status'
 import { matchesFilter } from '@app/views/monitor/monitor-events'
 import type { MonitorEventFilter, MonitorEventSummary, SetUiStateParams, UiStateMap } from '@app/types/tauri-commands'
@@ -1646,29 +1646,6 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
     }
     return null
   },
-  'get_client_native_operations': (args: GetClientNativeOperationsParams): NativeOperation[] => {
-    if (!mockData.clients.some(client => client.id === args.clientId)) throw 'Client not found'
-    return [...(mockNativeOperations.get(args.clientId) ?? [])]
-  },
-  'set_client_native_operations': (args: SetClientNativeOperationsParams): NativeOperation[] => {
-    if (!mockData.clients.some(client => client.id === args.clientId)) throw 'Client not found'
-    if (new Set(args.allowedOperations).size !== args.allowedOperations.length || args.allowedOperations.some(operation => !['ocr', 'rerank', 'video', 'realtime'].includes(operation))) throw 'Invalid native operation grants'
-    mockNativeOperations.set(args.clientId, [...args.allowedOperations])
-    return [...args.allowedOperations]
-  },
-  'get_client_upstream_tools': (args: GetClientUpstreamToolsParams): UpstreamToolsPolicy => {
-    if (!mockData.clients.some(client => client.id === args.clientId)) throw 'Client not found'
-    return structuredClone(mockUpstreamTools.get(args.clientId) ?? { allowed_tools: [], max_tool_calls: 8, default_search_model: null })
-  },
-  'set_client_upstream_tools': (args: SetClientUpstreamToolsParams): UpstreamToolsPolicy => {
-    if (!mockData.clients.some(client => client.id === args.clientId)) throw 'Client not found'
-    if (args.maxToolCalls !== null && (!Number.isInteger(args.maxToolCalls) || args.maxToolCalls < 1 || args.maxToolCalls > 30)) throw 'Step cap must be between 1 and 30'
-    if (new Set(args.allowedTools).size !== args.allowedTools.length || args.allowedTools.some(tool => !['web_search', 'web_fetch'].includes(tool))) throw 'Invalid tool permissions'
-    if (args.defaultSearchModel !== null && (!args.defaultSearchModel.includes('/') || args.defaultSearchModel.length > 512 || /\s/.test(args.defaultSearchModel) || args.defaultSearchModel.startsWith('/') || args.defaultSearchModel.endsWith('/'))) throw 'Default search model must be a qualified provider/model'
-    const policy = { allowed_tools: [...args.allowedTools], max_tool_calls: args.maxToolCalls, default_search_model: args.defaultSearchModel }
-    mockUpstreamTools.set(args.clientId, policy)
-    return structuredClone(policy)
-  },
   'get_client_privacy': (args: GetClientPrivacyParams): ClientPrivacyStatus => clientPrivacyStatus(args.clientId),
   'set_client_privacy': (args: SetClientPrivacyParams): ClientPrivacyStatus => {
     const client = mockData.clients.find(c => c.id === args.clientId || c.client_id === args.clientId)
@@ -1748,8 +1725,6 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
       mockClientSecrets.delete(id)
       mockClientSecurity.delete(id)
       mockClientPrivacy.delete(id)
-      mockUpstreamTools.delete(id)
-      mockNativeOperations.delete(id)
       mockData.clients.splice(idx, 1)
       toast.success('Client deleted (demo)')
       setTimeout(() => emit('clients-changed', {}), 10)

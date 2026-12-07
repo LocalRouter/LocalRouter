@@ -1,8 +1,4 @@
-import { NativeOperationsPanel } from "./native-operations-panel"
-import { UpstreamToolsPanel } from "./upstream-tools-panel"
 
-import { ClientPrivacyPanel } from "./privacy-panel"
-import { ClientSecurityPanel } from "./security-panel"
 import { useState, useEffect, useRef, useCallback } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { toast } from "sonner"
@@ -283,10 +279,6 @@ export function ClientSettingsTab({ client, onUpdate, onDelete }: SettingsTabPro
         </CardContent>
       </Card>
 
-      <ClientSecurityPanel clientId={client.id} enabled={client.enabled} onUpdate={onUpdate} />
-      <ClientPrivacyPanel key={client.id} clientId={client.id} onUpdate={onUpdate} />
-      <UpstreamToolsPanel key={`tools-${client.id}`} clientId={client.id} onUpdate={onUpdate} />
-      <NativeOperationsPanel key={`operations-${client.id}`} clientId={client.id} onUpdate={onUpdate} />
 
       <AlertDialog open={showRotateDialog} onOpenChange={setShowRotateDialog}>
         <AlertDialogContent>

@@ -135,7 +135,7 @@ fn preflight(
         })?;
     state
         .router
-        .authorize_native_resource(owner, lr_config::NativeOperation::Realtime, model)
+        .authorize_native_resource(owner, model)
         .map_err(ApiErrorResponse::from)?;
     crate::documents::enforce_opaque_scan_policy(state, owner).map_err(|_| {
         ApiErrorResponse::bad_request(

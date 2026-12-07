@@ -1,30 +1,14 @@
-//! Explicit authorization for provider-executed retrieval tools.
+//! Optional defaults and limits for provider-executed retrieval.
 use serde::{Deserialize, Serialize};
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UpstreamToolKind {
-    WebSearch,
-    WebFetch,
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct UpstreamToolsPolicy {
     /// Explicit qualified provider/model for ranked searches that omit model.
     #[serde(default)]
     pub default_search_model: Option<String>,
-    pub allowed_tools: Vec<UpstreamToolKind>,
     /// A verified per-upstream-request step cap. None deliberately delegates
     /// limits to the provider; it is never represented as a local guarantee.
     pub max_tool_calls: Option<u32>,
-}
-impl Default for UpstreamToolsPolicy {
-    fn default() -> Self {
-        Self {
-            default_search_model: None,
-            allowed_tools: vec![],
-            max_tool_calls: Some(8),
-        }
-    }
 }
 impl UpstreamToolsPolicy {
     pub fn is_default(&self) -> bool {
@@ -42,15 +26,11 @@ impl UpstreamToolsPolicy {
                 "Default search model must be a qualified provider/model up to 512 bytes".into(),
             );
         }
-        let mut unique = std::collections::HashSet::new();
-        if self.allowed_tools.iter().any(|kind| !unique.insert(*kind))
-            || self
-                .max_tool_calls
-                .is_some_and(|count| !(1..=30).contains(&count))
+        if self
+            .max_tool_calls
+            .is_some_and(|count| !(1..=30).contains(&count))
         {
-            return Err(
-                "Upstream tool kinds must be unique and a step cap must be between 1 and 30".into(),
-            );
+            return Err("Upstream tool step cap must be between 1 and 30".into());
         }
         Ok(())
     }
@@ -59,10 +39,15 @@ impl UpstreamToolsPolicy {
 mod tests {
     use super::*;
     #[test]
-    fn defaults_grant_no_remote_tool_permission_and_bounds_are_explicit() {
+    fn defaults_delegate_tool_limits_and_accept_legacy_grants() {
         let policy: UpstreamToolsPolicy = serde_json::from_str("{}").unwrap();
         assert!(policy.is_default());
-        assert!(policy.allowed_tools.is_empty());
+        assert_eq!(policy.max_tool_calls, None);
+        let legacy: UpstreamToolsPolicy = serde_json::from_str(
+            r#"{"allowed_tools":["web_search"],"max_tool_calls":8,"default_search_model":"gw/search"}"#,
+        ).unwrap();
+        assert_eq!(legacy.max_tool_calls, Some(8));
+        assert_eq!(legacy.default_search_model.as_deref(), Some("gw/search"));
         for count in [0, 31, u32::MAX] {
             assert!(UpstreamToolsPolicy {
                 max_tool_calls: Some(count),
@@ -77,11 +62,5 @@ mod tests {
         }
         .validate()
         .is_ok());
-        assert!(UpstreamToolsPolicy {
-            allowed_tools: vec![UpstreamToolKind::WebSearch; 2],
-            ..Default::default()
-        }
-        .validate()
-        .is_err());
     }
 }
