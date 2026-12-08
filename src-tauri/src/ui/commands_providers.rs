@@ -6,9 +6,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use lr_config::ConfigManager;
+use lr_providers::health_cache::{HealthTarget, ItemHealth};
 use lr_providers::registry::ProviderRegistry;
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, State};
+
+use super::health_checks::{self, Check};
 
 // ============================================================================
 // Provider API Key Management Commands
@@ -270,6 +273,14 @@ pub async fn update_provider_instance(
 
     // Persist to disk
     config_manager.save().await.map_err(|e| e.to_string())?;
+
+    if let Some(state) = app.try_state::<Arc<lr_server::state::AppState>>() {
+        let state = state.inner().clone();
+        let target = HealthTarget::Provider(instance_name.clone());
+        tokio::spawn(async move {
+            health_checks::check(&state, target, Check::CredentialsChanged).await;
+        });
+    }
 
     // Notify frontend that providers and models changed
     let _ = app.emit("providers-changed", ());
@@ -707,44 +718,10 @@ pub async fn set_provider_enabled(
             .health_cache
             .update_provider(&instance_name, ItemHealth::pending(instance_name.clone()));
 
-        // Spawn background health check for this provider
-        let health_cache = app_state.health_cache.clone();
-        let provider_registry = app_state.provider_registry.clone();
-        let timeout_secs = config_manager.get().health_check.timeout_secs;
-        let name = instance_name.clone();
+        let state = app_state.inner().clone();
+        let target = HealthTarget::Provider(instance_name.clone());
         tokio::spawn(async move {
-            if let Some(provider) = provider_registry.get_provider(&name) {
-                let health = tokio::time::timeout(
-                    std::time::Duration::from_secs(timeout_secs),
-                    provider.health_check(),
-                )
-                .await;
-
-                let item_health = match health {
-                    Ok(h) => {
-                        use lr_providers::HealthStatus;
-                        match h.status {
-                            HealthStatus::Healthy => {
-                                ItemHealth::healthy(name.clone(), h.latency_ms)
-                            }
-                            HealthStatus::Degraded => ItemHealth::degraded(
-                                name.clone(),
-                                h.latency_ms,
-                                h.error_message.unwrap_or_else(|| "Degraded".to_string()),
-                            ),
-                            HealthStatus::Unhealthy => ItemHealth::unhealthy(
-                                name.clone(),
-                                h.error_message.unwrap_or_else(|| "Unhealthy".to_string()),
-                            ),
-                        }
-                    }
-                    Err(_) => ItemHealth::unhealthy(
-                        name.clone(),
-                        format!("Health check timeout ({}s)", timeout_secs),
-                    ),
-                };
-                health_cache.update_provider(&name, item_health);
-            }
+            health_checks::check(&state, target, Check::Explicit).await;
         });
     } else {
         // Set to disabled immediately
@@ -780,67 +757,33 @@ pub async fn check_single_provider_health(
     app_state: State<'_, Arc<lr_server::state::AppState>>,
     instance_name: String,
 ) -> Result<(), String> {
-    let registry = registry.inner().clone();
-    let health_cache = app_state.health_cache.clone();
-    let app_handle = app.clone();
-
-    // Check if provider is disabled
-    if let Some(enabled) = registry.is_provider_enabled(&instance_name) {
-        if !enabled {
-            let result = HealthCheckResult {
-                provider_name: instance_name.clone(),
-                status: "disabled".to_string(),
-                latency_ms: None,
-                error_message: None,
-            };
-            let _ = app_handle.emit("provider-health-check", result);
-            health_cache.update_provider(
-                &instance_name,
-                lr_providers::health_cache::ItemHealth::disabled(instance_name.clone()),
-            );
-            return Ok(());
-        }
-    }
-
-    // Spawn the health check in the background
+    let enabled = registry.is_provider_enabled(&instance_name);
+    let state = app_state.inner().clone();
     tokio::spawn(async move {
-        // Get the provider directly and perform health check
-        if let Some(provider) = registry.get_provider_unchecked(&instance_name) {
-            let health = provider.health_check().await;
-            let result = HealthCheckResult {
-                provider_name: instance_name.clone(),
-                status: match &health.status {
-                    lr_providers::HealthStatus::Healthy => "healthy".to_string(),
-                    lr_providers::HealthStatus::Degraded => "degraded".to_string(),
-                    lr_providers::HealthStatus::Unhealthy => "unhealthy".to_string(),
+        let health = if enabled == Some(false) {
+            let health = ItemHealth::disabled(instance_name.clone());
+            state
+                .health_cache
+                .update_provider(&instance_name, health.clone());
+            Some(health)
+        } else {
+            health_checks::check(
+                &state,
+                HealthTarget::Provider(instance_name.clone()),
+                Check::Explicit,
+            )
+            .await
+        };
+        if let Some(health) = health {
+            let _ = app.emit(
+                "provider-health-check",
+                HealthCheckResult {
+                    provider_name: instance_name,
+                    status: health.status.as_str().to_owned(),
+                    latency_ms: health.latency_ms,
+                    error_message: health.error,
                 },
-                latency_ms: health.latency_ms,
-                error_message: health.error_message.clone(),
-            };
-            let _ = app_handle.emit("provider-health-check", result);
-
-            // Update centralized health cache so aggregate status (tray + sidebar) recalculates
-            use lr_providers::health_cache::ItemHealth;
-            use lr_providers::HealthStatus;
-            let item_health = match health.status {
-                HealthStatus::Healthy => {
-                    ItemHealth::healthy(instance_name.clone(), health.latency_ms)
-                }
-                HealthStatus::Degraded => ItemHealth::degraded(
-                    instance_name.clone(),
-                    health.latency_ms,
-                    health
-                        .error_message
-                        .unwrap_or_else(|| "Degraded".to_string()),
-                ),
-                HealthStatus::Unhealthy => ItemHealth::unhealthy(
-                    instance_name.clone(),
-                    health
-                        .error_message
-                        .unwrap_or_else(|| "Unhealthy".to_string()),
-                ),
-            };
-            health_cache.update_provider(&instance_name, item_health);
+            );
         }
     });
 
@@ -902,99 +845,12 @@ pub async fn set_periodic_health_enabled(
 /// Returns immediately after starting the refresh.
 #[tauri::command]
 pub async fn refresh_all_health(
-    _app: tauri::AppHandle,
     app_state: State<'_, Arc<lr_server::state::AppState>>,
-    config_manager: State<'_, ConfigManager>,
 ) -> Result<(), String> {
-    let health_cache = app_state.health_cache.clone();
-    let provider_registry = app_state.provider_registry.clone();
-    let mcp_server_manager = app_state.mcp_server_manager.clone();
-    let timeout_secs = config_manager.get().health_check.timeout_secs;
-
-    // Spawn the refresh in the background
+    let state = app_state.inner().clone();
     tokio::spawn(async move {
-        tracing::info!("Manual health refresh triggered...");
-        use lr_providers::health_cache::ItemHealth;
-
-        // Check all providers
-        let providers = provider_registry.list_providers();
-        for provider_info in providers {
-            // Skip disabled providers - emit disabled status
-            if !provider_info.enabled {
-                health_cache.update_provider(
-                    &provider_info.instance_name,
-                    ItemHealth::disabled(provider_info.instance_name.clone()),
-                );
-                continue;
-            }
-
-            if let Some(provider) = provider_registry.get_provider(&provider_info.instance_name) {
-                let health = tokio::time::timeout(
-                    std::time::Duration::from_secs(timeout_secs),
-                    provider.health_check(),
-                )
-                .await;
-
-                let item_health = match health {
-                    Ok(h) => {
-                        use lr_providers::HealthStatus;
-                        match h.status {
-                            HealthStatus::Healthy => ItemHealth::healthy(
-                                provider_info.instance_name.clone(),
-                                h.latency_ms,
-                            ),
-                            HealthStatus::Degraded => ItemHealth::degraded(
-                                provider_info.instance_name.clone(),
-                                h.latency_ms,
-                                h.error_message.unwrap_or_else(|| "Degraded".to_string()),
-                            ),
-                            HealthStatus::Unhealthy => ItemHealth::unhealthy(
-                                provider_info.instance_name.clone(),
-                                h.error_message.unwrap_or_else(|| "Unhealthy".to_string()),
-                            ),
-                        }
-                    }
-                    Err(_) => ItemHealth::unhealthy(
-                        provider_info.instance_name.clone(),
-                        format!("Health check timeout ({}s)", timeout_secs),
-                    ),
-                };
-                health_cache.update_provider(&provider_info.instance_name, item_health);
-            }
-        }
-
-        // Check all MCP servers
-        let mcp_configs = mcp_server_manager.list_configs();
-        for config in mcp_configs {
-            // Skip disabled MCP servers - emit disabled status
-            if !config.enabled {
-                health_cache.update_mcp_server(&config.id, ItemHealth::disabled(config.name));
-                continue;
-            }
-
-            let mcp_server_health = mcp_server_manager.get_server_health(&config.id).await;
-            use lr_mcp::manager::HealthStatus as McpHealthStatus;
-            let server_id = mcp_server_health.server_id.clone();
-            let server_name = mcp_server_health.server_name.clone();
-            let item_health = match mcp_server_health.status {
-                McpHealthStatus::Ready => ItemHealth::ready(server_name),
-                McpHealthStatus::Healthy => {
-                    ItemHealth::healthy(server_name, mcp_server_health.latency_ms)
-                }
-                McpHealthStatus::Unhealthy | McpHealthStatus::Unknown => ItemHealth::unhealthy(
-                    server_name,
-                    mcp_server_health
-                        .error
-                        .unwrap_or_else(|| "Unhealthy".to_string()),
-                ),
-            };
-            health_cache.update_mcp_server(&server_id, item_health);
-        }
-
-        health_cache.mark_refresh();
-        tracing::info!("Manual health refresh completed");
+        health_checks::refresh_all(&state, Check::Explicit).await;
     });
-
     Ok(())
 }
 

@@ -638,7 +638,6 @@ export function McpServersPanel({
     if (selectedId) {
       loadServersOnly()
       checkOAuthStatus(selectedId)
-      onRefreshHealth(selectedId)
     }
     setShowOAuthModal(false)
     toast.success("OAuth authentication successful")

@@ -499,6 +499,19 @@ function emitMcpHealthEvents() {
   })
 }
 
+function demoProviderSignIn(oauthId: string) {
+  const providerType = oauthId === 'openai-codex' ? 'openai-chatgpt-plus' : oauthId
+  const now = new Date().toISOString()
+  for (const provider of mockData.providers) {
+    if (provider.enabled && provider.provider_type === providerType) {
+      const health = { status: 'healthy', name: provider.instance_name, latency_ms: 100, last_checked: now }
+      Object.assign(mockData.healthCache.providers, { [provider.instance_name]: health })
+    }
+  }
+  setTimeout(() => emit('health-status-changed', mockData.healthCache), 10)
+  return { type: 'success', credentials: { provider_id: oauthId, access_token: 'demo-access-token-redacted', refresh_token: null, expires_at: null, account_id: null, created_at: now } }
+}
+
 // Helper to generate mock graph data for metrics
 // Returns: GraphData (src/types/tauri-commands.ts)
 function generateMockGraphData(datasetLabel = "Requests", baseValue = 200, variance = 150, args?: { timeRange?: string; metricType?: string }): GraphData {
@@ -3391,7 +3404,15 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
 
   // MCP OAuth
   'start_mcp_oauth_browser_flow': () => ({ auth_url: 'https://example.com/authorize', redirect_uri: 'http://localhost:8080/callback', state: generateId() }),
-  'poll_mcp_oauth_browser_status': () => ({ type: 'Success', expires_in: 3600 }),
+  'poll_mcp_oauth_browser_status': (args) => {
+    const server = mockData.mcpServers.find(server => server.id === args?.serverId && server.enabled)
+    if (server) {
+      const health = { status: 'ready', name: server.name, latency_ms: null, last_checked: new Date().toISOString() }
+      Object.assign(mockData.healthCache.mcp_servers, { [server.id]: health })
+      setTimeout(() => emit('health-status-changed', mockData.healthCache), 10)
+    }
+    return { type: 'Success', expires_in: 3600 }
+  },
   'cancel_mcp_oauth_browser_flow': () => null,
   'test_mcp_oauth_connection': () => true,
   'discover_mcp_connection': (args): McpConnectionDiscovery => ({
@@ -3929,8 +3950,8 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
   // OAuth
   // ============================================================================
   'list_oauth_credentials': () => mockData.oauthCredentials,
-  'start_oauth_flow': () => ({ flow_id: generateId() }),
-  'poll_oauth_status': () => ({ status: 'pending' }),
+  'start_oauth_flow': (args) => demoProviderSignIn(args?.providerId),
+  'poll_oauth_status': (args) => demoProviderSignIn(args?.providerId),
   'get_oauth_token': () => ({
     access_token: 'demo-access-token-redacted',
     expires_at: null,

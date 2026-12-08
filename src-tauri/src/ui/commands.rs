@@ -398,11 +398,19 @@ pub async fn start_server(app: tauri::AppHandle) -> Result<(), String> {
 pub async fn start_oauth_flow(
     provider_id: String,
     oauth_manager: State<'_, Arc<lr_providers::oauth::OAuthManager>>,
+    app_state: State<'_, Arc<lr_server::state::AppState>>,
 ) -> Result<lr_providers::oauth::OAuthFlowResult, String> {
-    oauth_manager
+    let status = oauth_manager
         .start_oauth(&provider_id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if matches!(status, lr_providers::oauth::OAuthFlowResult::Success { .. }) {
+        let state = app_state.inner().clone();
+        tokio::spawn(async move {
+            super::health_checks::provider_signed_in(&state, &provider_id).await;
+        });
+    }
+    Ok(status)
 }
 
 /// Poll OAuth status for a provider
@@ -418,11 +426,19 @@ pub async fn start_oauth_flow(
 pub async fn poll_oauth_status(
     provider_id: String,
     oauth_manager: State<'_, Arc<lr_providers::oauth::OAuthManager>>,
+    app_state: State<'_, Arc<lr_server::state::AppState>>,
 ) -> Result<lr_providers::oauth::OAuthFlowResult, String> {
-    oauth_manager
+    let status = oauth_manager
         .poll_oauth(&provider_id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if matches!(status, lr_providers::oauth::OAuthFlowResult::Success { .. }) {
+        let state = app_state.inner().clone();
+        tokio::spawn(async move {
+            super::health_checks::provider_signed_in(&state, &provider_id).await;
+        });
+    }
+    Ok(status)
 }
 
 /// List providers with stored OAuth credentials

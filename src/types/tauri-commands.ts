@@ -3251,7 +3251,7 @@ export interface StartMcpOAuthBrowserFlowParams {
   serverId: string
 }
 
-/** Params for poll_mcp_oauth_browser_status */
+/** Params for poll_mcp_oauth_browser_status. A successful sign-in refreshes server health. */
 export interface PollMcpOAuthBrowserStatusParams {
   serverId: string
 }
@@ -3512,7 +3512,7 @@ export interface StartOAuthFlowParams {
   providerId: string
 }
 
-/** Params for poll_oauth_status */
+/** Params for poll_oauth_status. A successful sign-in refreshes affected provider instances. */
 export interface PollOAuthStatusParams {
   providerId: string
 }

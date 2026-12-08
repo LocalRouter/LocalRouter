@@ -9,9 +9,12 @@ use lr_config::{
     ConfigManager, McpAuthConfig, McpServerConfig, McpTransportConfig, McpTransportType,
 };
 use lr_mcp::McpServerManager;
+use lr_providers::health_cache::{HealthTarget, ItemHealth};
 use lr_server::ServerManager;
 use serde::{Deserialize, Serialize};
-use tauri::{Emitter, State};
+use tauri::{Emitter, Manager, State};
+
+use super::health_checks::{self, Check};
 
 // ============================================================================
 // MCP Server Commands
@@ -811,93 +814,48 @@ pub async fn start_mcp_health_checks(
     mcp_manager: State<'_, Arc<McpServerManager>>,
     app_state: State<'_, Arc<lr_server::state::AppState>>,
 ) -> Result<Vec<String>, String> {
-    let server_ids: Vec<String> = mcp_manager
-        .list_configs()
-        .iter()
-        .map(|c| c.id.clone())
-        .collect();
-
-    let mcp_manager = mcp_manager.inner().clone();
-    let app_handle = app.clone();
-    let health_cache = app_state.health_cache.clone();
-
-    // Spawn health checks for each server in parallel
+    use futures::{stream, StreamExt};
+    let configs = mcp_manager.list_configs();
+    let server_ids = configs.iter().map(|config| config.id.clone()).collect();
+    let state = app_state.inner().clone();
     tokio::spawn(async move {
-        let configs = mcp_manager.list_configs();
-        let mut handles = Vec::new();
-
-        for config in configs {
-            let mcp_manager = mcp_manager.clone();
-            let app_handle = app_handle.clone();
-            let health_cache = health_cache.clone();
-            let server_id = config.id.clone();
-            let server_name = config.name.clone();
-            let enabled = config.enabled;
-
-            let handle = tokio::spawn(async move {
-                // If server is disabled, emit disabled status without running health check
-                if !enabled {
-                    let result = McpHealthCheckResult {
-                        server_id: server_id.clone(),
-                        server_name: server_name.clone(),
-                        status: "disabled".to_string(),
-                        latency_ms: None,
-                        error: None,
+        stream::iter(configs)
+            .for_each_concurrent(4, |config| {
+                let state = &state;
+                let app = &app;
+                async move {
+                    let target = HealthTarget::McpServer(config.id.clone());
+                    let health = if config.enabled {
+                        health_checks::check(state, target.clone(), Check::Scheduled)
+                            .await
+                            .or_else(|| state.health_cache.item_health(&target))
+                    } else {
+                        Some(ItemHealth::disabled(config.name))
                     };
-                    let _ = app_handle.emit("mcp-health-check", result);
-                    health_cache.update_mcp_server(
-                        &server_id,
-                        lr_providers::health_cache::ItemHealth::disabled(server_name),
-                    );
-                    return;
-                }
-
-                let health = mcp_manager.get_server_health(&server_id).await;
-                let status_str = match health.status {
-                    lr_mcp::manager::HealthStatus::Healthy => "healthy",
-                    lr_mcp::manager::HealthStatus::Ready => "ready",
-                    lr_mcp::manager::HealthStatus::Unhealthy => "unhealthy",
-                    lr_mcp::manager::HealthStatus::Unknown => "unknown",
-                };
-                let result = McpHealthCheckResult {
-                    server_id: health.server_id.clone(),
-                    server_name: health.server_name.clone(),
-                    status: status_str.to_string(),
-                    latency_ms: health.latency_ms,
-                    error: health.error.clone(),
-                };
-                let _ = app_handle.emit("mcp-health-check", &result);
-
-                // Update centralized health cache so aggregate status (tray + sidebar) recalculates
-                use lr_providers::health_cache::ItemHealth;
-                let item_health = match health.status {
-                    lr_mcp::manager::HealthStatus::Ready => ItemHealth::ready(health.server_name),
-                    lr_mcp::manager::HealthStatus::Healthy => {
-                        ItemHealth::healthy(health.server_name, health.latency_ms)
+                    if let Some(health) = health {
+                        emit_mcp_health(app, config.id, health);
                     }
-                    lr_mcp::manager::HealthStatus::Unhealthy
-                    | lr_mcp::manager::HealthStatus::Unknown => ItemHealth::unhealthy(
-                        health.server_name,
-                        health.error.unwrap_or_else(|| "Unhealthy".to_string()),
-                    ),
-                };
-                health_cache.update_mcp_server(&result.server_id, item_health);
-            });
-            handles.push(handle);
-        }
-
-        // Wait for all health checks to complete
-        for handle in handles {
-            let _ = handle.await;
-        }
+                }
+            })
+            .await;
     });
-
     Ok(server_ids)
 }
 
-/// Check health for a single MCP server
-///
-/// Emits "mcp-health-check" event when the health check completes.
+fn emit_mcp_health(app: &tauri::AppHandle, server_id: String, health: ItemHealth) {
+    let _ = app.emit(
+        "mcp-health-check",
+        McpHealthCheckResult {
+            server_id,
+            server_name: health.name,
+            status: health.status.as_str().to_owned(),
+            latency_ms: health.latency_ms,
+            error: health.error,
+        },
+    );
+}
+
+/// Check health for a single MCP server and emit the result.
 #[tauri::command]
 pub async fn check_single_mcp_health(
     app: tauri::AppHandle,
@@ -905,73 +863,29 @@ pub async fn check_single_mcp_health(
     app_state: State<'_, Arc<lr_server::state::AppState>>,
     server_id: String,
 ) -> Result<(), String> {
-    let mcp_manager = mcp_manager.inner().clone();
-    let health_cache = app_state.health_cache.clone();
-    let app_handle = app.clone();
-    let gateway = app_state.mcp_gateway.clone();
-
-    // Check if server is disabled
     let config = mcp_manager
         .get_config(&server_id)
-        .ok_or_else(|| format!("Server not found: {}", server_id))?;
-
-    if !config.enabled {
-        let result = McpHealthCheckResult {
-            server_id: config.id.clone(),
-            server_name: config.name.clone(),
-            status: "disabled".to_string(),
-            latency_ms: None,
-            error: None,
-        };
-        let _ = app_handle.emit("mcp-health-check", result);
-        health_cache.update_mcp_server(
-            &config.id,
-            lr_providers::health_cache::ItemHealth::disabled(config.name),
-        );
-        return Ok(());
-    }
-
+        .ok_or_else(|| format!("Server not found: {server_id}"))?;
+    let state = app_state.inner().clone();
     tokio::spawn(async move {
-        let health = mcp_manager.get_server_health(&server_id).await;
-        if matches!(
-            health.status,
-            lr_mcp::manager::HealthStatus::Healthy | lr_mcp::manager::HealthStatus::Ready
-        ) {
-            gateway.retry_backend_for_open_sessions(&server_id).await;
+        let health = if config.enabled {
+            health_checks::check(
+                &state,
+                HealthTarget::McpServer(server_id.clone()),
+                Check::Explicit,
+            )
+            .await
+        } else {
+            let health = ItemHealth::disabled(config.name);
+            state
+                .health_cache
+                .update_mcp_server(&server_id, health.clone());
+            Some(health)
+        };
+        if let Some(health) = health {
+            emit_mcp_health(&app, server_id, health);
         }
-        let result = McpHealthCheckResult {
-            server_id: health.server_id.clone(),
-            server_name: health.server_name.clone(),
-            status: match health.status {
-                lr_mcp::manager::HealthStatus::Healthy => "healthy".to_string(),
-                lr_mcp::manager::HealthStatus::Ready => "ready".to_string(),
-                lr_mcp::manager::HealthStatus::Unhealthy => "unhealthy".to_string(),
-                lr_mcp::manager::HealthStatus::Unknown => "unknown".to_string(),
-            },
-            latency_ms: health.latency_ms,
-            error: health.error.clone(),
-        };
-        let _ = app_handle.emit("mcp-health-check", result);
-
-        // Update centralized health cache so aggregate status (tray + sidebar) recalculates
-        use lr_providers::health_cache::ItemHealth;
-        let item_health = match health.status {
-            lr_mcp::manager::HealthStatus::Healthy => {
-                ItemHealth::healthy(health.server_name, health.latency_ms)
-            }
-            lr_mcp::manager::HealthStatus::Ready => ItemHealth::ready(health.server_name),
-            lr_mcp::manager::HealthStatus::Unhealthy => ItemHealth::unhealthy(
-                health.server_name,
-                health.error.unwrap_or_else(|| "Unhealthy".to_string()),
-            ),
-            lr_mcp::manager::HealthStatus::Unknown => ItemHealth::unhealthy(
-                health.server_name,
-                health.error.unwrap_or_else(|| "Unknown status".to_string()),
-            ),
-        };
-        health_cache.update_mcp_server(&health.server_id, item_health);
     });
-
     Ok(())
 }
 
@@ -1059,6 +973,7 @@ pub async fn update_mcp_server(
         })
         .map_err(|e| e.to_string())?;
 
+    let mut connection_changed = false;
     // Update in manager
     if let Some(config) = config_manager
         .get()
@@ -1067,11 +982,25 @@ pub async fn update_mcp_server(
         .find(|s| s.id == server_id)
         .cloned()
     {
+        connection_changed = config.enabled
+            && mcp_manager
+                .get_config(&server_id)
+                .is_some_and(|old| !old.same_connection(&config));
         mcp_manager.add_config(config);
     }
 
     // Persist to disk
     config_manager.save().await.map_err(|e| e.to_string())?;
+
+    if connection_changed {
+        if let Some(state) = app.try_state::<Arc<lr_server::state::AppState>>() {
+            let state = state.inner().clone();
+            let target = HealthTarget::McpServer(server_id);
+            tokio::spawn(async move {
+                health_checks::check(&state, target, Check::CredentialsChanged).await;
+            });
+        }
+    }
 
     // Rebuild tray menu
     if let Err(e) = crate::ui::tray::rebuild_tray_menu(&app) {
@@ -1132,27 +1061,10 @@ pub async fn toggle_mcp_server_enabled(
             .health_cache
             .update_mcp_server(&server_id, ItemHealth::pending(server_name.clone()));
 
-        // Spawn background health check for this MCP server
-        let health_cache = app_state.health_cache.clone();
-        let mcp_manager = app_state.mcp_server_manager.clone();
-        let id = server_id.clone();
+        let state = app_state.inner().clone();
+        let target = HealthTarget::McpServer(server_id.clone());
         tokio::spawn(async move {
-            let mcp_server_health = mcp_manager.get_server_health(&id).await;
-            use lr_mcp::manager::HealthStatus as McpHealthStatus;
-            let server_name = mcp_server_health.server_name.clone();
-            let item_health = match mcp_server_health.status {
-                McpHealthStatus::Ready => ItemHealth::ready(server_name),
-                McpHealthStatus::Healthy => {
-                    ItemHealth::healthy(server_name, mcp_server_health.latency_ms)
-                }
-                McpHealthStatus::Unhealthy | McpHealthStatus::Unknown => ItemHealth::unhealthy(
-                    server_name,
-                    mcp_server_health
-                        .error
-                        .unwrap_or_else(|| "Unhealthy".to_string()),
-                ),
-            };
-            health_cache.update_mcp_server(&id, item_health);
+            health_checks::check(&state, target, Check::Explicit).await;
         });
     } else {
         // Set to disabled immediately
@@ -1252,9 +1164,18 @@ pub fn poll_mcp_oauth_browser_status(
         .poll_flow_status(&server_id)
         .map_err(|e| e.to_string())?;
     if matches!(status, OAuthBrowserFlowStatus::Success { .. }) {
-        let gateway = app_state.mcp_gateway.clone();
+        let state = app_state.inner().clone();
         tauri::async_runtime::spawn(async move {
-            gateway.retry_backend_for_open_sessions(&server_id).await;
+            state
+                .mcp_gateway
+                .retry_backend_for_open_sessions(&server_id)
+                .await;
+            health_checks::check(
+                &state,
+                HealthTarget::McpServer(server_id),
+                Check::CredentialsChanged,
+            )
+            .await;
         });
     }
     Ok(status)

@@ -1144,7 +1144,8 @@ pub struct HealthCheckConfig {
     /// Default: 5 seconds
     #[serde(default = "default_health_check_timeout")]
     pub timeout_secs: u64,
-    /// Interval for accelerated recovery checks when providers are unhealthy (seconds)
+    /// Initial retry interval for unhealthy providers and MCP servers (seconds).
+    /// Automatic recovery applies a 15-second minimum and backs off after failures.
     /// Default: 30 seconds
     #[serde(default = "default_recovery_interval")]
     pub recovery_interval_secs: u64,

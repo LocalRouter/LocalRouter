@@ -57,6 +57,19 @@ pub enum ItemHealthStatus {
     Disabled,
 }
 
+impl ItemHealthStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Healthy => "healthy",
+            Self::Degraded => "degraded",
+            Self::Unhealthy => "unhealthy",
+            Self::Ready => "ready",
+            Self::Pending => "pending",
+            Self::Disabled => "disabled",
+        }
+    }
+}
+
 /// Health information for an individual provider or MCP server
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ItemHealth {
@@ -182,6 +195,23 @@ impl Default for HealthCacheState {
     }
 }
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum HealthTarget {
+    Provider(String),
+    McpServer(String),
+}
+
+// Shared by the scheduler and explicit refreshes. The lock covers the probe
+// and publication so an older check cannot finish after a credential refresh.
+#[derive(Default)]
+pub struct HealthProbeState {
+    pub last_finished: Option<tokio::time::Instant>,
+    pub consecutive_failures: u32,
+}
+
+type HealthProbeSlots =
+    parking_lot::Mutex<HashMap<HealthTarget, Arc<tokio::sync::Mutex<HealthProbeState>>>>;
+
 /// Manager for centralized health caching
 pub struct HealthCacheManager {
     /// Cached health state
@@ -192,6 +222,7 @@ pub struct HealthCacheManager {
     last_marked_unhealthy: Arc<RwLock<HashMap<String, Instant>>>,
     /// Notifier for recovery task - signaled when a provider is marked unhealthy
     recovery_notify: Arc<Notify>,
+    probes: Arc<HealthProbeSlots>,
     /// Runtime flag for periodic health checks (toggled without restart)
     periodic_enabled: Arc<AtomicBool>,
 }
@@ -204,6 +235,7 @@ impl HealthCacheManager {
             app_handle: Arc::new(RwLock::new(None)),
             last_marked_unhealthy: Arc::new(RwLock::new(HashMap::new())),
             recovery_notify: Arc::new(Notify::new()),
+            probes: Arc::default(),
             periodic_enabled: Arc::new(AtomicBool::new(true)),
         }
     }
@@ -318,6 +350,9 @@ impl HealthCacheManager {
             cache.providers.remove(name);
             self.recalculate_aggregate_status(&mut cache);
         }
+        self.probes
+            .lock()
+            .remove(&HealthTarget::Provider(name.to_owned()));
         self.emit_status_changed();
     }
 
@@ -328,6 +363,9 @@ impl HealthCacheManager {
             cache.mcp_servers.remove(id);
             self.recalculate_aggregate_status(&mut cache);
         }
+        self.probes
+            .lock()
+            .remove(&HealthTarget::McpServer(id.to_owned()));
         self.emit_status_changed();
     }
 
@@ -382,15 +420,21 @@ impl HealthCacheManager {
         self.periodic_enabled.clone()
     }
 
-    /// Get names of currently unhealthy providers
-    pub fn get_unhealthy_providers(&self) -> Vec<String> {
-        let cache = self.cache.read();
-        cache
-            .providers
-            .iter()
-            .filter(|(_, h)| h.status == ItemHealthStatus::Unhealthy)
-            .map(|(name, _)| name.clone())
-            .collect()
+    pub fn probe_state(&self, target: &HealthTarget) -> Arc<tokio::sync::Mutex<HealthProbeState>> {
+        self.probes
+            .lock()
+            .entry(target.clone())
+            .or_default()
+            .clone()
+    }
+
+    pub fn item_health(&self, target: &HealthTarget) -> Option<ItemHealth> {
+        let state = self.cache.read();
+        match target {
+            HealthTarget::Provider(name) => state.providers.get(name),
+            HealthTarget::McpServer(id) => state.mcp_servers.get(id),
+        }
+        .cloned()
     }
 
     /// Mark the time of a full refresh
@@ -476,6 +520,7 @@ impl Clone for HealthCacheManager {
             app_handle: self.app_handle.clone(),
             last_marked_unhealthy: self.last_marked_unhealthy.clone(),
             recovery_notify: self.recovery_notify.clone(),
+            probes: self.probes.clone(),
             periodic_enabled: self.periodic_enabled.clone(),
         }
     }
