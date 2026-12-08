@@ -1236,6 +1236,32 @@ async fn servers_granted_mid_session_become_routable_without_rebuild() {
     )
     .await;
     assert!(call.error.is_none(), "tools/call: {:?}", call.error);
+
+    let mut client = lr_config::Client::new_with_strategy("Test Client".into(), String::new());
+    client.id = "client-1".into();
+    client.mcp_permissions = allow_all();
+    client
+        .mcp_permissions
+        .servers
+        .insert("second-id".into(), PermissionState::Off);
+    gateway
+        .check_and_notify_permission_changes(
+            &[client.clone()],
+            &[ECHO_ID.into(), "second-id".into()],
+        )
+        .await;
+    // The caller has not refreshed its allow list since the installation.
+    let list = send(
+        &gateway,
+        "s14",
+        &[ECHO_ID],
+        &client.mcp_permissions,
+        None,
+        "tools/list",
+        None,
+    )
+    .await;
+    assert!(!tool_names(&list).contains(&"second-server__fresh".into()));
     assert!(Arc::ptr_eq(&before, &gateway.get_session("s14").unwrap()));
 }
 

@@ -100,6 +100,9 @@ pub struct GatewaySession {
     /// Servers currently granted to this session, including unavailable ones (sorted).
     pub requested_servers: Vec<String>,
 
+    /// Servers installed by the session while its caller's grant list catches up.
+    pub(super) marketplace_servers: HashSet<String>,
+
     /// Servers this session currently routes to: the requested servers minus
     /// any that failed to start.
     pub allowed_servers: Vec<String>,
@@ -320,6 +323,7 @@ impl GatewaySession {
             session_key: client_id.clone(), // default; overridden by gateway for SSE
             client_id,
             requested_servers,
+            marketplace_servers: HashSet::new(),
             allowed_servers,
             server_init_status,
             merged_capabilities: None,

@@ -1398,6 +1398,9 @@ impl McpGateway {
                     // Record the grant before taking the shared attachment path.
                     {
                         let mut state = session.write().await;
+                        state
+                            .marketplace_servers
+                            .extend(new_servers.iter().cloned());
                         state.requested_servers.extend(new_servers.iter().cloned());
                         state.requested_servers.sort_unstable();
                         state.requested_servers.dedup();

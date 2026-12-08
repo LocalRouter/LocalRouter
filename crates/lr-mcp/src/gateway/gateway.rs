@@ -1283,7 +1283,17 @@ impl McpGateway {
                         )
                     })
                 }
-                _ => desired_servers,
+                _ => {
+                    let mut desired = desired_servers;
+                    desired.extend(
+                        session_write
+                            .marketplace_servers
+                            .iter()
+                            .filter(|id| mcp_permissions.has_any_enabled_for_server(id))
+                            .cloned(),
+                    );
+                    desired
+                }
             };
             let servers_changed = self.reconcile_session_servers(&mut session_write, desired);
             let mut list_changes = session_write.apply_listing_snapshot(
@@ -4800,6 +4810,7 @@ impl McpGateway {
 
         let granted = &state.requested_servers;
         state.allowed_servers.retain(|id| granted.contains(id));
+        state.marketplace_servers.retain(|id| granted.contains(id));
         state
             .server_init_status
             .retain(|id, _| granted.contains(id));
