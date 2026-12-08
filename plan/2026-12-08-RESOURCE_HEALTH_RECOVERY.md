@@ -7,7 +7,7 @@
 - [x] Review the plan against the implementation.
 - [x] Review coverage and exercise backoff, disabled targets, and explicit refresh.
 - [x] Hunt for scheduling races and run local validation.
-- [ ] Commit and push, run hosted CI on the intended release source, publish the next release, and verify delivery.
+- [x] Commit and push, run hosted CI on the intended release source, publish the next release, and verify delivery.
 
 ## Recovery policy
 
@@ -35,3 +35,21 @@ Local validation passed for the health scheduler, desktop and MCP suites,
 workspace Clippy, formatting, TypeScript, frontend regression tests, and the
 website build check. The full workspace run stopped at an unrelated WebSocket
 proxy timeout. The same test passed on an isolated rerun.
+The full workspace rerun then passed all 6,080 executed tests.
+
+[LocalRouter v0.0.203](https://github.com/LocalRouter/LocalRouter/releases/tag/v0.0.203)
+is the latest published release. Its tag points to version bump `d4ca05af`,
+whose parent `ae138525` passed
+[hosted CI](https://github.com/LocalRouter/LocalRouter/actions/runs/48121826149).
+The [release workflow](https://github.com/LocalRouter/LocalRouter/actions/runs/48121834736)
+finished successfully with 32 nonempty assets, including both Snap and
+Flatpak architectures. Verified all five updater downloads against their
+published hashes and signatures, both macOS bundles against their code
+signatures and notarization tickets, and both Nix pin hashes against the
+released Debian packages. The Apple Silicon executable reported
+`localrouter 0.0.203`. Package-manager publication is disabled in the workflow.
+
+The [Docker workflow](https://github.com/LocalRouter/LocalRouter/actions/runs/48130213637)
+passed native startup checks on amd64 and arm64. The `0.0.203`, `v0.0.203`,
+and `latest` tags all resolve to
+`sha256:1c86c3c517fa111d0141332d6a2c15c566d0397aa9306c44ffd34fe413992df7`.
