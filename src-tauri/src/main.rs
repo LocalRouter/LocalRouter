@@ -1524,59 +1524,28 @@ async fn run_gui_mode() -> anyhow::Result<()> {
                 ));
 
 
-                // Listen for client permission changes and notify connected MCP clients
-                let app_state_for_clients = app_state.clone();
-                let config_manager_for_notify = config_manager.clone();
-                app.listen("clients-changed", move |_event| {
-                    let config = config_manager_for_notify.get();
-                    let all_enabled_server_ids: Vec<String> = config
-                        .mcp_servers
-                        .iter()
-                        .filter(|s| s.enabled)
-                        .map(|s| s.id.clone())
-                        .collect();
-
-                    let broadcast = app_state_for_clients.client_notification_broadcast.clone();
-                    let gateway = app_state_for_clients.mcp_gateway.clone();
-                    // Async: waits for busy sessions instead of skipping them
-                    tauri::async_runtime::spawn(async move {
-                    gateway
-                        .check_and_notify_permission_changes(
-                            &config.clients,
-                            &all_enabled_server_ids,
-                            |client_id, tools, resources, prompts| {
-                                use mcp::gateway::streaming_notifications::StreamingNotificationType;
-                                if tools {
-                                    let _ = broadcast.send((
-                                        client_id.to_string(),
-                                        StreamingNotificationType::ToolsListChanged
-                                            .to_notification(),
-                                    ));
-                                }
-                                if resources {
-                                    let _ = broadcast.send((
-                                        client_id.to_string(),
-                                        StreamingNotificationType::ResourcesListChanged
-                                            .to_notification(),
-                                    ));
-                                }
-                                if prompts {
-                                    let _ = broadcast.send((
-                                        client_id.to_string(),
-                                        StreamingNotificationType::PromptsListChanged
-                                            .to_notification(),
-                                    ));
-                                }
-                                info!(
-                                    "Sent permission change notifications to client {}: tools={}, resources={}, prompts={}",
-                                    client_id, tools, resources, prompts
-                                );
-                            },
-                        )
-                        .await;
+                // Read the latest config after taking the lock so separate
+                // settings events cannot apply stale permissions out of order.
+                let permission_updates = Arc::new(tokio::sync::Mutex::new(()));
+                for event in ["clients-changed", "config-changed"] {
+                    let config_manager = config_manager.clone();
+                    let gateway = app_state.mcp_gateway.clone();
+                    let updates = permission_updates.clone();
+                    app.listen(event, move |_event| {
+                        let config_manager = config_manager.clone();
+                        let gateway = gateway.clone();
+                        let updates = updates.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _guard = updates.lock().await;
+                            let config = config_manager.get();
+                            let enabled_servers: Vec<_> = config.mcp_servers.iter()
+                                .filter(|server| server.enabled)
+                                .map(|server| server.id.clone())
+                                .collect();
+                            gateway.check_and_notify_permission_changes(&config.clients, &enabled_servers).await;
+                        });
                     });
-                });
-                info!("Registered clients-changed listener for permission notifications");
+                }
 
                 // Push Relay settings take effect as soon as they are written.
                 // Every settings write goes through `ConfigManager::update`

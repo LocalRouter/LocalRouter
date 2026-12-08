@@ -1394,7 +1394,15 @@ impl McpGateway {
                     }
                 }
                 if let Some(new_servers) = add_allowed_servers {
-                    self.attach_servers_to_session(&session, new_servers).await;
+                    // Marketplace installs grant the server in client settings.
+                    // Record the grant before taking the shared attachment path.
+                    {
+                        let mut state = session.write().await;
+                        state.requested_servers.extend(new_servers.iter().cloned());
+                        state.requested_servers.sort_unstable();
+                        state.requested_servers.dedup();
+                    }
+                    self.recover_session_servers(&session, new_servers).await;
                 }
                 if send_list_changed {
                     if let Some(broadcast) = &self.notification_broadcast {

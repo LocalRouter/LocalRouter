@@ -175,15 +175,24 @@ impl ForwardedRequests {
     /// requests any more, so their waits end now instead of at the timeout
     /// (the client, if it is still there, is told they are cancelled).
     pub(crate) fn cancel_session(&self, session_key: &str) {
+        self.cancel_scope(session_key, None);
+    }
+
+    pub(crate) fn cancel_server(&self, session_key: &str, server_id: &str) {
+        self.cancel_scope(session_key, Some(server_id));
+    }
+
+    fn cancel_scope(&self, session_key: &str, server_id: Option<&str>) {
         let mut registry = self.registry.lock();
-        for ((session, _, _), (_, token)) in registry.inflight.iter() {
-            if session == session_key {
+        let matches = |(session, server, _): &ForwardKey| {
+            session == session_key && server_id.is_none_or(|id| server == id)
+        };
+        for (key, (_, token)) in &registry.inflight {
+            if matches(key) {
                 token.cancel();
             }
         }
-        registry
-            .early
-            .retain(|(session, _, _), _| session != session_key);
+        registry.early.retain(|key, _| !matches(key));
     }
 
     #[cfg(test)]

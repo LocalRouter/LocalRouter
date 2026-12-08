@@ -50,6 +50,8 @@ fn session_initialization_results(
     (successes, failures)
 }
 
+type McpClientSource = Arc<dyn Fn(&str) -> Option<lr_config::Client> + Send + Sync>;
+
 /// MCP Gateway - Unified endpoint for multiple MCP servers
 #[allow(clippy::type_complexity)]
 #[derive(Clone)]
@@ -61,6 +63,7 @@ pub struct McpGateway {
 
     /// MCP server manager
     pub(crate) server_manager: Arc<McpServerManager>,
+    client_source: Arc<parking_lot::RwLock<Option<McpClientSource>>>,
 
     /// Cached protocol revision per backend server id, learned from the
     /// `server/discover` probe. Known-legacy backends skip re-probing on
@@ -259,6 +262,7 @@ impl McpGateway {
 
         Self {
             sessions: Arc::new(DashMap::new()),
+            client_source: Arc::default(),
             server_manager,
             backend_revision_cache: Arc::new(DashMap::new()),
             discovery_cache: Arc::new(DashMap::new()),
@@ -1229,12 +1233,13 @@ impl McpGateway {
 
         // Get or create session
         let roots_now = roots.clone();
+        let desired_servers = allowed_servers.clone();
         let session: Arc<RwLock<GatewaySession>> = self
             .get_or_create_session(session_key, client_id, allowed_servers, roots)
             .await?;
 
         // Build a synthetic Client for virtual server state updates
-        let synthetic_client = {
+        let mut synthetic_client = {
             let mut c = lr_config::Client::new_with_strategy(client_name.clone(), String::new());
             // Virtual servers key per-client state (e.g. the memory folder) on
             // the real client identity
@@ -1260,9 +1265,33 @@ impl McpGateway {
         };
 
         // Update permissions and virtual server states on session
-        let list_changes = {
+        let (list_changes, servers_changed) = {
             let mut session_write = session.write().await;
-            let list_changes = session_write.apply_listing_snapshot(
+            session_write.client_mode = client_mode;
+            let live_client = (client_mode != lr_config::ClientMode::McpViaLlm
+                && client_id != "internal-test")
+                .then(|| {
+                    self.client_source
+                        .read()
+                        .as_ref()
+                        .and_then(|source| source(client_id))
+                })
+                .flatten();
+            let desired = if let Some(client) = live_client {
+                synthetic_client.mcp_permissions = client.mcp_permissions.clone();
+                let enabled = self
+                    .server_manager
+                    .list_configs()
+                    .into_iter()
+                    .filter(|config| config.enabled)
+                    .map(|config| config.id)
+                    .collect::<Vec<_>>();
+                Self::granted_servers(&session_write, &client, &enabled)
+            } else {
+                desired_servers
+            };
+            let servers_changed = self.reconcile_session_servers(&mut session_write, desired);
+            let mut list_changes = session_write.apply_listing_snapshot(
                 super::session::ClientListingSnapshot::from_client(&synthetic_client),
             );
             if session_write.transports.is_none() && session_write.client_cwd.is_none() {
@@ -1273,7 +1302,6 @@ impl McpGateway {
             session_write.push_test_source = self.push_test_sessions.contains(session_key);
             session_write.mcp_sampling_permission = mcp_sampling_permission;
             session_write.mcp_elicitation_permission = mcp_elicitation_permission;
-            session_write.client_mode = client_mode;
             session_write.context_management_overrides = context_management_overrides.clone();
 
             // Update virtual server states
@@ -1299,8 +1327,15 @@ impl McpGateway {
                         .insert(vs.id().to_string(), state);
                 }
             }
-            list_changes
+            if servers_changed {
+                list_changes = super::session::ListChanges::ALL;
+            }
+            (list_changes, servers_changed)
         };
+
+        if servers_changed && method != "initialize" {
+            self.spawn_backend_recovery(&session, vec![]).await;
+        }
 
         // Settings changed since this session's previous request (and the
         // config-change hook didn't get to it first): tell the client to
@@ -1761,28 +1796,9 @@ impl McpGateway {
         if let Some(session) = existing {
             let session_read = session.read().await;
 
-            // An expired session ends; one whose server set changed is
-            // rebuilt (cached state such as tool mappings and init statuses
-            // is tied to the server list). Compare against the requested
-            // set, not `allowed_servers`: the latter drops servers that
-            // failed to start, and comparing it would rebuild the session
-            // (wiping tool mappings) on every request while any server is
-            // down.
-            let expired = self.session_expired(session_key, &session_read);
-            let servers_changed = !expired && {
-                let mut servers_sorted = allowed_servers.clone();
-                servers_sorted.sort();
-                servers_sorted != session_read.requested_servers
-            };
-            if !expired && !servers_changed {
+            if !self.session_expired(session_key, &session_read) {
                 drop(session_read);
                 return Ok(session);
-            }
-            if servers_changed {
-                tracing::info!(
-                    "Allowed servers changed for session {} - recreating session",
-                    session_key,
-                );
             }
             if let Some(task) = &session_read.initialization_abort {
                 task.abort();
@@ -1807,11 +1823,7 @@ impl McpGateway {
                 .remove_if(session_key, |_, current| Arc::ptr_eq(current, &session))
                 .is_some()
             {
-                if expired {
-                    self.end_session_state(session_key);
-                } else {
-                    self.forwarded_requests.cancel_session(session_key);
-                }
+                self.end_session_state(session_key);
             }
             drop(session);
         }
@@ -1922,6 +1934,11 @@ impl McpGateway {
                     );
 
                     let request_id = request.id.unwrap_or(Value::Null);
+                    if let Some(state) = &session {
+                        if !state.read().await.requested_servers.contains(&server_id) {
+                            return JsonRpcResponse::error(request_id, JsonRpcError::invalid_request("MCP server access was revoked"));
+                        }
+                    }
                     match request.method.as_str() {
                         "roots/list" => {
                             // The roots configured for this client (its own
@@ -2285,7 +2302,10 @@ impl McpGateway {
         candidates: Vec<String>,
     ) {
         let mut state = session.write().await;
+        state.queued_backend_recovery.extend(candidates);
         if state.initialization_pending
+            || state.transports.is_none()
+            || state.queued_backend_recovery.is_empty()
             || state
                 .initialization_abort
                 .as_ref()
@@ -2296,10 +2316,19 @@ impl McpGateway {
         let gateway = self.clone();
         let background_session = session.clone();
         let task = tokio::spawn(async move {
-            gateway
-                .recover_session_servers(&background_session, candidates)
-                .await;
-            background_session.write().await.initialization_abort = None;
+            loop {
+                let candidates = {
+                    let mut state = background_session.write().await;
+                    if state.queued_backend_recovery.is_empty() {
+                        state.initialization_abort = None;
+                        break;
+                    }
+                    state.queued_backend_recovery.drain().collect()
+                };
+                gateway
+                    .recover_session_servers(&background_session, candidates)
+                    .await;
+            }
         });
         state.initialization_abort = Some(task.abort_handle());
     }
@@ -2373,7 +2402,7 @@ impl McpGateway {
 
     /// Use the same handshake for newly granted and recovering servers. Rebuild
     /// just their transports; never replay the operation whose outcome was lost.
-    pub(crate) async fn attach_servers_to_session(
+    async fn attach_servers_to_session(
         &self,
         session: &Arc<RwLock<GatewaySession>>,
         server_ids: Vec<String>,
@@ -2429,8 +2458,14 @@ impl McpGateway {
                     let login_generation = self.server_manager.oauth_manager().browser_login_generation(server_id);
                     transports.close_server(server_id).await;
                     let (transport, config) = self.server_manager.create_transport_snapshot_in(server_id, client_cwd.as_deref()).await?;
-                    transports.insert_configured(server_id.clone(), transport, config, login_generation);
-                    transports.mark_connecting(server_id);
+                    {
+                        let state = session.read().await;
+                        if !state.requested_servers.contains(server_id) {
+                            return Err(AppError::Mcp("MCP server access was revoked".into()));
+                        }
+                        transports.insert_configured(server_id.clone(), transport, config, login_generation);
+                        transports.mark_connecting(server_id);
+                    }
                     let ids = vec![server_id.clone()];
                     self.register_request_handlers_on_transports(&ids, &client_id, &session_key, client_mode, &transports);
                     self.register_notification_handlers_on_transports(&ids, session, &transports);
@@ -2470,8 +2505,11 @@ impl McpGateway {
         {
             let mut state = session.write().await;
             for (id, result) in results {
+                if !state.requested_servers.contains(&id) {
+                    continue;
+                }
                 match result {
-                    Ok(result) => {
+                    Ok(result) if transports.is_running(&id) => {
                         recovered.push((id.clone(), result.clone()));
                         state
                             .server_init_status
@@ -2483,6 +2521,7 @@ impl McpGateway {
                         state.last_broadcast_failures.retain(|f| f.server_id != id);
                         changed = true;
                     }
+                    Ok(_) => {}
                     Err(error) => {
                         tracing::warn!(server_id = %id, "MCP reconnection failed: {error}");
                         let error = format!("MCP upstream connection failed: {error}");
@@ -2591,6 +2630,8 @@ impl McpGateway {
 
             // Weak: the session owns the transport that owns this callback
             let session_weak = Arc::downgrade(session);
+            let transport_weak = Arc::downgrade(&transport);
+            let set_weak = Arc::downgrade(transport_set);
             let server_id_clone = server_id.clone();
             let broadcast_clone = self.notification_broadcast.clone();
             let push_relay = self.push_relay.clone();
@@ -2602,6 +2643,8 @@ impl McpGateway {
                 Arc::new(move |notification: JsonRpcNotification| {
                     let forwarded_requests = forwarded_requests.clone();
                     let session_weak = session_weak.clone();
+                    let transport_weak = transport_weak.clone();
+                    let set_weak = set_weak.clone();
                     let server_id_inner = server_id_clone.clone();
                     let broadcast_inner = broadcast_clone.clone();
                     let push_relay = push_relay.clone();
@@ -2609,9 +2652,27 @@ impl McpGateway {
                     let snapshot_recorder = snapshot_recorder.clone();
 
                     tokio::spawn(async move {
-                        let Some(session_inner) = session_weak.upgrade() else {
-                            return; // session already closed
+                        let (Some(session_inner), Some(transport), Some(set)) = (
+                            session_weak.upgrade(),
+                            transport_weak.upgrade(),
+                            set_weak.upgrade(),
+                        ) else {
+                            return;
                         };
+                        if !set
+                            .get(&server_id_inner)
+                            .is_some_and(|current| Arc::ptr_eq(&current, &transport))
+                        {
+                            return;
+                        }
+                        if !session_inner
+                            .read()
+                            .await
+                            .requested_servers
+                            .contains(&server_id_inner)
+                        {
+                            return;
+                        }
                         let method = notification.method.as_str();
                         // The upstream cancelled a request it sent: a forwarded one
                         // is cancelled at the client under the id the client saw
@@ -3316,6 +3377,10 @@ impl McpGateway {
                     );
                 }
                 let _ = sender.send(result);
+                // Grants received during warm-up use its finished transport set.
+                gateway
+                    .spawn_backend_recovery(&background_session, vec![])
+                    .await;
             });
             state.initialization_abort = Some(task.abort_handle());
         }
@@ -3553,7 +3618,7 @@ impl McpGateway {
         }
 
         let session_read = session.read().await;
-        let allowed_servers = session_read.allowed_servers.clone();
+        let allowed_servers = session_read.requested_servers.clone();
         let localrouter_only = super::types::is_localrouter_session(&session_read.session_key);
         let client_cwd = session_read.client_cwd.clone();
         drop(session_read);
@@ -3570,7 +3635,25 @@ impl McpGateway {
             .create_transports_in(&allowed_servers, start_timeout, client_cwd.as_deref())
             .await;
         let transport_set = Arc::new(transport_set);
-        let started_servers = transport_set.running_server_ids();
+        let started_servers = {
+            let mut state = session.write().await;
+            let mut started = transport_set.running_server_ids();
+            started.retain(|id| {
+                if state.requested_servers.contains(id) {
+                    true
+                } else {
+                    if let Some(transport) = transport_set.detach_server(id) {
+                        tokio::spawn(async move {
+                            let _ = transport.close().await;
+                        });
+                    }
+                    false
+                }
+            });
+            state.allowed_servers = started.clone();
+            state.transports = Some(transport_set.clone());
+            started
+        };
 
         // If no servers could be started, proceed without MCP servers.
         // The gateway still serves other features (marketplace, coding agents, skills).
@@ -3658,7 +3741,6 @@ impl McpGateway {
         // Update session to only include successfully started servers
         if !start_failures.is_empty() {
             let mut session_write = session.write().await;
-            session_write.allowed_servers = started_servers.clone();
             // Remove init status for failed servers
             for failure in &start_failures {
                 session_write.server_init_status.remove(&failure.server_id);
@@ -3852,7 +3934,7 @@ impl McpGateway {
         }
 
         // Only legacy-handshake backends expect notifications/initialized
-        let legacy_server_ids: Vec<String> = legacy_init_results
+        let mut legacy_server_ids: Vec<String> = legacy_init_results
             .iter()
             .map(|(id, _)| id.clone())
             .collect();
@@ -3862,6 +3944,9 @@ impl McpGateway {
         init_results.extend(discovered_results);
         {
             let mut state = session.write().await;
+            legacy_server_ids.retain(|id| state.requested_servers.contains(id));
+            init_results.retain(|(id, _)| state.requested_servers.contains(id));
+            failures.retain(|failure| state.requested_servers.contains(&failure.server_id));
             for (id, result) in &init_results {
                 state
                     .server_init_status
@@ -4182,6 +4267,12 @@ impl McpGateway {
         }
         {
             let mut state = session.write().await;
+            if init_results_for_instructions
+                .iter()
+                .any(|(id, _)| !state.requested_servers.contains(id))
+            {
+                return None;
+            }
             state.record_catalog_counts(&tools_catalog, &resources_catalog, &prompts_catalog);
             // The first explicit list remains a fresh fetch: some upstreams
             // finish populating their catalogs after initialize completes.
@@ -4265,6 +4356,14 @@ impl McpGateway {
             };
 
             if let Some(store) = store {
+                // Serialize catalog publication with permission revocation.
+                let mut session_write = session_bg.write().await;
+                if init_results_for_instructions
+                    .iter()
+                    .any(|(id, _)| !session_write.requested_servers.contains(id))
+                {
+                    return None;
+                }
                 // Index synchronously using spawn_blocking (ContentStore uses parking_lot::Mutex)
                 let server_infos_idx = server_infos_bg.clone();
                 let tools_idx = tools_catalog_bg.clone();
@@ -4275,8 +4374,7 @@ impl McpGateway {
                 let client_id_idx = client_id_bg.clone();
                 let gateway_perms = gateway_indexing.clone();
                 let stale_catalog_sources: Vec<String> = {
-                    let state = session.read().await;
-                    state
+                    session_write
                         .virtual_server_state
                         .get("_context_mode")
                         .and_then(|s| {
@@ -4392,7 +4490,6 @@ impl McpGateway {
 
                 // Store catalog state for activation tracking
                 {
-                    let mut session_write = session_bg.write().await;
                     if let Some(state) = session_write.virtual_server_state.get_mut("_context_mode")
                     {
                         if let Some(cm_state) = state
@@ -4653,73 +4750,231 @@ impl McpGateway {
         self.invalidate_lists(client_id, true, true, true);
     }
 
-    /// Check all active sessions for client setting changes and notify clients.
-    ///
-    /// Compares each session's listing snapshot with the current client
-    /// config. For each changed session, invalidates affected caches, stops
-    /// routing to servers that lost access, and calls `notify`. Waits for
-    /// busy sessions rather than skipping them.
-    ///
-    /// # Arguments
-    /// * `clients` - Current client configs from the config manager
-    /// * `all_enabled_server_ids` - All enabled MCP server IDs (for computing allowed servers)
-    /// * `notify` - Callback called with (client_id, tools_changed, resources_changed, prompts_changed)
+    pub fn set_client_source(&self, source: McpClientSource) {
+        *self.client_source.write() = Some(source);
+    }
+
+    fn granted_servers(
+        state: &GatewaySession,
+        client: &lr_config::Client,
+        enabled_servers: &[String],
+    ) -> Vec<String> {
+        if is_localrouter_session(&state.session_key)
+            || !client.credentials_active()
+            || if state.client_mode == lr_config::ClientMode::McpViaLlm {
+                !client.is_mcp_via_llm()
+            } else {
+                !client.mcp_direct_enabled()
+            }
+        {
+            return vec![];
+        }
+        enabled_servers
+            .iter()
+            .filter(|id| client.mcp_permissions.has_any_enabled_for_server(id))
+            .cloned()
+            .collect()
+    }
+
+    /// Apply a server set under the session lock. Detaching makes revocation
+    /// effective before the potentially slow transport shutdown.
+    fn reconcile_session_servers(
+        &self,
+        state: &mut GatewaySession,
+        mut desired: Vec<String>,
+    ) -> bool {
+        desired.sort_unstable();
+        desired.dedup();
+        if desired == state.requested_servers {
+            return false;
+        }
+        let removed: Vec<_> = state
+            .requested_servers
+            .iter()
+            .filter(|id| !desired.contains(id))
+            .cloned()
+            .collect();
+        state.queued_backend_recovery.extend(
+            desired
+                .iter()
+                .filter(|id| !state.requested_servers.contains(id))
+                .cloned(),
+        );
+        state.requested_servers = desired;
+        state.invalidate_all_caches();
+
+        let granted = &state.requested_servers;
+        state.allowed_servers.retain(|id| granted.contains(id));
+        state
+            .server_init_status
+            .retain(|id, _| granted.contains(id));
+        state
+            .backend_retry_after
+            .retain(|id, _| granted.contains(id));
+        state
+            .last_broadcast_failures
+            .retain(|failure| granted.contains(&failure.server_id));
+        state.tool_mapping.retain(|_, (id, _)| granted.contains(id));
+        state
+            .resource_mapping
+            .retain(|_, (id, _)| granted.contains(id));
+        state
+            .resource_uri_mapping
+            .retain(|_, (id, _)| granted.contains(id));
+        state
+            .prompt_mapping
+            .retain(|_, (id, _)| granted.contains(id));
+        state
+            .subscribed_resources
+            .retain(|_, id| granted.contains(id));
+        state
+            .relay_resource_subscriptions
+            .retain(|(id, _)| granted.contains(id));
+        state
+            .queued_backend_recovery
+            .retain(|id| granted.contains(id));
+        if let Some(merged) = state.merged_capabilities.as_mut() {
+            merged
+                .failures
+                .retain(|failure| granted.contains(&failure.server_id));
+        }
+        for id in removed {
+            self.forwarded_requests
+                .cancel_server(&state.session_key, &id);
+            if let Some(config) = self.server_manager.get_config(&id) {
+                let slug = slugify(&config.name);
+                let named = format!("{slug}__");
+                if let Some(context) = state
+                    .virtual_server_state
+                    .get_mut("_context_mode")
+                    .and_then(|value| {
+                        value
+                            .as_any_mut()
+                            .downcast_mut::<super::context_mode::ContextModeSessionState>()
+                    })
+                {
+                    let root = format!("mcp/{slug}");
+                    let prefix = format!("{root}/");
+                    context.catalog_sources.retain(|label, _| {
+                        if label == &root || label.starts_with(&prefix) {
+                            if let Err(error) = context.store.delete(label) {
+                                tracing::warn!(%error, "Could not remove revoked MCP catalog source");
+                            }
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    context
+                        .full_tool_catalog
+                        .retain(|tool| tool.server_id != id);
+                    context
+                        .full_resource_catalog
+                        .retain(|resource| resource.server_id != id);
+                    context
+                        .full_prompt_catalog
+                        .retain(|prompt| prompt.server_id != id);
+                    context
+                        .activated_tools
+                        .retain(|name| !name.starts_with(&named));
+                    context
+                        .activated_resources
+                        .retain(|name| !name.starts_with(&named));
+                    context
+                        .activated_prompts
+                        .retain(|name| !name.starts_with(&named));
+                }
+            }
+            if let Some(transport) = state
+                .transports
+                .as_ref()
+                .and_then(|set| set.detach_server(&id))
+            {
+                tokio::spawn(async move {
+                    if let Err(error) = transport.close().await {
+                        tracing::warn!(server_id = %id, %error, "Could not close revoked MCP transport");
+                    }
+                });
+            }
+        }
+        true
+    }
+
+    /// Update live sessions and use the same scoped notification channel as
+    /// upstream recovery, including for clients using subscriptions/listen.
     pub async fn check_and_notify_permission_changes(
         &self,
         clients: &[lr_config::Client],
         all_enabled_server_ids: &[String],
-        notify: impl Fn(&str, bool, bool, bool),
     ) {
-        // Snapshot first: awaiting session locks while iterating would hold
-        // DashMap shard locks across the await.
-        let sessions: Vec<Arc<RwLock<GatewaySession>>> =
-            self.sessions.iter().map(|e| e.value().clone()).collect();
-
+        let sessions: Vec<_> = self
+            .sessions
+            .iter()
+            .map(|entry| entry.value().clone())
+            .collect();
         for session in sessions {
-            let mut session_write = session.write().await;
-            let client_id = session_write.client_id.clone();
-
-            // Find matching client in config
-            let Some(client) = clients.iter().find(|c| c.id == client_id) else {
-                continue; // Client may have been deleted
+            let (key, changes, servers_changed) = {
+                let mut state = session.write().await;
+                if state.listing_snapshot.is_none() || state.client_id == "internal-test" {
+                    continue;
+                }
+                let client = clients.iter().find(|client| client.id == state.client_id);
+                let (desired, mut changes) = if let Some(client) = client {
+                    let changes = state.apply_listing_snapshot(
+                        super::session::ClientListingSnapshot::from_client(client),
+                    );
+                    state.mcp_sampling_permission = client.mcp_sampling_permission.clone();
+                    state.mcp_elicitation_permission = client.mcp_elicitation_permission.clone();
+                    let mut desired = Self::granted_servers(&state, client, all_enabled_server_ids);
+                    if state.client_mode == lr_config::ClientMode::McpViaLlm {
+                        desired.retain(|id| state.requested_servers.contains(id));
+                    }
+                    (desired, changes)
+                } else {
+                    (vec![], super::session::ListChanges::default())
+                };
+                let servers_changed = self.reconcile_session_servers(&mut state, desired);
+                if servers_changed {
+                    changes = super::session::ListChanges::ALL;
+                }
+                (state.session_key.clone(), changes, servers_changed)
             };
-
-            // Sessions that never served a request have nothing to compare
-            if session_write.listing_snapshot.is_none() {
-                continue;
+            if changes.any() {
+                self.send_list_changed(&session_notification_key(&key), changes);
             }
-            let changes = session_write
-                .apply_listing_snapshot(super::session::ClientListingSnapshot::from_client(client));
-            if !changes.any() {
-                continue;
+            if servers_changed {
+                self.schedule_server_changes(&session).await;
             }
+        }
+    }
 
-            tracing::info!(
-                "Settings change detected for client {}: {:?}",
-                client_id,
-                changes
-            );
-
-            // Stop routing to servers that lost access. Servers that gained
-            // access have no transport in this session yet; the next request
-            // carries the wider server list and rebuilds the session.
-            let new_mcp = client.mcp_permissions.clone();
-            let still_allowed = |sid: &String| {
-                all_enabled_server_ids.contains(sid) && new_mcp.has_any_enabled_for_server(sid)
-            };
-            session_write.allowed_servers.retain(still_allowed);
-            session_write.requested_servers.retain(still_allowed);
-
-            session_write.mcp_sampling_permission = client.mcp_sampling_permission.clone();
-            session_write.mcp_elicitation_permission = client.mcp_elicitation_permission.clone();
-            drop(session_write);
-
-            notify(
-                &client_id,
-                changes.tools,
-                changes.resources,
-                changes.prompts,
-            );
+    async fn schedule_server_changes(&self, session: &Arc<RwLock<GatewaySession>>) {
+        let needs_initialize = {
+            let state = session.read().await;
+            state.transports.is_none()
+                && !state.initialization_pending
+                && !state.queued_backend_recovery.is_empty()
+        };
+        if needs_initialize {
+            let gateway = self.clone();
+            let session = session.clone();
+            tokio::spawn(async move {
+                if gateway
+                    .initialize_session_backends(&session, &Default::default())
+                    .await
+                    .is_ok()
+                {
+                    let state = session.read().await;
+                    if !state.initialization_pending {
+                        gateway.send_list_changed(
+                            &session_notification_key(&state.session_key),
+                            super::session::ListChanges::ALL,
+                        );
+                    }
+                }
+            });
+        } else {
+            self.spawn_backend_recovery(session, vec![]).await;
         }
     }
 

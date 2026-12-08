@@ -878,8 +878,116 @@ async fn settings_change_between_requests_notifies_that_session() {
 }
 
 #[tokio::test]
+async fn grants_and_revocations_reach_idle_sessions_without_replacing_transports() {
+    let added = MockServer::start().await;
+    recovery_backend(&added).await;
+    let broadcast = new_broadcast();
+    let (gateway, echo) = setup_full(
+        Some(broadcast.clone()),
+        vec![http_server("added", "Added", added.uri(), true)],
+    )
+    .await;
+    let mut client = lr_config::Client::new_with_strategy("Test Client".into(), String::new());
+    client.id = "client-1".into();
+    client.mcp_permissions = allow_all();
+    client
+        .mcp_permissions
+        .servers
+        .insert("added".into(), PermissionState::Off);
+    let mut originals = Vec::new();
+    for key in ["first-live", "second-live"] {
+        initialize(&gateway, key, &[ECHO_ID], &client.mcp_permissions, None).await;
+        wait_for_recovery(&gateway, key).await;
+        let session = gateway.get_session(key).unwrap();
+        let transports = session.read().await.transports.clone().unwrap();
+        originals.push((key, session, transports.get(ECHO_ID).unwrap()));
+    }
+
+    let enabled = [ECHO_ID.to_owned(), "added".into()];
+    let mut notices = broadcast.subscribe();
+    client.mcp_permissions.servers.remove("added");
+    gateway
+        .check_and_notify_permission_changes(&[client.clone()], &enabled)
+        .await;
+    // The sessions are idle. Read their catalogs only after the new backend
+    // has initialized and delivered its own scoped refresh.
+    for (key, original, echo_transport) in &originals {
+        wait_for_recovery(&gateway, key).await;
+        assert!(Arc::ptr_eq(original, &gateway.get_session(key).unwrap()));
+        let state = original.read().await;
+        let transports = state.transports.as_ref().unwrap();
+        assert!(transports.is_running("added"));
+        assert!(Arc::ptr_eq(
+            echo_transport,
+            &transports.get(ECHO_ID).unwrap()
+        ));
+    }
+    assert_eq!(method_count(&added, "initialize").await, 2);
+    assert_eq!(method_count(&echo, "initialize").await, 2);
+    let notified = drain(&mut notices).await;
+    for (key, _, _) in &originals {
+        assert!(notified
+            .iter()
+            .any(
+                |(target, notification)| notification_target(target, key, &[]).is_some()
+                    && notification.method == "notifications/tools/list_changed"
+            ));
+    }
+    let list = send(
+        &gateway,
+        "first-live",
+        &[ECHO_ID, "added"],
+        &client.mcp_permissions,
+        None,
+        "tools/list",
+        None,
+    )
+    .await;
+    assert!(tool_names(&list).contains(&"added__write".to_owned()));
+
+    client
+        .mcp_permissions
+        .servers
+        .insert("added".into(), PermissionState::Off);
+    gateway
+        .check_and_notify_permission_changes(&[client.clone()], &enabled)
+        .await;
+    let notified = drain(&mut notices).await;
+    for (key, original, echo_transport) in &originals {
+        assert!(Arc::ptr_eq(original, &gateway.get_session(key).unwrap()));
+        let state = original.read().await;
+        let transports = state.transports.as_ref().unwrap();
+        assert!(!transports.is_running("added"));
+        assert!(Arc::ptr_eq(
+            echo_transport,
+            &transports.get(ECHO_ID).unwrap()
+        ));
+        assert!(notified
+            .iter()
+            .any(
+                |(target, notification)| notification_target(target, key, &[]).is_some()
+                    && notification.method == "notifications/tools/list_changed"
+            ));
+    }
+    let list = send(
+        &gateway,
+        "first-live",
+        &[ECHO_ID],
+        &client.mcp_permissions,
+        None,
+        "tools/list",
+        None,
+    )
+    .await;
+    assert!(!tool_names(&list).contains(&"added__write".to_owned()));
+    assert_eq!(method_count(&echo, "initialize").await, 2);
+}
+
+#[tokio::test]
 async fn config_change_hook_waits_for_busy_sessions() {
-    let (gateway, _echo) = setup().await;
+    let broadcast = new_broadcast();
+    let mut rx = broadcast.subscribe();
+    let (gateway, _echo) = setup_with_broadcast(Some(broadcast)).await;
     initialize(&gateway, "s13", &[ECHO_ID], &allow_all(), None).await;
     send(
         &gateway,
@@ -908,16 +1016,16 @@ async fn config_change_hook_waits_for_busy_sessions() {
         drop(guard);
     });
 
-    let notified = std::sync::Mutex::new(Vec::new());
     gateway
-        .check_and_notify_permission_changes(&[client], &[ECHO_ID.to_string()], |id, t, r, p| {
-            notified.lock().unwrap().push((id.to_string(), t, r, p));
-        })
+        .check_and_notify_permission_changes(&[client], &[ECHO_ID.to_string()])
         .await;
+    let events = drain(&mut rx).await;
+    assert_eq!(events.len(), 1);
     assert_eq!(
-        notified.into_inner().unwrap(),
-        vec![("client-1".to_string(), true, false, false)]
+        events[0].0,
+        lr_mcp::gateway::types::session_notification_key("s13")
     );
+    assert_eq!(events[0].1.method, "notifications/tools/list_changed");
 
     // The new permission applies to the next list
     let names = tool_names(

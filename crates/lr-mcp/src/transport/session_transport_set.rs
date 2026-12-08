@@ -393,8 +393,8 @@ impl SessionTransportSet {
         transport.open_rpc_stream(request, buffer).await
     }
 
-    /// Close and remove a single server's transport.
-    pub async fn close_server(&self, server_id: &str) {
+    /// Stop routing to a server before its transport finishes closing.
+    pub(crate) fn detach_server(&self, server_id: &str) -> Option<Arc<dyn Transport>> {
         let transport = self
             .transports
             .remove(server_id)
@@ -403,7 +403,12 @@ impl SessionTransportSet {
         self.reconnect_required.remove(server_id);
         self.revisions.remove(server_id);
         self.configurations.remove(server_id);
-        if let Some(transport) = transport {
+        transport
+    }
+
+    /// Close and remove a single server's transport.
+    pub async fn close_server(&self, server_id: &str) {
+        if let Some(transport) = self.detach_server(server_id) {
             if let Err(e) = transport.close().await {
                 tracing::warn!("Error closing transport for server {}: {}", server_id, e);
             }

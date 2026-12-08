@@ -836,12 +836,6 @@ pub struct AppState {
     pub mcp_notification_broadcast:
         Arc<tokio::sync::broadcast::Sender<(String, JsonRpcNotification)>>,
 
-    /// Broadcast channel for per-client permission change notifications
-    /// Used to notify connected MCP clients when their permissions change
-    /// Format: (client_id, notification)
-    pub client_notification_broadcast:
-        Arc<tokio::sync::broadcast::Sender<(String, JsonRpcNotification)>>,
-
     /// SSE connection manager for MCP HTTP+SSE transport
     /// Tracks active SSE connections and routes responses to the correct stream
     pub sse_connection_manager: Arc<SseConnectionManager>,
@@ -993,7 +987,6 @@ impl AppState {
         let (notification_tx, _rx) = tokio::sync::broadcast::channel(1000);
 
         // Create broadcast channel for per-client permission change notifications
-        let (client_notification_tx, _) = tokio::sync::broadcast::channel(100);
 
         // Create placeholder MCP manager and gateway (will be replaced by with_mcp)
         let mcp_server_manager = Arc::new(McpServerManager::new());
@@ -1035,7 +1028,6 @@ impl AppState {
             internal_test_secret: Arc::new(internal_test_secret),
             tray_graph_manager: Arc::new(RwLock::new(None)),
             mcp_notification_broadcast: notification_broadcast.clone(),
-            client_notification_broadcast: Arc::new(client_notification_tx),
             sse_connection_manager: Arc::new(SseConnectionManager::new()),
             mrtr_manager: Arc::new(MrtrManager::new()),
             mcp_notification_handlers_registered: Arc::new(DashMap::new()),
@@ -1129,6 +1121,9 @@ impl AppState {
 
         // Share the same approval manager between gateway and server
         mcp_gateway.set_sampling_approval_manager(self.sampling_approval_manager.clone());
+
+        let live_clients = self.client_manager.clone();
+        mcp_gateway.set_client_source(Arc::new(move |id| live_clients.get_client(id)));
 
         // Per-client sampling limits, read from the live client config
         let limits_clients = self.client_manager.clone();

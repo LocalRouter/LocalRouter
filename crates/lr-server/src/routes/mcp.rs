@@ -320,9 +320,6 @@ pub async fn mcp_gateway_get_handler(
     // Subscribe to notification broadcast
     let mut notification_rx = state.mcp_notification_broadcast.subscribe();
 
-    // Subscribe to per-client permission change notifications
-    let mut client_notification_rx = state.client_notification_broadcast.subscribe();
-
     // Clone for cleanup
     let session_id_cleanup = session_id.clone();
     let connection_key_cleanup = connection_key.clone();
@@ -438,28 +435,10 @@ pub async fn mcp_gateway_get_handler(
                             // tokens are exactly what this client listed or sent.
                             // Streamable-HTTP clients POST without a sessionId, so
                             // their gateway session is keyed by client id.
-                            let target = lr_mcp::gateway::types::notification_target(
-                                &key,
-                                &session_id,
-                                &allowed_servers,
-                            )
-                            .or_else(|| {
-                                streamable_key.as_deref().and_then(|session_key| {
-                                    lr_mcp::gateway::types::notification_target(
-                                        &key,
-                                        session_key,
-                                        &allowed_servers,
-                                    )
-                                })
-                            })
-                            .or_else(|| {
-                                lr_mcp::gateway::types::notification_target(
-                                    &key,
-                                    &client_session_key,
-                                    &allowed_servers,
-                                )
-                            });
-                            if target.is_some() {
+                            let keys = [&session_id, streamable_key.as_ref().unwrap_or(&session_id), &client_session_key];
+                            if keys.into_iter().any(|scope| {
+                                notification_allowed(&state, &client_id, scope, &key, &allowed_servers)
+                            }) {
                                 if let Ok(json) = serde_json::to_string(&notification) {
                                     yield Ok::<_, Infallible>(Event::default().event("message").data(json));
                                 }
@@ -475,30 +454,7 @@ pub async fn mcp_gateway_get_handler(
                     }
                 }
 
-                // Handle per-client permission change notifications
-                client_notif_result = client_notification_rx.recv() => {
-                    match client_notif_result {
-                        Ok((target_client_id, notification)) => {
-                            if target_client_id == client_id {
-                                if let Ok(json) = serde_json::to_string(&notification) {
-                                    tracing::info!(
-                                        "SSE: sending permission change notification to client {}: {}",
-                                        client_id,
-                                        notification.method
-                                    );
-                                    yield Ok::<_, Infallible>(Event::default().event("message").data(json));
-                                }
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                            tracing::warn!("Client notification channel lagged for {}, missed {} messages", client_id, n);
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                            tracing::debug!("Client notification broadcast closed");
-                            break;
-                        }
-                    }
-                }
+
             }
         }
 
@@ -1616,6 +1572,38 @@ fn accepted_opt_ins(
         .collect()
 }
 
+/// An open stream observes current client permissions, including for messages
+/// queued before revocation. Internal test and LocalRouter streams keep their
+/// endpoint-specific server scope.
+fn notification_allowed(
+    state: &AppState,
+    client_id: &str,
+    session_key: &str,
+    notification_key: &str,
+    initial_servers: &[String],
+) -> bool {
+    use lr_mcp::gateway::types::{is_localrouter_session, notification_target};
+    if client_id == "internal-test" || is_localrouter_session(session_key) {
+        return notification_target(notification_key, session_key, initial_servers)
+            .is_some_and(|id| id.is_empty() || initial_servers.iter().any(|server| server == id));
+    }
+    let plain_server = [notification_key.to_owned()];
+    let Some(id) = notification_target(notification_key, session_key, &plain_server) else {
+        return false;
+    };
+    let Some(client) = state.client_manager.get_client(client_id) else {
+        return false;
+    };
+    client.credentials_active()
+        && client.mcp_direct_enabled()
+        && (id.is_empty()
+            || (client.mcp_permissions.has_any_enabled_for_server(id)
+                && state
+                    .mcp_server_manager
+                    .get_config(id)
+                    .is_some_and(|config| config.enabled)))
+}
+
 /// Transform a backend notification for delivery on a `subscriptions/listen`
 /// stream: filter by opted-in type and subscribed resource URI, and tag with the
 /// subscription id. Returns `None` when the notification isn't subscribed.
@@ -1707,6 +1695,7 @@ fn subscriptions_listen_response(
     let session_hold = state.mcp_gateway.hold_session(session_key);
     let client_id = client_id.to_string();
     let session_key = session_key.to_string();
+    let notification_state = state.clone();
 
     tracing::info!(
         "subscriptions/listen opened: client={}, subscription={}, notifications={:?}",
@@ -1733,9 +1722,7 @@ fn subscriptions_listen_response(
         loop {
             match notification_rx.recv().await {
                 Ok((key, notification)) => {
-                    if lr_mcp::gateway::types::notification_target(&key, &session_key, &allowed_servers)
-                        .is_none()
-                    {
+                    if !notification_allowed(&notification_state, &client_id, &session_key, &key, &allowed_servers) {
                         continue;
                     }
                     if let Some(tagged) = build_subscription_notification(

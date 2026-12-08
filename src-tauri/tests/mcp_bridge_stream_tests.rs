@@ -505,6 +505,78 @@ async fn bridge_get_stream_registers_delivers_reconnects_and_cleans_up() {
 
 /// A Streamable HTTP request naming a session the gateway does not know is
 #[tokio::test]
+async fn open_bridge_receives_permission_updates_without_reinitializing() {
+    let server = start(client(lr_config::LlmMode::Gateway)).await;
+    let mut bridge = Bridge::start(&server);
+    bridge.initialize(json!({})).await;
+    let key = session_key(&server).await;
+    let gateway = &server.state.mcp_gateway;
+    let session = gateway.get_session(&key).unwrap();
+    wait_until("bridge notification stream", || {
+        server.state.sse_connection_manager.has_connection(&key)
+    })
+    .await;
+
+    let mut client = server.state.client_manager.get_client(CLIENT).unwrap();
+    client
+        .mcp_permissions
+        .servers
+        .insert("sampler-id".into(), PermissionState::Off);
+    server
+        .state
+        .client_manager
+        .sync_clients(vec![client.clone()]);
+    gateway
+        .check_and_notify_permission_changes(&[client.clone()], &["sampler-id".into()])
+        .await;
+    bridge
+        .until("revoked tools notification", |msg| {
+            msg["method"] == "notifications/tools/list_changed"
+        })
+        .await;
+    bridge
+        .send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
+        .await;
+    let list = bridge.response(2).await;
+    assert!(!list.to_string().contains("sampler__ask"), "{list}");
+
+    client.mcp_permissions.servers.remove("sampler-id");
+    server
+        .state
+        .client_manager
+        .sync_clients(vec![client.clone()]);
+    gateway
+        .check_and_notify_permission_changes(&[client], &["sampler-id".into()])
+        .await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            bridge
+                .until("granted tools notification", |msg| {
+                    msg["method"] == "notifications/tools/list_changed"
+                })
+                .await;
+            if session
+                .read()
+                .await
+                .allowed_servers
+                .iter()
+                .any(|id| id == "sampler-id")
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    bridge
+        .send(json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}))
+        .await;
+    let list = bridge.response(3).await;
+    assert!(list.to_string().contains("sampler__ask"), "{list}");
+    assert!(Arc::ptr_eq(&session, &gateway.get_session(&key).unwrap()));
+}
+
+#[tokio::test]
 async fn upstream_recovery_updates_the_open_bridge_session() {
     let server = start(client(lr_config::LlmMode::Gateway)).await;
     let mut bridge = Bridge::start(&server);

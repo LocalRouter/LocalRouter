@@ -78,6 +78,12 @@ pub struct ListChanges {
 }
 
 impl ListChanges {
+    pub(super) const ALL: Self = Self {
+        tools: true,
+        resources: true,
+        prompts: true,
+    };
+
     pub fn any(&self) -> bool {
         self.tools || self.resources || self.prompts
     }
@@ -91,9 +97,7 @@ pub struct GatewaySession {
     /// Session key (SSE connection UUID for SSE, client_id for non-SSE)
     pub session_key: String,
 
-    /// Servers the session was created for (sorted). Compared against each
-    /// request's server list to detect permission/config changes; unlike
-    /// `allowed_servers` it is not narrowed when a server fails to start.
+    /// Servers currently granted to this session, including unavailable ones (sorted).
     pub requested_servers: Vec<String>,
 
     /// Servers this session currently routes to: the requested servers minus
@@ -247,6 +251,7 @@ pub struct GatewaySession {
     pub initialization_deferred: bool,
     /// Cancels initial warm-up or a later discovery-triggered backend recovery.
     pub initialization_abort: Option<tokio::task::AbortHandle>,
+    pub(super) queued_backend_recovery: HashSet<String>,
 
     /// Protocol revision the downstream client speaks.
     /// Legacy (2025-11-25) by default; upgraded when a request declares
@@ -360,6 +365,7 @@ impl GatewaySession {
             initialization_pending: false,
             initialization_deferred: false,
             initialization_abort: None,
+            queued_backend_recovery: HashSet::new(),
             protocol_revision: crate::protocol::ProtocolRevision::default(),
             log_level: None,
             lazy_init_lock: Arc::new(tokio::sync::Mutex::new(())),
