@@ -400,7 +400,16 @@ impl McpServerManager {
         self.configs.get(server_id).map(|c| c.clone())
     }
 
-    /// List all server configurations
+    /// List enabled server IDs without cloning transport and auth settings.
+    pub(crate) fn enabled_server_ids(&self) -> Vec<String> {
+        self.configs
+            .iter()
+            .filter(|entry| entry.enabled)
+            .map(|entry| entry.key().clone())
+            .collect()
+    }
+
+    /// List all server configurations.
     pub fn list_configs(&self) -> Vec<McpServerConfig> {
         self.configs
             .iter()

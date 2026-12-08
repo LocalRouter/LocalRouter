@@ -332,6 +332,7 @@ pub async fn mcp_gateway_get_handler(
         .hold_session(streamable_key.as_deref().unwrap_or(&session_id));
 
     // Create SSE stream that forwards both responses and notifications
+    let notification_access = NotificationAccess::new(&state);
     let sse_stream = async_stream::stream! {
         // Cleanup runs however the stream ends, including the client going
         // away (axum then drops this stream mid-await).
@@ -437,7 +438,7 @@ pub async fn mcp_gateway_get_handler(
                             // their gateway session is keyed by client id.
                             let keys = [&session_id, streamable_key.as_ref().unwrap_or(&session_id), &client_session_key];
                             if keys.into_iter().any(|scope| {
-                                notification_allowed(&state, &client_id, scope, &key, &allowed_servers)
+                                notification_access.allows(&client_id, scope, &key, &allowed_servers)
                             }) {
                                 if let Ok(json) = serde_json::to_string(&notification) {
                                     yield Ok::<_, Infallible>(Event::default().event("message").data(json));
@@ -1031,6 +1032,13 @@ pub async fn mcp_gateway_handler(
     // GET SSE endpoint + resources/subscribe for stateless clients.
     if request.method == "subscriptions/listen" {
         let session_key = session_id.as_deref().unwrap_or(&client_id);
+        if let Err(error) = state
+            .mcp_gateway
+            .prepare_notification_session(session_key, &client, &allowed_servers)
+            .await
+        {
+            return ApiErrorResponse::from(error).into_response();
+        }
         return subscriptions_listen_response(
             &state,
             &client_id,
@@ -1572,36 +1580,48 @@ fn accepted_opt_ins(
         .collect()
 }
 
-/// An open stream observes current client permissions, including for messages
-/// queued before revocation. Internal test and LocalRouter streams keep their
-/// endpoint-specific server scope.
-fn notification_allowed(
-    state: &AppState,
-    client_id: &str,
-    session_key: &str,
-    notification_key: &str,
-    initial_servers: &[String],
-) -> bool {
-    use lr_mcp::gateway::types::{is_localrouter_session, notification_target};
-    if client_id == "internal-test" || is_localrouter_session(session_key) {
-        return notification_target(notification_key, session_key, initial_servers)
-            .is_some_and(|id| id.is_empty() || initial_servers.iter().any(|server| server == id));
+struct NotificationAccess {
+    clients: std::sync::Arc<lr_clients::ClientManager>,
+    servers: std::sync::Arc<lr_mcp::McpServerManager>,
+}
+
+impl NotificationAccess {
+    fn new(state: &AppState) -> Self {
+        Self {
+            clients: state.client_manager.clone(),
+            servers: state.mcp_server_manager.clone(),
+        }
     }
-    let plain_server = [notification_key.to_owned()];
-    let Some(id) = notification_target(notification_key, session_key, &plain_server) else {
-        return false;
-    };
-    let Some(client) = state.client_manager.get_client(client_id) else {
-        return false;
-    };
-    client.credentials_active()
-        && client.mcp_direct_enabled()
-        && (id.is_empty()
-            || (client.mcp_permissions.has_any_enabled_for_server(id)
-                && state
-                    .mcp_server_manager
-                    .get_config(id)
-                    .is_some_and(|config| config.enabled)))
+
+    /// Use current permissions even for messages queued before revocation.
+    fn allows(
+        &self,
+        client_id: &str,
+        session_key: &str,
+        key: &str,
+        initial_servers: &[String],
+    ) -> bool {
+        use lr_mcp::gateway::types::{is_localrouter_session, notification_target};
+        if client_id == "internal-test" || is_localrouter_session(session_key) {
+            return notification_target(key, session_key, initial_servers).is_some_and(|id| {
+                id.is_empty() || initial_servers.iter().any(|server| server == id)
+            });
+        }
+        let Some(id) = notification_target(key, session_key, &[key.to_owned()]) else {
+            return false;
+        };
+        let Some(client) = self.clients.get_client(client_id) else {
+            return false;
+        };
+        client.credentials_active()
+            && client.mcp_direct_enabled()
+            && (id.is_empty()
+                || (client.mcp_permissions.has_any_enabled_for_server(id)
+                    && self
+                        .servers
+                        .get_config(id)
+                        .is_some_and(|config| config.enabled)))
+    }
 }
 
 /// Transform a backend notification for delivery on a `subscriptions/listen`
@@ -1695,7 +1715,7 @@ fn subscriptions_listen_response(
     let session_hold = state.mcp_gateway.hold_session(session_key);
     let client_id = client_id.to_string();
     let session_key = session_key.to_string();
-    let notification_state = state.clone();
+    let notification_access = NotificationAccess::new(state);
 
     tracing::info!(
         "subscriptions/listen opened: client={}, subscription={}, notifications={:?}",
@@ -1722,7 +1742,7 @@ fn subscriptions_listen_response(
         loop {
             match notification_rx.recv().await {
                 Ok((key, notification)) => {
-                    if !notification_allowed(&notification_state, &client_id, &session_key, &key, &allowed_servers) {
+                    if !notification_access.allows(&client_id, &session_key, &key, &allowed_servers) {
                         continue;
                     }
                     if let Some(tagged) = build_subscription_notification(

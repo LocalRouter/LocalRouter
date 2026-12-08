@@ -1268,27 +1268,22 @@ impl McpGateway {
         let (list_changes, servers_changed) = {
             let mut session_write = session.write().await;
             session_write.client_mode = client_mode;
-            let live_client = (client_mode != lr_config::ClientMode::McpViaLlm
-                && client_id != "internal-test")
-                .then(|| {
-                    self.client_source
-                        .read()
-                        .as_ref()
-                        .and_then(|source| source(client_id))
-                })
-                .flatten();
-            let desired = if let Some(client) = live_client {
-                synthetic_client.mcp_permissions = client.mcp_permissions.clone();
-                let enabled = self
-                    .server_manager
-                    .list_configs()
-                    .into_iter()
-                    .filter(|config| config.enabled)
-                    .map(|config| config.id)
-                    .collect::<Vec<_>>();
-                Self::granted_servers(&session_write, &client, &enabled)
-            } else {
-                desired_servers
+            let live_source = self.client_source.read().clone();
+            let desired = match live_source {
+                Some(source)
+                    if client_mode != lr_config::ClientMode::McpViaLlm
+                        && client_id != "internal-test" =>
+                {
+                    source(client_id).map_or_else(Vec::new, |client| {
+                        synthetic_client.mcp_permissions = client.mcp_permissions.clone();
+                        Self::granted_servers(
+                            &session_write,
+                            &client,
+                            &self.server_manager.enabled_server_ids(),
+                        )
+                    })
+                }
+                _ => desired_servers,
             };
             let servers_changed = self.reconcile_session_servers(&mut session_write, desired);
             let mut list_changes = session_write.apply_listing_snapshot(
@@ -4844,6 +4839,12 @@ impl McpGateway {
             if let Some(config) = self.server_manager.get_config(&id) {
                 let slug = slugify(&config.name);
                 let named = format!("{slug}__");
+                state
+                    .firewall_session_approvals
+                    .retain(|name| !name.starts_with(&named));
+                state
+                    .firewall_session_denials
+                    .retain(|name| !name.starts_with(&named));
                 if let Some(context) = state
                     .virtual_server_state
                     .get_mut("_context_mode")
@@ -4898,6 +4899,26 @@ impl McpGateway {
             }
         }
         true
+    }
+
+    /// A stateless client can subscribe before sending a discovery request.
+    pub async fn prepare_notification_session(
+        &self,
+        session_key: &str,
+        client: &lr_config::Client,
+        allowed_servers: &[String],
+    ) -> AppResult<()> {
+        let session = self
+            .get_or_create_session(session_key, &client.id, allowed_servers.to_vec(), vec![])
+            .await?;
+        let mut state = session.write().await;
+        if state.listing_snapshot.is_none() {
+            state.client_name = client.name.clone();
+            state.client_mode = client.effective_client_mode();
+            state
+                .apply_listing_snapshot(super::session::ClientListingSnapshot::from_client(client));
+        }
+        Ok(())
     }
 
     /// Update live sessions and use the same scoped notification channel as

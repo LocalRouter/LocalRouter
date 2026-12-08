@@ -505,6 +505,77 @@ async fn bridge_get_stream_registers_delivers_reconnects_and_cleans_up() {
 
 /// A Streamable HTTP request naming a session the gateway does not know is
 #[tokio::test]
+async fn stateless_subscription_first_client_receives_permission_changes() {
+    let mut initial = client(lr_config::LlmMode::Gateway);
+    initial
+        .mcp_permissions
+        .servers
+        .insert("sampler-id".into(), PermissionState::Off);
+    let server = start(initial.clone()).await;
+    let mut response = reqwest::Client::new()
+        .post(&server.url)
+        .bearer_auth(&server.token)
+        .header("accept", "application/json, text/event-stream")
+        .json(
+            &json!({"jsonrpc":"2.0","id":42,"method":"subscriptions/listen","params":{
+                "notifications":{"toolsListChanged":true},
+                "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}
+            }}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let key = session_key(&server).await;
+    let session = server.state.mcp_gateway.get_session(&key).unwrap();
+
+    initial.mcp_permissions.servers.remove("sampler-id");
+    server
+        .state
+        .client_manager
+        .sync_clients(vec![initial.clone()]);
+    server
+        .state
+        .mcp_gateway
+        .check_and_notify_permission_changes(&[initial], &["sampler-id".into()])
+        .await;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut received = String::new();
+        loop {
+            let chunk = response
+                .chunk()
+                .await
+                .unwrap()
+                .expect("subscription closed");
+            received.push_str(std::str::from_utf8(&chunk).unwrap());
+            if received.contains("notifications/tools/list_changed")
+                && session
+                    .read()
+                    .await
+                    .allowed_servers
+                    .iter()
+                    .any(|id| id == "sampler-id")
+            {
+                break;
+            }
+        }
+        assert!(received.contains("notifications/subscriptions/acknowledged"));
+        assert!(
+            received.contains("\"io.modelcontextprotocol/subscriptionId\":42"),
+            "{received}"
+        );
+    })
+    .await
+    .unwrap();
+    assert!(Arc::ptr_eq(
+        &session,
+        &server.state.mcp_gateway.get_session(&key).unwrap()
+    ));
+}
+
+#[tokio::test]
 async fn open_bridge_receives_permission_updates_without_reinitializing() {
     let server = start(client(lr_config::LlmMode::Gateway)).await;
     let mut bridge = Bridge::start(&server);

@@ -18,4 +18,5 @@ changes share recovery serialization.
 
 Validation runs on an isolated GitHub Actions branch while the local Cargo
 target is held for cleanup. The regression tests cover two idle sessions,
-retained upstream transport identity, and delivery to an open stdio bridge.
+retained upstream transport identity, an open stdio bridge, and a stateless
+client that subscribes before sending any discovery requests.
