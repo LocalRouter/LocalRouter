@@ -908,6 +908,7 @@ pub async fn check_single_mcp_health(
     let mcp_manager = mcp_manager.inner().clone();
     let health_cache = app_state.health_cache.clone();
     let app_handle = app.clone();
+    let gateway = app_state.mcp_gateway.clone();
 
     // Check if server is disabled
     let config = mcp_manager
@@ -932,6 +933,12 @@ pub async fn check_single_mcp_health(
 
     tokio::spawn(async move {
         let health = mcp_manager.get_server_health(&server_id).await;
+        if matches!(
+            health.status,
+            lr_mcp::manager::HealthStatus::Healthy | lr_mcp::manager::HealthStatus::Ready
+        ) {
+            gateway.retry_backend_for_open_sessions(&server_id).await;
+        }
         let result = McpHealthCheckResult {
             server_id: health.server_id.clone(),
             server_name: health.server_name.clone(),
@@ -1238,10 +1245,19 @@ pub async fn start_mcp_oauth_browser_flow(
 pub fn poll_mcp_oauth_browser_status(
     server_id: String,
     oauth_browser_manager: State<'_, Arc<lr_mcp::oauth_browser::McpOAuthBrowserManager>>,
+    app_state: State<'_, Arc<lr_server::state::AppState>>,
 ) -> Result<lr_mcp::oauth_browser::OAuthBrowserFlowStatus, String> {
-    oauth_browser_manager
+    use lr_mcp::oauth_browser::OAuthBrowserFlowStatus;
+    let status = oauth_browser_manager
         .poll_flow_status(&server_id)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if matches!(status, OAuthBrowserFlowStatus::Success { .. }) {
+        let gateway = app_state.mcp_gateway.clone();
+        tauri::async_runtime::spawn(async move {
+            gateway.retry_backend_for_open_sessions(&server_id).await;
+        });
+    }
+    Ok(status)
 }
 
 /// Cancel an active OAuth browser flow

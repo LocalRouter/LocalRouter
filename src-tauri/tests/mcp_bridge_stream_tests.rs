@@ -504,6 +504,89 @@ async fn bridge_get_stream_registers_delivers_reconnects_and_cleans_up() {
 }
 
 /// A Streamable HTTP request naming a session the gateway does not know is
+#[tokio::test]
+async fn upstream_recovery_updates_the_open_bridge_session() {
+    let server = start(client(lr_config::LlmMode::Gateway)).await;
+    let mut bridge = Bridge::start(&server);
+    bridge.initialize(json!({})).await;
+    let key = session_key(&server).await;
+    let gateway = &server.state.mcp_gateway;
+    let session = gateway.get_session(&key).unwrap();
+    wait_until(
+        "bridge notification stream and upstream initialization",
+        || {
+            server.state.sse_connection_manager.has_connection(&key)
+                && session
+                    .try_read()
+                    .is_ok_and(|state| !state.initialization_pending)
+        },
+    )
+    .await;
+
+    let upstream = wiremock::MockServer::start().await;
+    for (method, result) in [
+        (
+            "initialize",
+            json!({"protocolVersion":"2025-11-25", "capabilities":{"tools":{}}, "serverInfo":{"name":"replacement","version":"1"}}),
+        ),
+        (
+            "tools/list",
+            json!({"tools":[{"name":"recovered","inputSchema":{"type":"object"}}]}),
+        ),
+        (
+            "tools/call",
+            json!({"content":[{"type":"text","text":"recovered"}]}),
+        ),
+    ] {
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::body_partial_json(
+                json!({"method": method}),
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+                "jsonrpc":"2.0", "id":1, "result":result
+            })))
+            .mount(&upstream)
+            .await;
+    }
+
+    let manager = &server.state.mcp_server_manager;
+    let mut config = manager.get_config("sampler-id").unwrap();
+    config.transport_config = McpTransportConfig::HttpSse {
+        url: upstream.uri(),
+        headers: HashMap::new(),
+    };
+    manager.add_config(config);
+    session.write().await.backend_retry_after.insert(
+        "sampler-id".into(),
+        std::time::Instant::now() + Duration::from_secs(30),
+    );
+    gateway.retry_backend_for_open_sessions("sampler-id").await;
+
+    bridge
+        .until("catalog update after upstream recovery", |msg| {
+            msg["method"] == "notifications/tools/list_changed"
+        })
+        .await;
+    bridge
+        .send(json!({"jsonrpc":"2.0", "id":2, "method":"tools/list"}))
+        .await;
+    let list = bridge.response(2).await;
+    assert!(
+        list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "sampler__recovered"),
+        "{list}"
+    );
+    bridge
+        .send(json!({"jsonrpc":"2.0", "id":3, "method":"tools/call",
+        "params":{"name":"sampler__recovered", "arguments":{}}}))
+        .await;
+    assert_eq!(tool_text(&bridge.response(3).await), "recovered");
+    assert!(Arc::ptr_eq(&session, &gateway.get_session(&key).unwrap()));
+}
+
 /// 404 and creates nothing (only `initialize` starts a session). The bridge
 /// recovers from a forgotten session by itself: it initializes a new one with
 /// the client's capabilities, moves its stream there, and passthrough

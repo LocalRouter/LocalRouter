@@ -123,6 +123,9 @@ pub struct SseTransport {
     /// Legacy Streamable HTTP session assigned by initialize (absent for modern MCP).
     session_id: Arc<RwLock<Option<String>>>,
 
+    /// Starts a session-bound GET after the server accepts initialization.
+    session_initialized: Arc<tokio::sync::Notify>,
+
     /// Exact server-selected version, including legacy revisions.
     negotiated_version: Arc<RwLock<Option<String>>>,
 
@@ -477,6 +480,8 @@ impl SseTransport {
         let message_endpoint = Arc::new(RwLock::new(None));
         let session_id = Arc::new(RwLock::new(None));
         let stream_session_id = session_id.clone();
+        let session_initialized = Arc::new(tokio::sync::Notify::new());
+        let stream_session_initialized = session_initialized.clone();
         let negotiated_version = Arc::new(RwLock::new(None));
         let stream_negotiated_version = negotiated_version.clone();
         let headers: SharedHeaders = Arc::new(RwLock::new(headers));
@@ -509,6 +514,7 @@ impl SseTransport {
                 stream_request_callback,
                 stream_message_endpoint,
                 stream_session_id,
+                stream_session_initialized,
                 stream_negotiated_version,
                 stream_error,
                 stream_auth_refresher,
@@ -574,6 +580,7 @@ impl SseTransport {
             url,
             message_endpoint,
             session_id,
+            session_initialized,
             negotiated_version,
             client,
             headers,
@@ -613,6 +620,7 @@ impl SseTransport {
         request_callback: Arc<RwLock<Option<crate::transport::RequestCallback>>>,
         message_endpoint: Arc<RwLock<Option<String>>>,
         session_id: Arc<RwLock<Option<String>>>,
+        session_initialized: Arc<tokio::sync::Notify>,
         negotiated_version: Arc<RwLock<Option<String>>>,
         last_error: Arc<RwLock<Option<String>>>,
         auth_refresher: Arc<RwLock<Option<AuthRefresher>>>,
@@ -626,6 +634,7 @@ impl SseTransport {
         const MAX_DELAY_SECS: u64 = 60;
 
         let mut reconnect_attempts = 0u32;
+        let mut was_connected = false;
         let mut auth_refreshed = false;
         let mut utf8_buffer = Vec::new(); // Buffer for incomplete UTF-8 sequences
 
@@ -642,6 +651,7 @@ impl SseTransport {
                     "SSE stream exceeded maximum reconnection attempts ({}), giving up",
                     MAX_RECONNECT_ATTEMPTS
                 );
+                *closed.write() = true;
                 break;
             }
 
@@ -696,6 +706,19 @@ impl SseTransport {
             if !response.status().is_success() {
                 let status = response.status();
 
+                // A Streamable HTTP server can require an initialized session
+                // for GET. Allow POST initialization, then try GET with its ID.
+                if request_session.is_none()
+                    && matches!(
+                        status,
+                        reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::NOT_FOUND
+                    )
+                {
+                    *stream_ready.write() = true;
+                    session_initialized.notified().await;
+                    continue;
+                }
+
                 // 405 Method Not Allowed means the server doesn't support GET SSE streams
                 // This is a permanent failure - the server only supports POST (inline responses)
                 // Mark as ready anyway so POST requests work, then exit the SSE stream task
@@ -710,18 +733,9 @@ impl SseTransport {
                     break;
                 }
 
-                // 404 Not Found also means no SSE endpoint exists - don't retry
                 if status == reqwest::StatusCode::NOT_FOUND {
-                    if request_session.is_some() {
-                        *last_error.write() = Some("Upstream MCP session expired".into());
-                        *closed.write() = true;
-                        break;
-                    }
-                    tracing::info!(
-                        "SSE endpoint not found at {} (404). Transport will use inline responses only.",
-                        url
-                    );
-                    *stream_ready.write() = true;
+                    *last_error.write() = Some("Upstream MCP session expired".into());
+                    *closed.write() = true;
                     break;
                 }
 
@@ -781,6 +795,11 @@ impl SseTransport {
             *last_error.write() = None;
             *stream_ready.write() = true;
             tracing::info!("Connected to persistent SSE stream");
+            if was_connected {
+                notify_catalogs_changed(&notification_callback);
+            }
+            was_connected = true;
+            utf8_buffer.clear();
 
             // Read SSE events
             let mut stream = response.bytes_stream();
@@ -1018,6 +1037,13 @@ impl SseTransport {
                 }
             }
 
+            // The legacy endpoint belongs to this SSE connection. A new GET
+            // would allocate a new endpoint that still needs initialization.
+            if message_endpoint.read().is_some() {
+                *closed.write() = true;
+                break;
+            }
+
             // Connection lost - mark not ready and reconnect after delay
             *stream_ready.write() = false;
             reconnect_attempts += 1;
@@ -1034,6 +1060,9 @@ impl SseTransport {
             tokio::time::sleep(Duration::from_secs(delay)).await;
         }
 
+        if *closed.read() {
+            pending.write().clear();
+        }
         tracing::info!("SSE stream task terminated");
     }
 
@@ -1177,6 +1206,10 @@ impl Transport for SseTransport {
                     "SSE notification POST returned non-success status: {}",
                     post_response.status()
                 );
+            } else if request.method == "notifications/initialized"
+                && self.session_id.read().is_some()
+            {
+                self.session_initialized.notify_one();
             }
 
             // Return empty success response for notifications
@@ -1748,11 +1781,12 @@ impl Transport for SseTransport {
         }
         *self.session_id.write() = None;
         let url = self.url.clone();
-        let headers = self.headers.read().clone();
+        let headers = self.headers.clone();
         let callback = self.notification_callback.clone();
         let closed = self.closed.clone();
         let next_id = self.next_id.clone();
         let task = tokio::spawn(async move {
+            let mut was_connected = false;
             loop {
                 if *closed.read() {
                     return;
@@ -1779,7 +1813,7 @@ impl Transport for SseTransport {
                     .post(&url)
                     .json(&request)
                     .header("Accept", "application/json, text/event-stream");
-                for (key, value) in &headers {
+                for (key, value) in headers.read().clone() {
                     post = post.header(key, value);
                 }
                 for (key, value) in mcp_request_headers(&request, None) {
@@ -1787,7 +1821,16 @@ impl Transport for SseTransport {
                 }
                 let response = match post.send().await {
                     Ok(response) if response.status().is_success() => response,
-                    Ok(response) if response.status().is_client_error() => return, // unsupported or auth rejected
+                    Ok(response)
+                        if matches!(
+                            response.status(),
+                            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+                        ) =>
+                    {
+                        *closed.write() = true;
+                        return;
+                    }
+                    Ok(response) if response.status().is_client_error() => return, // unsupported
                     _ => {
                         tokio::time::sleep(Duration::from_secs(2)).await;
                         continue;
@@ -1801,6 +1844,10 @@ impl Transport for SseTransport {
                 {
                     return;
                 }
+                if was_connected {
+                    notify_catalogs_changed(&callback);
+                }
+                was_connected = true;
                 let mut stream = response.bytes_stream();
                 let mut buffer = Vec::new();
                 while let Some(Ok(chunk)) = stream.next().await {
@@ -1864,6 +1911,20 @@ impl Transport for SseTransport {
 
     fn set_request_callback(&self, callback: super::RequestCallback) {
         *self.request_callback.write() = Some(callback);
+    }
+}
+
+// There is no replay on a freshly opened notification stream. Let each
+// downstream session re-list to pick up catalog changes it may have missed.
+fn notify_catalogs_changed(callback: &RwLock<Option<SseNotificationCallback>>) {
+    if let Some(callback) = callback.read().clone() {
+        for family in ["tools", "resources", "prompts"] {
+            callback(JsonRpcNotification {
+                jsonrpc: "2.0".into(),
+                method: format!("notifications/{family}/list_changed"),
+                params: None,
+            });
+        }
     }
 }
 
@@ -2407,6 +2468,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn streamable_http_get_uses_the_session_after_initialize_and_detects_expiry() {
+        use axum::{
+            http::{HeaderMap, StatusCode},
+            response::IntoResponse,
+            routing::get,
+            Json, Router,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let session_gets = Arc::new(AtomicUsize::new(0));
+        let drop_stream = Arc::new(tokio::sync::Notify::new());
+        let app = Router::new().route("/mcp", get({
+            let session_gets = session_gets.clone();
+            let drop_stream = drop_stream.clone();
+            move |headers: HeaderMap| {
+                let session_gets = session_gets.clone();
+                let drop_stream = drop_stream.clone();
+                async move {
+                    if !headers.contains_key("mcp-session-id") {
+                        return StatusCode::BAD_REQUEST.into_response();
+                    }
+                    assert_eq!(headers["mcp-session-id"], "upstream-session");
+                    assert_eq!(headers["mcp-protocol-version"], "2025-11-25");
+                    if session_gets.fetch_add(1, Ordering::SeqCst) > 0 {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    let body = async_stream::stream! {
+                        yield Ok::<_, std::convert::Infallible>(
+                            "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n",
+                        );
+                        drop_stream.notified().await;
+                    };
+                    ([("content-type", "text/event-stream")], axum::body::Body::from_stream(body)).into_response()
+                }
+            }
+        }).post(|Json(request): Json<JsonRpcRequest>| async move {
+            if request.method == "initialize" {
+                return ([("Mcp-Session-Id", "upstream-session")], Json(json!({
+                    "jsonrpc":"2.0", "id":request.id, "result":{"protocolVersion":"2025-11-25"}
+                }))).into_response();
+            }
+            assert_eq!(request.method, "notifications/initialized");
+            StatusCode::ACCEPTED.into_response()
+        }));
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let transport = SseTransport::connect(url, HashMap::new()).await.unwrap();
+        let (tx, mut notices) = tokio::sync::mpsc::unbounded_channel();
+        transport.set_notification_callback(Arc::new(move |notice| {
+            let _ = tx.send(notice);
+        }));
+
+        transport
+            .send_request(JsonRpcRequest::with_id(1, "initialize".into(), None))
+            .await
+            .unwrap();
+        assert_eq!(session_gets.load(Ordering::SeqCst), 0);
+        transport
+            .send_request(JsonRpcRequest::new(
+                None,
+                "notifications/initialized".into(),
+                None,
+            ))
+            .await
+            .unwrap();
+        let notice = tokio::time::timeout(Duration::from_secs(3), notices.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(notice.method, "notifications/tools/list_changed");
+        assert!(transport.is_healthy());
+
+        drop_stream.notify_one();
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while transport.is_healthy() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("expired upstream session must be eligible for recovery");
+        assert_eq!(session_gets.load(Ordering::SeqCst), 2);
+        transport.disconnect().await.unwrap();
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn legacy_http_preserves_session_and_query_and_reads_open_sse() {
         use axum::{
             extract::Query, http::HeaderMap, response::IntoResponse, routing::post, Json, Router,
@@ -2774,6 +2922,7 @@ mod tests {
             url: "http://localhost:3000".to_string(),
             message_endpoint: Arc::new(RwLock::new(None)),
             session_id: Arc::new(RwLock::new(None)),
+            session_initialized: Arc::default(),
             negotiated_version: Arc::new(RwLock::new(None)),
             client: Client::new(),
             headers: Arc::new(RwLock::new(HashMap::new())),

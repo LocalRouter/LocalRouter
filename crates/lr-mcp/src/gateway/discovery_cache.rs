@@ -21,9 +21,18 @@ impl McpGateway {
         // Hash configuration rather than keeping credentials in cache keys.
         let mut config = serde_json::to_value(config).ok()?;
         config.as_object_mut()?.remove("capability_snapshot");
-        let bytes =
-            serde_json::to_vec(&(state.client_id.as_str(), &state.client_cwd, config, family))
-                .ok()?;
+        let login_generation = self
+            .server_manager
+            .oauth_manager()
+            .browser_login_generation(id);
+        let bytes = serde_json::to_vec(&(
+            state.client_id.as_str(),
+            &state.client_cwd,
+            config,
+            login_generation,
+            family,
+        ))
+        .ok()?;
         Some(format!("{:x}", Sha256::digest(bytes)))
     }
 
@@ -77,6 +86,7 @@ impl McpGateway {
                 self.server_manager
                     .get_config(id)
                     .is_none_or(|config| !transports.configuration_matches(id, &config))
+                    || !self.browser_login_matches(transports, id)
             }) {
                 continue;
             }
@@ -155,6 +165,28 @@ impl McpGateway {
                 item
             })
             .collect()
+    }
+
+    /// Prompt recovery after an explicit retry or a successful browser login.
+    pub async fn retry_backend_for_open_sessions(&self, server_id: &str) {
+        let sessions: Vec<_> = self
+            .sessions
+            .iter()
+            .map(|entry| entry.value().clone())
+            .collect();
+        for session in sessions {
+            {
+                let mut state = session.write().await;
+                if !state.requested_servers.iter().any(|id| id == server_id)
+                    || self.session_expired(&state.session_key, &state)
+                {
+                    continue;
+                }
+                state.backend_retry_after.remove(server_id);
+            }
+            self.spawn_backend_recovery(&session, vec![server_id.to_owned()])
+                .await;
+        }
     }
 
     /// Called by the server's maintenance timer, independent of client traffic.

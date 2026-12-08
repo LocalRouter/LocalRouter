@@ -30,6 +30,9 @@ pub struct McpOAuthManager {
     /// Keychain for storing tokens
     keychain: CachedKeychain,
 
+    // A browser login can change scopes or identity without changing server settings.
+    browser_login_generations: dashmap::DashMap<String, u64>,
+
     browser_refresh_locks: dashmap::DashMap<String, Arc<tokio::sync::Mutex<()>>>,
 
     /// Cached tokens (server_id -> token info)
@@ -325,6 +328,7 @@ impl McpOAuthManager {
                 .expect("OAuth HTTP client"),
             keychain,
             token_cache: Arc::new(RwLock::new(HashMap::new())),
+            browser_login_generations: dashmap::DashMap::new(),
             browser_refresh_locks: dashmap::DashMap::new(),
         }
     }
@@ -340,6 +344,7 @@ impl McpOAuthManager {
                 .expect("OAuth HTTP client"),
             keychain,
             token_cache: Arc::new(RwLock::new(HashMap::new())),
+            browser_login_generations: dashmap::DashMap::new(),
             browser_refresh_locks: dashmap::DashMap::new(),
         }
     }
@@ -1133,8 +1138,18 @@ impl McpOAuthManager {
         self.token_cache
             .write()
             .insert(server_id.to_string(), token_info);
+        *self
+            .browser_login_generations
+            .entry(server_id.to_string())
+            .or_default() += 1;
 
         Ok(())
+    }
+
+    pub(crate) fn browser_login_generation(&self, server_id: &str) -> u64 {
+        self.browser_login_generations
+            .get(server_id)
+            .map_or(0, |entry| *entry)
     }
 
     /// Build authorization URL for OAuth authorization code flow with PKCE

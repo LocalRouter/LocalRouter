@@ -31,7 +31,7 @@ pub struct SessionTransportSet {
     /// An interrupted response has an uncertain outcome. Never replay it;
     /// rebuild the affected connection before a later client request instead.
     reconnect_required: Arc<dashmap::DashSet<String>>,
-    configurations: DashMap<String, lr_config::McpServerConfig>,
+    configurations: DashMap<String, (lr_config::McpServerConfig, u64)>,
 
     /// Protocol revision negotiated per backend (absent = legacy).
     /// Set by the gateway after a successful `server/discover` probe.
@@ -170,8 +170,10 @@ impl SessionTransportSet {
         server_id: String,
         transport: Arc<dyn Transport>,
         config: lr_config::McpServerConfig,
+        browser_login_generation: u64,
     ) {
-        self.configurations.insert(server_id.clone(), config);
+        self.configurations
+            .insert(server_id.clone(), (config, browser_login_generation));
         self.insert(server_id, transport);
     }
 
@@ -182,7 +184,13 @@ impl SessionTransportSet {
     ) -> bool {
         self.configurations
             .get(server_id)
-            .is_none_or(|saved| saved.value().same_connection(config))
+            .is_none_or(|saved| saved.value().0.same_connection(config))
+    }
+
+    pub(crate) fn browser_login_matches(&self, server_id: &str, generation: u64) -> bool {
+        self.configurations
+            .get(server_id)
+            .is_none_or(|saved| saved.value().1 == generation)
     }
 
     pub async fn needs_reconnect(&self, server_id: &str) -> bool {

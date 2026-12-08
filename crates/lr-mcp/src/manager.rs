@@ -737,6 +737,8 @@ impl McpServerManager {
                 async move {
                     tracing::info!("Creating transport for MCP server '{}'...", server_name);
                     let start = std::time::Instant::now();
+                    let login_generation =
+                        manager.oauth_manager.browser_login_generation(&server_id);
                     let result = tokio::time::timeout(
                         timeout,
                         manager.create_transport_snapshot_in(&server_id, client_cwd),
@@ -758,17 +760,17 @@ impl McpServerManager {
                             Err(_) => "TIMEOUT".to_string(),
                         }
                     );
-                    (server_id, result)
+                    (server_id, login_generation, result)
                 }
             })
             .collect();
 
         let results = futures::future::join_all(futures).await;
 
-        for (server_id, result) in results {
+        for (server_id, login_generation, result) in results {
             match result {
                 Ok(Ok((transport, config))) => {
-                    transport_set.insert_configured(server_id, transport, config);
+                    transport_set.insert_configured(server_id, transport, config, login_generation);
                 }
                 Ok(Err(e)) => {
                     failures.push(ServerFailure {

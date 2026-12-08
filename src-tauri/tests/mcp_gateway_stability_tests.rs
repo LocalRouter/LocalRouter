@@ -2361,29 +2361,166 @@ async fn cached_discovery_survives_reload_and_refreshes_after_slow_connection() 
 async fn idle_maintenance_recovers_failed_backend_without_client_requests() {
     let recovering = MockServer::start().await;
     mock(&recovering, "initialize", None).await;
+    let broadcast = new_broadcast();
     let (gateway, _echo) = setup_full(
-        None,
+        Some(broadcast.clone()),
         vec![http_server("idle", "Idle", recovering.uri(), true)],
     )
     .await;
-    initialize(
+    let init = send(
         &gateway,
         "idle-recovery",
         &[ECHO_ID, "idle"],
         &allow_all(),
         None,
+        "initialize",
+        Some(json!({"protocolVersion":"2025-11-25", "capabilities":{}})),
     )
-    .await;
-    wait_for_recovery(&gateway, "idle-recovery").await;
-    recovering.reset().await;
-    recovery_backend(&recovering).await;
-    gateway.recover_idle_backends().await;
+    .await
+    .result
+    .unwrap();
+    for family in ["tools", "resources", "prompts"] {
+        assert_eq!(
+            init["capabilities"][family]["listChanged"], true,
+            "{family}"
+        );
+    }
     wait_for_recovery(&gateway, "idle-recovery").await;
     let session = gateway.get_session("idle-recovery").unwrap();
+    let mut notifications = broadcast.subscribe();
+    recovering.reset().await;
+    recovery_backend(&recovering).await;
+
+    gateway.recover_idle_backends().await;
+    wait_for_recovery(&gateway, "idle-recovery").await;
+    for family in ["tools", "resources", "prompts"] {
+        let (key, notification) = notifications.try_recv().unwrap();
+        assert_eq!(
+            key,
+            lr_mcp::gateway::types::session_notification_key("idle-recovery")
+        );
+        assert_eq!(
+            notification.method,
+            format!("notifications/{family}/list_changed")
+        );
+    }
+    assert!(Arc::ptr_eq(
+        &session,
+        &gateway.get_session("idle-recovery").unwrap()
+    ));
     assert!(session.read().await.get_failed_servers().is_empty());
     assert_eq!(method_count(&recovering, "initialize").await, 1);
     assert_eq!(method_count(&recovering, "tools/call").await, 0);
     gateway.terminate_session("idle-recovery").await.unwrap();
+}
+
+#[tokio::test]
+async fn browser_reauth_reopens_healthy_transports_in_all_eligible_sessions() {
+    use lr_api_keys::{CachedKeychain, KeychainStorage, MockKeychain};
+    use lr_mcp::oauth::McpOAuthManager;
+
+    let backend = MockServer::start().await;
+    recovery_backend(&backend).await;
+    let keychain = CachedKeychain::new(Arc::new(MockKeychain::new()));
+    let save_token = |token| {
+        keychain
+            .store("LocalRouter-McpServerTokens", "browser_access_token", token)
+            .unwrap();
+    };
+    save_token("old-token");
+    let oauth = Arc::new(McpOAuthManager::new_with_keychain(keychain.clone()));
+    let manager = Arc::new(McpServerManager::new_with_oauth_manager(oauth.clone()));
+    let mut config = http_server("browser", "Browser", backend.uri(), true);
+    config.auth_config = Some(lr_config::McpAuthConfig::OAuthBrowser {
+        client_id: "client".into(),
+        client_secret_ref: String::new(),
+        auth_url: format!("{}/authorize", backend.uri()),
+        token_url: format!("{}/token", backend.uri()),
+        scopes: vec![],
+        redirect_uri: "http://localhost:8080/callback".into(),
+        issuer: None,
+    });
+    manager.add_config(config);
+    let broadcast = new_broadcast();
+    let gateway = McpGateway::new_with_broadcast(
+        manager,
+        GatewayConfig::default(),
+        test_router(),
+        Some(broadcast.clone()),
+    );
+    let mut original_sessions = Vec::new();
+    for key in ["first", "second", "without-access"] {
+        let allowed = if key == "without-access" {
+            &[][..]
+        } else {
+            &["browser"][..]
+        };
+        initialize(&gateway, key, allowed, &allow_all(), None).await;
+        wait_for_recovery(&gateway, key).await;
+        original_sessions.push((key, gateway.get_session(key).unwrap()));
+    }
+    assert_eq!(method_count(&backend, "initialize").await, 2);
+    let mut notifications = broadcast.subscribe();
+
+    // Simulate the credential commit and login-success signal used by browser OAuth.
+    save_token("new-token");
+    oauth
+        .update_token_cache("browser", "new-token", None)
+        .unwrap();
+    for (_, session) in &original_sessions {
+        session.write().await.backend_retry_after.insert(
+            "browser".into(),
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+        );
+    }
+    gateway.retry_backend_for_open_sessions("browser").await;
+
+    for (key, original) in original_sessions {
+        wait_for_recovery(&gateway, key).await;
+        assert!(Arc::ptr_eq(&original, &gateway.get_session(key).unwrap()));
+    }
+    let notices = drain(&mut notifications).await;
+    for key in ["first", "second"] {
+        assert!(notices
+            .iter()
+            .any(
+                |(target, notification)| notification_target(target, key, &["browser".into()])
+                    .is_some()
+                    && notification.method == "notifications/tools/list_changed"
+            ));
+    }
+    assert!(notices
+        .iter()
+        .all(|(target, _)| notification_target(target, "without-access", &[]).is_none()));
+    let requests = backend.received_requests().await.unwrap();
+    let initialized_with: Vec<_> = requests
+        .iter()
+        .filter(|req| {
+            serde_json::from_slice::<Value>(&req.body).is_ok_and(|v| v["method"] == "initialize")
+        })
+        .map(|req| req.headers["authorization"].to_str().unwrap())
+        .collect();
+    assert_eq!(
+        initialized_with,
+        [
+            "Bearer old-token",
+            "Bearer old-token",
+            "Bearer new-token",
+            "Bearer new-token"
+        ]
+    );
+    let response = send(
+        &gateway,
+        "first",
+        &["browser"],
+        &allow_all(),
+        None,
+        "tools/call",
+        Some(json!({"name":"browser__write","arguments":{}})),
+    )
+    .await;
+    assert!(response.error.is_none(), "{response:?}");
+    assert_eq!(method_count(&backend, "tools/call").await, 1);
 }
 
 #[tokio::test]

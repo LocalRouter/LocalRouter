@@ -843,9 +843,15 @@ impl McpGateway {
         result
     }
 
-    /// Add what the Push Relay advertises for this session to serialised
-    /// capabilities. No-op without a registered relay.
-    fn apply_push_advertisement(&self, state: &GatewaySession, capabilities: &mut Value) {
+    fn apply_gateway_advertisement(&self, state: &GatewaySession, capabilities: &mut Value) {
+        // The gateway sends list changes when an upstream reconnects, even
+        // when that upstream cannot send its own or is unavailable at startup.
+        capabilities["tools"]["listChanged"] = json!(true);
+        if !state.requested_servers.is_empty() {
+            for family in ["resources", "prompts"] {
+                capabilities[family]["listChanged"] = json!(true);
+            }
+        }
         if let Some(service) = self.push_relay() {
             service
                 .advertisement(&push_context(state))
@@ -1714,7 +1720,7 @@ impl McpGateway {
                 "completions": {}
             }),
         };
-        self.apply_push_advertisement(&*session.read().await, &mut capabilities);
+        self.apply_gateway_advertisement(&*session.read().await, &mut capabilities);
 
         let result = crate::protocol::ServerDiscoverResult {
             protocol_versions: crate::protocol::SUPPORTED_PROTOCOL_VERSIONS
@@ -2254,6 +2260,7 @@ impl McpGateway {
             );
             if failed
                 || !transports.configuration_matches(&id, &config)
+                || !self.browser_login_matches(&transports, &id)
                 || transports.needs_reconnect(&id).await
             {
                 candidates.push(id);
@@ -2266,26 +2273,48 @@ impl McpGateway {
             // Discovery and local tools stay responsive while an unavailable
             // remote reconnects. Reuse the session's existing abort handle so
             // teardown cancels recovery exactly like initial warm-up.
-            let mut state = session.write().await;
-            if state
-                .initialization_abort
-                .as_ref()
-                .is_some_and(|task| !task.is_finished())
-            {
-                return;
-            }
-            let gateway = self.clone();
-            let background_session = session.clone();
-            let task = tokio::spawn(async move {
-                gateway
-                    .recover_session_servers(&background_session, candidates)
-                    .await;
-                background_session.write().await.initialization_abort = None;
-            });
-            state.initialization_abort = Some(task.abort_handle());
+            self.spawn_backend_recovery(session, candidates).await;
         } else {
             self.recover_session_servers(session, candidates).await;
         }
+    }
+
+    pub(super) async fn spawn_backend_recovery(
+        &self,
+        session: &Arc<RwLock<GatewaySession>>,
+        candidates: Vec<String>,
+    ) {
+        let mut state = session.write().await;
+        if state.initialization_pending
+            || state
+                .initialization_abort
+                .as_ref()
+                .is_some_and(|task| !task.is_finished())
+        {
+            return;
+        }
+        let gateway = self.clone();
+        let background_session = session.clone();
+        let task = tokio::spawn(async move {
+            gateway
+                .recover_session_servers(&background_session, candidates)
+                .await;
+            background_session.write().await.initialization_abort = None;
+        });
+        state.initialization_abort = Some(task.abort_handle());
+    }
+
+    pub(super) fn browser_login_matches(
+        &self,
+        transports: &SessionTransportSet,
+        server_id: &str,
+    ) -> bool {
+        transports.browser_login_matches(
+            server_id,
+            self.server_manager
+                .oauth_manager()
+                .browser_login_generation(server_id),
+        )
     }
 
     pub(super) async fn recover_session_servers(
@@ -2307,11 +2336,18 @@ impl McpGateway {
                 session.read().await.server_init_status.get(&id),
                 Some(InitStatus::Completed(_))
             );
-            let config_changed = self
+            let Some(config) = self
                 .server_manager
                 .get_config(&id)
-                .is_some_and(|config| !transports.configuration_matches(&id, &config));
-            if failed || config_changed || transports.needs_reconnect(&id).await {
+                .filter(|config| config.enabled)
+            else {
+                continue;
+            };
+            if failed
+                || !transports.configuration_matches(&id, &config)
+                || !self.browser_login_matches(&transports, &id)
+                || transports.needs_reconnect(&id).await
+            {
                 let mut state = session.write().await;
                 if !state.requested_servers.contains(&id) || state.initialization_pending {
                     continue;
@@ -2390,9 +2426,10 @@ impl McpGateway {
                     if !self.sessions.get(&session_key).is_some_and(|entry| Arc::ptr_eq(entry.value(), session)) {
                         return Err(AppError::Mcp("MCP client session ended during reconnection".into()));
                     }
+                    let login_generation = self.server_manager.oauth_manager().browser_login_generation(server_id);
                     transports.close_server(server_id).await;
                     let (transport, config) = self.server_manager.create_transport_snapshot_in(server_id, client_cwd.as_deref()).await?;
-                    transports.insert_configured(server_id.clone(), transport, config);
+                    transports.insert_configured(server_id.clone(), transport, config, login_generation);
                     transports.mark_connecting(server_id);
                     let ids = vec![server_id.clone()];
                     self.register_request_handlers_on_transports(&ids, &client_id, &session_key, client_mode, &transports);
@@ -3309,7 +3346,7 @@ impl McpGateway {
                     .and_then(|result| result.get_mut("capabilities"))
                 {
                     let state = session.read().await;
-                    self.apply_push_advertisement(&state, capabilities);
+                    self.apply_gateway_advertisement(&state, capabilities);
                 }
                 Ok(response)
             }
@@ -3359,7 +3396,7 @@ impl McpGateway {
                 if let Some(instructions) = instructions {
                     value["instructions"] = json!(instructions);
                 }
-                self.apply_push_advertisement(&state, &mut value["capabilities"]);
+                self.apply_gateway_advertisement(&state, &mut value["capabilities"]);
                 Ok(JsonRpcResponse::success(request_id, value))
             }
         }
@@ -3606,7 +3643,10 @@ impl McpGateway {
                 let mut session_write = session.write().await;
                 session_write.merged_capabilities = Some(merged);
                 session_write.transports = Some(transport_set.clone());
-                self.apply_push_advertisement(&session_write, &mut response_value["capabilities"]);
+                self.apply_gateway_advertisement(
+                    &session_write,
+                    &mut response_value["capabilities"],
+                );
             }
 
             return Ok(JsonRpcResponse::success(
@@ -3950,7 +3990,7 @@ impl McpGateway {
                     let mut session_write = session.write().await;
                     session_write.merged_capabilities = Some(merged);
                     session_write.transports = Some(transport_set.clone());
-                    self.apply_push_advertisement(
+                    self.apply_gateway_advertisement(
                         &session_write,
                         &mut response_value["capabilities"],
                     );
@@ -4018,7 +4058,7 @@ impl McpGateway {
         if let Some(inst) = &instructions {
             result["instructions"] = json!(inst);
         }
-        self.apply_push_advertisement(&*session.read().await, &mut result["capabilities"]);
+        self.apply_gateway_advertisement(&*session.read().await, &mut result["capabilities"]);
 
         Ok(JsonRpcResponse::success(
             request.id.unwrap_or(Value::Null),
