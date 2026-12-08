@@ -3101,10 +3101,10 @@ async fn held_sessions_outlive_their_ttl_and_successors_keep_client_capabilities
     gateway.terminate_session("held").await.unwrap();
 }
 
-/// A session rebuilt because its server set changed keeps the client's
-/// capabilities; one ended by the client (DELETE) leaves nothing behind.
+/// A server-set change keeps the session and its declared capabilities.
+/// A session ended by the client (DELETE) leaves nothing behind.
 #[tokio::test]
-async fn rebuilt_sessions_keep_client_capabilities_but_ended_ones_do_not() {
+async fn server_set_changes_keep_client_capabilities_but_ended_sessions_do_not() {
     let (gateway, _server) = setup().await;
     initialize_with(&gateway, "rebuilt", &[ECHO_ID], json!({"sampling": {}})).await;
     let before = gateway.get_session("rebuilt").unwrap();
@@ -3119,7 +3119,10 @@ async fn rebuilt_sessions_keep_client_capabilities_but_ended_ones_do_not() {
     )
     .await;
     let after = gateway.get_session("rebuilt").unwrap();
-    assert!(!Arc::ptr_eq(&before, &after), "server set change rebuilds");
+    assert!(
+        Arc::ptr_eq(&before, &after),
+        "server set change preserves the session"
+    );
     assert_eq!(
         client_capabilities(&gateway, "rebuilt").await.unwrap()["sampling"],
         json!({})
