@@ -1110,10 +1110,10 @@ impl McpGateway {
     /// `session_id` is an optional per-connection identifier (UUID). When provided,
     /// it is used as the session key, allowing multiple simultaneous connections
     /// from the same client. When `None`, `client_id` is used as the session key.
-    pub async fn handle_request_with_skills(
-        &self,
-        client_id: &str,
-        session_id: Option<&str>,
+    pub fn handle_request_with_skills<'a>(
+        &'a self,
+        client_id: &'a str,
+        session_id: Option<&'a str>,
         allowed_servers: Vec<String>,
         roots: Vec<crate::protocol::Root>,
         mcp_permissions: lr_config::McpPermissions,
@@ -1131,8 +1131,10 @@ impl McpGateway {
         push_settings: lr_config::ClientPushSettings,
         request: JsonRpcRequest,
         monitor_session_id: Option<String>,
-    ) -> AppResult<JsonRpcResponse> {
-        self.handle_request_with_client_cwd(
+    ) -> futures::future::BoxFuture<'a, AppResult<JsonRpcResponse>> {
+        // MCP-via-LLM nests dispatch inside the native endpoint and agentic
+        // loop futures. Keep the gateway state machine off their stack.
+        Box::pin(self.handle_request_with_client_cwd(
             client_id,
             session_id,
             allowed_servers,
@@ -1153,8 +1155,7 @@ impl McpGateway {
             request,
             monitor_session_id,
             None,
-        )
-        .await
+        ))
     }
 
     /// Handle a request with a locally resolved client launch directory.
