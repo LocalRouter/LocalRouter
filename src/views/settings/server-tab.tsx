@@ -63,6 +63,7 @@ export function ServerTab({ hideResourceLimits }: ServerTabProps = {}) {
   })
   const [editConfig, setEditConfig] = useState<ServerConfig>(config)
   const [isUpdating, setIsUpdating] = useState(false)
+  const [networkSaved, setNetworkSaved] = useState(false)
   const [isRestarting, setIsRestarting] = useState(false)
   const [networkInterfaces, setNetworkInterfaces] = useState<NetworkInterface[]>([])
   const [executablePath, setExecutablePath] = useState<string>("")
@@ -223,7 +224,8 @@ export function ServerTab({ hideResourceLimits }: ServerTabProps = {}) {
 
   const updateConfig = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!canSave) return
+    if (!canSave || !hasUnsavedChanges || isUpdating) return
+    setNetworkSaved(false)
     setIsUpdating(true)
 
     try {
@@ -233,12 +235,10 @@ export function ServerTab({ hideResourceLimits }: ServerTabProps = {}) {
         tls: tlsChanged ? editConfig.tls : undefined,
       } satisfies UpdateServerConfigParams)
 
-      // The app restarts the listener after a network settings change.
-      await new Promise((resolve) => setTimeout(resolve, 1500))
-      const restarted = await loadConfig()
-
-      if (restarted?.start_error) toast.error(restarted.start_error)
-      else toast.success("Server configuration updated and restarted")
+      const saved = await invoke<ServerConfig>("get_server_config")
+      setConfig(saved)
+      setEditConfig(saved)
+      setNetworkSaved(true)
     } catch (error: any) {
       console.error("Failed to update server config:", error)
       toast.error(`Failed to update: ${error.message || error}`)
@@ -253,8 +253,9 @@ export function ServerTab({ hideResourceLimits }: ServerTabProps = {}) {
     try {
       await invoke("restart_server")
       await new Promise((resolve) => setTimeout(resolve, 1500))
-      const restarted = await loadConfig()
-      if (restarted?.start_error) toast.error(restarted.start_error)
+      const restarted = await invoke<ServerConfig>("get_server_config")
+      setConfig(restarted)
+      if (restarted.start_error) toast.error(restarted.start_error)
       else toast.success("Server restarted successfully")
     } catch (error: any) {
       console.error("Failed to restart server:", error)
@@ -374,80 +375,73 @@ export function ServerTab({ hideResourceLimits }: ServerTabProps = {}) {
           <CardTitle className="text-sm">Network Settings</CardTitle>
         </CardHeader>
         <CardContent>
-          <form onSubmit={updateConfig} className="space-y-4">
-            <div className="grid gap-4 sm:grid-cols-2">
-              <fieldset className="space-y-2" aria-describedby="network-interfaces-help">
-                <legend className="text-sm font-medium">Network Interfaces</legend>
-                {networkInterfaces.map(iface => (
-                  <label key={iface.ip} className="flex items-center gap-2 text-sm">
-                    <Checkbox checked={selectedHosts.includes(iface.ip)} onCheckedChange={checked => setInterfaceSelected(iface.ip, checked === true)} />
-                    {iface.name} ({iface.ip})
-                  </label>
-                ))}
-                {unavailableHosts.map(ip => (
-                  <label key={ip} className="flex items-center gap-2 text-sm">
-                    <Checkbox checked onCheckedChange={checked => setInterfaceSelected(ip, checked === true)} />
-                    {ip} (not listed)
-                  </label>
-                ))}
-                <p id="network-interfaces-help" className="text-xs text-muted-foreground">
-                  Select one or more addresses. For Tailscale, select the address shown by <code>tailscale ip -4</code>. All Interfaces selects every IPv4 interface.
-                </p>
-                {selectedHosts.length === 0 && (
-                  <p className="text-xs text-destructive">Select at least one network interface.</p>
-                )}
-              </fieldset>
+          <form onSubmit={updateConfig} aria-busy={isUpdating}>
+            <fieldset disabled={isUpdating} className="space-y-4">
+              <div className="grid gap-4 sm:grid-cols-2">
+                <fieldset className="space-y-2" aria-describedby="network-interfaces-help">
+                  <legend className="text-sm font-medium">Network Interfaces</legend>
+                  {networkInterfaces.map(iface => (
+                    <label key={iface.ip} className="flex items-center gap-2 text-sm">
+                      <Checkbox checked={selectedHosts.includes(iface.ip)} onCheckedChange={checked => setInterfaceSelected(iface.ip, checked === true)} />
+                      {iface.name} ({iface.ip})
+                    </label>
+                  ))}
+                  {unavailableHosts.map(ip => (
+                    <label key={ip} className="flex items-center gap-2 text-sm">
+                      <Checkbox checked onCheckedChange={checked => setInterfaceSelected(ip, checked === true)} />
+                      {ip} (not listed)
+                    </label>
+                  ))}
+                  <p id="network-interfaces-help" className="text-xs text-muted-foreground">
+                    Select one or more addresses. For Tailscale, select the address shown by <code>tailscale ip -4</code>. All Interfaces selects every IPv4 interface.
+                  </p>
+                  {selectedHosts.length === 0 && (
+                    <p className="text-xs text-destructive">Select at least one network interface.</p>
+                  )}
+                </fieldset>
 
-              <div className="space-y-2">
-                <Label htmlFor="port">Port</Label>
-                <Input
-                  id="port"
-                  type="number"
-                  value={editConfig.port}
-                  onChange={(e) =>
-                    setEditConfig({ ...editConfig, port: parseInt(e.target.value) })
-                  }
-                />
+                <div className="space-y-2">
+                  <Label htmlFor="port">Port</Label>
+                  <Input
+                    id="port"
+                    type="number"
+                    value={editConfig.port}
+                    onChange={(e) =>
+                      setEditConfig({ ...editConfig, port: parseInt(e.target.value) })
+                    }
+                  />
+                </div>
               </div>
-            </div>
 
-            <GatewayTlsSettings
-              tls={editConfig.tls}
-              listenHosts={selectedHosts}
-              onChange={tls => setEditConfig(current => ({ ...current, tls }))}
-            />
-            {editConfig.tls.mode === "pem" && !hasLocalHttp && (
-              <p className="text-xs text-destructive">Select Loopback to keep local desktop connections available.</p>
-            )}
+              <GatewayTlsSettings
+                tls={editConfig.tls}
+                listenHosts={selectedHosts}
+                onChange={tls => setEditConfig(current => ({ ...current, tls }))}
+              />
+              {editConfig.tls.mode === "pem" && !hasLocalHttp && (
+                <p className="text-xs text-destructive">Select Loopback to keep local desktop connections available.</p>
+              )}
 
-            <div className="p-3 bg-blue-500/10 border border-blue-500/20 rounded-lg">
-              <p className="text-xs text-blue-600 dark:text-blue-400">
-                <strong>CORS:</strong> Cross-Origin Resource Sharing is enabled by default.
+              <div className="p-3 bg-blue-500/10 border border-blue-500/20 rounded-lg">
+                <p className="text-xs text-blue-600 dark:text-blue-400">
+                  <strong>CORS:</strong> Cross-Origin Resource Sharing is enabled by default.
+                </p>
+              </div>
+
+              {(isUpdating || hasUnsavedChanges) && (
+                <div className="flex gap-2">
+                  <Button type="submit" size="sm" disabled={isUpdating || !canSave}>
+                    {isUpdating ? "Saving…" : "Save & Restart"}
+                  </Button>
+                  <Button type="button" variant="outline" size="sm" onClick={() => setEditConfig(config)}>
+                    Reset
+                  </Button>
+                </div>
+              )}
+              <p role="status" className="text-xs text-muted-foreground empty:hidden">
+                {networkSaved && !hasUnsavedChanges ? "Network settings saved." : ""}
               </p>
-            </div>
-
-            {hasUnsavedChanges && (
-              <Alert>
-                <AlertDescription className="text-xs">
-                  You have unsaved changes. Click "Save & Restart" to apply.
-                </AlertDescription>
-              </Alert>
-            )}
-
-            <div className="flex gap-2">
-              <Button type="submit" size="sm" disabled={isUpdating || !hasUnsavedChanges || !canSave}>
-                {isUpdating ? "Updating..." : "Save & Restart"}
-              </Button>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() => setEditConfig(config)}
-                disabled={!hasUnsavedChanges}
-              >
-                Reset
-              </Button>
-            </div>
+            </fieldset>
           </form>
         </CardContent>
       </Card>
