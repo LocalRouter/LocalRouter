@@ -2,7 +2,7 @@
 //! it fails with a clear error instead of moving to another port, and a
 //! later start on a free port succeeds and clears the error.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use localrouter::clients::{ClientManager, TokenStore};
 use localrouter::config::{AppConfig, ConfigManager};
@@ -154,6 +154,80 @@ async fn failed_additional_bind_releases_the_primary_socket() {
         .is_err());
     manager.start(config(port), deps()).await.unwrap();
     manager.stop().await;
+}
+
+#[tokio::test]
+async fn gateway_recovers_when_the_configured_port_becomes_available() {
+    let occupant = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+    let port = occupant.local_addr().unwrap().port();
+    let manager = Arc::new(ServerManager::new());
+    let mut selection = config(port);
+    selection.additional_hosts.push("::1".to_string());
+    manager
+        .start_with_retry(selection, deps())
+        .await
+        .unwrap_err();
+    assert!(manager.get_start_error().unwrap().contains("::1"));
+    let health_cache = manager.get_built_state().unwrap().health_cache;
+    let failed = health_cache.get();
+    assert!(!failed.server_running);
+    assert_eq!(failed.server_error, manager.get_start_error());
+    assert!(tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .is_err());
+
+    drop(occupant);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while manager.get_status() != ServerStatus::Running {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("gateway should recover without another start request");
+
+    assert_eq!(manager.get_actual_port(), Some(port));
+    assert_eq!(manager.get_start_error(), None);
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    for host in ["127.0.0.1", "[::1]"] {
+        let health = http
+            .get(format!("http://{host}:{port}/health"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(health.status(), reqwest::StatusCode::OK);
+    }
+    let recovered = health_cache.get();
+    assert!(recovered.server_running);
+    assert_eq!(recovered.server_port, Some(port));
+    assert_eq!(recovered.server_error, None);
+    manager.stop().await;
+}
+
+#[tokio::test]
+async fn stop_and_new_start_cancel_pending_retries() {
+    let occupant = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = occupant.local_addr().unwrap().port();
+    let stopped = Arc::new(ServerManager::new());
+    let restarted = Arc::new(ServerManager::new());
+    for manager in [&stopped, &restarted] {
+        manager
+            .start_with_retry(config(port), deps())
+            .await
+            .unwrap_err();
+    }
+    stopped.stop().await;
+    restarted.start_with_retry(config(0), deps()).await.unwrap();
+    let new_port = restarted.get_actual_port().unwrap();
+
+    drop(occupant);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(stopped.get_status(), ServerStatus::Stopped);
+    assert_eq!(stopped.get_start_error(), None);
+    assert_eq!(restarted.get_actual_port(), Some(new_port));
+    assert!(tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .is_err());
+    restarted.stop().await;
 }
 
 #[tokio::test]

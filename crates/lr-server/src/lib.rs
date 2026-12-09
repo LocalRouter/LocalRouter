@@ -102,6 +102,7 @@ pub struct ServerBindError {
     /// Another program already listens on this address.
     pub port_in_use: bool,
     pub message: String,
+    kind: std::io::ErrorKind,
 }
 
 impl ServerBindError {
@@ -118,7 +119,8 @@ impl ServerBindError {
                  Choose a different port in Settings → General."
             ),
             std::io::ErrorKind::AddrNotAvailable => format!(
-                "Address {host} is unavailable. Connect its network interface and restart +                 the server, or remove the address in Settings → General."
+                "Address {host} is unavailable. Connect its network interface, \
+                 or remove the address in Settings → General."
             ),
             _ => format!(
                 "Could not listen on {host}:{port}: {error}. \
@@ -130,7 +132,15 @@ impl ServerBindError {
             port,
             port_in_use,
             message,
+            kind: error.kind(),
         }
+    }
+
+    fn is_retryable(&self) -> bool {
+        matches!(
+            self.kind,
+            std::io::ErrorKind::AddrInUse | std::io::ErrorKind::AddrNotAvailable
+        )
     }
 }
 

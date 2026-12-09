@@ -131,8 +131,8 @@ pub async fn get_server_config(
 ///
 /// # Note
 /// A host, port or CORS change restarts the server on the new address. The
-/// server listens only on the configured port; if that port is taken it
-/// stays stopped and reports why (see `get_server_config`'s `start_error`).
+/// server listens only on the configured port. It retries temporary bind
+/// failures and reports the cause in `get_server_config`'s `start_error`.
 /// The request-body limit and the large-body settings apply to the next
 /// request without a restart.
 #[tauri::command]
@@ -347,24 +347,9 @@ pub async fn get_server_status(
 #[tauri::command]
 pub async fn stop_server(
     server_manager: State<'_, Arc<lr_server::ServerManager>>,
-    app: tauri::AppHandle,
 ) -> Result<(), String> {
     tracing::info!("Stop server command received");
-
-    // Capture the health cache before stopping (stop() clears AppState), so we
-    // can mark the server stopped — otherwise the cached `server_running` stays
-    // true and the UI/tray show a stale "Running" state.
-    let health_cache = server_manager.get_state().map(|s| s.health_cache.clone());
-
     server_manager.stop().await;
-
-    if let Some(health_cache) = health_cache {
-        health_cache.update_server_status(false, None, None);
-    }
-
-    // Emit event to update tray icon
-    let _ = app.emit("server-status-changed", "stopped");
-
     Ok(())
 }
 

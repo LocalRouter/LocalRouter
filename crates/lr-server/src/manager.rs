@@ -2,17 +2,28 @@
 
 use parking_lot::RwLock;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::info;
+use tracing::{error, info, warn};
 
-use super::{serve_state, state::AppState, ServerConfig};
+use super::{serve_state, state::AppState, ServerBindError, ServerConfig};
 use lr_mcp::McpServerManager;
 use lr_providers::registry::ProviderRegistry;
 use lr_router::{RateLimiterManager, Router};
 
+const INITIAL_RETRY_DELAY: Duration = Duration::from_secs(1);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
+
+fn should_retry(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<ServerBindError>()
+        .is_some_and(ServerBindError::is_retryable)
+}
+
 /// Dependencies needed to start the server. Only the first start builds the
 /// server state from them; later starts serve that same state again.
+#[derive(Clone)]
 pub struct ServerDependencies {
     pub router: Arc<Router>,
     pub mcp_server_manager: Arc<McpServerManager>,
@@ -48,8 +59,9 @@ pub struct ServerManager {
     built_state: Arc<RwLock<Option<AppState>>>,
     /// Why the last start failed, cleared by a successful start or a stop.
     start_error: Arc<RwLock<Option<String>>>,
-    /// Serializes starts so overlapping restarts cannot race for the port.
+    /// Serializes starts, stops, and retry attempts.
     start_lock: Arc<tokio::sync::Mutex<()>>,
+    retry_cancel: RwLock<Option<CancellationToken>>,
 }
 
 impl ServerManager {
@@ -63,6 +75,7 @@ impl ServerManager {
             shutdown_token: Arc::new(RwLock::new(None)),
             start_error: Arc::new(RwLock::new(None)),
             start_lock: Arc::new(tokio::sync::Mutex::new(())),
+            retry_cancel: RwLock::new(None),
         }
     }
 
@@ -91,13 +104,81 @@ impl ServerManager {
         deps: ServerDependencies,
     ) -> anyhow::Result<()> {
         let _starting = self.start_lock.lock().await;
-        // Stop any existing server first
-        if *self.status.read() == ServerStatus::Running {
-            info!("Stopping existing server before restart");
-            self.stop_locked().await;
+        self.cancel_retry_locked();
+        self.start_locked(&config, deps).await
+    }
 
+    /// Attempt startup immediately. A temporary bind failure is returned to
+    /// the caller and retried in the background until it clears or is cancelled.
+    pub async fn start_with_retry(
+        self: &Arc<Self>,
+        config: ServerConfig,
+        deps: ServerDependencies,
+    ) -> anyhow::Result<()> {
+        let _starting = self.start_lock.lock().await;
+        self.cancel_retry_locked();
+        let result = self.start_locked(&config, deps).await;
+        if let Err(error) = &result {
+            if should_retry(error) {
+                self.schedule_retry_locked(config, error);
+            }
+        }
+        result
+    }
+
+    fn schedule_retry_locked(self: &Arc<Self>, config: ServerConfig, error: &anyhow::Error) {
+        let manager = Arc::downgrade(self);
+        let cancel = CancellationToken::new();
+        *self.retry_cancel.write() = Some(cancel.clone());
+        let mut delay = INITIAL_RETRY_DELAY;
+        warn!(?delay, %error, "Gateway bind failed; scheduling retry");
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep(delay) => {}
+                }
+                let Some(manager) = manager.upgrade() else {
+                    return;
+                };
+                let _starting = manager.start_lock.lock().await;
+                if cancel.is_cancelled() {
+                    return;
+                }
+                let state = manager
+                    .get_built_state()
+                    .expect("retry is scheduled only after building server state");
+                match manager.serve_locked(&config, state).await {
+                    Ok(()) => info!("Gateway recovered after a bind failure"),
+                    Err(error) if should_retry(&error) => {
+                        delay = (delay * 2).min(MAX_RETRY_DELAY);
+                        warn!(?delay, %error, "Gateway bind retry failed");
+                        continue;
+                    }
+                    Err(error) => error!("Gateway retry stopped: {error:#}"),
+                }
+                manager.retry_cancel.write().take();
+                return;
+            }
+        });
+    }
+
+    fn cancel_retry_locked(&self) {
+        if let Some(cancel) = self.retry_cancel.write().take() {
+            cancel.cancel();
+        }
+    }
+
+    async fn start_locked(
+        &self,
+        config: &ServerConfig,
+        deps: ServerDependencies,
+    ) -> anyhow::Result<()> {
+        let was_running = self.get_status() == ServerStatus::Running;
+        self.stop_locked().await;
+        if was_running {
             // Give the OS time to release the port
-            tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
 
         let state = self.built_state.read().clone();
@@ -120,21 +201,41 @@ impl ServerManager {
             }
         };
 
-        let (handle, actual_port, shutdown_token) = match serve_state(config, state.clone()).await {
-            Ok(served) => served,
-            Err(e) => {
-                *self.start_error.write() = Some(format!("{e:#}"));
-                return Err(e);
-            }
-        };
+        self.serve_locked(config, state).await
+    }
+
+    async fn serve_locked(&self, config: &ServerConfig, state: AppState) -> anyhow::Result<()> {
+        let (handle, actual_port, shutdown_token) =
+            match serve_state(config.clone(), state.clone()).await {
+                Ok(served) => served,
+                Err(e) => {
+                    let message = format!("{e:#}");
+                    if self.get_start_error().as_ref() != Some(&message) {
+                        *self.start_error.write() = Some(message.clone());
+                        state.health_cache.update_server_start_failed(
+                            config.host.clone(),
+                            config.port,
+                            message.clone(),
+                        );
+                        state.emit_event("server-status-changed", "stopped");
+                        state.emit_event("server-restart-failed", &message);
+                    }
+                    return Err(e);
+                }
+            };
         *self.start_error.write() = None;
 
         // Update to the new server
-        *self.app_state.write() = Some(state);
+        *self.app_state.write() = Some(state.clone());
         *self.server_handle.write() = Some(handle);
         *self.actual_port.write() = Some(actual_port);
         *self.shutdown_token.write() = Some(shutdown_token);
         *self.status.write() = ServerStatus::Running;
+        state
+            .health_cache
+            .update_server_status(true, Some(config.host.clone()), Some(actual_port));
+        state.emit_event("server-status-changed", "running");
+        state.emit_event("server-restart-completed", "");
 
         Ok(())
     }
@@ -142,16 +243,16 @@ impl ServerManager {
     /// Stop the web server
     pub async fn stop(&self) {
         let _stopping = self.start_lock.lock().await;
+        self.cancel_retry_locked();
         self.stop_locked().await;
     }
 
     async fn stop_locked(&self) {
-        if *self.status.read() == ServerStatus::Stopped {
-            info!("Server is already stopped");
+        let had_error = self.start_error.write().take().is_some();
+        if *self.status.read() == ServerStatus::Stopped && !had_error {
             return;
         }
 
-        *self.start_error.write() = None;
         info!("Stopping server...");
 
         // Cancel first: this kills in-flight requests/streams (via the
@@ -175,6 +276,10 @@ impl ServerManager {
         *self.actual_port.write() = None;
         *self.status.write() = ServerStatus::Stopped;
 
+        if let Some(state) = self.get_built_state() {
+            state.health_cache.update_server_status(false, None, None);
+            state.emit_event("server-status-changed", "stopped");
+        }
         info!("Server stopped");
     }
 
@@ -208,5 +313,22 @@ impl ServerManager {
 impl Default for ServerManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn only_temporary_bind_errors_retry() {
+        for kind in [ErrorKind::AddrInUse, ErrorKind::AddrNotAvailable] {
+            let error = ServerBindError::new("127.0.0.1", 3625, &kind.into());
+            assert!(should_retry(&error.into()));
+        }
+        let error = ServerBindError::new("127.0.0.1", 3625, &ErrorKind::PermissionDenied.into());
+        assert!(!should_retry(&error.into()));
+        assert!(!should_retry(&anyhow::anyhow!("Invalid TLS certificate")));
     }
 }

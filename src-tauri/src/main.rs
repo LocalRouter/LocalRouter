@@ -627,26 +627,22 @@ async fn run_gui_mode() -> anyhow::Result<()> {
     // Get server config from configuration
     let server_config = server::ServerConfig::from(&config_manager.get().server);
 
-    // Start the server (tray_graph_manager will be added later in setup())
+    let server_deps = lr_server::manager::ServerDependencies {
+        router: app_router.clone(),
+        mcp_server_manager: mcp_server_manager.clone(),
+        rate_limiter: rate_limiter.clone(),
+        provider_registry: provider_registry.clone(),
+        config_manager: config_manager_arc.clone(),
+        client_manager: client_manager.clone(),
+        token_store: token_store.clone(),
+        metrics_collector: metrics_collector.clone(),
+        health_cache: Some(health_cache.clone()),
+    };
     if let Err(e) = server_manager
-        .start(
-            server_config,
-            lr_server::manager::ServerDependencies {
-                router: app_router.clone(),
-                mcp_server_manager: mcp_server_manager.clone(),
-                rate_limiter: rate_limiter.clone(),
-                provider_registry: provider_registry.clone(),
-                config_manager: config_manager_arc.clone(),
-                client_manager: client_manager.clone(),
-                token_store: token_store.clone(),
-                metrics_collector: metrics_collector.clone(),
-                health_cache: Some(health_cache.clone()),
-            },
-        )
+        .start_with_retry(server_config, server_deps.clone())
         .await
     {
-        // Keep the app up so the user can see why and pick another port.
-        error!("Server failed to start: {:#}", e);
+        error!("Server failed to start: {e:#}");
     }
 
     // HTTPS inspection proxy: shares the server's monitor store; started when
@@ -1911,93 +1907,38 @@ async fn run_gui_mode() -> anyhow::Result<()> {
                 });
             }
 
-            // Set up server restart event listener
-            let server_manager_clone = server_manager.clone();
-            let app_router_clone = app_router.clone();
-            let mcp_server_manager_clone = mcp_server_manager.clone();
-            let rate_limiter_clone = rate_limiter.clone();
-            let provider_registry_clone = provider_registry.clone();
-            let client_manager_clone = client_manager.clone();
-            let token_store_clone = token_store.clone();
-            let metrics_collector_clone = metrics_collector.clone();
-            let config_manager_clone = config_manager.clone();
-            let app_handle_for_restart = app.handle().clone();
-            // Clone health cache for restart handler
-            let health_cache_for_restart =
-                server_manager.get_built_state().map(|s| s.health_cache.clone());
-
+            // Start or restart using the current configuration. The manager
+            // owns retry cancellation and publishes status for every outcome.
+            let server_for_restart = server_manager.clone();
+            let deps_for_restart = server_deps.clone();
             app.listen("server-restart-requested", move |_event| {
-                info!("Server restart requested");
-
-                // Restart the server (spawn async task)
-                let server_manager_clone2 = server_manager_clone.clone();
-                let app_router_clone2 = app_router_clone.clone();
-                let mcp_server_manager_clone2 = mcp_server_manager_clone.clone();
-                let rate_limiter_clone2 = rate_limiter_clone.clone();
-                let provider_registry_clone2 = provider_registry_clone.clone();
-                let config_manager_clone2 = Arc::new(config_manager_clone.clone());
-                let client_manager_clone2 = client_manager_clone.clone();
-                let token_store_clone2 = token_store_clone.clone();
-                let metrics_collector_clone2 = metrics_collector_clone.clone();
-                let app_handle = app_handle_for_restart.clone();
-                let health_cache_clone = health_cache_for_restart.clone();
-
+                let server = server_for_restart.clone();
+                let deps = deps_for_restart.clone();
                 tokio::spawn(async move {
-                    use tauri::Emitter;
-
-                    let server_config = server::ServerConfig::from(&config_manager_clone2.get().server);
-
-                    // Update health cache and emit stopped status before restart
-                    if let Some(ref health_cache) = health_cache_clone {
-                        health_cache.update_server_status(false, None, None);
-                    }
-                    let _ = app_handle.emit("server-status-changed", "stopped");
-
-                    match server_manager_clone2
-                        .start(
-                            server_config.clone(),
-                            lr_server::manager::ServerDependencies {
-                                router: app_router_clone2,
-                                mcp_server_manager: mcp_server_manager_clone2,
-                                rate_limiter: rate_limiter_clone2,
-                                provider_registry: provider_registry_clone2,
-                                config_manager: config_manager_clone2,
-                                client_manager: client_manager_clone2,
-                                token_store: token_store_clone2,
-                                metrics_collector: metrics_collector_clone2,
-                                health_cache: health_cache_clone.clone(),
-                            },
-                        )
-                        .await
-                    {
-                        Ok(_) => {
-                            info!("Server restarted successfully");
-                            // Update health cache with new server status
-                            if let Some(ref health_cache) = health_cache_clone {
-                                health_cache.update_server_status(
-                                    true,
-                                    Some(server_config.host.clone()),
-                                    server_manager_clone2.get_actual_port(),
-                                );
-                            }
-                            let _ = app_handle.emit("server-status-changed", "running");
-                            let _ = app_handle.emit("server-restart-completed", ());
-                        }
-                        Err(e) => {
-                            let message = format!("{e:#}");
-                            error!("Failed to restart server: {message}");
-                            if let Some(ref health_cache) = health_cache_clone {
-                                health_cache.update_server_start_failed(
-                                    server_config.host.clone(),
-                                    server_config.port,
-                                    message.clone(),
-                                );
-                            }
-                            let _ = app_handle.emit("server-status-changed", "stopped");
-                            let _ = app_handle.emit("server-restart-failed", message);
-                        }
+                    let config = server::ServerConfig::from(&deps.config_manager.get().server);
+                    if let Err(error) = server.start_with_retry(config, deps).await {
+                        error!("Failed to restart server: {error:#}");
                     }
                 });
+            });
+
+            // Listen for server status changes to update tray icon
+            let app_handle = app.handle().clone();
+            let server_for_tray = server_manager.clone();
+            app.listen("server-status-changed", move |_event| {
+                let status = match server_for_tray.get_status() {
+                    lr_server::ServerStatus::Running => "running",
+                    lr_server::ServerStatus::Stopped => "stopped",
+                };
+                info!("Server status changed to: {}", status);
+                if let Err(e) = ui::tray::update_tray_icon(&app_handle, status) {
+                    error!("Failed to update tray icon: {}", e);
+                }
+                // Rebuild the menu so the Start/Stop toggle label reflects the
+                // new running state.
+                if let Err(e) = ui::tray::rebuild_tray_menu(&app_handle) {
+                    error!("Failed to rebuild tray menu after status change: {}", e);
+                }
             });
 
             // Set app handle on server state for event emission
@@ -2047,20 +1988,6 @@ async fn run_gui_mode() -> anyhow::Result<()> {
                     }
                 }
 
-                // Record whether the server is listening, or why it is not
-                let server_config = &config_manager.get().server;
-                match server_manager.get_start_error() {
-                    None => health_cache.update_server_status(
-                        true,
-                        Some(server_config.host.clone()),
-                        server_manager.get_actual_port(),
-                    ),
-                    Some(error) => health_cache.update_server_start_failed(
-                        server_config.host.clone(),
-                        server_config.port,
-                        error,
-                    ),
-                }
                 info!(
                     "Health cache initialized with {} providers and {} MCP servers",
                     provider_registry.list_providers().len(),
@@ -2162,21 +2089,6 @@ async fn run_gui_mode() -> anyhow::Result<()> {
                 None => tray_graph_manager_for_metrics.notify_activity(),
             });
             info!("Metrics callback registered with tray graph manager");
-
-            // Listen for server status changes to update tray icon
-            let app_handle = app.handle().clone();
-            app.listen("server-status-changed", move |event| {
-                let status = event.payload();
-                info!("Server status changed to: {}", status);
-                if let Err(e) = ui::tray::update_tray_icon(&app_handle, status) {
-                    error!("Failed to update tray icon: {}", e);
-                }
-                // Rebuild the menu so the Start/Stop toggle label reflects the
-                // new running state.
-                if let Err(e) = ui::tray::rebuild_tray_menu(&app_handle) {
-                    error!("Failed to rebuild tray menu after status change: {}", e);
-                }
-            });
 
             // Listen for LLM request events to show "active" icon (when graph is disabled)
             let app_handle2 = app.handle().clone();
