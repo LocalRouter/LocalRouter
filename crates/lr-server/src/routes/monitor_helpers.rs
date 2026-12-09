@@ -170,6 +170,7 @@ pub fn emit_llm_call(
     let trace = lr_types::current_outbound_trace();
     let duplicate_hop = trace.as_ref().filter(|t| t.is_duplicate()).map(|t| t.hop);
 
+    let (captured_request, raw_request) = lr_monitor::capture_body(request_body);
     let event_id = state.monitor_store.push(
         MonitorEventType::LlmCall,
         client_id,
@@ -182,7 +183,7 @@ pub fn emit_llm_call(
             message_count,
             has_tools,
             tool_count,
-            request_body: truncate_json(request_body, 10_000),
+            request_body: captured_request,
             source: lr_monitor::LlmCallSource::Api,
             protocol: if is_systemone {
                 lr_monitor::LlmProtocol::SystemOne
@@ -193,7 +194,7 @@ pub fn emit_llm_call(
             upstream_api: None,
             requested_model: Some(model.to_string()),
             cached_input_tokens: None,
-            raw_request: None,
+            raw_request,
             raw_response: None,
             transformed_body: None,
             transformations_applied: duplicate_hop.map(|_| vec![DUPLICATE_HOP_LABEL.to_string()]),
@@ -245,7 +246,7 @@ pub fn update_llm_call_transformed(
     request_body: &serde_json::Value,
     transformations: Vec<String>,
 ) {
-    let body = truncate_json(request_body, 10_000);
+    let body = truncate_json(request_body, lr_monitor::PARSED_BODY_CAP);
     state.monitor_store.update(event_id, |event| {
         if let MonitorEventData::LlmCall {
             transformed_body,
@@ -433,14 +434,20 @@ pub fn update_llm_call_response_body(
     event_id: &str,
     response_body: &serde_json::Value,
 ) {
-    let body = truncate_json(response_body, 10_000);
+    let (body, raw) = lr_monitor::capture_body(response_body);
     state.monitor_store.update(event_id, |event| {
         if let MonitorEventData::LlmCall {
             response_body: ref mut rb,
+            raw_response,
             ..
         } = &mut event.data
         {
             *rb = Some(body);
+            // Keep a raw capture the transport already recorded; otherwise
+            // hold the oversized body as text so its messages stay readable.
+            if raw.is_some() && raw_response.is_none() {
+                *raw_response = raw;
+            }
         }
     });
 }

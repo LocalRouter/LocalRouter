@@ -7,6 +7,11 @@ async function orderBy(page: Page, order: 'timestamp' | 'conversation') {
   await expect(page.getByRole('button', { name: `Order: By ${order}`, exact: true })).toBeVisible()
 }
 
+/** LLM calls show the request first; the response has its own tab. */
+async function showResponse(page: Page) {
+  await page.getByRole('tab', { name: 'Response', exact: true }).click()
+}
+
 test.beforeEach(async ({ page }) => {
   await page.addInitScript(() => {
     localStorage.setItem('monitor.filter', JSON.stringify({ event_types: ['llm_call'] }))
@@ -31,20 +36,21 @@ test('content previews truncate, single-type filter hides Type, and both payload
     text: el.textContent,
   }))).toMatchObject({ overflow: true, ellipsis: 'ellipsis', whitespace: 'nowrap' })
   await row.click()
-  await expect(page.getByRole('region', { name: 'Request', exact: true })).toBeVisible()
-  await expect(page.getByRole('region', { name: 'Response', exact: true })).toBeVisible()
-  await expect(page.getByRole('tab', { name: 'Request & response' })).toHaveAttribute('aria-selected', 'true')
-  await expect(page.getByRole('region', { name: 'Response', exact: true })).toContainText('Return validation and authentication errors immediately.')
+  await expect(page.getByRole('tab', { name: /^Request/ })).toHaveAttribute('aria-selected', 'true')
+  const request = page.getByRole('region', { name: 'Request', exact: true })
+  await expect(request).toContainText('How should I retry failed API requests?')
   await expect(page.getByRole('button', { name: 'Copy request', exact: true })).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Copy response', exact: true })).toBeVisible()
-  await page.screenshot({ path: 'test-results/monitor/monitor-llm.png' })
-  await page.getByRole('tab', { name: 'Details' }).click()
   await expect(page.getByText('mon-001', { exact: true })).toBeVisible()
+  await page.screenshot({ path: 'test-results/monitor/monitor-llm.png' })
+  await showResponse(page)
+  await expect(page.getByRole('region', { name: 'Response', exact: true })).toContainText('Return validation and authentication errors immediately.')
+  await expect(page.getByRole('button', { name: 'Copy response', exact: true })).toBeVisible()
   await expect(page.getByRole('region', { name: 'Usage', exact: true })).toContainText('800 (67%)')
+  await page.screenshot({ path: 'test-results/monitor/monitor-llm-response.png' })
   // The chosen tab carries over to the next event that has it.
   await page.getByRole('row').filter({ hasText: 'Summarize the open pull requests.' }).click()
-  await expect(page.getByRole('tab', { name: 'Details' })).toHaveAttribute('aria-selected', 'true')
-  await page.getByRole('tab', { name: 'Request & response' }).click()
+  await expect(page.getByRole('tab', { name: 'Response', exact: true })).toHaveAttribute('aria-selected', 'true')
+  await page.getByRole('tab', { name: /^Request/ }).click()
 })
 
 test('multiple types restore Type and errors are shown within Response', async ({ page }) => {
@@ -53,18 +59,20 @@ test('multiple types restore Type and errors are shown within Response', async (
   await page.keyboard.press('Escape')
   await expect(page.getByRole('columnheader', { name: 'Type', exact: true })).toBeVisible()
   await page.getByRole('row').filter({ hasText: 'GPT4All' }).click()
+  await showResponse(page)
   const response = page.getByRole('region', { name: 'Response', exact: true })
   await expect(response).toContainText('Connection refused')
   await expect(response).toContainText('Request failed')
   await page.screenshot({ path: 'test-results/monitor/monitor-error.png' })
 })
 
-test('narrow detail panes stack the exchange without horizontal overflow', async ({ page }) => {
+test('narrow detail panes show the request and response without horizontal overflow', async ({ page }) => {
   await page.setViewportSize({ width: 850, height: 950 })
   await page.getByTestId('monitor-event-list').locator('tbody tr').first().click()
-  const request = await page.getByRole('region', { name: 'Request', exact: true }).boundingBox()
-  const response = await page.getByRole('region', { name: 'Response', exact: true }).boundingBox()
-  expect(response!.y).toBeGreaterThanOrEqual(request!.y + request!.height)
+  await expect(page.getByRole('region', { name: 'Request', exact: true })).toBeVisible()
+  expect(await page.getByTestId('event-detail-scroll').evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true)
+  await showResponse(page)
+  await expect(page.getByRole('region', { name: 'Response', exact: true })).toBeVisible()
   expect(await page.getByTestId('event-detail-scroll').evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true)
   await page.screenshot({ path: 'test-results/monitor/monitor-narrow.png' })
 })
@@ -83,6 +91,7 @@ test('a pending selection updates to its response without switching a tab', asyn
     }
   })
   await page.getByRole('row').filter({ hasText: 'How should I retry failed API requests?' }).click()
+  await showResponse(page)
   await expect(page.getByRole('region', { name: 'Response', exact: true })).toContainText('Waiting for response')
   await page.evaluate(async () => {
     // Import the same event bus used by the demo and publish a completed event.
@@ -164,6 +173,7 @@ test('Codex request and streamed answer display from truncated legacy captures',
   }, { request: codexRequest, stream: codexStream, truncated: codexTruncated })
   await page.getByTestId('monitor-event-list').locator('tbody tr').first().click()
   await expect(page.getByRole('region', { name: 'Request', exact: true })).toContainText('Assess this synthetic request.')
+  await showResponse(page)
   const response = page.getByRole('region', { name: 'Response', exact: true })
   await expect(response).toContainText('Synthetic assessment')
   await expect(response).not.toContainText('synthetic-ciphertext')
@@ -173,6 +183,7 @@ test('Codex request and streamed answer display from truncated legacy captures',
 
 test('the selected event shows below the list and ignores late details', async ({ page }) => {
   await page.getByTestId('monitor-event-list').locator('tbody tr').first().click()
+  await showResponse(page)
   await expect(page.getByRole('region', { name: 'Response', exact: true })).toBeVisible()
   await expect(page.getByRole('separator')).toHaveCount(1)
   const list = (await page.getByTestId('monitor-event-list').boundingBox())!
@@ -225,7 +236,7 @@ test('failed and missing detail loads keep the pane available for retry', async 
   await page.getByRole('button', { name: 'Retry', exact: true }).click()
   await expect(page.getByRole('status')).toContainText('This event is no longer available.')
   await page.getByRole('button', { name: 'Retry', exact: true }).click()
-  await expect(page.getByRole('region', { name: 'Response', exact: true })).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Request', exact: true })).toBeVisible()
 })
 
 
@@ -244,8 +255,41 @@ test('large captured bodies show labeled question and answer excerpts when raw c
   })
   await page.getByTestId('monitor-event-list').locator('tbody tr').first().click()
   await expect(page.getByRole('region', { name: 'Request', exact: true })).toContainText('Question excerpt')
+  await expect(page.getByRole('region', { name: 'Request', exact: true })).toContainText('too large to keep whole')
+  await expect(page.getByText('Captured excerpt', { exact: true })).toHaveCount(1)
+  await showResponse(page)
   await expect(page.getByRole('region', { name: 'Response', exact: true })).toContainText('Answer excerpt')
-  await expect(page.getByText('Captured excerpt', { exact: true })).toHaveCount(2)
+  await expect(page.getByText('Captured excerpt', { exact: true })).toHaveCount(1)
+})
+
+test('a long-context request kept as raw text shows every message of its context', async ({ page }) => {
+  await page.evaluate(() => {
+    const target = window as unknown as { __TAURI_IPC_HANDLER__: (cmd: string, args: unknown) => unknown }
+    const original = target.__TAURI_IPC_HANDLER__
+    target.__TAURI_IPC_HANDLER__ = (cmd, args) => {
+      const result = original(cmd, args)
+      if (cmd !== 'get_monitor_event_detail') return result
+      const event = result as { data: Record<string, unknown> }
+      const full = { model: 'qwen', messages: [
+        { role: 'system', content: '# Agent rules\n\n- Use **tools** carefully\n' + 'Context line.\n'.repeat(400) },
+        { role: 'assistant', content: null, tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'read_file', arguments: '{"path":"notes.md"}' } }] },
+        { role: 'tool', tool_call_id: 'call_1', content: '{"lines": 12}' },
+        { role: 'user', content: 'hi' },
+      ] }
+      const marker = { _truncated: true, _original_size: 140_000, _preview: '{"model"', _monitor_preview: { question: 'hi', answer: '' } }
+      return { ...event, data: { ...event.data, request_body: marker, raw_request: JSON.stringify(full) } }
+    }
+  })
+  await page.getByTestId('monitor-event-list').locator('tbody tr').first().click()
+  const request = page.getByRole('region', { name: 'Request', exact: true })
+  await expect(request.getByTestId('message-card')).toHaveCount(4)
+  await expect(request).not.toContainText('Captured excerpt')
+  await expect(request.getByTestId('tool-call')).toContainText('read_file')
+  await expect(request.getByTestId('tool-result')).toContainText('lines')
+  // The long system prompt starts collapsed and renders as Markdown when opened.
+  await request.getByRole('button', { name: /system/ }).click()
+  await expect(request.getByRole('heading', { name: 'Agent rules' })).toBeVisible()
+  await page.screenshot({ path: 'test-results/monitor/monitor-long-context.png' })
 })
 
 test('a translated call shows its client and upstream APIs in the list and detail tabs', async ({ page }) => {
@@ -256,15 +300,14 @@ test('a translated call shows its client and upstream APIs in the list and detai
   await expect(page.getByTestId('api-flow')).toContainText('Responses')
   await expect(page.getByTestId('api-flow')).toContainText('Anthropic Messages')
   await expect(page.getByTestId('api-flow')).toContainText('translated')
-  await page.getByRole('tab', { name: 'Details' }).click()
   await expect(page.getByTestId('api-path')).toContainText('Codex')
   await expect(page.getByText('LocalRouter translated this request from Responses to Anthropic Messages', { exact: false })).toBeVisible()
-  await expect(page.getByRole('region', { name: 'Model' })).toContainText('localrouter/auto')
+  await expect(page.getByText('list_pull_requests')).toBeVisible()
   await page.screenshot({ path: 'test-results/monitor/monitor-details.png' })
+  await showResponse(page)
+  await expect(page.getByRole('region', { name: 'Model' })).toContainText('localrouter/auto')
   await page.getByRole('tab', { name: /Routing/ }).click()
   await expect(page.getByRole('region', { name: 'Decision' })).toContainText('Multi-step repository task')
-  await page.getByRole('tab', { name: /Parameters & tools/ }).click()
-  await expect(page.getByText('list_pull_requests')).toBeVisible()
   await page.getByRole('tab', { name: /Transformations/ }).click()
   await expect(page.getByRole('region', { name: 'Sent upstream' })).toBeVisible()
   // Keyboard navigation moves between tabs.

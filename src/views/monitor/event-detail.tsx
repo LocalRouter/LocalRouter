@@ -1,4 +1,4 @@
-import { SectionedText, TEXT_SECTION_SIZE } from "@/components/shared/SectionedText"
+import { SectionedText } from "@/components/shared/SectionedText"
 import { PagedItems } from "@/components/shared/PagedItems"
 import { localCacheReceipt } from '@/utils/response-cache'
 import { gatewayAttribution } from '@/utils/gateway'
@@ -11,24 +11,16 @@ import { User, Server, Copy, Check, FileText, AlertTriangle, ChevronRight, Arrow
 import { EventDuration } from './event-duration'
 import { useState, useCallback, useEffect, useRef, type ReactNode, type KeyboardEvent } from 'react'
 import { invoke } from '@tauri-apps/api/core'
-import ReactMarkdown from 'react-markdown'
-import { markdownLinkComponents } from '@/components/shared/MarkdownLink'
-import remarkGfm from 'remark-gfm'
-import { capturedExcerpt, capturedRequestBody, capturedResponseMessages, contentText, requestMessages } from './message-content'
+import { SmartText, formatJsonString } from './formatted-text'
+import { capturedExcerpt } from './message-content'
+import { displayRequestBody, requestConversation, responseConversation } from './llm-messages'
+import { Conversation } from './llm-conversation'
 import { LLM_API_LABELS, llmApiFlow, type ApiFlow } from './llm-api'
 import { PUSH_EGRESS_LABELS, PUSH_INGRESS_LABELS, normalizePushDecision, pushDecisionDelivered, pushDecisionLabel, pushPayloadEdited } from './push-event'
 import type { EventStatus, LlmProtocol, MonitorEvent, ReadMemoryArchiveFileParams, MonitorSecretFinding, RevealMonitorSecretParams, MarkRedactedSecretNotSecretParams, UnmarkRedactedSecretNotSecretParams, RedactedSecretIsNotSecretParams } from '@/types/tauri-commands'
 import { decisionAnswersForView, decisionQuestionsForView } from '@/utils/decisions'
 import type { SystemOneAnswer, SystemOneQuestion } from '@/types/systemone'
 import { SystemOneAnswerView, SystemOneQuestionView } from '@/components/shared/SystemOneAnswers'
-
-const MARKDOWN_STYLES =
-  'text-xs leading-relaxed break-words [&_p]:my-1 [&_ul]:list-disc [&_ul]:ml-4 [&_ol]:list-decimal [&_ol]:ml-4 [&_li]:my-0.5 ' +
-  '[&_code]:bg-muted [&_code]:px-1 [&_code]:py-0.5 [&_code]:rounded [&_code]:text-[11px] ' +
-  '[&_pre]:bg-muted [&_pre]:p-2 [&_pre]:rounded [&_pre]:overflow-auto [&_pre>code]:bg-transparent [&_pre>code]:p-0 ' +
-  '[&_h1]:font-bold [&_h1]:text-sm [&_h2]:font-bold [&_h3]:font-semibold [&_h1]:mt-2 [&_h2]:mt-2 [&_h3]:mt-1.5 ' +
-  '[&_a]:text-primary [&_a]:underline [&_blockquote]:border-l-2 [&_blockquote]:border-border [&_blockquote]:pl-2 [&_blockquote]:text-muted-foreground ' +
-  '[&_table]:border-collapse [&_th]:border [&_th]:border-border [&_th]:px-1.5 [&_td]:border [&_td]:border-border [&_td]:px-1.5'
 
 /** Show a raw text payload (e.g. the exact wire bytes) with a copy button. */
 function RawBlock({ text, label }: { text: string | undefined; label?: string }) {
@@ -57,76 +49,6 @@ function RawBlock({ text, label }: { text: string | undefined; label?: string })
   )
 }
 
-/** Extract reasoning ("thinking") text from an Anthropic response body. */
-function extractReasoning(responseBody: unknown): string | null {
-  if (!responseBody || typeof responseBody !== 'object') return null
-  const content = (responseBody as Record<string, unknown>).content
-  if (!Array.isArray(content)) return null
-  const parts = (content as Array<Record<string, unknown>>)
-    .filter((b) => b.type === 'thinking' || b.type === 'redacted_thinking')
-    .map((b) => (b.thinking as string) || (b.text as string) || '')
-    .filter(Boolean)
-  return parts.length > 0 ? parts.join('\n') : null
-}
-
-/** Auto-detect the format of a text blob so we can render it appropriately. */
-function detectFormat(text: string): 'json' | 'markdown' | 'text' {
-  const t = text.trim()
-  if ((t.startsWith('{') && t.endsWith('}')) || (t.startsWith('[') && t.endsWith(']'))) {
-    try {
-      JSON.parse(t)
-      return 'json'
-    } catch { /* not json */ }
-  }
-  // Markdown markers: headings, fences, lists, links, blockquotes, emphasis, inline code, tables.
-  if (/(^|\n)#{1,6}\s|```|(^|\n)\s*[-*+]\s|(^|\n)\s*\d+\.\s|\[[^\]]+\]\([^)]+\)|(^|\n)>\s|\*\*[^*]+\*\*|`[^`]+`|(^|\n)\|.+\|/.test(text)) {
-    return 'markdown'
-  }
-  return 'text'
-}
-
-/**
- * Renders a text blob with format auto-detection (JSON / Markdown / plain) and,
- * for JSON and Markdown, a toggle to view the raw source.
- */
-function SmartText({ text }: { text: string }) {
-  if (text.length > TEXT_SECTION_SIZE) return <SectionedText text={text} label="Large message" />
-  return <FormattedText text={text} />
-}
-
-function FormattedText({ text }: { text: string }) {
-  const format = detectFormat(text)
-  const [raw, setRaw] = useState(false)
-
-  if (format === 'text') {
-    return <div className="whitespace-pre-wrap break-words leading-relaxed">{text}</div>
-  }
-
-  return (
-    <div className="space-y-1">
-      <div className="flex items-center justify-end gap-1">
-        <span className="text-[9px] uppercase tracking-wide text-muted-foreground/60">{format}</span>
-        <button
-          type="button"
-          onClick={() => setRaw((r) => !r)}
-          className="text-[10px] text-muted-foreground hover:text-foreground rounded border border-border/50 px-1"
-        >
-          {raw ? 'Rendered' : 'Raw'}
-        </button>
-      </div>
-      {raw ? (
-        <SectionedText className="whitespace-pre-wrap font-mono text-[11px]" text={format === 'json' ? formatJsonString(text) : text} />
-      ) : format === 'json' ? (
-        <JsonTree data={JSON.parse(text.trim())} />
-      ) : (
-        <div className={MARKDOWN_STYLES}>
-          <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownLinkComponents}>{text}</ReactMarkdown>
-        </div>
-      )}
-    </div>
-  )
-}
-
 interface EventDetailProps {
   event: MonitorEvent | null
   loading?: boolean
@@ -148,7 +70,7 @@ interface DetailTab {
 }
 
 /** The last tab the user picked; reopened for the next event when it has it. */
-let preferredTab = 'exchange'
+let preferredTab = 'request'
 
 const STATUS_STYLES: Record<EventStatus, string> = {
   pending: 'bg-amber-500/15 text-amber-700 dark:text-amber-300',
@@ -447,40 +369,6 @@ const tokens = (value: unknown) => (typeof value === 'number' ? value.toLocaleSt
 
 // ---- Utility Functions ----
 
-const ROLE_COLORS: Record<string, string> = {
-  system: 'bg-purple-500/10 text-purple-700 dark:text-purple-400 border-purple-500/20',
-  user: 'bg-blue-500/10 text-blue-700 dark:text-blue-400 border-blue-500/20',
-  assistant: 'bg-green-500/10 text-green-700 dark:text-green-400 border-green-500/20',
-  tool: 'bg-orange-500/10 text-orange-700 dark:text-orange-400 border-orange-500/20',
-  developer: 'bg-purple-500/10 text-purple-700 dark:text-purple-400 border-purple-500/20',
-}
-
-function extractTextContent(content: unknown): string | null {
-  return contentText(content) || null
-}
-
-function hasImageContent(content: unknown): boolean {
-  return Array.isArray(content) && (content as Array<Record<string, unknown>>).some(
-    p => ['image_url', 'image', 'input_image'].includes(p.type as string)
-  )
-}
-
-function formatToolArgs(args: unknown): string {
-  if (typeof args === 'string') {
-    try { return JSON.stringify(JSON.parse(args), null, 2) } catch { return args }
-  }
-  return JSON.stringify(args, null, 2)
-}
-
-/** Pretty-print a JSON string. Returns the original string if parsing fails. */
-function formatJsonString(raw: string): string {
-  try {
-    return JSON.stringify(JSON.parse(raw), null, 2)
-  } catch {
-    return raw
-  }
-}
-
 function extractMcpContent(raw: string): string {
   try {
     const parsed = JSON.parse(raw)
@@ -497,47 +385,6 @@ function extractMcpContent(raw: string): string {
 }
 
 // ---- Reusable Display Components ----
-
-function MessageItem({ message }: { message: Record<string, unknown> }) {
-  const role = (message.role as string) || 'unknown'
-  const contentText = extractTextContent(message.content)
-  const toolCalls = message.tool_calls as Array<Record<string, unknown>> | undefined
-  const toolCallId = message.tool_call_id as string | undefined
-  const name = message.name as string | undefined
-
-  return (
-    <div className="rounded-md border text-xs overflow-hidden min-w-0">
-      <div className={cn('flex items-center gap-2 px-2 py-1 border-b', ROLE_COLORS[role] || 'bg-muted')}>
-        <span className="font-medium text-[11px]">{role}</span>
-        {name && <span className="text-[10px] opacity-70 font-mono">{name}</span>}
-        {toolCallId && <span className="text-[10px] opacity-70 font-mono truncate">← {toolCallId}</span>}
-      </div>
-      {contentText && (
-        <div className="px-3 py-2.5">
-          <SmartText text={contentText} />
-        </div>
-      )}
-      {hasImageContent(message.content) && (
-        <div className="px-2 py-1 text-[10px] text-muted-foreground italic">[image content]</div>
-      )}
-      {toolCalls && toolCalls.length > 0 && (
-        <div className={cn('px-2 py-1.5 space-y-1', contentText && 'border-t')}>
-          {toolCalls.map((tc, i) => {
-            const fn = tc.function as Record<string, unknown> | undefined
-            return (
-              <div key={i} className="border-l-2 border-blue-500/40 pl-2">
-                <code className="font-mono font-medium text-[11px]">{String(fn?.name ?? '')}</code>
-                {fn?.arguments != null && (
-                  <SectionedText className="bg-muted rounded p-1 mt-0.5 text-[10px] whitespace-pre-wrap max-h-[150px] overflow-auto" text={formatToolArgs(fn.arguments)} />
-                )}
-              </div>
-            )
-          })}
-        </div>
-      )}
-    </div>
-  )
-}
 
 /** A labelled value; renders nothing when the value was not recorded. */
 function Field({ label, value }: { label: string; value: string | undefined }) {
@@ -724,19 +571,17 @@ function ResponseError({ error }: { error: unknown }) {
 }
 
 function LlmResponseContent({ data, status }: { data: EventData; status: EventStatus }) {
-  const body = data.response_body as Record<string, unknown> | undefined
+  const captured = data.response_body as Record<string, unknown> | undefined
+  const body = displayRequestBody(captured, data.raw_response)
   const gateway = gatewayAttribution(body)
   const exact = localCacheReceipt(body)
   const cacheValue = (body?.extensions as Record<string, unknown> | undefined)?.['localrouter.prompt_cache']
   const cache = cacheValue && typeof cacheValue === 'object' && !Array.isArray(cacheValue) ? cacheValue as Record<string, unknown> : null
   const cacheNumber = (value: unknown) => typeof value === 'number' && Number.isFinite(value) ? value : null
   const netCacheSavings = cacheNumber(cache?.estimated_net_savings_usd)
-  const messages = capturedResponseMessages(body, data.raw_response)
-  const visibleMessages = messages.filter(message => contentText(message.content) || (message.tool_calls as unknown[] | undefined)?.length)
-  const reasoning = messages.map(message => message.reasoning_content).filter(Boolean).join('\n') || extractReasoning(body)
+  const messages = responseConversation(captured, data.raw_response)
   const systemOne = isSystemOneEvent(data) && body?.answers != null
   const excerpt = capturedExcerpt(body, 'answer')
-  const hasContent = systemOne || visibleMessages.length > 0 || data.content_preview || excerpt
 
   return (
     <>
@@ -766,44 +611,48 @@ function LlmResponseContent({ data, status }: { data: EventData; status: EventSt
         <Field label="Estimated net savings" value={netCacheSavings != null ? `$${netCacheSavings.toFixed(6)}` : 'Unknown rates'} />
         <p className="text-muted-foreground">Provider prompt reuse. Net savings use model rates and can be negative when cache writes cost more.</p>
       </Disclosure>}
-      {systemOne ? <SystemOneAnswersList data={data} /> : visibleMessages.length > 0 ? (
-        <div className="space-y-2">
-          <PagedItems items={visibleMessages} label="Messages">{(message, index) => <MessageItem key={index} message={message} />}</PagedItems>
-        </div>
-      ) : excerpt ? <div><p className="text-muted-foreground mb-2">Captured excerpt</p><SmartText text={excerpt} /></div>
-      : data.content_preview ? <SmartText text={data.content_preview} /> : !data.error && !body?.error ? (
-        body && !reasoning ? <JsonBlock data={body} label="response" /> : !reasoning && !data.raw_response && <ResponseState status={status} />
-      ) : null}
-      {reasoning && <Disclosure title="Reasoning"><SmartText text={reasoning} /></Disclosure>}
-      {!hasContent && !body && data.raw_response && <RawBlock text={data.raw_response} label="raw response" />}
+      {systemOne ? <SystemOneAnswersList data={data} />
+        : messages.length > 0 ? <Conversation messages={messages} label="Output" />
+        : excerpt ? <TruncatedBody body={body} excerpt={excerpt} kind="response" />
+        : data.content_preview ? <SmartText text={data.content_preview} />
+        : !data.error && !body?.error ? (
+          body ? <JsonBlock data={body} label="response" /> : !data.raw_response && <ResponseState status={status} />
+        ) : null}
+      {messages.length === 0 && !excerpt && !body && data.raw_response && <RawBlock text={data.raw_response} label="raw response" />}
     </>
   )
 }
 
-function RequestContent({ body: capturedBody, raw }: { body: Record<string, unknown> | undefined; raw?: string }) {
-  const body = capturedRequestBody(capturedBody, raw)
-  const excerpt = capturedExcerpt(body, 'question')
-  const messages = requestMessages(body)
-  const latestUser = messages.map(m => m.role).lastIndexOf('user')
-  const primary = latestUser >= 0 ? latestUser : messages.length - 1
-  const context = messages.filter((_, index) => index !== primary)
+/** A body too large to keep whole: its size, the captured excerpt and its leading bytes. */
+function TruncatedBody({ body, excerpt, kind }: { body: Record<string, unknown> | undefined; excerpt: string; kind: 'request' | 'response' }) {
+  const size = typeof body?._original_size === 'number' ? body._original_size : null
   return (
-    <>
-      {primary >= 0 ? <MessageItem message={messages[primary]} /> : excerpt ? <div><p className="text-muted-foreground mb-2">Captured excerpt</p><SmartText text={excerpt} /></div> : body ? <JsonBlock data={body} label="request" /> : <p className="text-muted-foreground">No request body was captured.</p>}
-      {(context.length > 0 || body?.system || body?.instructions) && (
-        <Disclosure title="Conversation context" description={`${messages.length} message${messages.length === 1 ? '' : 's'}`}>
-          {body?.system != null && <MessageItem message={{ role: 'system', content: body.system }} />}
-          {body?.instructions != null && <MessageItem message={{ role: 'developer', content: body.instructions }} />}
-          <PagedItems items={messages} label="Messages">{(message, index) => <MessageItem key={index} message={message} />}</PagedItems>
-        </Disclosure>
-      )}
-    </>
+    <div className="space-y-2">
+      <p className="rounded-md bg-amber-500/10 px-2.5 py-1.5 text-amber-800 dark:text-amber-300" role="note">
+        This {kind} {size != null ? `(${(size / 1024).toLocaleString(undefined, { maximumFractionDigits: 0 })} KB) ` : ''}was too large to keep whole. Only the {kind === 'request' ? 'latest question' : 'answer'} excerpt and the start of the body were captured.
+      </p>
+      <div><p className="mb-2 text-muted-foreground">Captured excerpt</p><SmartText text={excerpt} /></div>
+      {typeof body?._preview === 'string' && <Disclosure title="Start of the body"><RawBlock text={body._preview} label={`${kind} start`} /></Disclosure>}
+    </div>
   )
+}
+
+/** Every message of a request, in the order the model read it. */
+function RequestContent({ body: capturedBody, raw }: { body: Record<string, unknown> | undefined; raw?: string }) {
+  const body = displayRequestBody(capturedBody, raw)
+  const messages = requestConversation(body)
+  if (messages.length > 0) {
+    const latestUser = messages.map(m => m.role).lastIndexOf('user')
+    return <Conversation messages={messages} highlightIndex={latestUser >= 0 ? latestUser : undefined} highlightLabel="latest" />
+  }
+  const excerpt = capturedExcerpt(body, 'question')
+  if (excerpt) return <TruncatedBody body={body} excerpt={excerpt} kind="request" />
+  return body ? <JsonBlock data={body} label="request" /> : <p className="text-muted-foreground">No request body was captured.</p>
 }
 
 // ---- LLM call ----
 
-const BODY_CONTENT_KEYS = ['messages', 'input', 'prompt', 'system', 'instructions', 'tools', 'state', 'questions']
+const BODY_CONTENT_KEYS = ['messages', 'input', 'prompt', 'system', 'instructions', 'tools', 'state', 'questions', 'contents', 'systemInstruction', 'system_instruction', 'preamble', 'message', 'images']
 
 function requestParameters(body: Record<string, unknown> | undefined): Record<string, unknown> {
   if (!body) return {}
@@ -811,8 +660,10 @@ function requestParameters(body: Record<string, unknown> | undefined): Record<st
 }
 
 function requestTools(body: Record<string, unknown> | undefined): McpToolDisplayItem[] {
-  const tools = body?.tools as Array<Record<string, unknown>> | undefined
-  return (tools || []).map(tool => {
+  const declared = Array.isArray(body?.tools) ? body.tools as Array<Record<string, unknown>> : []
+  // Gemini groups its functions under one tool entry.
+  const tools = declared.flatMap(tool => Array.isArray(tool.functionDeclarations) ? tool.functionDeclarations as Array<Record<string, unknown>> : [tool])
+  return tools.map(tool => {
     const fn = tool.function as Record<string, unknown> | undefined
     return {
       name: String(fn?.name || tool.name || tool.type || 'unknown'),
@@ -823,18 +674,14 @@ function requestTools(body: Record<string, unknown> | undefined): McpToolDisplay
 }
 
 function llmTabs(event: MonitorEvent, data: EventData): DetailTab[] {
-  const body = data.request_body as Record<string, unknown> | undefined
-  const params = requestParameters(body)
-  const tools = requestTools(body)
   const info = data.routing_info as EventData | undefined
   const transformations = (data.transformations_applied as string[] | undefined) ?? []
+  const body = displayRequestBody(data.request_body as Record<string, unknown> | undefined, data.raw_request)
+  const messageCount = isSystemOneEvent(data) ? undefined : requestConversation(body).length || undefined
   const tabs: DetailTab[] = [
-    { id: 'exchange', label: 'Request & response', content: <LlmExchange data={data} status={event.status} /> },
-    { id: 'details', label: 'Details', content: <LlmOverview event={event} data={data} /> },
+    { id: 'request', label: 'Request', badge: messageCount, content: <LlmRequest event={event} data={data} /> },
+    { id: 'response', label: 'Response', content: <LlmResponse event={event} data={data} /> },
   ]
-  if (Object.keys(params).length > 0 || tools.length > 0) {
-    tabs.push({ id: 'settings', label: 'Parameters & tools', badge: tools.length || undefined, content: <LlmSettings params={params} tools={tools} /> })
-  }
   if (info) {
     tabs.push({ id: 'routing', label: 'Routing', badge: info.total_attempts ?? info.attempts?.length, content: <RoutingInfoView info={info} /> })
   }
@@ -845,37 +692,115 @@ function llmTabs(event: MonitorEvent, data: EventData): DetailTab[] {
   return tabs
 }
 
-function LlmExchange({ data, status }: { data: EventData; status: EventStatus }) {
-  const body = data.request_body as Record<string, unknown> | undefined
+/** A request or response tab's top bar: what it is, and a copy of its payload. */
+function PayloadHeader({ title, description, payload, error = false }: { title: 'Request' | 'Response'; description?: ReactNode; payload?: unknown; error?: boolean }) {
+  const isRequest = title === 'Request'
+  const Icon = isRequest ? ArrowUpRight : ArrowDownLeft
+  return (
+    <div className={cn('flex items-center gap-2 rounded-lg border px-3 py-1', isRequest ? 'bg-blue-500/5' : error ? 'border-destructive/40 bg-destructive/5' : 'bg-emerald-500/5')}>
+      <Icon className={cn('h-4 w-4 shrink-0', isRequest ? 'text-blue-500' : error ? 'text-destructive' : 'text-emerald-500')} />
+      <h3 className="text-sm font-semibold">{title}</h3>
+      {description && <span className="min-w-0 truncate text-[11px] text-muted-foreground">{description}</span>}
+      <div className="ml-auto"><CopyPayload value={payload} label={title.toLowerCase()} /></div>
+    </div>
+  )
+}
+
+/** The whole body when it was kept as raw text because its tree was capped. */
+function fullPayload(body: unknown, raw: unknown): unknown {
+  const truncated = body != null && typeof body === 'object' && (body as Record<string, unknown>)._truncated === true
+  return truncated ? raw ?? body : body ?? raw
+}
+
+function LlmRequest({ event, data }: { event: MonitorEvent; data: EventData }) {
+  const captured = data.request_body as Record<string, unknown> | undefined
+  const body = displayRequestBody(captured, data.raw_request)
   const flow = llmApiFlow(data)
-  const responseCopy = data.response_body ?? data.raw_response ?? data.content_preview ?? data.error
+  const params = requestParameters(body)
+  const tools = requestTools(body)
   return (
     <>
-      <ExchangeGrid>
-        <ExchangeCard
-          title="Request"
-          description={flow.client ? `${LLM_API_LABELS[flow.client]} · ${data.endpoint}` : data.endpoint}
-          payload={body ?? data.raw_request}
-        >
-          {isSystemOneEvent(data) && body?.questions ? <SystemOneRequestView body={body} /> : <RequestContent body={body} raw={data.raw_request} />}
-        </ExchangeCard>
-        <ExchangeCard
-          title="Response"
-          description={data.status_code != null ? `HTTP ${data.status_code}${data.streamed ? ' · streamed' : ''}` : status === 'pending' ? 'In progress' : undefined}
-          payload={responseCopy}
-          error={status === 'error'}
-        >
-          <LlmResponseContent data={data} status={status} />
-        </ExchangeCard>
-      </ExchangeGrid>
-      <div className="flex flex-wrap items-center gap-x-6 gap-y-2 rounded-lg border bg-muted/10 px-3 py-2" aria-label="Usage">
-        <Field label="Provider" value={data.provider} />
-        <Field label="Model" value={data.model} />
-        <Field label="Input" value={data.input_tokens != null ? `${tokens(data.input_tokens)} tokens` : undefined} />
-        <Field label="Output" value={data.output_tokens != null ? `${tokens(data.output_tokens)} tokens` : undefined} />
-        <Field label="Cost" value={data.cost_usd != null ? `$${Number(data.cost_usd).toFixed(6)}` : undefined} />
-        <Field label="Finish" value={data.finish_reason} />
-      </div>
+      <PayloadHeader
+        title="Request"
+        description={flow.client ? `${LLM_API_LABELS[flow.client]} · ${data.endpoint}` : data.endpoint}
+        payload={fullPayload(captured, data.raw_request)}
+      />
+      <Properties items={[
+        ['Requested model', data.requested_model && <Mono key="r">{data.requested_model}</Mono>],
+        ['Client API', flow.client && LLM_API_LABELS[flow.client]],
+        ['Endpoint', data.endpoint && <Mono key="e">{data.endpoint}</Mono>],
+        ['Streaming', data.stream ? 'Yes' : 'No'],
+        [data.client_api === 'search' || String(data.endpoint ?? '').endsWith('/search') ? 'Queries' : 'Messages', data.message_count ? String(data.message_count) : null],
+        ['Tools offered', data.tool_count ? String(data.tool_count) : null],
+        ['Started', formatTimestamp(event.timestamp)],
+      ]} />
+      <section aria-label="Request" className="space-y-3 text-xs break-words">
+        {isSystemOneEvent(data) && body?.questions ? <SystemOneRequestView body={body} /> : <RequestContent body={captured} raw={data.raw_request} />}
+      </section>
+      <LlmSettings params={params} tools={tools} />
+      <Section title="Path">
+        <ApiPath event={event} data={data} flow={flow} />
+        <Properties items={[
+          ['Upstream API', flow.upstream && LLM_API_LABELS[flow.upstream]],
+          ['Observed by', SOURCE_LABELS[data.source as string] ?? SOURCE_LABELS.api],
+        ]} />
+      </Section>
+      <Section title="Identifiers">
+        <Properties items={[
+          ['Client', event.client_name],
+          ['Client ID', event.client_id && <Mono key="c">{event.client_id}</Mono>],
+          ['Session', event.session_id && <Mono key="s">{event.session_id}</Mono>],
+          ['Trace', data.trace_id && <Mono key="t">{data.trace_id}</Mono>],
+          ['Duplicate hop', data.duplicate_hop != null ? String(data.duplicate_hop) : null],
+          ['Event ID', <Mono key="i">{event.id}</Mono>],
+        ]} />
+      </Section>
+    </>
+  )
+}
+
+function LlmResponse({ event, data }: { event: MonitorEvent; data: EventData }) {
+  const status = event.status
+  const input = data.input_tokens as number | undefined
+  const cached = data.cached_input_tokens as number | undefined
+  const started = Date.parse(event.timestamp)
+  const finished = event.duration_ms != null && Number.isFinite(started) ? started + event.duration_ms : null
+  return (
+    <>
+      <PayloadHeader
+        title="Response"
+        description={data.status_code != null ? `HTTP ${data.status_code}${data.streamed ? ' · streamed' : ''}` : status === 'pending' ? 'In progress' : undefined}
+        payload={fullPayload(data.response_body, data.raw_response) ?? data.content_preview ?? data.error}
+        error={status === 'error'}
+      />
+      <section aria-label="Response" className="space-y-3 text-xs break-words">
+        <LlmResponseContent data={data} status={status} />
+      </section>
+      <Section title="Model">
+        <Properties items={[
+          ['Requested', data.requested_model && <Mono key="r">{data.requested_model}</Mono>],
+          ['Answered by', data.model && <Mono key="s">{data.model}</Mono>],
+          ['Provider', data.provider],
+          ['Finish reason', data.finish_reason],
+        ]} />
+      </Section>
+      <Section title="Usage">
+        <Properties items={[
+          ['Input tokens', tokens(input)],
+          ['Cached input', cached != null ? `${tokens(cached)}${input ? ` (${Math.round((cached / input) * 100)}%)` : ''}` : null],
+          ['Output tokens', tokens(data.output_tokens)],
+          ['Reasoning tokens', data.reasoning_tokens ? tokens(data.reasoning_tokens) : null],
+          ['Total tokens', tokens(data.total_tokens)],
+          ['Cost', data.cost_usd != null ? `$${Number(data.cost_usd).toFixed(6)}` : null],
+        ]} />
+      </Section>
+      <Section title="Timing">
+        <Properties items={[
+          ['Started', formatTimestamp(event.timestamp)],
+          ['Finished', finished != null ? formatTimestamp(finished) : null],
+          ['Duration', <EventDuration key="d" event={event} />],
+        ]} />
+      </Section>
     </>
   )
 }
@@ -921,68 +846,6 @@ function ApiPath({ event, data, flow }: { event: MonitorEvent; data: EventData; 
         <p className="text-xs text-muted-foreground">Observed in transit and forwarded unchanged.</p>
       ) : null}
     </div>
-  )
-}
-
-function LlmOverview({ event, data }: { event: MonitorEvent; data: EventData }) {
-  const flow = llmApiFlow(data)
-  const input = data.input_tokens as number | undefined
-  const cached = data.cached_input_tokens as number | undefined
-  const requested = data.requested_model as string | undefined
-  const served = data.model as string | undefined
-  const started = Date.parse(event.timestamp)
-  const finished = event.duration_ms != null && Number.isFinite(started) ? started + event.duration_ms : null
-  return (
-    <>
-      <Section title="API">
-        <ApiPath event={event} data={data} flow={flow} />
-        <Properties items={[
-          ['Client API', flow.client && LLM_API_LABELS[flow.client]],
-          ['Upstream API', flow.upstream && LLM_API_LABELS[flow.upstream]],
-          ['Endpoint', data.endpoint && <Mono key="e">{data.endpoint}</Mono>],
-          ['Observed by', SOURCE_LABELS[data.source as string] ?? SOURCE_LABELS.api],
-          ['Streaming', data.stream ? 'Yes' : 'No'],
-          ['HTTP status', data.status_code != null ? String(data.status_code) : null],
-        ]} />
-      </Section>
-      <Section title="Model">
-        <Properties items={[
-          ['Requested', requested && <Mono key="r">{requested}</Mono>],
-          ['Answered by', served && <Mono key="s">{served}</Mono>],
-          ['Provider', data.provider],
-          ['Finish reason', data.finish_reason],
-          [data.client_api === 'search' || data.endpoint.endsWith('/search') ? 'Queries' : 'Messages', data.message_count ? String(data.message_count) : null],
-          ['Tools offered', data.tool_count ? String(data.tool_count) : null],
-        ]} />
-      </Section>
-      <Section title="Usage">
-        <Properties items={[
-          ['Input tokens', tokens(input)],
-          ['Cached input', cached != null ? `${tokens(cached)}${input ? ` (${Math.round((cached / input) * 100)}%)` : ''}` : null],
-          ['Output tokens', tokens(data.output_tokens)],
-          ['Reasoning tokens', data.reasoning_tokens ? tokens(data.reasoning_tokens) : null],
-          ['Total tokens', tokens(data.total_tokens)],
-          ['Cost', data.cost_usd != null ? `$${Number(data.cost_usd).toFixed(6)}` : null],
-        ]} />
-      </Section>
-      <Section title="Timing">
-        <Properties items={[
-          ['Started', formatTimestamp(event.timestamp)],
-          ['Finished', finished != null ? formatTimestamp(finished) : null],
-          ['Duration', <EventDuration key="d" event={event} />],
-        ]} />
-      </Section>
-      <Section title="Identifiers">
-        <Properties items={[
-          ['Client', event.client_name],
-          ['Client ID', event.client_id && <Mono key="c">{event.client_id}</Mono>],
-          ['Session', event.session_id && <Mono key="s">{event.session_id}</Mono>],
-          ['Trace', data.trace_id && <Mono key="t">{data.trace_id}</Mono>],
-          ['Duplicate hop', data.duplicate_hop != null ? String(data.duplicate_hop) : null],
-          ['Event ID', <Mono key="i">{event.id}</Mono>],
-        ]} />
-      </Section>
-    </>
   )
 }
 

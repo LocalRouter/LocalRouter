@@ -51,6 +51,53 @@ pub fn truncate_json(value: &Value, max_bytes: usize) -> Value {
     marker(value, max_bytes)
 }
 
+/// Most serialized JSON kept as a parsed tree for one body of an event.
+///
+/// A `serde_json::Value` costs several times its serialized length in heap, so
+/// bodies larger than this are kept as compact text instead (see
+/// [`capture_body`]).
+pub const PARSED_BODY_CAP: usize = 64 * 1024;
+
+/// Most serialized JSON kept as text for one body of an event.
+///
+/// Long-context calls (a coding agent's system prompt, tool schemas and
+/// history) run to hundreds of kilobytes, and that context is the part worth
+/// inspecting. The store's memory budget trims the payloads of old events, so
+/// keeping recent bodies whole does not grow memory without bound.
+pub const RAW_BODY_CAP: usize = 1024 * 1024;
+
+/// Capture a body for a monitor event as `(parsed, raw)`.
+///
+/// A body within [`PARSED_BODY_CAP`] is kept whole as a tree and needs no raw
+/// copy. A larger body is kept as compact JSON text up to [`RAW_BODY_CAP`],
+/// alongside a truncation marker carrying list excerpts, so the monitor can
+/// still show every message instead of only the excerpt.
+pub fn capture_body(value: &Value) -> (Value, Option<String>) {
+    if serialized_len(value) <= PARSED_BODY_CAP {
+        return (value.clone(), None);
+    }
+    let text = serde_json::to_string(value).unwrap_or_default();
+    (
+        marker(value, PARSED_BODY_CAP),
+        Some(cap_text(text, RAW_BODY_CAP)),
+    )
+}
+
+/// Shorten text to `max_bytes` on a character boundary, noting what was cut.
+pub fn cap_text(mut text: String, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let cut = text.len() - end;
+    text.truncate(end);
+    text.push_str(&format!("\n… [truncated {cut} bytes]"));
+    text
+}
+
 fn marker(value: &Value, max_bytes: usize) -> Value {
     let serialized = serde_json::to_string(value).unwrap_or_default();
     // Extract content before metadata/tool schemas consume the raw prefix. These
@@ -111,6 +158,38 @@ mod tests {
                 serde_json::to_string(&value).unwrap().len()
             );
         }
+    }
+
+    #[test]
+    fn captured_small_bodies_need_no_raw_copy() {
+        let value =
+            serde_json::json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+        assert_eq!(capture_body(&value), (value, None));
+    }
+
+    #[test]
+    fn captured_long_context_keeps_every_message_as_text() {
+        let value = serde_json::json!({
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": "s".repeat(120_000)},
+                {"role": "user", "content": "hi"},
+            ],
+        });
+        let (parsed, raw) = capture_body(&value);
+        assert_eq!(parsed["_truncated"], true);
+        assert_eq!(crate::preview::request(&parsed), "hi");
+        let raw: Value = serde_json::from_str(&raw.unwrap()).unwrap();
+        assert_eq!(raw, value);
+    }
+
+    #[test]
+    fn captured_raw_text_is_capped_on_a_char_boundary() {
+        let value = serde_json::json!({"prompt": "é".repeat(RAW_BODY_CAP)});
+        let (_, raw) = capture_body(&value);
+        let raw = raw.unwrap();
+        assert!(raw.len() <= RAW_BODY_CAP + 64);
+        assert!(raw.ends_with(" bytes]"));
     }
 
     #[test]

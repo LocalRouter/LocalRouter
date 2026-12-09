@@ -57,7 +57,20 @@ export function responseMessages(body: Record<string, unknown> | undefined): Rec
 /** Recover a full request from raw capture when its parsed body hit the size cap. */
 export function capturedRequestBody(body: Record<string, unknown> | undefined, raw?: string): Record<string, unknown> | undefined {
   if (body && !body._truncated) return body
-  return parseObject(raw) ?? body
+  return parseRawBody(raw) ?? body
+}
+
+/** Recently parsed raw bodies; a detail view reads the same capture on every render. */
+const rawBodies = new Map<string, Record<string, unknown> | undefined>()
+
+/** Parse a raw capture once. Callers must treat the result as read-only. */
+function parseRawBody(raw?: string): Record<string, unknown> | undefined {
+  if (!raw) return undefined
+  if (rawBodies.has(raw)) return rawBodies.get(raw)
+  const value = parseObject(raw)
+  if (rawBodies.size >= 4) rawBodies.delete(rawBodies.keys().next().value!)
+  rawBodies.set(raw, value)
+  return value
 }
 
 export function capturedExcerpt(body: Record<string, unknown> | undefined, field: 'question' | 'answer'): string {
