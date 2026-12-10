@@ -25,6 +25,7 @@ import type {
   TrayDisplay,
   TrayLabelMode,
   TrayColorMode,
+  TrayResetIndicator,
   TrayUsageShows,
   TrayUsageMetric,
   TrayUsagePeriod,
@@ -707,6 +708,35 @@ function TrayStatsCard({ graphEnabled, refreshRateSecs }: { graphEnabled: boolea
               <div key={v} className="flex items-center gap-1.5">
                 <RadioGroupItem value={v} id={`tray-usage-shows-${v}`} />
                 <Label htmlFor={`tray-usage-shows-${v}`} className="text-xs cursor-pointer">
+                  {l}
+                </Label>
+              </div>
+            ))}
+          </RadioGroup>
+        </div>
+
+        {/* Usage resets: how panels mark them */}
+        <div className="space-y-1.5">
+          <Label className="text-xs flex items-center gap-1">
+            Usage reset mark
+            <InfoTooltip content="How a usage-limit panel marks an account that has a usage-limit reset: drawn as an outline when one is available, filled when LocalRouter will use it automatically at the limit." />
+          </Label>
+          <RadioGroup
+            value={config.reset_indicator ?? "dot"}
+            onValueChange={(v) => updateConfig({ reset_indicator: v as TrayResetIndicator })}
+            className="flex items-center gap-4 h-9"
+          >
+            {(
+              [
+                ["dot", "Dot"],
+                ["arrow", "Arrow"],
+                ["tank", "Spare tank"],
+                ["off", "None"],
+              ] as const
+            ).map(([v, l]) => (
+              <div key={v} className="flex items-center gap-1.5">
+                <RadioGroupItem value={v} id={`tray-reset-indicator-${v}`} />
+                <Label htmlFor={`tray-reset-indicator-${v}`} className="text-xs cursor-pointer">
                   {l}
                 </Label>
               </div>

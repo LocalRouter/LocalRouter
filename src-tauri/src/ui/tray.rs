@@ -5,11 +5,10 @@
 use crate::ui::tray_menu::{
     build_tray_menu, copy_to_clipboard, handle_add_mcp_to_client, handle_copy_mcp_bearer,
     handle_copy_mcp_url, handle_copy_proxy_ca_path, handle_copy_proxy_command,
-    handle_copy_proxy_url, handle_copy_url, handle_create_and_copy_api_key,
-    handle_open_client_settings, handle_prioritized_list, handle_toggle_catalog_compression,
-    handle_toggle_client_enabled, handle_toggle_coding_agent_access,
-    handle_toggle_decision_routing, handle_toggle_free_tier, handle_toggle_mcp_access,
-    handle_toggle_rate_limit, handle_toggle_skill_access,
+    handle_copy_proxy_url, handle_create_and_copy_api_key, handle_open_client_settings,
+    handle_prioritized_list, handle_toggle_catalog_compression, handle_toggle_client_enabled,
+    handle_toggle_coding_agent_access, handle_toggle_decision_routing, handle_toggle_free_tier,
+    handle_toggle_mcp_access, handle_toggle_rate_limit, handle_toggle_skill_access,
 };
 use lr_utils::test_mode::is_test_mode;
 use parking_lot::RwLock;
@@ -128,15 +127,6 @@ pub fn setup_tray<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
             info!("Tray menu event: {}", id);
 
             match id {
-                "copy_url" => {
-                    info!("Copy URL requested from tray");
-                    let app_clone = app.clone();
-                    tauri::async_runtime::spawn(async move {
-                        if let Err(e) = handle_copy_url(&app_clone).await {
-                            error!("Failed to copy URL: {}", e);
-                        }
-                    });
-                }
                 "open_dashboard" => {
                     info!("Open dashboard requested from tray");
                     if let Some(window) = app.get_webview_window("main") {
@@ -337,6 +327,63 @@ pub fn setup_tray<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
                         if let Err(e) = app.emit("open-mcp-server", server_id) {
                             error!("Failed to emit open-mcp-server event: {}", e);
                         }
+                    }
+                    // Usage menu: a window line opens the Dashboard's usage limits.
+                    else if id.starts_with("usage_window_open__") {
+                        if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.show();
+                            let _ = window.set_focus();
+                        }
+                        if let Err(e) = app.emit("open-usage-limits", ()) {
+                            error!("Failed to emit open-usage-limits event: {}", e);
+                        }
+                    }
+                    // Usage menu: use a usage-limit reset now.
+                    else if let Some(account_id) = id.strip_prefix("usage_reset_now__") {
+                        info!("Usage reset requested from tray for {}", account_id);
+                        let app_clone = app.clone();
+                        let account_id = account_id.to_string();
+                        tauri::async_runtime::spawn(async move {
+                            let Some(tracker) =
+                                app_clone.try_state::<Arc<lr_usage::UsageTracker>>()
+                            else {
+                                return;
+                            };
+                            let tracker = tracker.inner().clone();
+                            match tracker.redeem_now(&account_id, None).await {
+                                Ok(event) => {
+                                    info!("Usage reset for {}: {}", account_id, event.outcome)
+                                }
+                                Err(e) => error!("Usage reset for {} failed: {}", account_id, e),
+                            }
+                            let _ = rebuild_tray_menu(&app_clone);
+                        });
+                    }
+                    // Usage menu: toggle automatic resets at the limit.
+                    else if let Some(account_id) = id.strip_prefix("usage_auto_reset__") {
+                        let app_clone = app.clone();
+                        let account_id = account_id.to_string();
+                        tauri::async_runtime::spawn(async move {
+                            let enabled = app_clone
+                                .try_state::<lr_config::ConfigManager>()
+                                .map(|c| {
+                                    !c.get()
+                                        .usage_tracking
+                                        .auto_reset_accounts
+                                        .contains(&account_id)
+                                })
+                                .unwrap_or(false);
+                            if let Err(e) = crate::ui::commands_usage::set_auto_reset(
+                                &app_clone,
+                                &account_id,
+                                enabled,
+                            )
+                            .await
+                            {
+                                error!("Failed to set auto-reset for {}: {}", account_id, e);
+                            }
+                            let _ = rebuild_tray_menu(&app_clone);
+                        });
                     }
                     // Handle usage line click: tray_stats_open__<source key>
                     else if let Some(key) = id.strip_prefix("tray_stats_open__") {

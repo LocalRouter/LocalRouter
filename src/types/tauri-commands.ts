@@ -2401,6 +2401,13 @@ export type TrayColorMode = 'monochrome' | 'color'
 /** Whether usage-limit windows show the share used or the share left */
 export type TrayUsageShows = 'used' | 'remaining'
 
+/**
+ * Rust: crates/lr-config/src/types.rs - TrayResetIndicator enum. How a
+ * usage-limit panel marks an account with a usage reset (outline) and one
+ * armed to be used automatically (filled).
+ */
+export type TrayResetIndicator = 'dot' | 'arrow' | 'tank' | 'off'
+
 /** Rust: crates/lr-config/src/types.rs - TrayStatsConfig struct */
 export interface TrayStatsConfig {
   items: TrayStatsItem[]
@@ -2413,6 +2420,8 @@ export interface TrayStatsConfig {
   /** Color-mode color per provider name (`#RRGGBB`); missing names use the built-in color */
   provider_colors: Record<string, string>
   usage_shows: TrayUsageShows
+  /** How usage-limit panels mark available (and armed) usage resets. */
+  reset_indicator?: TrayResetIndicator
 }
 
 /** Rust: src-tauri/src/ui/commands.rs - TrayPlatformInfo struct */
@@ -4068,6 +4077,15 @@ export interface UsageTrackingConfig {
   hidden_accounts: string[]
   /** `account|window` keys already added to the tray stats automatically. */
   tray_items_added: string[]
+  /**
+   * Accounts whose usage-limit resets are used automatically at the limit.
+   * Changed only through `set_usage_auto_reset`.
+   */
+  auto_reset_accounts: string[]
+  /** Seconds after a reset during which usage-limit errors are answered as retryable. */
+  reset_grace_secs: number
+  /** Share of the limit (percent) that must be left again before another automatic reset. */
+  reset_rearm_remaining_percent: number
 }
 
 /** Rust: crates/lr-usage/src/types.rs - AccountKind enum */
@@ -4164,6 +4182,54 @@ export interface UsageSpendView {
   daily_usd: number[]
 }
 
+/** Rust: crates/lr-usage/src/types.rs - ResetOffer struct */
+export interface UsageResetOffer {
+  /** Codex credit id, Claude grant id, or `session_reset`. */
+  id: string
+  title: string
+  /** Uses left. */
+  count: number
+  /** Unix seconds. */
+  expires_at: number | null
+  /** Window ids it clears; empty = every window. */
+  clears: string[]
+  usable_now: boolean
+}
+
+/** Rust: crates/lr-usage/src/types.rs - ResetInventory struct */
+export interface UsageResetInventory {
+  /** Resets usable now. */
+  available: number
+  /** One by one, when the provider lists them. */
+  offers: UsageResetOffer[]
+}
+
+/** Rust: crates/lr-usage/src/resets.rs - ResetPhase enum */
+export type UsageResetPhase = 'armed' | 'redeeming' | 'grace' | 'spent'
+
+/** Rust: crates/lr-usage/src/resets.rs - ResetTrigger enum */
+export type UsageResetTrigger = 'manual' | 'auto'
+
+/** Rust: crates/lr-usage/src/resets.rs - ResetEvent struct */
+export interface UsageResetEvent {
+  /** Unix seconds. */
+  at: number
+  trigger: UsageResetTrigger
+  ok: boolean
+  /** `reset`, or the provider's / LocalRouter's reason. */
+  outcome: string
+}
+
+/** Rust: crates/lr-usage/src/resets.rs - ResetStateView struct */
+export interface UsageResetState {
+  phase: UsageResetPhase
+  /** Automatic resets at the limit are on. */
+  auto: boolean
+  /** End of the grace period while in it (unix seconds). */
+  grace_until: number | null
+  last: UsageResetEvent | null
+}
+
 /** Rust: crates/lr-usage/src/view.rs - UsageAccountView struct */
 export interface UsageAccountView {
   /**
@@ -4196,6 +4262,10 @@ export interface UsageAccountView {
   reports_limits: boolean
   spend: UsageSpendView
   value_multiplier: number | null
+  /** Usage-limit resets, when the provider said. */
+  resets: UsageResetInventory | null
+  /** Reset state, for accounts whose provider offers resets. */
+  reset_state: UsageResetState | null
 }
 
 /** Rust: crates/lr-usage/src/view.rs - UsageSnapshot struct */
@@ -4224,6 +4294,19 @@ export interface UpdateUsageTrackingConfigParams {
 /** Params for forget_usage_account */
 export interface ForgetUsageAccountParams {
   accountId: string
+}
+
+/** Params for redeem_usage_reset (returns UsageResetEvent) */
+export interface RedeemUsageResetParams {
+  accountId: string
+  /** One of the account's offers; `null` uses the best one. */
+  offerId: string | null
+}
+
+/** Params for set_usage_auto_reset */
+export interface SetUsageAutoResetParams {
+  accountId: string
+  enabled: boolean
 }
 
 /** Params for set_start_on_boot */

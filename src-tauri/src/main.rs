@@ -905,6 +905,10 @@ async fn run_gui_mode() -> anyhow::Result<()> {
             let usage_poller =
                 ui::usage_poller::UsagePoller::new(usage_tracker.clone(), provider_registry.clone());
             usage_poller.start(app.handle().clone());
+            usage_tracker.set_reset_executor(ui::usage_resets::AppResetExecutor::new(
+                &usage_tracker,
+                &usage_poller,
+            ));
             app.manage(usage_poller);
 
             // Initialize skill manager and script executor
@@ -2506,6 +2510,8 @@ async fn run_gui_mode() -> anyhow::Result<()> {
             ui::commands_usage::get_usage_tracking_config,
             ui::commands_usage::update_usage_tracking_config,
             ui::commands_usage::forget_usage_account,
+            ui::commands_usage::redeem_usage_reset,
+            ui::commands_usage::set_usage_auto_reset,
             // Decision routing
             ui::commands_decision_routing::preview_routing_policy,
             ui::commands_named_routes::get_named_route,

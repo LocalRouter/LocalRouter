@@ -14,6 +14,7 @@ pub mod fetch;
 pub mod headers;
 pub mod plans;
 pub mod providers;
+pub mod resets;
 pub mod tracker;
 pub mod types;
 pub mod view;
@@ -25,9 +26,14 @@ use http::HeaderMap;
 pub use classify::{
     account_for_provider_type, classify, usage_endpoint, Classified, UsageEndpoint,
 };
+pub use resets::{
+    LimitHit, LimitVerdict, RedeemOutcome, ResetEvent, ResetExecutor, ResetPhase, ResetStateView,
+    ResetTrigger,
+};
 pub use tracker::{LedgerEntry, PastWindow, UsageTracker};
 pub use types::{
-    AccountKind, AccountRef, CreditsReading, DataSource, QuotaReading, UsageReport, WindowReading,
+    AccountKind, AccountRef, CreditsReading, DataSource, QuotaReading, ResetInventory, ResetOffer,
+    UsageReport, WindowReading,
 };
 pub use view::{
     PaceStatus, SlotBasis, UsageAccountView, UsageQuotaView, UsageSnapshot, UsageSpendView,
@@ -63,6 +69,14 @@ impl UsageTracker {
         }
         let classified = classify(host, path, request_headers)?;
         self.note_traffic(&classified.account);
+        if classified.account.provider == "anthropic" {
+            if let Some(ua) = request_headers
+                .get(http::header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+            {
+                fetch::note_claude_cli_user_agent(ua);
+            }
+        }
         let scheme = providers::spec_for(&classified.account.provider)
             .filter(|s| s.kind == classified.account.kind)
             .map_or(providers::HeaderScheme::Generic, |s| s.headers);

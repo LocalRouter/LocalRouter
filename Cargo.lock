@@ -6077,6 +6077,7 @@ dependencies = [
 name = "lr-usage"
 version = "0.0.205"
 dependencies = [
+ "async-trait",
  "base64 0.22.1",
  "chrono",
  "dirs 5.0.1",
@@ -6090,6 +6091,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

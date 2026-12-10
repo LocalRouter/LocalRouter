@@ -968,6 +968,22 @@ pub enum TrayUsageShows {
     Remaining,
 }
 
+/// How a usage-limit panel in the menu bar marks an account that has a
+/// usage-limit reset (and whether it is armed to be used automatically).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayResetIndicator {
+    /// A ring beside the panel; filled when armed.
+    #[default]
+    Dot,
+    /// A circular arrow; with a dot in its middle when armed.
+    Arrow,
+    /// A small spare tank beside the gauge; filled when armed.
+    Tank,
+    /// No mark.
+    Off,
+}
+
 /// Parse a `#RRGGBB` (or `RRGGBB`) color.
 pub fn parse_hex_color(value: &str) -> Option<[u8; 3]> {
     let hex = value.trim().trim_start_matches('#');
@@ -1011,6 +1027,9 @@ pub struct TrayStatsConfig {
     /// Whether usage-limit windows show the share used or the share left.
     #[serde(default)]
     pub usage_shows: TrayUsageShows,
+    /// How usage-limit panels mark available (and armed) usage resets.
+    #[serde(default)]
+    pub reset_indicator: TrayResetIndicator,
 }
 
 fn default_tray_stats_items() -> Vec<TrayStatsItem> {
@@ -1029,6 +1048,7 @@ impl Default for TrayStatsConfig {
             color_mode: TrayColorMode::default(),
             provider_colors: std::collections::BTreeMap::new(),
             usage_shows: TrayUsageShows::default(),
+            reset_indicator: TrayResetIndicator::default(),
         }
     }
 }
@@ -1559,6 +1579,27 @@ pub struct UsageTrackingConfig {
     /// automatically, so one the user removed is not added back.
     #[serde(default)]
     pub tray_items_added: Vec<String>,
+    /// Account ids whose usage-limit resets LocalRouter uses on its own
+    /// when a request hits the limit.
+    #[serde(default)]
+    pub auto_reset_accounts: Vec<String>,
+    /// Seconds after a reset is used during which usage-limit errors for
+    /// the account are answered with a retryable error, while the reset
+    /// reaches the provider's servers.
+    #[serde(default = "default_reset_grace_secs")]
+    pub reset_grace_secs: u64,
+    /// After a reset, another is used automatically only once the account
+    /// was seen with at least this share (percent) of its limit left.
+    #[serde(default = "default_reset_rearm_remaining_percent")]
+    pub reset_rearm_remaining_percent: f64,
+}
+
+fn default_reset_grace_secs() -> u64 {
+    60
+}
+
+fn default_reset_rearm_remaining_percent() -> f64 {
+    10.0
 }
 
 fn default_usage_poll_interval_secs() -> u64 {
@@ -1581,6 +1622,9 @@ impl Default for UsageTrackingConfig {
             plans: Default::default(),
             hidden_accounts: Vec::new(),
             tray_items_added: Vec::new(),
+            auto_reset_accounts: Vec::new(),
+            reset_grace_secs: default_reset_grace_secs(),
+            reset_rearm_remaining_percent: default_reset_rearm_remaining_percent(),
         }
     }
 }

@@ -149,9 +149,13 @@ function mockManagedModels(instanceName: string): ProviderManagedModels {
 import type {
   UsageAccountView,
   UsagePollStatus,
+  UsageResetEvent,
+  UsageResetOffer,
   UsageSnapshot,
   UsageTrackingConfig,
   UsageWindowView,
+  RedeemUsageResetParams,
+  SetUsageAutoResetParams,
 } from '@app/types/tauri-commands'
 
 // ---------------------------------------------------------------------------
@@ -168,6 +172,36 @@ let mockUsageConfig: UsageTrackingConfig = {
   plans: {},
   hidden_accounts: [],
   tray_items_added: ['anthropic:subscription|seven_day', 'openai:subscription|seven_day'],
+  auto_reset_accounts: ['openai:subscription'],
+  reset_grace_secs: 60,
+  reset_rearm_remaining_percent: 10,
+}
+
+// Usage resets left per demo account (spent by redeem_usage_reset).
+const mockResetsLeft: Record<string, number> = {
+  'anthropic:subscription': 1,
+  'openai:subscription': 2,
+}
+let mockLastReset: Record<string, UsageResetEvent> = {}
+
+function mockResetFields(id: string, provider: string): Pick<UsageAccountView, 'resets' | 'reset_state'> {
+  const left = mockResetsLeft[id] ?? 0
+  const now = Math.floor(Date.now() / 1000)
+  const offers: UsageResetOffer[] =
+    left === 0
+      ? []
+      : provider === 'anthropic'
+        ? [{ id: 'session_reset', title: 'Weekly session reset', count: 1, expires_at: now + 4 * 86_400, clears: ['five_hour'], usable_now: true }]
+        : [{ id: 'demo-credit', title: 'Full reset (Weekly + 5 hr)', count: left, expires_at: now + 20 * 86_400, clears: [], usable_now: true }]
+  return {
+    resets: { available: left, offers },
+    reset_state: {
+      phase: 'armed',
+      auto: mockUsageConfig.auto_reset_accounts.includes(id),
+      grace_until: null,
+      last: mockLastReset[id] ?? null,
+    },
+  }
 }
 
 function mockUsageWindow(
@@ -237,6 +271,8 @@ function mockUsageAccount(partial: Partial<UsageAccountView> & Pick<UsageAccount
       daily_usd: Array(30).fill(0),
     },
     value_multiplier: null,
+    resets: null,
+    reset_state: null,
     ...partial,
   }
   account.hidden = mockUsageConfig.hidden_accounts.includes(account.id)
@@ -267,6 +303,7 @@ function mockUsageSnapshot(): UsageSnapshot {
         credits: { label: 'Extra usage', balance_usd: null, limit_usd: 20.5, used_usd: 3.25, unlimited: false, currency: 'USD' },
         spend: { last_24h_usd: 31.8, last_7d_usd: 268.4, last_30d_usd: 912.6, month_to_date_usd: 402.1, requests_30d: 18_420, tokens_30d: 912_000_000, daily_usd: Array.from({ length: 30 }, (_, i) => 15 + ((i * 7) % 23)) },
         value_multiplier: 4.56,
+        ...mockResetFields('anthropic:subscription', 'anthropic'),
       }),
       mockUsageAccount({
         id: 'openai:subscription',
@@ -284,6 +321,7 @@ function mockUsageSnapshot(): UsageSnapshot {
         ],
         spend: { last_24h_usd: 18.1, last_7d_usd: 141.9, last_30d_usd: 488.0, month_to_date_usd: 210.4, requests_30d: 6_210, tokens_30d: 402_000_000, daily_usd: Array.from({ length: 30 }, (_, i) => 8 + ((i * 5) % 17)) },
         value_multiplier: 2.44,
+        ...mockResetFields('openai:subscription', 'openai'),
       }),
       mockUsageAccount({
         id: 'openai:api',
@@ -4609,6 +4647,30 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
     return null
   },
   'forget_usage_account': () => true,
+  'redeem_usage_reset': (args?: InvokeArgs): UsageResetEvent => {
+    const { accountId } = (args ?? {}) as unknown as RedeemUsageResetParams
+    const left = mockResetsLeft[accountId] ?? 0
+    const event: UsageResetEvent = {
+      at: Math.floor(Date.now() / 1000),
+      trigger: 'manual',
+      ok: left > 0,
+      outcome: left > 0 ? 'reset' : 'no_credit',
+    }
+    if (left > 0) mockResetsLeft[accountId] = left - 1
+    mockLastReset = { ...mockLastReset, [accountId]: event }
+    setTimeout(() => emit('usage-limits-changed', null), 200)
+    return event
+  },
+  'set_usage_auto_reset': (args?: InvokeArgs) => {
+    const { accountId, enabled } = (args ?? {}) as unknown as SetUsageAutoResetParams
+    const others = mockUsageConfig.auto_reset_accounts.filter(a => a !== accountId)
+    mockUsageConfig = {
+      ...mockUsageConfig,
+      auto_reset_accounts: enabled ? [...others, accountId] : others,
+    }
+    setTimeout(() => emit('usage-limits-changed', null), 100)
+    return null
+  },
   'get_start_on_boot': () => true,
   'set_start_on_boot': () => null,
   'set_client_coding_agent_permission': (args) => {

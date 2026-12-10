@@ -12,8 +12,8 @@ use serde_json::Value;
 
 use crate::headers::{codex_slot_has_data, codex_window, parse_epoch};
 use crate::types::{
-    id_fragment, window_label, window_secs_for, CreditsReading, QuotaReading, UsageReport,
-    WindowReading,
+    id_fragment, window_label, window_secs_for, CreditsReading, QuotaReading, ResetInventory,
+    ResetOffer, UsageReport, WindowReading,
 };
 
 /// Top-level `seven_day_*` buckets that share the main weekly limit and so
@@ -270,7 +270,133 @@ pub fn parse_claude_usage(body: &Value) -> Option<UsageReport> {
                 .or_else(|| Some("USD".to_string())),
         });
     }
+    report.resets = claude_resets(body, crate::tracker::now_secs());
     (!report.is_empty()).then_some(report)
+}
+
+/// Claude's usage-limit resets from `/api/oauth/usage?cedar_ember=1&at_wall=1`:
+/// banked grants (`cedar_ember`) and the weekly session reset
+/// (`juniper_tide`). `None` when the body carries neither block (the request
+/// did not ask for them).
+pub fn claude_resets(body: &Value, now: i64) -> Option<ResetInventory> {
+    let cedar = body.get("cedar_ember").filter(|v| v.is_object());
+    let juniper = body.get("juniper_tide").filter(|v| v.is_object());
+    if cedar.is_none() && juniper.is_none() {
+        return None;
+    }
+    let mut offers = Vec::new();
+    if let Some(cedar) = cedar.filter(|c| c.get("eligible").and_then(Value::as_bool) == Some(true))
+    {
+        for g in cedar
+            .get("grants")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(id) = g
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let left = f64_of(g.get("resets_left")).filter(|n| n.is_finite() && *n >= 0.0);
+            let Some(left) = left.map(|n| n as u32).filter(|n| *n > 0) else {
+                continue;
+            };
+            let paused = g.get("paused").and_then(Value::as_bool) == Some(true);
+            let started = time_of(g.get("starts_at")).is_none_or(|t| t <= now);
+            let expires_at = time_of(g.get("ends_at"));
+            if paused || !started || expires_at.is_some_and(|t| t <= now) {
+                continue;
+            }
+            offers.push(ResetOffer {
+                id: id.to_string(),
+                title: g
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Saved reset")
+                    .to_string(),
+                count: left,
+                expires_at,
+                clears: g
+                    .get("clears")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(claude_window_id)
+                    .collect(),
+                usable_now: g.get("usable_now").and_then(Value::as_bool) != Some(false),
+            });
+        }
+    }
+    if let Some(j) = juniper.filter(|j| j.get("eligible").and_then(Value::as_bool) == Some(true)) {
+        let available = j.get("available").and_then(Value::as_bool) == Some(true);
+        // Offered to this account, but only usable at the session limit.
+        let offered = j.get("arm").and_then(Value::as_str) == Some("reset")
+            && time_of(j.get("next_available_at")).is_none_or(|t| t <= now);
+        if available || offered {
+            offers.push(ResetOffer {
+                id: CLAUDE_SESSION_RESET_ID.to_string(),
+                title: "Weekly session reset".to_string(),
+                count: 1,
+                expires_at: time_of(j.get("weekly_resets_at")),
+                clears: vec!["five_hour".to_string()],
+                usable_now: available,
+            });
+        }
+    }
+    Some(ResetInventory::from_offers(offers))
+}
+
+/// The id LocalRouter gives Claude's weekly session reset.
+pub const CLAUDE_SESSION_RESET_ID: &str = "session_reset";
+
+/// A Claude grant's `clears` entry as a window id.
+fn claude_window_id(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    match lower.as_str() {
+        "session" | "five_hour" | "5h" => "five_hour".to_string(),
+        "weekly" | "week" | "seven_day" | "7d" => "seven_day".to_string(),
+        _ => lower,
+    }
+}
+
+/// ChatGPT `/backend-api/wham/rate-limit-reset-credits`: the reset credits
+/// one by one.
+pub fn parse_codex_reset_credits(body: &Value) -> Option<ResetInventory> {
+    let credits = body.get("credits").and_then(Value::as_array)?;
+    let offers = credits
+        .iter()
+        .filter(|c| {
+            c.get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("available")
+                == "available"
+        })
+        .filter_map(|c| {
+            let id = c
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())?;
+            Some(ResetOffer {
+                id: id.to_string(),
+                title: c
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Usage reset")
+                    .to_string(),
+                count: 1,
+                expires_at: time_of(c.get("expires_at")),
+                clears: Vec::new(),
+                usable_now: true,
+            })
+        })
+        .collect();
+    Some(ResetInventory::from_offers(offers))
 }
 
 /// Claude `/api/oauth/profile`: only the plan tier.
@@ -375,6 +501,15 @@ pub fn parse_codex_usage(body: &Value, now: i64) -> Option<UsageReport> {
         }
     }
     report.credits = body.get("credits").and_then(codex_credits);
+    report.resets = body
+        .get("rate_limit_reset_credits")
+        .filter(|r| r.is_object())
+        .map(|r| ResetInventory {
+            available: f64_of(r.get("available_count"))
+                .filter(|n| n.is_finite() && *n >= 0.0)
+                .map_or(0, |n| n as u32),
+            offers: Vec::new(),
+        });
     (!report.is_empty()).then_some(report)
 }
 
@@ -471,6 +606,72 @@ pub fn parse_copilot_user(body: &Value) -> Option<UsageReport> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn claude_resets_from_grants_and_the_session_reset() {
+        let now = 2_000_000_000;
+        let body = json!({
+            "five_hour": {"utilization": 100, "resets_at": "2033-05-18T05:00:00Z"},
+            "cedar_ember": {
+                "eligible": true,
+                "grants": [
+                    {"id": "g1", "label": "Friend reset", "resets_left": 2, "resets_total": 2,
+                     "starts_at": "2020-01-01T00:00:00Z", "ends_at": "2040-01-01T00:00:00Z",
+                     "clears": ["weekly", "session"], "paused": false, "usable_now": true},
+                    {"id": "paused", "resets_left": 1, "paused": true},
+                    {"id": "expired", "resets_left": 1, "ends_at": "2021-01-01T00:00:00Z"},
+                    {"id": "later", "resets_left": 1, "starts_at": "2040-01-01T00:00:00Z"},
+                    {"id": "empty", "resets_left": 0},
+                    {"resets_left": 3}
+                ]
+            },
+            "juniper_tide": {"eligible": true, "arm": "reset", "available": true,
+                             "weekly_resets_at": "2033-05-20T00:00:00Z", "resets_per_week": 1}
+        });
+        let inv = claude_resets(&body, now).unwrap();
+        assert_eq!(inv.available, 3);
+        assert_eq!(inv.offers.len(), 2);
+        assert_eq!(inv.offers[0].id, "g1");
+        assert_eq!(inv.offers[0].count, 2);
+        assert_eq!(inv.offers[0].clears, vec!["seven_day", "five_hour"]);
+        assert_eq!(inv.offers[1].id, CLAUDE_SESSION_RESET_ID);
+        assert_eq!(inv.offers[1].clears, vec!["five_hour"]);
+
+        // Offered but not at the wall yet: listed, not counted as available.
+        let not_at_wall =
+            json!({"juniper_tide": {"eligible": true, "arm": "reset", "available": false}});
+        let inv = claude_resets(&not_at_wall, now).unwrap();
+        assert_eq!(inv.available, 0);
+        assert!(!inv.offers[0].usable_now);
+        // The control arm and ineligible accounts have none.
+        let control = json!({"juniper_tide": {"eligible": true, "arm": "control", "available": false},
+                             "cedar_ember": {"eligible": false, "grants": [{"id": "x", "resets_left": 1}]}});
+        assert_eq!(
+            claude_resets(&control, now).unwrap(),
+            ResetInventory::default()
+        );
+        // Not asked for: unknown, not zero.
+        assert_eq!(
+            claude_resets(&json!({"five_hour": {"utilization": 1}}), now),
+            None
+        );
+    }
+
+    #[test]
+    fn codex_reset_credits_count_and_list() {
+        let usage = json!({"plan_type": "pro", "rate_limit_reset_credits": {"available_count": 2}});
+        let report = parse_codex_usage(&usage, 0).unwrap();
+        assert_eq!(report.resets.unwrap().available, 2);
+        let list = json!({"credits": [
+            {"id": "c1", "reset_type": "codex_rate_limits", "status": "available",
+             "title": "Full reset (Weekly + 5 hr)", "expires_at": "2033-01-01T00:00:00Z"},
+            {"id": "c2", "status": "redeemed"}
+        ], "available_count": 1, "total_earned_count": 2});
+        let inv = parse_codex_reset_credits(&list).unwrap();
+        assert_eq!(inv.available, 1);
+        assert_eq!(inv.offers[0].title, "Full reset (Weekly + 5 hr)");
+        assert!(inv.offers[0].clears.is_empty());
+    }
 
     #[test]
     fn claude_usage_windows_scoped_limits_and_extra_usage() {

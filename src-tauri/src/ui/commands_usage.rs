@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use lr_config::{ConfigManager, UsageTrackingConfig};
-use lr_usage::{UsageSnapshot, UsageTracker};
-use tauri::{AppHandle, Manager, State};
+use lr_usage::{ResetEvent, UsageSnapshot, UsageTracker};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::ui::usage_poller::{UsagePollStatus, UsagePoller};
 
@@ -75,7 +75,10 @@ pub async fn update_usage_tracking_config(
     Ok(())
 }
 
-/// `incoming` with every `tray_items_added` entry of `current` kept.
+/// `incoming` with every `tray_items_added` entry of `current` kept, and
+/// `current`'s automatic-reset accounts (changed only through
+/// [`set_usage_auto_reset`], also from the tray, so a stale copy cannot
+/// undo one).
 fn merge_usage_config(
     current: &UsageTrackingConfig,
     mut incoming: UsageTrackingConfig,
@@ -85,7 +88,62 @@ fn merge_usage_config(
             incoming.tray_items_added.push(key.clone());
         }
     }
+    incoming.auto_reset_accounts = current.auto_reset_accounts.clone();
+    incoming.reset_grace_secs = incoming.reset_grace_secs.clamp(10, 600);
+    incoming.reset_rearm_remaining_percent =
+        incoming.reset_rearm_remaining_percent.clamp(1.0, 100.0);
     incoming
+}
+
+/// Use a usage-limit reset for an account now. `offer_id` picks one of the
+/// account's resets; without it the best one is used.
+#[tauri::command]
+pub async fn redeem_usage_reset(
+    account_id: String,
+    offer_id: Option<String>,
+    tracker: State<'_, Arc<UsageTracker>>,
+) -> Result<ResetEvent, String> {
+    let tracker = tracker.inner().clone();
+    tracker.redeem_now(&account_id, offer_id.as_deref()).await
+}
+
+/// Turn automatic resets at the usage limit on or off for an account.
+#[tauri::command]
+pub async fn set_usage_auto_reset(
+    account_id: String,
+    enabled: bool,
+    app: AppHandle,
+) -> Result<(), String> {
+    set_auto_reset(&app, &account_id, enabled).await
+}
+
+/// Shared by the command and the tray.
+pub(crate) async fn set_auto_reset<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    account_id: &str,
+    enabled: bool,
+) -> Result<(), String> {
+    let config_manager = app
+        .try_state::<ConfigManager>()
+        .ok_or("Configuration is not available")?;
+    config_manager
+        .update(|cfg| {
+            let accounts = &mut cfg.usage_tracking.auto_reset_accounts;
+            accounts.retain(|a| a != account_id);
+            if enabled {
+                accounts.push(account_id.to_string());
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    config_manager.save().await.map_err(|e| e.to_string())?;
+    if let Some(poller) = app.try_state::<Arc<UsagePoller>>() {
+        poller.apply_config(config_manager.get().usage_tracking);
+    }
+    if let Some(tray) = app.try_state::<Arc<crate::ui::tray_graph_manager::TrayGraphManager>>() {
+        tray.usage_limits_changed();
+    }
+    let _ = app.emit("usage-limits-changed", ());
+    Ok(())
 }
 
 /// Forget everything recorded for one account.

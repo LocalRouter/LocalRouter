@@ -6,7 +6,11 @@ use std::sync::Arc;
 
 use chrono::TimeZone;
 use lr_config::{ConfigManager, TraySource, TrayUsageShows};
-use lr_usage::{AccountKind, UsageSnapshot, UsageTracker, UsageWindowView};
+use lr_usage::{
+    AccountKind, ResetPhase, UsageAccountView, UsageSnapshot, UsageTracker, UsageWindowView,
+};
+
+use crate::ui::tray_graph::ResetBadge;
 use tauri::{AppHandle, Manager};
 
 /// A usage window's current reading, as shown by the tray.
@@ -15,6 +19,29 @@ pub struct LimitReading {
     /// e.g. "Claude Max 20x".
     pub account_title: String,
     pub window: UsageWindowView,
+    /// The account's usage-reset mark.
+    pub badge: Option<ResetBadge>,
+}
+
+/// The reset mark for an account: armed when it has a reset and LocalRouter
+/// will use it at the limit, else available when it has one.
+pub fn reset_badge(account: &UsageAccountView) -> Option<ResetBadge> {
+    let has = account
+        .resets
+        .as_ref()
+        .is_some_and(|r| r.available > 0 || r.offers.iter().any(|o| o.count > 0));
+    if !has {
+        return None;
+    }
+    let armed = account
+        .reset_state
+        .as_ref()
+        .is_some_and(|s| s.auto && s.phase == ResetPhase::Armed);
+    Some(if armed {
+        ResetBadge::Armed
+    } else {
+        ResetBadge::Available
+    })
 }
 
 impl LimitReading {
@@ -62,6 +89,7 @@ pub fn reading_for(snapshot: &UsageSnapshot, source: &TraySource) -> Option<Limi
     Some(LimitReading {
         account_title: a.title.clone(),
         window: w.clone(),
+        badge: reset_badge(a),
     })
 }
 
@@ -82,7 +110,7 @@ pub fn format_remaining(used: f64) -> String {
 
 /// A percentage of the window as the setting reports it: `45%` (used) or
 /// `55% left`.
-fn share(used: f64, shows: TrayUsageShows) -> String {
+pub fn share(used: f64, shows: TrayUsageShows) -> String {
     match shows {
         TrayUsageShows::Used => format_percent(used),
         TrayUsageShows::Remaining => format!("{} left", format_remaining(used)),
@@ -132,6 +160,154 @@ pub fn window_line(window: &UsageWindowView, shows: TrayUsageShows) -> String {
         parts.push(format!("on pace for {}", share(projected, shows)));
     }
     parts.join(" · ")
+}
+
+/// Subscription accounts the tray's Usage menu lists: shown, with limits.
+pub fn menu_accounts(snapshot: &UsageSnapshot) -> Vec<&UsageAccountView> {
+    if !snapshot.enabled {
+        return Vec::new();
+    }
+    snapshot
+        .accounts
+        .iter()
+        .filter(|a| a.kind == AccountKind::Subscription && !a.hidden && !a.windows.is_empty())
+        .collect()
+}
+
+/// The short name an account goes by in the Usage row (`Claude`, `Codex`,
+/// `Copilot`), with its login when the family has several.
+pub fn short_name(account: &UsageAccountView, accounts: &[&UsageAccountView]) -> String {
+    let base = match account.provider.as_str() {
+        "anthropic" => "Claude".to_string(),
+        "openai" => "Codex".to_string(),
+        "github-copilot" => "Copilot".to_string(),
+        _ => account.provider_label.clone(),
+    };
+    let shared = accounts
+        .iter()
+        .filter(|a| a.provider == account.provider)
+        .count()
+        > 1;
+    match (&account.login_label, shared) {
+        (Some(login), true) => format!("{base} ({login})"),
+        _ => base,
+    }
+}
+
+/// An account's fullest current window (the one closest to its limit).
+fn fullest_window(account: &UsageAccountView) -> Option<&UsageWindowView> {
+    account
+        .windows
+        .iter()
+        .filter(|w| !w.stale)
+        .max_by(|a, b| a.used_percent.total_cmp(&b.used_percent))
+}
+
+/// The Usage row: `Usage  Claude 20% · Codex 10%`, each account at its
+/// fullest window.
+pub fn summary_line(snapshot: &UsageSnapshot, shows: TrayUsageShows) -> String {
+    let accounts = menu_accounts(snapshot);
+    let parts: Vec<String> = accounts
+        .iter()
+        .map(|a| {
+            let value = fullest_window(a)
+                .map(|w| share(w.used_percent, shows))
+                .unwrap_or_else(|| "--".to_string());
+            format!("{} {value}", short_name(a, &accounts))
+        })
+        .collect();
+    if parts.is_empty() {
+        "Usage".to_string()
+    } else {
+        format!("Usage    {}", parts.join(" · "))
+    }
+}
+
+/// Whether the account has a reset to use.
+pub fn has_reset(account: &UsageAccountView) -> bool {
+    account
+        .resets
+        .as_ref()
+        .is_some_and(|r| r.available > 0 || r.offers.iter().any(|o| o.count > 0))
+}
+
+/// `2 resets available · next expires Tue 09:00`, or `No resets available`
+/// (`None` when the provider has not said).
+pub fn resets_line(account: &UsageAccountView) -> Option<String> {
+    let inventory = account.resets.as_ref()?;
+    let listed: u32 = inventory.offers.iter().map(|o| o.count).sum();
+    let count = inventory.available.max(listed);
+    if count == 0 {
+        return Some("No resets available".to_string());
+    }
+    let mut line = format!(
+        "{count} reset{} available",
+        if count == 1 { "" } else { "s" }
+    );
+    if inventory.available == 0 {
+        line = format!(
+            "{count} reset{} usable at the limit",
+            if count == 1 { "" } else { "s" }
+        );
+    }
+    if let Some(expiry) = inventory
+        .offers
+        .iter()
+        .filter(|o| o.count > 0)
+        .filter_map(|o| o.expires_at)
+        .min()
+        .and_then(|t| chrono::Local.timestamp_opt(t, 0).single())
+    {
+        line.push_str(&format!(" · next expires {}", expiry.format("%a %H:%M")));
+    }
+    Some(line)
+}
+
+/// What the account's reset guard is doing, when it is worth a line.
+pub fn reset_status_line(account: &UsageAccountView) -> Option<String> {
+    let state = account.reset_state.as_ref()?;
+    let local = |t: i64| {
+        chrono::Local
+            .timestamp_opt(t, 0)
+            .single()
+            .map(|d| d.format("%H:%M").to_string())
+            .unwrap_or_default()
+    };
+    match state.phase {
+        ResetPhase::Redeeming => Some("Using a reset…".to_string()),
+        ResetPhase::Grace => Some(format!(
+            "Reset used {} · taking effect",
+            state.last.as_ref().map(|e| local(e.at)).unwrap_or_default()
+        )),
+        ResetPhase::Spent if state.auto => {
+            Some("Auto-reset waits for usage to recover".to_string())
+        }
+        _ => state
+            .last
+            .as_ref()
+            .filter(|e| !e.ok)
+            .map(|e| format!("Last reset failed: {}", e.outcome)),
+    }
+}
+
+/// Everything the Usage menu shows, to tell when it needs rebuilding.
+pub fn usage_menu_signature(snapshot: &UsageSnapshot, shows: TrayUsageShows) -> String {
+    let mut out = summary_line(snapshot, shows);
+    for a in menu_accounts(snapshot) {
+        out.push('\n');
+        out.push_str(&a.title);
+        for w in &a.windows {
+            out.push('|');
+            out.push_str(&window_line(w, shows));
+        }
+        out.push_str(&format!(
+            "|{:?}|{:?}|{:?}",
+            resets_line(a),
+            reset_status_line(a),
+            a.reset_state.as_ref().map(|s| s.auto)
+        ));
+    }
+    out
 }
 
 /// The window a newly seen subscription contributes to the tray: weekly
@@ -207,7 +383,7 @@ pub async fn sync_tray_items(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lr_usage::{DataSource, PaceStatus, UsageAccountView, UsageSpendView};
+    use lr_usage::{DataSource, PaceStatus, UsageSpendView};
 
     fn window(id: &str, used: f64, stale: bool) -> UsageWindowView {
         UsageWindowView {
@@ -256,6 +432,8 @@ mod tests {
             reports_limits: true,
             spend: UsageSpendView::default(),
             value_multiplier: None,
+            resets: None,
+            reset_state: None,
         }
     }
 

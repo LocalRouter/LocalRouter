@@ -5,7 +5,7 @@ use crate::ui::tray_colors::{TrayPalette, TrayVendor};
 use crate::ui::tray_format::{headline_value, usage_line};
 use crate::ui::tray_graph::{
     platform_graph_config, GraphConfig, GraphLayer, LabelMode, MultiPaneOptions, PaneContent,
-    PaneSpec, StatusDotColors, TrayOverlay, COLOR_FRAME_ALPHA, GRAPH_WIDTH,
+    PaneSpec, ResetBadge, StatusDotColors, TrayOverlay, COLOR_FRAME_ALPHA, GRAPH_WIDTH,
 };
 use crate::ui::tray_usage::LimitReading;
 use chrono::{DateTime, Duration, Utc};
@@ -239,6 +239,9 @@ fn color_mode_graph_config(menu_bar_dark: bool) -> GraphConfig {
         platform_graph_config(menu_bar_dark)
     }
 }
+
+/// A usage-window panel's reading: gauge fill, number text, reset mark.
+type LimitPane = (f32, String, Option<ResetBadge>);
 
 /// Coloring inputs for [`TrayGraphManager::build_panes`].
 struct PaneColors<'a> {
@@ -1085,7 +1088,7 @@ impl TrayGraphManager {
         display_items: &[(TrayStatsItem, String)],
         bars: &[Vec<u64>],
         usage_for: &dyn Fn(&TraySource) -> UsageTotals,
-        limit_for: &dyn Fn(&TraySource) -> Option<(f32, String)>,
+        limit_for: &dyn Fn(&TraySource) -> Option<LimitPane>,
         colors: Option<&PaneColors<'_>>,
     ) -> Vec<PaneSpec> {
         display_items
@@ -1096,12 +1099,13 @@ impl TrayGraphManager {
                 let content = if item.source.is_usage() {
                     let reading = limit_for(&item.source);
                     match stats.display {
-                        TrayDisplay::Graph => {
-                            PaneContent::UsageBar(reading.map(|(fill, _)| fill).unwrap_or(0.0))
-                        }
+                        TrayDisplay::Graph => PaneContent::UsageBar(
+                            reading.as_ref().map(|(fill, _, _)| *fill).unwrap_or(0.0),
+                        ),
                         TrayDisplay::Number => PaneContent::Number(
                             reading
-                                .map(|(_, number)| number)
+                                .as_ref()
+                                .map(|(_, number, _)| number.clone())
                                 .unwrap_or_else(|| "--".to_string()),
                         ),
                     }
@@ -1128,10 +1132,16 @@ impl TrayGraphManager {
                         ),
                     }
                 };
+                let badge = if item.source.is_usage() {
+                    limit_for(&item.source).and_then(|(_, _, badge)| badge)
+                } else {
+                    None
+                };
                 PaneSpec {
                     label: (!item.label_hidden()).then(|| label.clone()),
                     content,
                     accent,
+                    badge,
                 }
             })
             .collect()
@@ -1152,6 +1162,7 @@ impl TrayGraphManager {
                 TrayUsageMetric::Tokens => Some(crate::ui::tray_graph::TOKENS_PER_PIXEL),
                 TrayUsageMetric::Requests | TrayUsageMetric::Cost => None,
             },
+            reset_indicator: stats.reset_indicator,
         }
     }
 
@@ -1226,15 +1237,19 @@ impl TrayGraphManager {
             .collect();
         let usage_for = |s: &TraySource| usage_map.get(s).copied().unwrap_or_default();
         // Usage windows: the real reading when there is one, else a sample.
-        let limit_for = |s: &TraySource| -> Option<(f32, String)> {
+        let limit_for = |s: &TraySource| -> Option<LimitPane> {
             let real = snapshot
                 .as_ref()
                 .and_then(|snap| crate::ui::tray_usage::reading_for(snap, s));
             Some(match real {
-                Some(r) => (r.fill(stats.usage_shows), r.number(stats.usage_shows)),
+                Some(r) => (
+                    r.fill(stats.usage_shows),
+                    r.number(stats.usage_shows),
+                    r.badge,
+                ),
                 None => match stats.usage_shows {
-                    TrayUsageShows::Used => (0.45, "45%".to_string()),
-                    TrayUsageShows::Remaining => (0.55, "55%".to_string()),
+                    TrayUsageShows::Used => (0.45, "45%".to_string(), None),
+                    TrayUsageShows::Remaining => (0.55, "55%".to_string(), None),
                 },
             })
         };
@@ -1498,12 +1513,18 @@ impl TrayGraphManager {
                 .ok_or_else(|| anyhow::anyhow!("Failed to generate static icon with overlay"))?
             }
         } else {
-            let limit_for = |source: &TraySource| -> Option<(f32, String)> {
+            let limit_for = |source: &TraySource| -> Option<LimitPane> {
                 usage_entries
                     .iter()
                     .find(|e| &e.source == source)
                     .and_then(|e| e.limit.as_ref())
-                    .map(|r| (r.fill(stats.usage_shows), r.number(stats.usage_shows)))
+                    .map(|r| {
+                        (
+                            r.fill(stats.usage_shows),
+                            r.number(stats.usage_shows),
+                            r.badge,
+                        )
+                    })
             };
             // One layer per stacked provider, in stacking order.
             let provider_bars: Vec<(image::Rgba<u8>, Vec<u64>)> = stacked_providers
@@ -1553,7 +1574,13 @@ impl TrayGraphManager {
 
         // ---- Tray menu usage section (throttled) ----
         {
-            let menu_text: String = tooltip_lines[1..].join("\n");
+            let mut menu_text: String = tooltip_lines[1..].join("\n");
+            if let Some(snapshot) = usage_snapshot(app_handle) {
+                menu_text.push_str(&crate::ui::tray_usage::usage_menu_signature(
+                    &snapshot,
+                    stats.usage_shows,
+                ));
+            }
             let changed = *self.last_menu_text.read() != menu_text;
             if changed {
                 let due = match *self.last_menu_rebuild.read() {
@@ -1909,7 +1936,7 @@ mod tests {
             &items,
             &bars,
             &|_| UsageTotals::default(),
-            &|_| Some((0.5, "50%".into())),
+            &|_| Some((0.5, "50%".into(), None)),
             Some(&colors),
         );
         assert!(matches!(&panes[0].content, PaneContent::StackedGraph(l) if l.len() == 2));
@@ -1929,7 +1956,7 @@ mod tests {
             &colored,
             &bars,
             &|_| UsageTotals::default(),
-            &|_| Some((0.5, "50%".into())),
+            &|_| Some((0.5, "50%".into(), None)),
             Some(&colors),
         );
         assert!(matches!(panes[0].content, PaneContent::Graph(_)));
@@ -1942,7 +1969,7 @@ mod tests {
             &items,
             &bars,
             &|_| UsageTotals::default(),
-            &|_| Some((0.5, "50%".into())),
+            &|_| Some((0.5, "50%".into(), None)),
             None,
         );
         assert!(mono.iter().all(|p| p.accent.is_none()));

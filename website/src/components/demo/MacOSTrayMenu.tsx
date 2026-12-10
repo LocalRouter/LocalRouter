@@ -7,11 +7,13 @@
  * Key sync points:
  * - Menu item labels and icons (TRAY_INDENT, ICON_PAD patterns)
  * - Menu structure (headers, separators, submenus)
+ * - Usage row + submenu (request lines, per-subscription windows, resets, auto-reset)
+ * - Clients row + submenu (client submenus, Add & Copy Key)
  * - Client submenu structure (Copy ID, settings, quick toggles, MCP, skills, coding agents)
  */
 
 import { useState } from 'react'
-import { ChevronRight, Copy, Settings, ExternalLink } from 'lucide-react'
+import { ChevronRight, Copy, Settings } from 'lucide-react'
 import { mockData } from './mockData'
 import { routingPolicyIssue } from '@app/components/strategy/routing-policy-status'
 import type { RoutingPolicyIssue } from '@app/types/tauri-commands'
@@ -268,11 +270,13 @@ function SubmenuItem({
   isOpen,
   onToggle,
   children,
+  width = 'w-64',
 }: {
   label: string
   isOpen: boolean
   onToggle: () => void
   children: React.ReactNode
+  width?: string
 }) {
   return (
     <div className="relative">
@@ -284,7 +288,7 @@ function SubmenuItem({
         <ChevronRight className="w-3 h-3" />
       </button>
       {isOpen && (
-        <div className="absolute left-full top-0 ml-1 w-64 rounded-md bg-gray-100/95 backdrop-blur-xl shadow-xl border border-gray-300/50">
+        <div className={`absolute left-full top-0 ml-1 ${width} rounded-md bg-gray-100/95 backdrop-blur-xl shadow-xl border border-gray-300/50`}>
           {children}
         </div>
       )}
@@ -292,8 +296,78 @@ function SubmenuItem({
   )
 }
 
+/** Demo subscriptions for the Usage submenu (tray_usage.rs menu lines). */
+const DEMO_SUBSCRIPTIONS = [
+  {
+    id: 'anthropic:subscription',
+    short: 'Claude',
+    title: 'Claude Max 20x',
+    windows: ['5-hour session 37% · resets Thu 18:00', 'Weekly 45% · resets Tue 09:00 · on pace for 82%'],
+    fullest: 45,
+    resets: 1,
+  },
+  {
+    id: 'openai:subscription',
+    short: 'Codex',
+    title: 'ChatGPT Pro',
+    windows: ['5-hour session 12% · resets Thu 20:10', 'Weekly 61% · resets Sun 14:00 · on pace for 98%'],
+    fullest: 61,
+    resets: 2,
+  },
+]
+
+function UsageSubmenu({ onClose }: { onClose: () => void }) {
+  const [auto, setAuto] = useState<Record<string, boolean>>({ 'openai:subscription': true })
+  const [resets, setResets] = useState<Record<string, number>>(
+    Object.fromEntries(DEMO_SUBSCRIPTIONS.map((a) => [a.id, a.resets])),
+  )
+  return (
+    <div className="py-1">
+      <MenuItem label="Usage" disabled />
+      <MenuItem label={`${TRAY_INDENT}ALL   1.2M tok · 0.8k req · $3.1 · 24h`} onClick={onClose} />
+      {mockData.clients.slice(0, 2).map((client, i) => (
+        <MenuItem
+          key={client.id}
+          label={`${TRAY_INDENT}${client.name
+            .replace(/[^A-Za-z0-9]/g, '')
+            .toUpperCase()
+            .slice(0, 4)
+            .padEnd(4)}  ${i === 0 ? '24k tok · 31 req · $0.4 · 24h' : '9.8k tok · 12 req · $0.2 · 24h'}`}
+          onClick={onClose}
+        />
+      ))}
+      {DEMO_SUBSCRIPTIONS.map((a) => {
+        const left = resets[a.id] ?? 0
+        return (
+          <div key={a.id}>
+            <Separator />
+            <MenuItem label={a.title} disabled />
+            {a.windows.map((w) => (
+              <MenuItem key={w} label={`${TRAY_INDENT}${w}`} onClick={onClose} />
+            ))}
+            <MenuItem
+              label={`\u2009\u2009↻\u2009\u2009 ${left === 0 ? 'No resets available' : `${left} reset${left === 1 ? '' : 's'} available`}`}
+              disabled
+            />
+            <MenuItem
+              label={`${TRAY_INDENT}Reset now`}
+              disabled={left === 0}
+              onClick={() => setResets({ ...resets, [a.id]: left - 1 })}
+            />
+            <MenuItem
+              label={auto[a.id] ? '✓  Auto-reset at limit' : `${TRAY_INDENT}Auto-reset at limit`}
+              onClick={() => setAuto({ ...auto, [a.id]: !auto[a.id] })}
+            />
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
 export function MacOSTrayMenu({ onClose }: MacOSTrayMenuProps) {
   const [openSubmenu, setOpenSubmenu] = useState<string | null>(null)
+  const [openClient, setOpenClient] = useState<string | null>(null)
 
   return (
     <>
@@ -313,64 +387,41 @@ export function MacOSTrayMenu({ onClose }: MacOSTrayMenuProps) {
           onClick={onClose}
         />
 
-        {/* Copy URL */}
-        <MenuItem
-          icon={<ExternalLink className="w-3 h-3" />}
-          label="Copy URL"
-          onClick={() => {
-            navigator.clipboard.writeText(
-              `http://${mockData.serverConfig.host}:${mockData.serverConfig.port}`
-            )
-          }}
-        />
-
         <Separator />
 
-        {/* Usage section (tray stats): one line per enabled item */}
-        <div className="px-3 py-1 text-gray-400 cursor-default text-[13px]">
-          Usage
-        </div>
-        <MenuItem label="ALL   1.2M tok · 0.8k req · $3.1 · 24h" onClick={onClose} />
-        {mockData.clients.slice(0, 2).map((client, i) => (
-          <MenuItem
-            key={client.id}
-            label={`${client.name
-              .replace(/[^A-Za-z0-9]/g, '')
-              .toUpperCase()
-              .slice(0, 4)
-              .padEnd(4)}  ${i === 0 ? '24k tok · 31 req · $0.4 · 24h' : '9.8k tok · 12 req · $0.2 · 24h'}`}
-            onClick={onClose}
-          />
-        ))}
+        {/* Usage row: each subscription at its fullest window */}
+        <SubmenuItem
+          label={`Usage    ${DEMO_SUBSCRIPTIONS.map((a) => `${a.short} ${a.fullest}%`).join(' · ')}`}
+          isOpen={openSubmenu === 'usage'}
+          onToggle={() => setOpenSubmenu(openSubmenu === 'usage' ? null : 'usage')}
+          width="w-96"
+        >
+          <UsageSubmenu onClose={onClose} />
+        </SubmenuItem>
+
+        {/* Clients row: client submenus and Add & Copy Key */}
+        <SubmenuItem
+          label="Clients"
+          isOpen={openSubmenu === 'clients'}
+          onToggle={() => setOpenSubmenu(openSubmenu === 'clients' ? null : 'clients')}
+        >
+          <div className="py-1">
+            {mockData.clients.map((client) => (
+              <SubmenuItem
+                key={client.id}
+                label={client.name}
+                isOpen={openClient === client.id}
+                onToggle={() => setOpenClient(openClient === client.id ? null : client.id)}
+              >
+                <ClientSubmenu client={client} />
+              </SubmenuItem>
+            ))}
+            <Separator />
+            <MenuItem icon="+" label="Add && Copy Key" />
+          </div>
+        </SubmenuItem>
 
         <Separator />
-
-        {/* Clients header */}
-        <div className="px-3 py-1 text-gray-400 cursor-default text-[13px]">
-          Clients
-        </div>
-
-        {/* Client submenus */}
-        {mockData.clients.map((client) => (
-          <SubmenuItem
-            key={client.id}
-            label={client.name}
-            isOpen={openSubmenu === client.id}
-            onToggle={() =>
-              setOpenSubmenu(openSubmenu === client.id ? null : client.id)
-            }
-          >
-            <ClientSubmenu client={client} />
-          </SubmenuItem>
-        ))}
-
-        <Separator />
-
-        {/* Add client */}
-        <MenuItem icon="+" label="Add && Copy Key" />
-
-        <Separator />
-
 
         {/* Quit */}
         <MenuItem icon="⏻" label="Quit" />

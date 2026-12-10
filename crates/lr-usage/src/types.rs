@@ -172,6 +172,50 @@ pub struct CreditsReading {
     pub currency: Option<String>,
 }
 
+/// One usage-limit reset the account can use (a Codex reset credit, a
+/// Claude banked grant, or Claude's weekly session reset).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResetOffer {
+    /// The provider's id for it (Codex credit id, Claude grant id, or
+    /// `session_reset` for Claude's weekly session reset).
+    pub id: String,
+    /// e.g. "Full reset (Weekly + 5 hr)".
+    pub title: String,
+    /// Uses left.
+    pub count: u32,
+    /// When it expires (unix seconds).
+    pub expires_at: Option<i64>,
+    /// Window ids it clears (`five_hour`, `seven_day`, …); empty when it
+    /// clears every window.
+    #[serde(default)]
+    pub clears: Vec<String>,
+    /// The provider says it can be used right now.
+    pub usable_now: bool,
+}
+
+/// The usage-limit resets an account has.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ResetInventory {
+    /// Resets that can be used now.
+    pub available: u32,
+    /// The resets one by one, when the provider lists them (a count alone
+    /// leaves this empty).
+    #[serde(default)]
+    pub offers: Vec<ResetOffer>,
+}
+
+impl ResetInventory {
+    /// An inventory from listed offers; `available` counts the usable ones.
+    pub fn from_offers(offers: Vec<ResetOffer>) -> Self {
+        let available = offers
+            .iter()
+            .filter(|o| o.usable_now)
+            .map(|o| o.count)
+            .sum();
+        Self { available, offers }
+    }
+}
+
 /// Everything one response or usage endpoint told us about an account.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct UsageReport {
@@ -185,6 +229,8 @@ pub struct UsageReport {
     /// Who the login belongs to (e.g. the ChatGPT account's email), to tell
     /// accounts of the same family apart in the UI. Not a reading by itself.
     pub login_label: Option<String>,
+    /// Usage-limit resets the account has, when the response says.
+    pub resets: Option<ResetInventory>,
 }
 
 impl UsageReport {
@@ -194,6 +240,7 @@ impl UsageReport {
             && self.quotas.is_empty()
             && self.credits.is_none()
             && self.status.is_none()
+            && self.resets.is_none()
     }
 }
 

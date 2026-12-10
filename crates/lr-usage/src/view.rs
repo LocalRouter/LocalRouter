@@ -5,8 +5,9 @@ use lr_config::UsageTrackingConfig;
 use serde::{Deserialize, Serialize};
 
 use crate::plans::{plan_info, provider_label, subscription_label};
+use crate::resets::ResetStateView;
 use crate::tracker::{AccountState, LedgerEntry, PastWindow, State, StoredWindow};
-use crate::types::{AccountKind, CreditsReading, DataSource};
+use crate::types::{AccountKind, CreditsReading, DataSource, ResetInventory};
 
 /// Average month length, for prorating monthly prices.
 const MONTH_SECS: f64 = 30.44 * 86_400.0;
@@ -141,6 +142,10 @@ pub struct UsageAccountView {
     pub spend: UsageSpendView,
     /// API-equivalent cost of the last 30 days divided by the monthly price.
     pub value_multiplier: Option<f64>,
+    /// Usage-limit resets the account has, when the provider said.
+    pub resets: Option<ResetInventory>,
+    /// Reset state, for accounts whose provider offers resets.
+    pub reset_state: Option<ResetStateView>,
 }
 
 pub(crate) fn build_snapshot(
@@ -235,6 +240,8 @@ fn account_view(
         windows,
         quotas,
         credits: acct.credits.as_ref().map(|(c, _)| c.clone()),
+        resets: acct.resets.as_ref().map(|(r, _)| r.clone()),
+        reset_state: None,
         reports_limits: match crate::providers::spec_for(&acct.provider) {
             Some(s) if s.kind == acct.kind => s.reports_limits(),
             _ => true,

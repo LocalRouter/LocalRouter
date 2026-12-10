@@ -76,6 +76,116 @@ fn format_rate_limit(limit: &lr_config::StrategyRateLimit) -> String {
     }
 }
 
+/// The Usage row and its submenu: request figures first, then one section
+/// per subscription with its windows, resets and the auto-reset switch.
+/// `None` when there is nothing to show.
+fn build_usage_submenu<R: Runtime, M: Manager<R>>(
+    app: &M,
+) -> tauri::Result<Option<tauri::menu::Submenu<R>>> {
+    use crate::ui::tray_usage;
+
+    let graph = app.try_state::<Arc<crate::ui::tray_graph_manager::TrayGraphManager>>();
+    let stats = graph.as_ref().map(|g| g.stats_config()).unwrap_or_default();
+    let traffic: Vec<_> = graph
+        .as_ref()
+        .map(|g| g.usage_entries())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| !e.source.is_usage())
+        .collect();
+    let snapshot = app
+        .try_state::<Arc<lr_usage::UsageTracker>>()
+        .map(|t| t.snapshot());
+    let accounts = snapshot
+        .as_ref()
+        .map(tray_usage::menu_accounts)
+        .unwrap_or_default();
+    if traffic.is_empty() && accounts.is_empty() {
+        return Ok(None);
+    }
+    let shows = stats.usage_shows;
+    let title = snapshot
+        .as_ref()
+        .map(|s| tray_usage::summary_line(s, shows))
+        .unwrap_or_else(|| "Usage".to_string());
+    let mut sub = SubmenuBuilder::new(app, format!("{TRAY_INDENT}{title}"));
+
+    if !traffic.is_empty() {
+        let header = MenuItem::with_id(
+            app,
+            "tray_stats_header",
+            crate::ui::tray_format::usage_header(&stats),
+            false,
+            None::<&str>,
+        )?;
+        sub = sub.item(&header);
+        for entry in &traffic {
+            sub = sub.text(
+                format!("tray_stats_open__{}", entry.source.key()),
+                format!("{}{}", TRAY_INDENT, entry.line(&stats)),
+            );
+        }
+    }
+
+    for account in &accounts {
+        sub = sub.separator();
+        let header = MenuItem::with_id(
+            app,
+            format!("usage_account_header__{}", account.id),
+            &account.title,
+            false,
+            None::<&str>,
+        )?;
+        sub = sub.item(&header);
+        for window in &account.windows {
+            sub = sub.text(
+                format!("usage_window_open__{}|{}", account.id, window.id),
+                format!("{}{}", TRAY_INDENT, tray_usage::window_line(window, shows)),
+            );
+        }
+        let Some(state) = &account.reset_state else {
+            continue;
+        };
+        if let Some(line) = tray_usage::resets_line(account) {
+            let item = MenuItem::with_id(
+                app,
+                format!("usage_resets_info__{}", account.id),
+                format!("{ICON_PAD}↻{ICON_PAD} {line}"),
+                false,
+                None::<&str>,
+            )?;
+            sub = sub.item(&item);
+        }
+        if let Some(line) = tray_usage::reset_status_line(account) {
+            let item = MenuItem::with_id(
+                app,
+                format!("usage_reset_status__{}", account.id),
+                format!("{TRAY_INDENT}{line}"),
+                false,
+                None::<&str>,
+            )?;
+            sub = sub.item(&item);
+        }
+        let can_reset =
+            tray_usage::has_reset(account) && state.phase != lr_usage::ResetPhase::Redeeming;
+        let reset_now = MenuItem::with_id(
+            app,
+            format!("usage_reset_now__{}", account.id),
+            format!("{TRAY_INDENT}Reset now"),
+            can_reset,
+            None::<&str>,
+        )?;
+        sub = sub.item(&reset_now);
+        let auto_label = if state.auto {
+            "✓  Auto-reset at limit".to_string()
+        } else {
+            format!("{TRAY_INDENT}Auto-reset at limit")
+        };
+        sub = sub.text(format!("usage_auto_reset__{}", account.id), auto_label);
+    }
+    Ok(Some(sub.build()?))
+}
+
 /// Build the system tray menu
 pub(crate) fn build_tray_menu<R: Runtime, M: Manager<R>>(
     app: &M,
@@ -122,42 +232,16 @@ pub(crate) fn build_tray_menu<R: Runtime, M: Manager<R>>(
     // 2. Open dashboard (immediately after header)
     menu_builder = menu_builder.text("open_dashboard", format!("{ICON_PAD}⌘{ICON_PAD} Open..."));
 
-    // 3. Copy URL (LLM and MCP)
-    menu_builder = menu_builder.text("copy_url", format!("{ICON_PAD}⧉{ICON_PAD} Copy URL"));
-
-    // 4. Usage section (tray stats): one line per enabled item, in display
-    // order, leading with the configured usage metric. Works on every
-    // platform, including the ones whose tray can't show the wide icon.
-    if let Some(tray_graph_manager) =
-        app.try_state::<Arc<crate::ui::tray_graph_manager::TrayGraphManager>>()
-    {
-        let stats = tray_graph_manager.stats_config();
-        let entries = tray_graph_manager.usage_entries();
-        if !entries.is_empty() {
-            menu_builder = menu_builder.separator();
-            let header = MenuItem::with_id(
-                app,
-                "tray_stats_header",
-                crate::ui::tray_format::usage_header(&stats),
-                false,
-                None::<&str>,
-            )?;
-            menu_builder = menu_builder.item(&header);
-            for entry in &entries {
-                let label = format!("{}{}", TRAY_INDENT, entry.line(&stats));
-                menu_builder =
-                    menu_builder.text(format!("tray_stats_open__{}", entry.source.key()), label);
-            }
-        }
+    // 3. Usage: one row summarizing each subscription's fullest window,
+    // opening the request figures (tray stats lines) and, per subscription,
+    // its windows, usage resets and the automatic-reset switch.
+    menu_builder = menu_builder.separator();
+    if let Some(usage_menu) = build_usage_submenu(app)? {
+        menu_builder = menu_builder.item(&usage_menu);
     }
 
-    // Add separator before clients
-    menu_builder = menu_builder.separator();
-
-    // 6. Clients section
-    let clients_header = MenuItem::with_id(app, "clients_header", "Clients", false, None::<&str>)?;
-    menu_builder = menu_builder.item(&clients_header);
-
+    // 4. Clients: one row opening every client's submenu.
+    let mut clients_submenu = SubmenuBuilder::new(app, format!("{}Clients", TRAY_INDENT));
     // Get client manager and build client list
     if let Some(client_manager) = app.try_state::<Arc<ClientManager>>() {
         let clients: Vec<_> = client_manager
@@ -488,13 +572,15 @@ pub(crate) fn build_tray_menu<R: Runtime, M: Manager<R>>(
 
                 let client_menu = client_submenu.build()?;
                 client_menu.set_enabled(true)?;
-                menu_builder = menu_builder.item(&client_menu);
+                clients_submenu = clients_submenu.item(&client_menu);
             }
+            clients_submenu = clients_submenu.separator();
         }
     }
 
-    // Add "Quick Create & Copy API Key" button (creates with all models, no MCP)
-    menu_builder = menu_builder.text("create_and_copy_api_key", "＋ Add && Copy Key");
+    // "Quick Create & Copy API Key" (creates with all models, no MCP)
+    clients_submenu = clients_submenu.text("create_and_copy_api_key", "＋ Add && Copy Key");
+    menu_builder = menu_builder.item(&clients_submenu.build()?);
 
     // Notifications section (dynamic: health issues, updates, firewall approvals)
     // Only shown with a separator when there are notifications to display.
@@ -636,23 +722,6 @@ pub(crate) fn build_tray_menu<R: Runtime, M: Manager<R>>(
     menu_builder = menu_builder.text("quit", format!("{ICON_PAD}⏻{ICON_PAD} Quit LocalRouter"));
 
     menu_builder.build()
-}
-
-/// Handle copying the server URL to clipboard
-pub(crate) async fn handle_copy_url<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
-    let config_manager = app.state::<ConfigManager>();
-    let config = config_manager.get();
-
-    let url = format!("http://{}:{}", config.server.host, config.server.port);
-
-    if let Err(e) = copy_to_clipboard(&url) {
-        error!("Failed to copy URL to clipboard: {}", e);
-        return Err(tauri::Error::Anyhow(e));
-    }
-
-    info!("Server URL copied to clipboard: {}", url);
-
-    Ok(())
 }
 
 // /// Handle generating a new API key from the system tray

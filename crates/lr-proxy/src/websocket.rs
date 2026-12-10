@@ -1097,6 +1097,43 @@ impl WsSession {
         }
         released
     }
+    /// A usage-limit error event, answered while a usage reset is being
+    /// used for the account: the retryable error event to send instead.
+    fn limit_retry_event(&self, text: &str) -> Option<String> {
+        let usage = self.usage.as_ref()?;
+        let account = self
+            .base
+            .usage_account
+            .as_ref()
+            .filter(|a| lr_usage::resets::supports_resets(a))?;
+        // Cheap pre-check before parsing every server message; the parsed
+        // event decides.
+        if !text.contains("usage_limit_reached") {
+            return None;
+        }
+        let value = serde_json::from_str::<Value>(text).ok()?;
+        if value.get("type").and_then(Value::as_str) != Some("error") {
+            return None;
+        }
+        let status = value
+            .get("status")
+            .or_else(|| value.get("status_code"))
+            .and_then(Value::as_u64)
+            .and_then(|s| u16::try_from(s).ok())?;
+        let hit = lr_usage::resets::detect_limit_hit(
+            account,
+            status,
+            &http::HeaderMap::new(),
+            text.as_bytes(),
+        )?;
+        match usage.on_limit_hit(account, &hit) {
+            lr_usage::LimitVerdict::Retryable { retry_after_secs } => Some(
+                lr_usage::resets::retryable_ws_event(account, retry_after_secs),
+            ),
+            lr_usage::LimitVerdict::PassThrough => None,
+        }
+    }
+
     async fn on_server_message(&self, text: &str) -> lr_types::AppResult<Vec<String>> {
         let json = serde_json::from_str::<Value>(text).ok();
         if let (Some(usage), Some(value)) = (&self.usage, &json) {
@@ -2264,6 +2301,10 @@ where
     /// Deliver one server message to the client.
     async fn on_server_frame(&self, msg: WsMessage) -> Result<(), Stop> {
         let session = &self.session;
+        let msg = match &msg {
+            WsMessage::Text(text) => session.limit_retry_event(text).map_or(msg, WsMessage::Text),
+            _ => msg,
+        };
         let messages = match &msg {
             WsMessage::Text(text) => session.on_server_message(text).await,
             WsMessage::Binary(bytes) => match std::str::from_utf8(bytes) {

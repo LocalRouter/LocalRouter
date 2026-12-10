@@ -382,6 +382,9 @@ impl UsagePoller {
         let result = fetch::fetch_codex_usage(&self.client, &token, account_id.as_deref())
             .await
             .map(|report| with_chatgpt_login(report, &token));
+        let result = self
+            .with_codex_reset_list(result, &token, account_id.as_deref())
+            .await;
         self.finish(id, label, &account, result, source);
     }
 
@@ -512,7 +515,31 @@ impl UsagePoller {
             fetch::fetch_codex_usage(&self.client, &login.access_token, account_id.as_deref())
                 .await
                 .map(|report| with_chatgpt_login(report, &login.access_token));
+        let result = self
+            .with_codex_reset_list(result, &login.access_token, account_id.as_deref())
+            .await;
         self.finish(id, label, &account, result, source);
+    }
+}
+
+impl UsagePoller {
+    /// A ChatGPT usage report with its reset credits listed one by one, when
+    /// it says there are any (the usage endpoint gives only a count). A
+    /// failed list keeps the count.
+    async fn with_codex_reset_list(
+        &self,
+        result: Result<UsageReport, FetchError>,
+        token: &str,
+        account_id: Option<&str>,
+    ) -> Result<UsageReport, FetchError> {
+        let mut report = result?;
+        if report.resets.as_ref().is_some_and(|r| r.available > 0) {
+            match fetch::fetch_codex_reset_credits(&self.client, token, account_id).await {
+                Ok(list) => report.resets = Some(list),
+                Err(e) => tracing::debug!("ChatGPT reset credit list failed: {e}"),
+            }
+        }
+        Ok(report)
     }
 }
 

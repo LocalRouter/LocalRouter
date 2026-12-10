@@ -6,6 +6,7 @@ use image::{codecs::png::PngEncoder, ImageEncoder, Rgba, RgbaImage};
 use std::io::Cursor;
 use tracing::error;
 
+use lr_config::TrayResetIndicator;
 use lr_providers::health_cache::AggregateHealthStatus;
 
 /// Overlay icon to render in the top-left corner of the tray graph
@@ -580,6 +581,17 @@ pub struct PaneSpec {
     /// `None` uses the foreground. Frames, outlines and labels always use
     /// the foreground.
     pub accent: Option<Rgba<u8>>,
+    /// Usage-limit reset mark drawn beside the content.
+    pub badge: Option<ResetBadge>,
+}
+
+/// What a usage-limit panel's reset mark says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetBadge {
+    /// The account has a usage-limit reset.
+    Available,
+    /// It has one, and LocalRouter will use it at the limit.
+    Armed,
 }
 
 /// Per-bar totals of a pane's graph content (`None` for non-graph panes).
@@ -637,6 +649,8 @@ pub struct MultiPaneOptions {
     /// Fixed scale for graph bars (`Some(TOKENS_PER_PIXEL)` for tokens);
     /// `None` always auto-scales to the shared P95.
     pub units_per_pixel: Option<u64>,
+    /// How reset marks are drawn.
+    pub reset_indicator: TrayResetIndicator,
 }
 
 /// How one pane lays out under the current options.
@@ -717,9 +731,24 @@ fn content_width(content: &PaneContent, layout: PaneLayout) -> u32 {
     }
 }
 
+/// Width of the column a reset mark takes beside a pane's content.
+pub const BADGE_WIDTH: u32 = 11;
+/// Gap between the content and the reset mark.
+const BADGE_GAP: u32 = 2;
+
+/// Whether `pane` draws a reset mark under `options`.
+fn shows_badge(pane: &PaneSpec, options: MultiPaneOptions) -> bool {
+    pane.badge.is_some() && options.reset_indicator != TrayResetIndicator::Off
+}
+
 /// Pixel width of one pane. `column` is the shared beside-label width.
 fn pane_width(pane: &PaneSpec, options: MultiPaneOptions, column: u32) -> u32 {
-    let content = content_width(&pane.content, pane_layout(pane, options));
+    let badge = if shows_badge(pane, options) {
+        BADGE_GAP + BADGE_WIDTH
+    } else {
+        0
+    };
+    let content = content_width(&pane.content, pane_layout(pane, options)) + badge;
     match pane_layout(pane, options) {
         PaneLayout::Plain => content,
         PaneLayout::Beside => column + PANE_GAP + content,
@@ -746,6 +775,102 @@ fn draw_label_row(img: &mut RgbaImage, x: u32, width: u32, label: &str, config: 
     let tw = m.text_width(label);
     let lx = x + width.saturating_sub(tw) / 2;
     crate::ui::tray_font::draw_text(img, lx, 0, label, m, config.foreground);
+}
+
+/// Draw a reset mark in the `BADGE_WIDTH`-wide column at `x`, beside a
+/// content box from `top` that is `height` tall. Shapes alone tell the two
+/// states apart (template icons lose color): an outline when a reset is
+/// available, filled when it is armed to be used automatically.
+fn draw_reset_badge(
+    img: &mut RgbaImage,
+    x: u32,
+    top: u32,
+    height: u32,
+    badge: ResetBadge,
+    style: TrayResetIndicator,
+    ink: Rgba<u8>,
+    config: &GraphConfig,
+) {
+    let armed = badge == ResetBadge::Armed;
+    let frame = config.foreground;
+    let mut put = |px: u32, py: u32, color: Rgba<u8>| {
+        if px < img.width() && py < img.height() {
+            img.put_pixel(px, py, color);
+        }
+    };
+    let size = BADGE_WIDTH;
+    match style {
+        TrayResetIndicator::Off => {}
+        TrayResetIndicator::Dot | TrayResetIndicator::Arrow => {
+            // A circle in the top of the column.
+            let c = size as f32 / 2.0;
+            let r_out = c - 0.6;
+            let r_in = r_out - 1.6;
+            let dot = matches!(style, TrayResetIndicator::Dot);
+            for dy in 0..size {
+                for dx in 0..size {
+                    let fx = dx as f32 + 0.5 - c;
+                    let fy = dy as f32 + 0.5 - c;
+                    let d = (fx * fx + fy * fy).sqrt();
+                    let (px, py) = (x + dx, top + 1 + dy);
+                    if dot {
+                        if d <= r_out && (armed || d >= r_in) {
+                            put(px, py, if armed { ink } else { frame });
+                        }
+                        continue;
+                    }
+                    // Circular arrow: the ring with a gap at the upper right,
+                    // an arrowhead at the gap's clockwise end, and a center
+                    // dot when armed.
+                    let angle = fy.atan2(fx).to_degrees(); // 0° = right, -90° = up
+                    let in_gap = (-80.0..=-10.0).contains(&angle);
+                    if d >= r_in && d <= r_out && !in_gap {
+                        put(px, py, frame);
+                    }
+                    if armed && d <= 1.7 {
+                        put(px, py, ink);
+                    }
+                }
+            }
+            if !dot {
+                // Arrowhead pointing down at the ring's right end of the gap.
+                let ax = x + (c + r_out - 0.8) as u32;
+                let ay = top + 1 + c as u32 - 2;
+                for row in 0..3u32 {
+                    for col in 0..=(2 * (2 - row)) {
+                        put(ax + col - (2 - row), ay + row, frame);
+                    }
+                }
+            }
+        }
+        TrayResetIndicator::Tank => {
+            // A small canister beside the gauge: outline (with a cap), its
+            // inside filled when armed.
+            let w = 8u32;
+            let h = (height * 2 / 3).clamp(10, 16);
+            let tx = x + (size - w) / 2;
+            let ty = top + (height - h) / 2 + 1;
+            for dx in 2..w - 2 {
+                put(tx + dx, ty - 2, frame);
+                put(tx + dx, ty - 1, frame);
+            }
+            for dx in 0..w {
+                put(tx + dx, ty, frame);
+                put(tx + dx, ty + h - 1, frame);
+            }
+            for dy in 0..h {
+                put(tx, ty + dy, frame);
+                put(tx + w - 1, ty + dy, frame);
+            }
+            if armed {
+                for dy in 2..h - 2 {
+                    for dx in 2..w - 2 {
+                        put(tx + dx, ty + dy, ink);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Draw an outlined usage gauge with ruler ticks in the box
@@ -870,6 +995,25 @@ pub fn generate_multi_pane(
         };
 
         let ink = pane.accent.unwrap_or(config.foreground);
+        // The reset mark takes the right edge of the content box.
+        let (cw, badge_x) = if shows_badge(pane, options) {
+            let cw = cw - BADGE_GAP - BADGE_WIDTH;
+            (cw, Some(cx + cw + BADGE_GAP))
+        } else {
+            (cw, None)
+        };
+        if let (Some(bx), Some(badge)) = (badge_x, pane.badge) {
+            draw_reset_badge(
+                &mut img,
+                bx,
+                cy,
+                ch,
+                badge,
+                options.reset_indicator,
+                ink,
+                config,
+            );
+        }
         match &pane.content {
             PaneContent::Graph(_) | PaneContent::StackedGraph(_) => {
                 let values = values.as_ref().expect("graph pane has a series");
@@ -1309,6 +1453,7 @@ mod tests {
         MultiPaneOptions {
             labels,
             units_per_pixel: Some(TOKENS_PER_PIXEL),
+            reset_indicator: TrayResetIndicator::Dot,
         }
     }
 
@@ -1317,6 +1462,7 @@ mod tests {
             label: None,
             content: PaneContent::Graph(bars),
             accent: None,
+            badge: None,
         }
     }
 
@@ -1325,6 +1471,7 @@ mod tests {
             label: Some(label.into()),
             content,
             accent: None,
+            badge: None,
         }
     }
 
@@ -1364,6 +1511,7 @@ mod tests {
                 },
             ]),
             accent: None,
+            badge: None,
         }];
         let config = GraphConfig::macos_template();
         let img = decode(
@@ -1406,6 +1554,7 @@ mod tests {
             label: None,
             content: PaneContent::UsageBar(1.0),
             accent: Some(ORANGE),
+            badge: None,
         };
         let img = decode(
             &generate_multi_pane(
@@ -1430,6 +1579,7 @@ mod tests {
             label: Some("A7D".into()),
             content: PaneContent::UsageBar(1.0),
             accent: Some(ORANGE),
+            badge: None,
         };
         let img = decode(
             &generate_multi_pane(
@@ -1912,16 +2062,19 @@ mod tests {
                     },
                 ]),
                 accent: None,
+                badge: None,
             },
             PaneSpec {
                 label: Some("A7D".into()),
                 content: PaneContent::UsageBar(0.7),
                 accent: Some(ORANGE),
+                badge: None,
             },
             PaneSpec {
                 label: Some("O7D".into()),
                 content: PaneContent::UsageBar(0.03),
                 accent: Some(BLUE),
+                badge: None,
             },
         ];
         for (dark, tag) in [(true, "dark"), (false, "light")] {
@@ -1936,6 +2089,7 @@ mod tests {
                 MultiPaneOptions {
                     labels: LabelMode::Beside,
                     units_per_pixel: None,
+                    reset_indicator: TrayResetIndicator::Dot,
                 },
                 &config,
                 TrayOverlay::Warning(StatusDotColors::yellow(dark)),
@@ -1945,6 +2099,119 @@ mod tests {
             let path = format!("/tmp/test_tray_color_{}.png", tag);
             File::create(&path).unwrap().write_all(&png).unwrap();
             println!("Wrote {}", path);
+        }
+    }
+
+    fn badge_panes() -> Vec<PaneSpec> {
+        const ORANGE: Rgba<u8> = Rgba([217, 119, 87, 255]);
+        let pane = |label: &str, content: PaneContent, badge| PaneSpec {
+            label: Some(label.into()),
+            content,
+            accent: Some(ORANGE),
+            badge,
+        };
+        vec![
+            pane("A7D", PaneContent::UsageBar(0.45), None),
+            pane(
+                "A5H",
+                PaneContent::UsageBar(0.62),
+                Some(ResetBadge::Available),
+            ),
+            pane("O7D", PaneContent::UsageBar(0.97), Some(ResetBadge::Armed)),
+            pane(
+                "A5H",
+                PaneContent::Number("62%".into()),
+                Some(ResetBadge::Available),
+            ),
+            pane(
+                "O7D",
+                PaneContent::Number("97%".into()),
+                Some(ResetBadge::Armed),
+            ),
+        ]
+    }
+
+    #[test]
+    fn reset_badges_widen_the_pane_and_tell_states_apart() {
+        let config = GraphConfig::macos_template();
+        for style in [
+            TrayResetIndicator::Dot,
+            TrayResetIndicator::Arrow,
+            TrayResetIndicator::Tank,
+        ] {
+            let options = MultiPaneOptions {
+                reset_indicator: style,
+                ..opts(LabelMode::Off)
+            };
+            let render = |badge| {
+                let pane = PaneSpec {
+                    label: None,
+                    content: PaneContent::UsageBar(0.5),
+                    accent: None,
+                    badge,
+                };
+                decode(
+                    &generate_multi_pane(&[pane], options, &config, TrayOverlay::None, false)
+                        .unwrap(),
+                )
+            };
+            let plain = render(None);
+            let available = render(Some(ResetBadge::Available));
+            let armed = render(Some(ResetBadge::Armed));
+            assert_eq!(plain.width(), GAUGE_THICKNESS);
+            assert_eq!(available.width(), GAUGE_THICKNESS + BADGE_GAP + BADGE_WIDTH);
+            let inked = |img: &RgbaImage| img.pixels().filter(|p| p[3] != 0).count();
+            assert!(inked(&available) > inked(&plain), "{style:?}");
+            assert!(inked(&armed) > inked(&available), "{style:?}");
+        }
+        // Off draws nothing and takes no room.
+        let off = MultiPaneOptions {
+            reset_indicator: TrayResetIndicator::Off,
+            ..opts(LabelMode::Off)
+        };
+        let pane = PaneSpec {
+            label: None,
+            content: PaneContent::UsageBar(0.5),
+            accent: None,
+            badge: Some(ResetBadge::Armed),
+        };
+        assert_eq!(multi_pane_width(&[pane], off), GAUGE_THICKNESS);
+    }
+
+    #[test]
+    #[ignore] // Run with: cargo test write_reset_badge_previews -- --ignored
+    fn write_reset_badge_previews() {
+        use std::fs::File;
+        use std::io::Write;
+        for (style, name) in [
+            (TrayResetIndicator::Dot, "dot"),
+            (TrayResetIndicator::Arrow, "arrow"),
+            (TrayResetIndicator::Tank, "tank"),
+        ] {
+            for (labels, layout) in [(LabelMode::Above, "above"), (LabelMode::Beside, "beside")] {
+                for (dark, tag) in [(true, "dark"), (false, "light")] {
+                    let fg = if dark { 255 } else { 0 };
+                    let config = GraphConfig {
+                        foreground: Rgba([fg, fg, fg, 255]),
+                        background: Rgba([0, 0, 0, 0]),
+                        frame: Some(Rgba([fg, fg, fg, COLOR_FRAME_ALPHA])),
+                    };
+                    let png = generate_multi_pane(
+                        &badge_panes(),
+                        MultiPaneOptions {
+                            labels,
+                            units_per_pixel: None,
+                            reset_indicator: style,
+                        },
+                        &config,
+                        TrayOverlay::None,
+                        dark,
+                    )
+                    .unwrap();
+                    let path = format!("/tmp/tray_reset_{name}_{layout}_{tag}.png");
+                    File::create(&path).unwrap().write_all(&png).unwrap();
+                }
+            }
         }
     }
 

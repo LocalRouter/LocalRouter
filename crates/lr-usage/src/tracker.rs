@@ -11,8 +11,10 @@ use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
+use crate::resets::{Guard, ResetExecutor};
 use crate::types::{
-    AccountKind, AccountRef, CreditsReading, DataSource, QuotaReading, UsageReport, WindowReading,
+    AccountKind, AccountRef, CreditsReading, DataSource, QuotaReading, ResetInventory, UsageReport,
+    WindowReading,
 };
 use crate::view::{self, UsageSnapshot};
 
@@ -133,6 +135,9 @@ pub(crate) struct AccountState {
     pub credits: Option<(CreditsReading, i64)>,
     #[serde(default)]
     pub status: Option<(String, i64)>,
+    /// Usage-limit resets the account has, and when that was read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets: Option<(ResetInventory, i64)>,
     /// Source → last time it reported.
     #[serde(default)]
     pub sources: BTreeMap<DataSource, i64>,
@@ -155,6 +160,7 @@ impl AccountState {
             quotas: BTreeMap::new(),
             credits: None,
             status: None,
+            resets: None,
             sources: BTreeMap::new(),
             first_seen: now,
             last_seen: now,
@@ -247,6 +253,9 @@ pub struct UsageTracker {
     persist_lock: Mutex<()>,
     /// Stops the maintenance task.
     shutdown: CancellationToken,
+    /// Account id → its usage-reset guard (see [`crate::resets`]).
+    pub(crate) reset_guards: Mutex<HashMap<String, Guard>>,
+    pub(crate) reset_executor: RwLock<Option<Arc<dyn ResetExecutor>>>,
 }
 
 impl UsageTracker {
@@ -269,6 +278,8 @@ impl UsageTracker {
             last_prune: AtomicI64::new(0),
             persist_lock: Mutex::new(()),
             shutdown: CancellationToken::new(),
+            reset_guards: Mutex::new(HashMap::new()),
+            reset_executor: RwLock::new(None),
         }
     }
 
@@ -324,9 +335,9 @@ impl UsageTracker {
             return;
         }
         let mut changed = false;
-        {
+        let key = {
             let mut state = self.state.write();
-            let (_, acct) = state.account_mut(account, now);
+            let (key, acct) = state.account_mut(account, now);
             acct.last_seen = now;
             acct.sources.insert(source, now);
             if let Some(label) = &report.login_label {
@@ -375,11 +386,84 @@ impl UsageTracker {
                 changed |= acct.status.as_ref().map(|(s, _)| s) != Some(s);
                 acct.status = Some((s.clone(), now));
             }
+            if let Some(inventory) = &report.resets {
+                let mut inventory = inventory.clone();
+                // A bare count (Codex's usage endpoint) keeps the list read
+                // earlier while the count still matches it.
+                if let Some((previous, _)) = &acct.resets {
+                    if inventory.offers.is_empty()
+                        && !previous.offers.is_empty()
+                        && previous.available == inventory.available
+                    {
+                        inventory.offers = previous.offers.clone();
+                    }
+                }
+                changed |= acct.resets.as_ref().map(|(r, _)| r) != Some(&inventory);
+                acct.resets = Some((inventory, now));
+            }
+            key
+        };
+        let max_used = report
+            .windows
+            .iter()
+            .filter_map(|w| sanitize_window(w, now))
+            .map(|w| w.used_percent)
+            .reduce(f64::max);
+        if let Some(max_used) = max_used {
+            self.observe_for_resets(&key, max_used, now);
         }
         self.dirty.store(true, Ordering::Relaxed);
         if changed {
             self.mark_changed();
         }
+    }
+
+    /// The usage-limit resets `account_id` has, as last read.
+    pub fn reset_inventory(&self, account_id: &str) -> Option<ResetInventory> {
+        let state = self.state.read();
+        state
+            .accounts
+            .get(account_id)
+            .and_then(|a| a.resets.as_ref())
+            .map(|(r, _)| r.clone())
+    }
+
+    /// The account stored under `account_id`.
+    pub fn account_ref(&self, account_id: &str) -> Option<AccountRef> {
+        let state = self.state.read();
+        let a = state.accounts.get(account_id)?;
+        Some(AccountRef {
+            provider: a.provider.clone(),
+            kind: a.kind,
+            login: a.login.clone(),
+        })
+    }
+
+    /// Take one used reset off `account_id`'s inventory until the provider
+    /// is asked again.
+    pub(crate) fn spend_reset(&self, account_id: &str, offer_id: Option<&str>) {
+        let mut state = self.state.write();
+        let Some((inventory, _)) = state
+            .accounts
+            .get_mut(account_id)
+            .and_then(|a| a.resets.as_mut())
+        else {
+            return;
+        };
+        let spent = match offer_id {
+            Some(id) => inventory.offers.iter_mut().find(|o| o.id == id),
+            None => inventory
+                .offers
+                .iter_mut()
+                .find(|o| o.usable_now && o.count > 0),
+        };
+        if let Some(offer) = spent {
+            offer.count = offer.count.saturating_sub(1);
+            let id = offer.id.clone();
+            inventory.offers.retain(|o| o.count > 0 || o.id != id);
+        }
+        inventory.available = inventory.available.saturating_sub(1);
+        self.dirty.store(true, Ordering::Relaxed);
     }
 
     /// The id `account` is shown and configured under (see
@@ -466,12 +550,29 @@ impl UsageTracker {
     }
 
     pub(crate) fn snapshot_at(&self, now: i64) -> UsageSnapshot {
-        let config = self.config.read();
-        let state = self.state.read();
-        view::build_snapshot(&state, &config, self.is_enabled(), now)
+        let mut snapshot = {
+            let config = self.config.read();
+            let state = self.state.read();
+            view::build_snapshot(&state, &config, self.is_enabled(), now)
+        };
+        let auto = self.config.read().auto_reset_accounts.clone();
+        for account in &mut snapshot.accounts {
+            let supports = AccountRef::from_id(&account.id)
+                .map(|a| AccountRef {
+                    provider: account.provider.clone(),
+                    kind: account.kind,
+                    ..a
+                })
+                .is_some_and(|a| crate::resets::supports_resets(&a));
+            if supports {
+                account.reset_state =
+                    Some(self.reset_state_view(&account.id, now, auto.contains(&account.id)));
+            }
+        }
+        snapshot
     }
 
-    fn mark_changed(&self) {
+    pub(crate) fn mark_changed(&self) {
         self.notify_pending.store(true, Ordering::Relaxed);
         self.flush_notify(now_secs());
     }

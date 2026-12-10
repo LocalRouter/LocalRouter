@@ -34,6 +34,7 @@ pub mod tray_menu_keeper;
 pub mod tray_support;
 pub mod tray_usage;
 pub mod usage_poller;
+pub mod usage_resets;
 
 pub mod commands_decision_routing;
 pub mod commands_named_routes;

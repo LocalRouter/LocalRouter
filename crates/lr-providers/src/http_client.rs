@@ -8,6 +8,7 @@
 use lr_types::{current_outbound_trace, AppError, AppResult, TRACE_HEADER};
 use reqwest::Client;
 use reqwest_middleware::{ClientBuilder, ClientWithMiddleware, Middleware, Next};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Adds `X-LocalRouter-Trace` to outgoing requests when a request trace is in
@@ -67,17 +68,72 @@ impl Middleware for UsageObserverMiddleware {
         let path = req.url().path().to_string();
         let request_headers = req.headers().clone();
         let result = next.run(req, extensions).await;
-        if let Ok(resp) = &result {
-            tracker.observe_response(
-                &host,
-                &path,
-                &request_headers,
-                resp.headers(),
-                lr_usage::DataSource::GatewayHeaders,
-            );
+        let Ok(resp) = result else {
+            return result;
+        };
+        let account = tracker.observe_response(
+            &host,
+            &path,
+            &request_headers,
+            resp.headers(),
+            lr_usage::DataSource::GatewayHeaders,
+        );
+        let status = resp.status().as_u16();
+        match account.filter(|a| lr_usage::resets::may_be_limit_hit(a, status)) {
+            Some(account) => Ok(answer_limit_hit(tracker, &account, resp).await),
+            None => Ok(resp),
         }
-        result
     }
+}
+
+/// A subscription's usage-limit error, read whole: while a usage reset is
+/// being used for the account it becomes a retryable 503 (which reaches
+/// the client as a retryable 502 with `Retry-After`); otherwise the
+/// provider's answer, unchanged.
+async fn answer_limit_hit(
+    tracker: &Arc<lr_usage::UsageTracker>,
+    account: &lr_usage::AccountRef,
+    resp: reqwest::Response,
+) -> reqwest::Response {
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let version = resp.version();
+    let body = resp.bytes().await.unwrap_or_default();
+    let verdict = lr_usage::resets::detect_limit_hit(account, status.as_u16(), &headers, &body)
+        .map(|hit| tracker.on_limit_hit(account, &hit));
+    let mut out = match verdict {
+        Some(lr_usage::LimitVerdict::Retryable { retry_after_secs }) => {
+            tracing::info!(
+                "Usage limit reached for {}; a usage reset is being used, answering with a retryable error",
+                account.id()
+            );
+            let (status, content_type, body) = lr_usage::resets::retryable_response(account);
+            let mut out = http::Response::new(body);
+            *out.status_mut() =
+                http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::SERVICE_UNAVAILABLE);
+            out.headers_mut().insert(
+                http::header::CONTENT_TYPE,
+                http::HeaderValue::from_static(content_type),
+            );
+            out.headers_mut().insert(
+                http::header::RETRY_AFTER,
+                http::HeaderValue::from(retry_after_secs),
+            );
+            out
+        }
+        _ => {
+            let mut out = http::Response::new(body.to_vec());
+            *out.status_mut() = status;
+            *out.headers_mut() = headers;
+            // The body is already decoded and whole.
+            out.headers_mut().remove(http::header::CONTENT_LENGTH);
+            out.headers_mut().remove(http::header::CONTENT_ENCODING);
+            out.headers_mut().remove(http::header::TRANSFER_ENCODING);
+            out
+        }
+    };
+    *out.version_mut() = version;
+    reqwest::Response::from(out)
 }
 
 /// GET a provider's usage endpoint as a usage poll (not counted as

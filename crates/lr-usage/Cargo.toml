@@ -21,6 +21,8 @@ tokio-util = { workspace = true }
 reqwest = { workspace = true }
 http = { workspace = true }
 dirs = { workspace = true }
+uuid = { workspace = true }
+async-trait = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3.8"

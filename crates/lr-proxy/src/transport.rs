@@ -850,9 +850,31 @@ async fn proxy_request(
         return Response::from_parts(rparts, empty);
     }
 
-    let (rparts, rbody) = resp.into_parts();
+    let (mut rparts, rbody) = resp.into_parts();
     let status = rparts.status.as_u16();
     base.usage_account = observe_usage(&rparts.headers);
+    let mut rbody: UpstreamResponseBody = rbody.map_err(Into::into).boxed_unsync();
+    // A subscription's usage-limit error is read whole: while a usage reset
+    // is being used for the account it is answered with a retryable error.
+    let mut limit_retry: Option<(Bytes, u64)> = None;
+    if let (Some(tracker), Some(account)) = (ctx.usage.as_ref(), base.usage_account.as_ref()) {
+        if lr_usage::resets::may_be_limit_hit(account, status) {
+            let bytes = read_limit_error(rbody).await;
+            let verdict =
+                lr_usage::resets::detect_limit_hit(account, status, &rparts.headers, &bytes)
+                    .map(|hit| tracker.on_limit_hit(account, &hit));
+            if let Some(lr_usage::LimitVerdict::Retryable { retry_after_secs }) = verdict {
+                limit_retry = Some((bytes.clone(), retry_after_secs));
+            }
+            // The body read may have stopped short; hyper frames the
+            // buffered copy itself.
+            rparts.headers.remove(hyper::header::CONTENT_LENGTH);
+            rparts.headers.remove(hyper::header::TRANSFER_ENCODING);
+            rbody = Full::new(bytes)
+                .map_err(|e: Infallible| match e {})
+                .boxed_unsync();
+        }
+    }
     // A streamed body sent chunked that the upstream refused for lacking a
     // length: later ones to this host are held and sent with one.
     let chunked_stream = request_progress.stream.as_ref().is_some_and(|p| !p.sized());
@@ -884,6 +906,32 @@ async fn proxy_request(
     recorded.status = Some(status);
     recorded.response_is_sse = is_sse;
     recorded.response_is_ndjson = is_ndjson;
+    if let Some((original, retry_after_secs)) = limit_retry {
+        let account = recorded
+            .usage_account
+            .clone()
+            .expect("a usage-limit hit has an account");
+        // The monitor shows the provider's answer and what the client got.
+        let mut ex = recorded;
+        ex.response_body = (!original.is_empty()).then(|| original.to_vec());
+        ex.error = Some(format!(
+            "Usage limit reached; a usage reset is being used, so the client got a retryable 503 (Retry-After: {retry_after_secs}s)"
+        ));
+        request_progress.apply(&mut ex);
+        ex.latency_ms = Some(started.elapsed().as_millis() as u64);
+        let interceptor = ctx.interceptor.clone();
+        tokio::spawn(async move {
+            interceptor.on_response(&ex).await;
+        });
+        pending.disarm();
+        let (status, content_type, body) = lr_usage::resets::retryable_response(&account);
+        let mut response = synthesized_response(status, content_type, body);
+        response.headers_mut().insert(
+            hyper::header::RETRY_AFTER,
+            hyper::header::HeaderValue::from(retry_after_secs),
+        );
+        return response;
+    }
     let request_capture = request_progress;
     let on_end: Box<dyn FnOnce(crate::tap::Capture) + Send> = Box::new(move |mut capture| {
         let response_tail = capture.take_tail();
@@ -1092,6 +1140,32 @@ fn expects_continue(headers: &hyper::HeaderMap) -> bool {
 }
 
 /// A fully buffered request body for the upstream.
+/// An upstream response body, boxed so a buffered one can stand in for it.
+type UpstreamResponseBody =
+    http_body_util::combinators::UnsyncBoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>;
+
+/// Most of a usage-limit error body that is read to classify it.
+const MAX_LIMIT_ERROR_BODY: usize = 256 * 1024;
+
+/// A (small) usage-limit error body, read whole. What arrived before a read
+/// error, a timeout or the size cap is kept.
+async fn read_limit_error(mut body: UpstreamResponseBody) -> Bytes {
+    let mut out = Vec::new();
+    let read = async {
+        while let Some(frame) = body.frame().await {
+            let Ok(frame) = frame else { break };
+            if let Ok(data) = frame.into_data() {
+                out.extend_from_slice(&data);
+                if out.len() >= MAX_LIMIT_ERROR_BODY {
+                    break;
+                }
+            }
+        }
+    };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), read).await;
+    Bytes::from(out)
+}
+
 fn buffered_body(bytes: Bytes) -> UpstreamBody {
     Full::new(bytes)
         .map_err(|e: Infallible| match e {})

@@ -2,13 +2,27 @@ import { useEffect, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { toast } from 'sonner'
 import { Gauge, KeyRound, OctagonAlert, RefreshCw, RotateCcw, Settings2 } from 'lucide-react'
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog'
+import { Switch } from '@/components/ui/switch'
 import ProviderIcon from '@/components/ProviderIcon'
 import { Button } from '@/components/ui/Button'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
 import type {
+  RedeemUsageResetParams,
+  SetUsageAutoResetParams,
   UpdateUsageTrackingConfigParams,
   UsageAccountView,
+  UsageResetEvent,
   UsagePaceStatus,
   UsageQuotaView,
   UsageTrackingConfig,
@@ -290,6 +304,7 @@ function AccountCard({
         <QuotaRow key={q.id} quota={q} now={now} />
       ))}
       {a.credits && <CreditsRow credits={a.credits} />}
+      {a.reset_state && <ResetsRow account={a} title={title} />}
       {awaitingLimits(a) && (
         <Tooltip>
           <TooltipTrigger asChild>
@@ -511,6 +526,128 @@ function CreditsRow({ credits: c }: { credits: NonNullable<UsageAccountView['cre
     <div className="flex items-baseline gap-2 text-xs">
       <span className="text-muted-foreground">{c.label}</span>
       <span className="ml-auto tabular-nums">{text}</span>
+    </div>
+  )
+}
+
+/** Total resets the account has (usable now or at the limit). */
+function resetCount(a: UsageAccountView): number {
+  const r = a.resets
+  if (!r) return 0
+  const listed = r.offers.reduce((sum, o) => sum + o.count, 0)
+  return Math.max(r.available, listed)
+}
+
+/** What the reset guard is doing, when worth saying. */
+function resetStatus(a: UsageAccountView): string | null {
+  const s = a.reset_state
+  if (!s) return null
+  if (s.phase === 'redeeming') return 'Using a reset…'
+  if (s.phase === 'grace') return 'Reset used · taking effect'
+  if (s.phase === 'spent' && s.auto) return 'Auto-reset waits for usage to recover'
+  if (s.last && !s.last.ok) return `Last reset failed: ${s.last.outcome}`
+  return null
+}
+
+/** Usage-limit resets: how many, use one now, and automatic use at the limit. */
+function ResetsRow({ account: a, title }: { account: UsageAccountView; title: string }) {
+  const [confirming, setConfirming] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const state = a.reset_state!
+  const count = resetCount(a)
+  const known = a.resets !== null
+  const nextExpiry = a.resets?.offers
+    .filter((o) => o.count > 0 && o.expires_at !== null)
+    .map((o) => o.expires_at as number)
+    .sort((x, y) => x - y)[0]
+  const status = resetStatus(a)
+
+  const redeem = async () => {
+    setBusy(true)
+    try {
+      const event = await invoke<UsageResetEvent>('redeem_usage_reset', {
+        accountId: a.id,
+        offerId: null,
+      } satisfies RedeemUsageResetParams)
+      if (event.ok) {
+        toast.success(`${title}: usage reset (${event.outcome})`)
+      } else {
+        toast.error(`${title}: reset not used (${event.outcome})`)
+      }
+    } catch (e) {
+      toast.error(`${title}: ${e}`)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const setAuto = async (enabled: boolean) => {
+    try {
+      await invoke('set_usage_auto_reset', {
+        accountId: a.id,
+        enabled,
+      } satisfies SetUsageAutoResetParams)
+    } catch (e) {
+      toast.error(`Failed to update auto-reset: ${e}`)
+    }
+  }
+
+  return (
+    <div className="flex flex-col gap-1 text-xs">
+      <div className="flex items-center gap-2">
+        <RotateCcw className="h-3 w-3 shrink-0 text-muted-foreground" />
+        <span className="text-muted-foreground">
+          {!known
+            ? 'Resets: not reported yet'
+            : count === 0
+              ? 'No resets available'
+              : `${count} reset${count === 1 ? '' : 's'} available`}
+          {nextExpiry !== undefined && (
+            <> · expires {new Date(nextExpiry * 1000).toLocaleDateString()}</>
+          )}
+        </span>
+        <Button
+          size="sm"
+          variant="outline"
+          className="ml-auto h-6 px-2 text-xs"
+          disabled={count === 0 || busy || state.phase === 'redeeming'}
+          onClick={() => setConfirming(true)}
+        >
+          Reset now
+        </Button>
+      </div>
+      <div className="flex items-center gap-2">
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <label className="flex cursor-pointer items-center gap-2 text-muted-foreground">
+              <Switch checked={state.auto} onCheckedChange={setAuto} aria-label="Auto-reset at limit" />
+              Auto-reset at limit
+            </label>
+          </TooltipTrigger>
+          <TooltipContent className="max-w-xs text-xs">
+            When a request hits the usage limit, LocalRouter uses one reset and answers requests that
+            hit the limit for the next minute with a retryable error, so clients retry once the reset
+            takes effect. Another reset is used only after usage was seen below the limit again.
+          </TooltipContent>
+        </Tooltip>
+        {status && <span className="ml-auto truncate text-muted-foreground">{status}</span>}
+      </div>
+
+      <AlertDialog open={confirming} onOpenChange={setConfirming}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Use a usage reset?</AlertDialogTitle>
+            <AlertDialogDescription>
+              This uses one of {title}&apos;s {count} usage-limit reset{count === 1 ? '' : 's'}. A used
+              reset cannot be given back.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction onClick={redeem}>Use reset</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   )
 }
