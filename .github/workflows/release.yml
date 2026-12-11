@@ -465,8 +465,13 @@ jobs:
           echo "Created latest.json:"
           cat release-assets/latest.json
 
+      # The action creates the release as a draft, uploads every asset, and
+      # only then publishes it, so /releases/latest (where the updater reads
+      # latest.json) never points at a release with missing assets. Creating
+      # and publishing the release are retried on transient errors, and a
+      # rerun of this job resumes the draft that a failed attempt left behind.
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: v${{ needs.version-bump.outputs.version }}
           name: LocalRouter v${{ needs.version-bump.outputs.version }}
