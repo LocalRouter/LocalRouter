@@ -21,7 +21,7 @@ use lr_mcp::manager::McpServerManager;
 use lr_providers::health_cache::{AggregateHealthStatus, ItemHealthStatus};
 use std::sync::Arc;
 use tauri::{
-    menu::{MenuBuilder, MenuItem, SubmenuBuilder},
+    menu::{IconMenuItem, MenuBuilder, MenuItem, SubmenuBuilder},
     AppHandle, Emitter, Manager, Runtime,
 };
 use tracing::{debug, error, info};
@@ -127,6 +127,7 @@ fn build_usage_submenu<R: Runtime, M: Manager<R>>(
         }
     }
 
+    let now = chrono::Utc::now().timestamp();
     for account in &accounts {
         sub = sub.separator();
         let header = MenuItem::with_id(
@@ -137,7 +138,7 @@ fn build_usage_submenu<R: Runtime, M: Manager<R>>(
             None::<&str>,
         )?;
         sub = sub.item(&header);
-        for window in &account.windows {
+        for window in tray_usage::menu_windows(account, now) {
             sub = sub.text(
                 format!("usage_window_open__{}|{}", account.id, window.id),
                 format!("{}{}", TRAY_INDENT, tray_usage::window_line(window, shows)),
@@ -146,12 +147,32 @@ fn build_usage_submenu<R: Runtime, M: Manager<R>>(
         let Some(state) = &account.reset_state else {
             continue;
         };
-        if let Some(line) = tray_usage::resets_line(account) {
-            let item = MenuItem::with_id(
+        // One row per kind of reset, with the menu-bar mark as its icon.
+        let busy = state.phase == lr_usage::ResetPhase::Redeeming;
+        for kind in account.reset_kinds.iter().filter(|k| k.count > 0) {
+            let (line, enabled) = tray_usage::reset_kind_line(kind, busy, now);
+            let item = IconMenuItem::with_id(
                 app,
-                format!("usage_resets_info__{}", account.id),
-                format!("{ICON_PAD}↻{ICON_PAD} {line}"),
-                false,
+                format!(
+                    "usage_reset_use__{}|{}",
+                    account.id,
+                    kind.offer_id.as_deref().unwrap_or("")
+                ),
+                line,
+                enabled,
+                Some(reset_menu_icon(false)),
+                None::<&str>,
+            )?;
+            sub = sub.item(&item);
+        }
+        // The switch carries the armed mark (arrow and dot).
+        if tray_usage::shows_auto_reset(account) {
+            let item = IconMenuItem::with_id(
+                app,
+                format!("usage_auto_reset__{}", account.id),
+                tray_usage::auto_reset_line(account),
+                true,
+                Some(reset_menu_icon(true)),
                 None::<&str>,
             )?;
             sub = sub.item(&item);
@@ -166,24 +187,20 @@ fn build_usage_submenu<R: Runtime, M: Manager<R>>(
             )?;
             sub = sub.item(&item);
         }
-        let can_reset =
-            tray_usage::has_reset(account) && state.phase != lr_usage::ResetPhase::Redeeming;
-        let reset_now = MenuItem::with_id(
-            app,
-            format!("usage_reset_now__{}", account.id),
-            format!("{TRAY_INDENT}Reset now"),
-            can_reset,
-            None::<&str>,
-        )?;
-        sub = sub.item(&reset_now);
-        let auto_label = if state.auto {
-            "✓  Auto-reset at limit".to_string()
-        } else {
-            format!("{TRAY_INDENT}Auto-reset at limit")
-        };
-        sub = sub.text(format!("usage_auto_reset__{}", account.id), auto_label);
     }
     Ok(Some(sub.build()?))
+}
+
+/// The menu-bar reset mark as a menu icon: the plain arrow for a reset, with
+/// the dot for automatic resets, so the menu explains the mark. Menu icons
+/// are not template images, so it is drawn in a gray that reads on light
+/// and dark menus.
+fn reset_menu_icon(armed: bool) -> tauri::image::Image<'static> {
+    const GRAY: image::Rgba<u8> = image::Rgba([142, 142, 147, 255]);
+    // Shown 18 pt tall: 36 px is sharp on Retina displays.
+    let icon = crate::ui::tray_graph::reset_mark_icon(armed, GRAY, 36);
+    let (width, height) = icon.dimensions();
+    tauri::image::Image::new_owned(icon.into_raw(), width, height)
 }
 
 /// Build the system tray menu

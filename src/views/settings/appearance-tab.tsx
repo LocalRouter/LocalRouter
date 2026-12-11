@@ -40,6 +40,7 @@ import { useTauriListener } from "@/hooks/useTauriListener"
 import { usageLabelSeed } from "@/views/dashboard/usage-format"
 import { useIncrementalModels } from "@/hooks/useIncrementalModels"
 import { InfoTooltip } from "@/components/ui/info-tooltip"
+import { ResetMarkIcon } from "@/components/shared/ResetMarkIcon"
 
 /** Static tray icon preview — LocalRouter logo in a rounded frame */
 function StaticIconPreview() {
@@ -715,28 +716,27 @@ function TrayStatsCard({ graphEnabled, refreshRateSecs }: { graphEnabled: boolea
           </RadioGroup>
         </div>
 
-        {/* Usage resets: how panels mark them */}
+        {/* Usage resets: whether usage bars mark them */}
         <div className="space-y-1.5">
           <Label className="text-xs flex items-center gap-1">
             Usage reset mark
-            <InfoTooltip content="How a usage-limit panel marks an account that has a usage-limit reset: drawn as an outline when one is available, filled when LocalRouter will use it automatically at the limit." />
+            <InfoTooltip content="A circular arrow inside a usage bar whose window one of the account's usage-limit resets clears, with a dot in its middle when LocalRouter will use one automatically at the limit. It sits in the empty part of the bar, or cut out of the fill when the bar is nearly full, so the bar keeps its width. The Usage menu and the Dashboard use the same icons." />
           </Label>
           <RadioGroup
-            value={config.reset_indicator ?? "dot"}
+            value={config.reset_indicator ?? "arrow"}
             onValueChange={(v) => updateConfig({ reset_indicator: v as TrayResetIndicator })}
             className="flex items-center gap-4 h-9"
           >
             {(
               [
-                ["dot", "Dot"],
-                ["arrow", "Arrow"],
-                ["tank", "Spare tank"],
-                ["off", "None"],
+                ["arrow", "Arrow", true],
+                ["off", "None", false],
               ] as const
-            ).map(([v, l]) => (
+            ).map(([v, l, icon]) => (
               <div key={v} className="flex items-center gap-1.5">
                 <RadioGroupItem value={v} id={`tray-reset-indicator-${v}`} />
-                <Label htmlFor={`tray-reset-indicator-${v}`} className="text-xs cursor-pointer">
+                <Label htmlFor={`tray-reset-indicator-${v}`} className="text-xs cursor-pointer flex items-center gap-1">
+                  {icon && <ResetMarkIcon className="h-3 w-3 text-muted-foreground" />}
                   {l}
                 </Label>
               </div>

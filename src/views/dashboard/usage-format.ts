@@ -106,11 +106,23 @@ export function formatDurationLong(seconds: number): string {
   return unit(m, 'minute')
 }
 
-/** Tooltip line for a window's reset: `Resets in 5 days 15 hours · Mon 14:00`. */
+/**
+ * The windows worth listing: all but those that renewed more than a whole
+ * window length ago with no newer reading (the provider stopped reporting
+ * them). The tray's Usage menu drops the same ones (`menu_windows`).
+ */
+export function listedWindows(windows: UsageWindowView[], nowMs: number): UsageWindowView[] {
+  const now = nowMs / 1000
+  return windows.filter(
+    (w) => !w.stale || w.resets_at === null || now - w.resets_at <= (w.window_secs ?? 7 * 86_400),
+  )
+}
+
+/** Tooltip line for when a window starts over: `Renews in 5 days 15 hours · Mon 14:00`. */
 export function resetDetail(resetsAt: number, nowMs: number): string {
   const left = resetsAt - nowMs / 1000
-  if (left <= 0) return `Reset ${formatClock(resetsAt)}`
-  return `Resets in ${formatDurationLong(left)} · ${formatClock(resetsAt)}`
+  if (left <= 0) return `Renewed ${formatClock(resetsAt)}`
+  return `Renews in ${formatDurationLong(left)} · ${formatClock(resetsAt)}`
 }
 
 const WEEKDAY_INITIAL = ['S', 'M', 'T', 'W', 'T', 'F', 'S']

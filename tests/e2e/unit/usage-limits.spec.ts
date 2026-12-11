@@ -16,6 +16,7 @@ import {
   awaitingLimits,
   displayTitle,
   limitsUnreported,
+  listedWindows,
   quotaDetails,
   quotaShortLabel,
 } from '../../../src/views/dashboard/usage-format'
@@ -100,7 +101,17 @@ test('pace summary covers projection, eta, limit and reset', () => {
   expect(paceSummary(win({ projected_percent: null }), NOW)).toBe('Too early to project')
 })
 
-test('reset times are spelled out for the tooltip', () => {
+test('windows no longer reported for a whole window length are not listed', () => {
+  const renewed = win({ id: 'seven_day_oi', stale: true, resets_at: nowSecs - 86_400 })
+  const gone = win({ id: 'seven_day_oi', stale: true, resets_at: nowSecs - 604_801 })
+  const ids = (ws: UsageWindowView[]) => listedWindows(ws, NOW).map((w) => w.id)
+  expect(ids([win(), renewed])).toEqual(['seven_day', 'seven_day_oi'])
+  expect(ids([win(), gone])).toEqual(['seven_day'])
+  // A current window is listed however long ago its last period ended.
+  expect(ids([win({ resets_at: nowSecs - 30 * 86_400 })])).toEqual(['seven_day'])
+})
+
+test('renewal times are spelled out for the tooltip', () => {
   expect(formatDurationLong(30)).toBe('less than a minute')
   expect(formatDurationLong(60)).toBe('1 minute')
   expect(formatDurationLong(3600)).toBe('1 hour')
@@ -108,8 +119,8 @@ test('reset times are spelled out for the tooltip', () => {
   expect(formatDurationLong(5 * 86_400 + 15 * 3600 + 59 * 60)).toBe('5 days 15 hours')
   expect(formatDurationLong(86_400)).toBe('1 day')
   const reset = nowSecs + 5 * 86_400 + 15 * 3600
-  expect(resetDetail(reset, NOW)).toMatch(/^Resets in 5 days 15 hours · /)
-  expect(resetDetail(nowSecs - 10, NOW)).toMatch(/^Reset /)
+  expect(resetDetail(reset, NOW)).toMatch(/^Renews in 5 days 15 hours · /)
+  expect(resetDetail(nowSecs - 10, NOW)).toMatch(/^Renewed /)
 })
 
 /** Unix seconds for a local wall-clock time, so labels do not depend on the TZ. */

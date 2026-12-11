@@ -968,18 +968,16 @@ pub enum TrayUsageShows {
     Remaining,
 }
 
-/// How a usage-limit panel in the menu bar marks an account that has a
+/// Whether a usage bar in the menu bar marks a window that has a
 /// usage-limit reset (and whether it is armed to be used automatically).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TrayResetIndicator {
-    /// A ring beside the panel; filled when armed.
+    /// A circular arrow inside the bar; with a dot in its middle when armed.
+    /// `dot` and `tank` were earlier mark styles drawn beside the bar.
     #[default]
-    Dot,
-    /// A circular arrow; with a dot in its middle when armed.
+    #[serde(alias = "dot", alias = "tank")]
     Arrow,
-    /// A small spare tank beside the gauge; filled when armed.
-    Tank,
     /// No mark.
     Off,
 }
@@ -5530,6 +5528,22 @@ mod tests {
         assert_eq!(ui.tray_stats.display, TrayDisplay::Graph);
         assert_eq!(ui.tray_stats.usage_period, TrayUsagePeriod::Day);
         assert_eq!(ui.tray_stats.color_mode, TrayColorMode::Monochrome);
+        assert_eq!(ui.tray_stats.reset_indicator, TrayResetIndicator::Arrow);
+    }
+
+    #[test]
+    fn tray_reset_indicator_loads_earlier_styles_as_the_arrow() {
+        for (yaml, expected) in [
+            ("reset_indicator: arrow\n", TrayResetIndicator::Arrow),
+            ("reset_indicator: dot\n", TrayResetIndicator::Arrow),
+            ("reset_indicator: tank\n", TrayResetIndicator::Arrow),
+            ("reset_indicator: off\n", TrayResetIndicator::Off),
+        ] {
+            let stats: TrayStatsConfig = serde_yaml::from_str(yaml).unwrap();
+            assert_eq!(stats.reset_indicator, expected, "{yaml}");
+        }
+        let yaml = serde_yaml::to_string(&TrayStatsConfig::default()).unwrap();
+        assert!(yaml.contains("reset_indicator: arrow"));
     }
 
     #[test]

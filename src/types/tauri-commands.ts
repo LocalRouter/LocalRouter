@@ -2402,11 +2402,12 @@ export type TrayColorMode = 'monochrome' | 'color'
 export type TrayUsageShows = 'used' | 'remaining'
 
 /**
- * Rust: crates/lr-config/src/types.rs - TrayResetIndicator enum. How a
- * usage-limit panel marks an account with a usage reset (outline) and one
- * armed to be used automatically (filled).
+ * Rust: crates/lr-config/src/types.rs - TrayResetIndicator enum. Whether a
+ * usage bar marks a window that has a usage reset: a circular arrow inside
+ * the bar, with a dot in its middle when armed to be used automatically.
+ * Configs saved with the earlier `dot` / `tank` styles load as `arrow`.
  */
-export type TrayResetIndicator = 'dot' | 'arrow' | 'tank' | 'off'
+export type TrayResetIndicator = 'arrow' | 'off'
 
 /** Rust: crates/lr-config/src/types.rs - TrayStatsConfig struct */
 export interface TrayStatsConfig {
@@ -2420,7 +2421,7 @@ export interface TrayStatsConfig {
   /** Color-mode color per provider name (`#RRGGBB`); missing names use the built-in color */
   provider_colors: Record<string, string>
   usage_shows: TrayUsageShows
-  /** How usage-limit panels mark available (and armed) usage resets. */
+  /** Whether usage bars mark windows with an available (or armed) usage reset. */
   reset_indicator?: TrayResetIndicator
 }
 
@@ -4204,6 +4205,26 @@ export interface UsageResetInventory {
   offers: UsageResetOffer[]
 }
 
+/** Rust: crates/lr-usage/src/view.rs - ResetKindView struct */
+export interface UsageResetKindView {
+  /** As it reads in running text: `Fable reset`, `weekly + 5-hour reset`, `full reset`. */
+  name: string
+  /** Uses left. */
+  count: number
+  /** When the first of them expires (unix seconds). */
+  expires_at: number | null
+  /** One can be used now (else only once at the limit). */
+  usable_now: boolean
+  /** The reset to use next; `null` when the provider gave a count only. */
+  offer_id: string | null
+  /** Window ids they clear; empty = every window. */
+  clears: string[]
+  /** Ids of the account's windows they clear. */
+  windows: string[]
+  /** Every window they clear is known and unused: using one would clear nothing. */
+  nothing_to_clear: boolean
+}
+
 /** Rust: crates/lr-usage/src/resets.rs - ResetPhase enum */
 export type UsageResetPhase = 'armed' | 'redeeming' | 'grace' | 'spent'
 
@@ -4264,6 +4285,8 @@ export interface UsageAccountView {
   value_multiplier: number | null
   /** Usage-limit resets, when the provider said. */
   resets: UsageResetInventory | null
+  /** `resets` grouped by the limits they clear, as the UI lists them. */
+  reset_kinds: UsageResetKindView[]
   /** Reset state, for accounts whose provider offers resets. */
   reset_state: UsageResetState | null
 }

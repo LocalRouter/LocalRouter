@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { toast } from 'sonner'
-import { Gauge, KeyRound, OctagonAlert, RefreshCw, RotateCcw, Settings2 } from 'lucide-react'
+import { Clock3, Gauge, KeyRound, OctagonAlert, RefreshCw, Settings2 } from 'lucide-react'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -14,6 +14,7 @@ import {
 } from '@/components/ui/alert-dialog'
 import { Switch } from '@/components/ui/switch'
 import ProviderIcon from '@/components/ProviderIcon'
+import { ResetMarkIcon } from '@/components/shared/ResetMarkIcon'
 import { Button } from '@/components/ui/Button'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
@@ -23,6 +24,7 @@ import type {
   UpdateUsageTrackingConfigParams,
   UsageAccountView,
   UsageResetEvent,
+  UsageResetKindView,
   UsagePaceStatus,
   UsageQuotaView,
   UsageTrackingConfig,
@@ -39,6 +41,7 @@ import {
   formatPercent,
   formatUsd,
   limitsUnreported,
+  listedWindows,
   PACE_LABEL,
   paceSummary,
   quotaDetails,
@@ -297,7 +300,7 @@ function AccountCard({
         </span>
       </header>
 
-      {a.windows.map((w) => (
+      {listedWindows(a.windows, now).map((w) => (
         <WindowRow key={w.id} window={w} now={now} />
       ))}
       {a.quotas.slice(0, MAX_QUOTA_ROWS).map((q) => (
@@ -331,13 +334,16 @@ const ROW = 'grid grid-cols-[4.5rem_1fr_2.75rem_3.5rem] items-center gap-2 text-
 /** Rate limits shown per card (requests first, then tokens). */
 const MAX_QUOTA_ROWS = 4
 
-/** Time left until a window or limit resets: `↻ 5d 15h` (icon + compact duration). */
+/**
+ * Time left until a window or limit starts over: a clock and a compact
+ * duration (`5d 15h`). The circular arrow is kept for usage resets.
+ */
 function ResetIn({ seconds }: { seconds: number | null }) {
   if (seconds === null || seconds <= 0) return <span />
   return (
     <span className="flex items-center justify-end gap-0.5 text-[11px] text-muted-foreground tabular-nums">
-      <RotateCcw className="h-2.5 w-2.5 shrink-0" aria-hidden />
-      <span className="sr-only">Resets in </span>
+      <Clock3 className="h-2.5 w-2.5 shrink-0" aria-hidden />
+      <span className="sr-only">Renews in </span>
       {formatDuration(seconds)}
     </span>
   )
@@ -406,7 +412,7 @@ function WindowRow({ window: w, now }: { window: UsageWindowView; now: number })
       </TooltipTrigger>
       <TooltipContent className="max-w-xs space-y-1 text-xs">
         <p className="font-medium">
-          {w.label} · {w.stale ? 'reset' : `${w.used_percent.toFixed(1)}%`} · {PACE_LABEL[w.pace]}
+          {w.label} · {w.stale ? 'renewed' : `${w.used_percent.toFixed(1)}%`} · {PACE_LABEL[w.pace]}
         </p>
         {w.resets_at !== null && !w.stale && <p>{resetDetail(w.resets_at, now)}</p>}
         <p>{paceSummary(w, now)}</p>
@@ -530,12 +536,21 @@ function CreditsRow({ credits: c }: { credits: NonNullable<UsageAccountView['cre
   )
 }
 
-/** Total resets the account has (usable now or at the limit). */
-function resetCount(a: UsageAccountView): number {
-  const r = a.resets
-  if (!r) return 0
-  const listed = r.offers.reduce((sum, o) => sum + o.count, 0)
-  return Math.max(r.available, listed)
+/** `a` or `an` for `phrase` (by its first letter). */
+function article(phrase: string): string {
+  return /^[aeiou]/i.test(phrase) ? 'an' : 'a'
+}
+
+/** `3 Fable resets`, `1 full reset`. */
+function kindCount(k: UsageResetKindView): string {
+  return `${k.count} ${k.count === 1 ? k.name : `${k.name}s`}`
+}
+
+/** Why a kind of reset cannot be used now, if it cannot. */
+function heldBack(k: UsageResetKindView): string | null {
+  if (!k.usable_now) return 'usable at the limit'
+  if (k.nothing_to_clear) return 'nothing to reset yet'
+  return null
 }
 
 /** What the reset guard is doing, when worth saying. */
@@ -549,30 +564,31 @@ function resetStatus(a: UsageAccountView): string | null {
   return null
 }
 
-/** Usage-limit resets: how many, use one now, and automatic use at the limit. */
+/**
+ * Usage-limit resets, one row per kind (what they clear) with its own "Use
+ * one", and automatic use at the limit. The icons are the menu bar's reset
+ * mark: the arrow for a reset, with the dot for auto-reset.
+ */
 function ResetsRow({ account: a, title }: { account: UsageAccountView; title: string }) {
-  const [confirming, setConfirming] = useState(false)
+  const [confirming, setConfirming] = useState<UsageResetKindView | null>(null)
   const [busy, setBusy] = useState(false)
   const state = a.reset_state!
-  const count = resetCount(a)
+  const kinds = a.reset_kinds.filter((k) => k.count > 0)
   const known = a.resets !== null
-  const nextExpiry = a.resets?.offers
-    .filter((o) => o.count > 0 && o.expires_at !== null)
-    .map((o) => o.expires_at as number)
-    .sort((x, y) => x - y)[0]
   const status = resetStatus(a)
+  const redeeming = busy || state.phase === 'redeeming'
 
-  const redeem = async () => {
+  const redeem = async (kind: UsageResetKindView) => {
     setBusy(true)
     try {
       const event = await invoke<UsageResetEvent>('redeem_usage_reset', {
         accountId: a.id,
-        offerId: null,
+        offerId: kind.offer_id,
       } satisfies RedeemUsageResetParams)
       if (event.ok) {
-        toast.success(`${title}: usage reset (${event.outcome})`)
+        toast.success(`${title}: ${kind.name} used (${event.outcome})`)
       } else {
-        toast.error(`${title}: reset not used (${event.outcome})`)
+        toast.error(`${title}: ${kind.name} not used (${event.outcome})`)
       }
     } catch (e) {
       toast.error(`${title}: ${e}`)
@@ -592,59 +608,92 @@ function ResetsRow({ account: a, title }: { account: UsageAccountView; title: st
     }
   }
 
+  const clearsLabel = (k: UsageResetKindView) => {
+    const labels = k.windows
+      .map((id) => a.windows.find((w) => w.id === id)?.label)
+      .filter((l): l is string => !!l)
+    return labels.length > 0 ? ` It clears ${labels.join(', ')}.` : ''
+  }
+
   return (
     <div className="flex flex-col gap-1 text-xs">
-      <div className="flex items-center gap-2">
-        <RotateCcw className="h-3 w-3 shrink-0 text-muted-foreground" />
-        <span className="text-muted-foreground">
-          {!known
-            ? 'Resets: not reported yet'
-            : count === 0
-              ? 'No resets available'
-              : `${count} reset${count === 1 ? '' : 's'} available`}
-          {nextExpiry !== undefined && (
-            <> · expires {new Date(nextExpiry * 1000).toLocaleDateString()}</>
-          )}
-        </span>
-        <Button
-          size="sm"
-          variant="outline"
-          className="ml-auto h-6 px-2 text-xs"
-          disabled={count === 0 || busy || state.phase === 'redeeming'}
-          onClick={() => setConfirming(true)}
-        >
-          Reset now
-        </Button>
-      </div>
+      {kinds.length === 0 && (
+        <div className="flex items-center gap-2 text-muted-foreground">
+          <ResetMarkIcon className="h-3 w-3 shrink-0" />
+          <span>{known ? 'No resets available' : 'Resets: not reported yet'}</span>
+        </div>
+      )}
+      {kinds.map((k) => {
+        const why = heldBack(k)
+        return (
+          <div key={`${k.offer_id ?? ''}|${k.clears.join(',')}`} className="flex items-center gap-2">
+            <ResetMarkIcon className="h-3 w-3 shrink-0 text-muted-foreground" />
+            <span className="truncate text-muted-foreground">
+              {kindCount(k)}
+              {why ? (
+                <> · {why}</>
+              ) : (
+                k.expires_at !== null && (
+                  <>
+                    {' '}
+                    · until{' '}
+                    {new Date(k.expires_at * 1000).toLocaleDateString(undefined, {
+                      month: 'short',
+                      day: 'numeric',
+                    })}
+                  </>
+                )
+              )}
+            </span>
+            <Button
+              size="sm"
+              variant="outline"
+              className="ml-auto h-6 shrink-0 px-2 text-xs"
+              disabled={why !== null || redeeming}
+              onClick={() => setConfirming(k)}
+            >
+              Use one
+            </Button>
+          </div>
+        )
+      })}
       <div className="flex items-center gap-2">
         <Tooltip>
           <TooltipTrigger asChild>
             <label className="flex cursor-pointer items-center gap-2 text-muted-foreground">
+              <ResetMarkIcon armed className="h-3 w-3 shrink-0" />
               <Switch checked={state.auto} onCheckedChange={setAuto} aria-label="Auto-reset at limit" />
               Auto-reset at limit
             </label>
           </TooltipTrigger>
           <TooltipContent className="max-w-xs text-xs">
-            When a request hits the usage limit, LocalRouter uses one reset and answers requests that
-            hit the limit for the next minute with a retryable error, so clients retry once the reset
-            takes effect. Another reset is used only after usage was seen below the limit again.
+            When a request hits a usage limit that one of these resets clears, LocalRouter uses one and
+            answers requests that hit the limit for the next minute with a retryable error, so clients
+            retry once the reset takes effect. Another reset is used only after usage was seen below the
+            limit again. The menu bar marks a bar with this icon while it is on.
           </TooltipContent>
         </Tooltip>
         {status && <span className="ml-auto truncate text-muted-foreground">{status}</span>}
       </div>
 
-      <AlertDialog open={confirming} onOpenChange={setConfirming}>
+      <AlertDialog open={confirming !== null} onOpenChange={(open) => !open && setConfirming(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Use a usage reset?</AlertDialogTitle>
+            <AlertDialogTitle>
+              Use {confirming ? `${article(confirming.name)} ${confirming.name}` : 'a reset'}?
+            </AlertDialogTitle>
             <AlertDialogDescription>
-              This uses one of {title}&apos;s {count} usage-limit reset{count === 1 ? '' : 's'}. A used
-              reset cannot be given back.
+              {confirming && (
+                <>
+                  This uses one of {title}&apos;s {kindCount(confirming)}.{clearsLabel(confirming)} A used
+                  reset cannot be given back.
+                </>
+              )}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction onClick={redeem}>Use reset</AlertDialogAction>
+            <AlertDialogAction onClick={() => confirming && redeem(confirming)}>Use reset</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

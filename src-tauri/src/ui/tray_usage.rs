@@ -7,7 +7,8 @@ use std::sync::Arc;
 use chrono::TimeZone;
 use lr_config::{ConfigManager, TraySource, TrayUsageShows};
 use lr_usage::{
-    AccountKind, ResetPhase, UsageAccountView, UsageSnapshot, UsageTracker, UsageWindowView,
+    AccountKind, ResetKindView, ResetPhase, UsageAccountView, UsageSnapshot, UsageTracker,
+    UsageWindowView,
 };
 
 use crate::ui::tray_graph::ResetBadge;
@@ -19,18 +20,20 @@ pub struct LimitReading {
     /// e.g. "Claude Max 20x".
     pub account_title: String,
     pub window: UsageWindowView,
-    /// The account's usage-reset mark.
+    /// The window's usage-reset mark.
     pub badge: Option<ResetBadge>,
 }
 
-/// The reset mark for an account: armed when it has a reset and LocalRouter
-/// will use it at the limit, else available when it has one.
-pub fn reset_badge(account: &UsageAccountView) -> Option<ResetBadge> {
-    let has = account
-        .resets
-        .as_ref()
-        .is_some_and(|r| r.available > 0 || r.offers.iter().any(|o| o.count > 0));
-    if !has {
+/// The reset mark for one of an account's windows: available when the
+/// account has a reset that clears that window, armed when LocalRouter will
+/// also use it at the limit. A reset for another limit (a Fable reset on
+/// the weekly bar) gives no mark.
+pub fn reset_badge(account: &UsageAccountView, window: &str) -> Option<ResetBadge> {
+    let clears = account
+        .reset_kinds
+        .iter()
+        .any(|k| k.count > 0 && lr_usage::resets::clears_window(&k.clears, window));
+    if !clears {
         return None;
     }
     let armed = account
@@ -89,7 +92,7 @@ pub fn reading_for(snapshot: &UsageSnapshot, source: &TraySource) -> Option<Limi
     Some(LimitReading {
         account_title: a.title.clone(),
         window: w.clone(),
-        badge: reset_badge(a),
+        badge: reset_badge(a, &w.id),
     })
 }
 
@@ -118,7 +121,7 @@ pub fn share(used: f64, shows: TrayUsageShows) -> String {
 }
 
 /// Tray menu / tooltip line for a usage item, e.g.
-/// `A7D  Claude Max 20x · Weekly 45% · resets Tue 09:00 · on pace for 78%`.
+/// `A7D  Claude Max 20x · Weekly 45% · renews Tue 09:00 · on pace for 78%`.
 pub fn usage_item_line(
     label: &str,
     reading: Option<&LimitReading>,
@@ -134,11 +137,12 @@ pub fn usage_item_line(
     }
 }
 
-/// `Weekly 45% · resets Tue 09:00 · on pace for 78%`, or with `Remaining`
-/// `Weekly 55% left · resets Tue 09:00 · on pace for 22% left`.
+/// `Weekly 45% · renews Tue 09:00 · on pace for 78%`, or with `Remaining`
+/// `Weekly 55% left · renews Tue 09:00 · on pace for 22% left`. "Renews"
+/// is the window starting over; "reset" is kept for the resets one uses.
 pub fn window_line(window: &UsageWindowView, shows: TrayUsageShows) -> String {
     if window.stale {
-        return format!("{} — reset, waiting for new data", window.label);
+        return format!("{} renewed · waiting for new data", window.label);
     }
     let mut parts = vec![format!(
         "{} {}",
@@ -149,13 +153,13 @@ pub fn window_line(window: &UsageWindowView, shows: TrayUsageShows) -> String {
         .resets_at
         .and_then(|t| chrono::Local.timestamp_opt(t, 0).single())
     {
-        parts.push(format!("resets {}", reset.format("%a %H:%M")));
+        parts.push(format!("renews {}", reset.format("%a %H:%M")));
     }
     if let Some(eta) = window
         .limit_eta
         .and_then(|t| chrono::Local.timestamp_opt(t, 0).single())
     {
-        parts.push(format!("limit ~{}", eta.format("%a %H:%M")));
+        parts.push(format!("runs out ~{}", eta.format("%a %H:%M")));
     } else if let Some(projected) = window.projected_percent {
         parts.push(format!("on pace for {}", share(projected, shows)));
     }
@@ -223,44 +227,100 @@ pub fn summary_line(snapshot: &UsageSnapshot, shows: TrayUsageShows) -> String {
     }
 }
 
-/// Whether the account has a reset to use.
-pub fn has_reset(account: &UsageAccountView) -> bool {
+/// The account's windows the Usage menu lists: all but those that renewed
+/// more than a whole window length ago without a newer reading (the
+/// provider stopped reporting them).
+pub fn menu_windows(account: &UsageAccountView, now: i64) -> Vec<&UsageWindowView> {
+    const DEFAULT_WINDOW_SECS: i64 = 7 * 86_400;
     account
-        .resets
-        .as_ref()
-        .is_some_and(|r| r.available > 0 || r.offers.iter().any(|o| o.count > 0))
+        .windows
+        .iter()
+        .filter(|w| {
+            !w.stale
+                || w.resets_at.is_none_or(|renewed| {
+                    now - renewed <= w.window_secs.unwrap_or(DEFAULT_WINDOW_SECS)
+                })
+        })
+        .collect()
 }
 
-/// `2 resets available · next expires Tue 09:00`, or `No resets available`
-/// (`None` when the provider has not said).
-pub fn resets_line(account: &UsageAccountView) -> Option<String> {
-    let inventory = account.resets.as_ref()?;
-    let listed: u32 = inventory.offers.iter().map(|o| o.count).sum();
-    let count = inventory.available.max(listed);
-    if count == 0 {
-        return Some("No resets available".to_string());
+/// `a` or `an` for `phrase` (by its first letter).
+pub fn indefinite_article(phrase: &str) -> &'static str {
+    match phrase.chars().next().map(|c| c.to_ascii_lowercase()) {
+        Some('a' | 'e' | 'i' | 'o' | 'u') => "an",
+        _ => "a",
     }
-    let mut line = format!(
-        "{count} reset{} available",
-        if count == 1 { "" } else { "s" }
-    );
-    if inventory.available == 0 {
-        line = format!(
-            "{count} reset{} usable at the limit",
-            if count == 1 { "" } else { "s" }
-        );
+}
+
+/// `phrase` with its first letter capitalized.
+fn capitalized(phrase: &str) -> String {
+    let mut chars = phrase.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
     }
-    if let Some(expiry) = inventory
-        .offers
-        .iter()
-        .filter(|o| o.count > 0)
-        .filter_map(|o| o.expires_at)
-        .min()
-        .and_then(|t| chrono::Local.timestamp_opt(t, 0).single())
-    {
-        line.push_str(&format!(" · next expires {}", expiry.format("%a %H:%M")));
+}
+
+/// A day and time for a menu line: `Tue 09:00` within six days (a weekday
+/// alone is unambiguous), else `Mar 8`.
+fn short_date(t: i64, now: i64) -> String {
+    match chrono::Local.timestamp_opt(t, 0).single() {
+        Some(d) if t - now < 6 * 86_400 => d.format("%a %H:%M").to_string(),
+        Some(d) => d.format("%b %-d").to_string(),
+        None => String::new(),
     }
-    Some(line)
+}
+
+/// The menu line for a kind of reset, and whether it can be used now:
+/// `Use a Fable reset now · 3 left · until Mar 8`, or what holds it back
+/// (`5-hour reset · usable at the limit`). `busy` while a reset is being
+/// used for the account.
+pub fn reset_kind_line(kind: &ResetKindView, busy: bool, now: i64) -> (String, bool) {
+    let mut details = vec![format!("{} left", kind.count)];
+    if let Some(t) = kind.expires_at {
+        details.push(format!("until {}", short_date(t, now)));
+    }
+    let held_back = if !kind.usable_now {
+        Some("usable at the limit")
+    } else if kind.nothing_to_clear {
+        Some("nothing to reset yet")
+    } else {
+        None
+    };
+    match held_back {
+        Some(why) => (
+            format!(
+                "{} · {why} · {}",
+                capitalized(&kind.name),
+                details.join(" · ")
+            ),
+            false,
+        ),
+        None => (
+            format!(
+                "Use {} {} now · {}",
+                indefinite_article(&kind.name),
+                kind.name,
+                details.join(" · ")
+            ),
+            !busy,
+        ),
+    }
+}
+
+/// Whether the menu offers the account's auto-reset switch: it has a reset,
+/// or auto-reset is on (so it can be turned off).
+pub fn shows_auto_reset(account: &UsageAccountView) -> bool {
+    account
+        .reset_state
+        .as_ref()
+        .is_some_and(|s| s.auto || account.reset_kinds.iter().any(|k| k.count > 0))
+}
+
+/// `Auto-reset at limit: On` / `Off`.
+pub fn auto_reset_line(account: &UsageAccountView) -> String {
+    let on = account.reset_state.as_ref().is_some_and(|s| s.auto);
+    format!("Auto-reset at limit: {}", if on { "On" } else { "Off" })
 }
 
 /// What the account's reset guard is doing, when it is worth a line.
@@ -291,20 +351,27 @@ pub fn reset_status_line(account: &UsageAccountView) -> Option<String> {
 }
 
 /// Everything the Usage menu shows, to tell when it needs rebuilding.
-pub fn usage_menu_signature(snapshot: &UsageSnapshot, shows: TrayUsageShows) -> String {
+pub fn usage_menu_signature(snapshot: &UsageSnapshot, shows: TrayUsageShows, now: i64) -> String {
     let mut out = summary_line(snapshot, shows);
     for a in menu_accounts(snapshot) {
         out.push('\n');
         out.push_str(&a.title);
-        for w in &a.windows {
+        for w in menu_windows(a, now) {
             out.push('|');
             out.push_str(&window_line(w, shows));
         }
+        let busy = a
+            .reset_state
+            .as_ref()
+            .is_some_and(|s| s.phase == ResetPhase::Redeeming);
+        for kind in &a.reset_kinds {
+            out.push_str(&format!("|{:?}", reset_kind_line(kind, busy, now)));
+        }
         out.push_str(&format!(
-            "|{:?}|{:?}|{:?}",
-            resets_line(a),
+            "|{:?}|{}|{}",
             reset_status_line(a),
-            a.reset_state.as_ref().map(|s| s.auto)
+            shows_auto_reset(a),
+            auto_reset_line(a)
         ));
     }
     out
@@ -433,8 +500,162 @@ mod tests {
             spend: UsageSpendView::default(),
             value_multiplier: None,
             resets: None,
+            reset_kinds: vec![],
             reset_state: None,
         }
+    }
+
+    fn kind(name: &str, clears: &[&str], count: u32) -> ResetKindView {
+        ResetKindView {
+            name: name.into(),
+            count,
+            expires_at: None,
+            usable_now: true,
+            offer_id: Some(format!("{name}-1")),
+            clears: clears.iter().map(|c| c.to_string()).collect(),
+            windows: vec![],
+            nothing_to_clear: false,
+        }
+    }
+
+    fn reset_state(auto: bool, phase: ResetPhase) -> lr_usage::ResetStateView {
+        lr_usage::ResetStateView {
+            phase,
+            auto,
+            grace_until: None,
+            last: None,
+        }
+    }
+
+    #[test]
+    fn a_bar_is_marked_only_by_resets_that_clear_it() {
+        let mut a = account(
+            "anthropic:subscription",
+            AccountKind::Subscription,
+            vec![
+                window("seven_day", 40.0, false),
+                window("seven_day_fable", 0.0, false),
+            ],
+        );
+        a.reset_state = Some(reset_state(false, ResetPhase::Armed));
+        // Fable resets: no mark on the weekly bar (nor on the Fable bar,
+        // whose id is not the limit they name).
+        a.reset_kinds = vec![kind("Fable reset", &["seven_day_overage_included"], 3)];
+        assert_eq!(reset_badge(&a, "seven_day"), None);
+        assert_eq!(reset_badge(&a, "seven_day_fable"), None);
+        assert_eq!(
+            reset_badge(&a, "seven_day_overage_included"),
+            Some(ResetBadge::Available)
+        );
+        // A weekly reset marks the weekly bars; armed once auto-reset is on.
+        a.reset_kinds.push(kind("weekly reset", &["seven_day"], 1));
+        assert_eq!(reset_badge(&a, "seven_day"), Some(ResetBadge::Available));
+        assert_eq!(
+            reset_badge(&a, "seven_day_fable"),
+            Some(ResetBadge::Available)
+        );
+        assert_eq!(reset_badge(&a, "five_hour"), None);
+        a.reset_state = Some(reset_state(true, ResetPhase::Armed));
+        assert_eq!(reset_badge(&a, "seven_day"), Some(ResetBadge::Armed));
+        // Not armed while waiting for usage to recover.
+        a.reset_state = Some(reset_state(true, ResetPhase::Spent));
+        assert_eq!(reset_badge(&a, "seven_day"), Some(ResetBadge::Available));
+        // Used up: no mark.
+        a.reset_kinds = vec![kind("full reset", &[], 0)];
+        assert_eq!(reset_badge(&a, "seven_day"), None);
+        let snap = snapshot(vec![a]);
+        let reading = reading_for(&snap, &usage("anthropic:subscription", "seven_day")).unwrap();
+        assert_eq!(reading.badge, None);
+    }
+
+    #[test]
+    fn window_lines_say_renews_and_drop_windows_no_longer_reported() {
+        let mut w = window("seven_day", 45.0, false);
+        let line = window_line(&w, TrayUsageShows::Used);
+        assert!(line.starts_with("Weekly 45% · renews "), "{line}");
+        assert!(line.contains("on pace for 90%"), "{line}");
+        w.limit_eta = Some(1_999_000_000);
+        assert!(window_line(&w, TrayUsageShows::Used).contains(" · runs out ~"));
+        w.stale = true;
+        assert_eq!(
+            window_line(&w, TrayUsageShows::Used),
+            "Weekly renewed · waiting for new data"
+        );
+
+        let renewed = 2_000_000_000; // `window()`'s resets_at
+        let a = account(
+            "anthropic:subscription",
+            AccountKind::Subscription,
+            vec![
+                window("seven_day", 10.0, false),
+                window("seven_day_oi", 0.0, true),
+            ],
+        );
+        let ids = |now: i64| -> Vec<String> {
+            menu_windows(&a, now).iter().map(|w| w.id.clone()).collect()
+        };
+        // Renewed within a window length: still listed as renewed.
+        assert_eq!(ids(renewed + 86_400), vec!["seven_day", "seven_day_oi"]);
+        // A whole week later with no new reading: no longer reported.
+        assert_eq!(ids(renewed + 604_801), vec!["seven_day"]);
+    }
+
+    #[test]
+    fn reset_kind_lines_name_the_reset_and_what_holds_it_back() {
+        let now = 1_000_000;
+        let mut fable = kind("Fable reset", &["seven_day_overage_included"], 3);
+        fable.expires_at = Some(now + 3_600);
+        let (line, enabled) = reset_kind_line(&fable, false, now);
+        assert!(
+            line.starts_with("Use a Fable reset now · 3 left · until "),
+            "{line}"
+        );
+        assert!(enabled);
+        // Not while a reset is being used.
+        assert!(!reset_kind_line(&fable, true, now).1);
+        let opus = kind("Opus reset", &["seven_day_opus"], 1);
+        assert_eq!(
+            reset_kind_line(&opus, false, now).0,
+            "Use an Opus reset now · 1 left"
+        );
+        let mut session = kind("5-hour reset", &["five_hour"], 1);
+        session.usable_now = false;
+        assert_eq!(
+            reset_kind_line(&session, false, now),
+            (
+                "5-hour reset · usable at the limit · 1 left".to_string(),
+                false
+            )
+        );
+        let mut full = kind("full reset", &[], 2);
+        full.nothing_to_clear = true;
+        assert_eq!(
+            reset_kind_line(&full, false, now),
+            (
+                "Full reset · nothing to reset yet · 2 left".to_string(),
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn auto_reset_is_offered_with_a_reset_or_while_on() {
+        let mut a = account(
+            "openai:subscription",
+            AccountKind::Subscription,
+            vec![window("seven_day", 10.0, false)],
+        );
+        // No reset support: never.
+        assert!(!shows_auto_reset(&a));
+        a.reset_state = Some(reset_state(false, ResetPhase::Armed));
+        assert!(!shows_auto_reset(&a), "no resets, auto off");
+        a.reset_state = Some(reset_state(true, ResetPhase::Armed));
+        assert!(shows_auto_reset(&a), "on: can be turned off");
+        assert_eq!(auto_reset_line(&a), "Auto-reset at limit: On");
+        a.reset_state = Some(reset_state(false, ResetPhase::Armed));
+        a.reset_kinds = vec![kind("full reset", &[], 1)];
+        assert!(shows_auto_reset(&a));
+        assert_eq!(auto_reset_line(&a), "Auto-reset at limit: Off");
     }
 
     fn snapshot(accounts: Vec<UsageAccountView>) -> UsageSnapshot {

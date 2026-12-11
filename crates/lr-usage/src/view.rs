@@ -144,8 +144,112 @@ pub struct UsageAccountView {
     pub value_multiplier: Option<f64>,
     /// Usage-limit resets the account has, when the provider said.
     pub resets: Option<ResetInventory>,
+    /// `resets` grouped by the limits they clear, as the UI lists them.
+    #[serde(default)]
+    pub reset_kinds: Vec<ResetKindView>,
     /// Reset state, for accounts whose provider offers resets.
     pub reset_state: Option<ResetStateView>,
+}
+
+/// An account's resets that clear the same limits (e.g. its Fable resets).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResetKindView {
+    /// As it reads in running text: `Fable reset`, `weekly + 5-hour reset`,
+    /// `full reset`.
+    pub name: String,
+    /// Uses left.
+    pub count: u32,
+    /// When the first of them expires (unix seconds).
+    pub expires_at: Option<i64>,
+    /// One of them can be used now (else only once at the limit).
+    pub usable_now: bool,
+    /// The reset to use next: usable now first, then the one expiring
+    /// first. `None` when the provider gave a count only.
+    pub offer_id: Option<String>,
+    /// Window ids they clear; empty when they clear every window.
+    pub clears: Vec<String>,
+    /// Ids of the account's windows they clear.
+    pub windows: Vec<String>,
+    /// Every window they clear is known and has nothing used, so using one
+    /// now would clear nothing.
+    pub nothing_to_clear: bool,
+}
+
+/// `inventory` grouped by the limits each reset clears: kinds usable now
+/// first, then by first expiry.
+/// A count without a list (Codex's usage endpoint) is one kind that clears
+/// every window.
+pub fn reset_kinds(inventory: &ResetInventory, windows: &[UsageWindowView]) -> Vec<ResetKindView> {
+    // The account's windows a reset clearing `clears` clears.
+    let cleared = |clears: &[String]| -> Vec<String> {
+        windows
+            .iter()
+            .filter(|w| crate::resets::clears_window(clears, &w.id))
+            .map(|w| w.id.clone())
+            .collect()
+    };
+    // Each limit it names is a known window (or it clears every window and
+    // there is one), and none of them has anything used. A window whose
+    // period ended without a newer reading has renewed: nothing used.
+    let nothing_to_clear = |clears: &[String], ids: &[String]| -> bool {
+        let known = if clears.is_empty() {
+            !ids.is_empty()
+        } else {
+            clears.iter().all(|c| windows.iter().any(|w| &w.id == c))
+        };
+        known
+            && windows
+                .iter()
+                .filter(|w| ids.contains(&w.id))
+                .all(|w| w.stale || w.used_percent < 0.5)
+    };
+    let kind = |clears: Vec<String>, count: u32, offer: Option<&crate::types::ResetOffer>| {
+        let ids = cleared(&clears);
+        ResetKindView {
+            name: crate::types::reset_kind_name(&clears),
+            count,
+            expires_at: offer.and_then(|o| o.expires_at),
+            usable_now: offer.is_none_or(|o| o.usable_now),
+            offer_id: offer.map(|o| o.id.clone()),
+            nothing_to_clear: nothing_to_clear(&clears, &ids),
+            clears,
+            windows: ids,
+        }
+    };
+    if inventory.offers.is_empty() {
+        return if inventory.available > 0 {
+            vec![kind(Vec::new(), inventory.available, None)]
+        } else {
+            Vec::new()
+        };
+    }
+    let sorted = |clears: &[String]| {
+        let mut v = clears.to_vec();
+        v.sort();
+        v.dedup();
+        v
+    };
+    let mut offers: Vec<&crate::types::ResetOffer> =
+        inventory.offers.iter().filter(|o| o.count > 0).collect();
+    // The one to use first leads its kind.
+    offers.sort_by_key(|o| (!o.usable_now, o.expires_at.unwrap_or(i64::MAX)));
+    let mut kinds: Vec<ResetKindView> = Vec::new();
+    for offer in offers {
+        let key = sorted(&offer.clears);
+        match kinds.iter_mut().find(|k| sorted(&k.clears) == key) {
+            Some(k) => {
+                k.count += offer.count;
+                k.usable_now |= offer.usable_now;
+                k.expires_at = match (k.expires_at, offer.expires_at) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+            }
+            None => kinds.push(kind(offer.clears.clone(), offer.count, Some(offer))),
+        }
+    }
+    kinds.sort_by_key(|k| (!k.usable_now, k.expires_at.unwrap_or(i64::MAX)));
+    kinds
 }
 
 pub(crate) fn build_snapshot(
@@ -220,6 +324,11 @@ fn account_view(
     let value_multiplier = monthly_price_usd
         .filter(|p| *p > 0.0 && acct.kind == AccountKind::Subscription)
         .map(|p| spend.last_30d_usd / p);
+    let kinds = acct
+        .resets
+        .as_ref()
+        .map(|(r, _)| reset_kinds(r, &windows))
+        .unwrap_or_default();
 
     UsageAccountView {
         id: id.to_string(),
@@ -241,6 +350,7 @@ fn account_view(
         quotas,
         credits: acct.credits.as_ref().map(|(c, _)| c.clone()),
         resets: acct.resets.as_ref().map(|(r, _)| r.clone()),
+        reset_kinds: kinds,
         reset_state: None,
         reports_limits: match crate::providers::spec_for(&acct.provider) {
             Some(s) if s.kind == acct.kind => s.reports_limits(),
@@ -514,7 +624,7 @@ fn spend_view(ledger: &std::collections::BTreeMap<i64, LedgerEntry>, now: i64) -
 mod tests {
     use super::*;
     use crate::tracker::UsageTracker;
-    use crate::types::{AccountRef, UsageReport, WindowReading};
+    use crate::types::{AccountRef, ResetOffer, UsageReport, WindowReading};
     use lr_config::UsagePlanOverride;
 
     const WEEK: i64 = 604_800;
@@ -554,6 +664,95 @@ mod tests {
         assert_eq!(w.current_slot, 3);
         let share = w.plan_share_usd.unwrap();
         assert!((share - 200.0 * (WEEK as f64 / MONTH_SECS) * 0.45).abs() < 1e-9);
+    }
+
+    fn offer(id: &str, clears: &[&str], count: u32, expires: i64, usable: bool) -> ResetOffer {
+        ResetOffer {
+            id: id.into(),
+            title: format!("{id} title"),
+            count,
+            expires_at: Some(expires),
+            clears: clears.iter().map(|s| s.to_string()).collect(),
+            usable_now: usable,
+        }
+    }
+
+    #[test]
+    fn resets_are_grouped_by_the_limits_they_clear() {
+        let t = UsageTracker::new(UsageTrackingConfig::default());
+        let start = 1_000 * 86_400;
+        let now = start + WEEK / 2;
+        let claude = AccountRef::subscription("anthropic");
+        let mut r = report(45.0, start + WEEK);
+        r.windows.push(WindowReading {
+            id: "five_hour".into(),
+            label: "5-hour session".into(),
+            used_percent: 0.0,
+            resets_at: Some(now + 3_600),
+            window_secs: Some(18_000),
+        });
+        r.resets = Some(ResetInventory::from_offers(vec![
+            offer(
+                "fable-a",
+                &["seven_day_overage_included"],
+                1,
+                now + 900,
+                true,
+            ),
+            offer(
+                "fable-b",
+                &["seven_day_overage_included"],
+                2,
+                now + 100,
+                true,
+            ),
+            offer("session_reset", &["five_hour"], 1, now + 50, false),
+            offer("friend", &["seven_day", "five_hour"], 1, now + 500, true),
+            offer("friend-2", &["five_hour", "seven_day"], 1, now + 400, true),
+            offer("spent", &["seven_day"], 0, now, true),
+        ]));
+        t.apply_at(&claude, &r, DataSource::CliLogin, now);
+        let a = &t.snapshot_at(now).accounts[0];
+        let kinds: Vec<(&str, u32, Option<&str>)> = a
+            .reset_kinds
+            .iter()
+            .map(|k| (k.name.as_str(), k.count, k.offer_id.as_deref()))
+            .collect();
+        // Usable now first, then by first expiry; the next to use leads.
+        assert_eq!(
+            kinds,
+            vec![
+                ("Fable reset", 3, Some("fable-b")),
+                ("weekly + 5-hour reset", 2, Some("friend-2")),
+                ("5-hour reset", 1, Some("session_reset")),
+            ]
+        );
+        let fable = &a.reset_kinds[0];
+        assert_eq!(fable.expires_at, Some(now + 100));
+        // Its limit is not one of the account's windows: not known to be unused.
+        assert!(fable.windows.is_empty());
+        assert!(!fable.nothing_to_clear);
+        let weekly = &a.reset_kinds[1];
+        assert_eq!(weekly.windows, vec!["five_hour", "seven_day"]);
+        assert!(!weekly.nothing_to_clear, "45% of the week is used");
+        let session = &a.reset_kinds[2];
+        assert!(!session.usable_now);
+        assert_eq!(session.windows, vec!["five_hour"]);
+        assert!(session.nothing_to_clear, "nothing used this session");
+
+        // A count without a list is one kind that clears everything.
+        let codex = reset_kinds(
+            &ResetInventory {
+                available: 2,
+                offers: vec![],
+            },
+            &a.windows,
+        );
+        assert_eq!(codex.len(), 1);
+        assert_eq!(codex[0].name, "full reset");
+        assert_eq!(codex[0].offer_id, None);
+        assert_eq!(codex[0].count, 2);
+        assert!(reset_kinds(&ResetInventory::default(), &a.windows).is_empty());
     }
 
     #[test]

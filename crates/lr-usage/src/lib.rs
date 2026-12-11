@@ -36,8 +36,8 @@ pub use types::{
     UsageReport, WindowReading,
 };
 pub use view::{
-    PaceStatus, SlotBasis, UsageAccountView, UsageQuotaView, UsageSnapshot, UsageSpendView,
-    UsageWindowView,
+    reset_kinds, PaceStatus, ResetKindView, SlotBasis, UsageAccountView, UsageQuotaView,
+    UsageSnapshot, UsageSpendView, UsageWindowView,
 };
 
 static GLOBAL: OnceLock<Arc<UsageTracker>> = OnceLock::new();

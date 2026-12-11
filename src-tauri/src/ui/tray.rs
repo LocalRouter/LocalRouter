@@ -338,11 +338,18 @@ pub fn setup_tray<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
                             error!("Failed to emit open-usage-limits event: {}", e);
                         }
                     }
-                    // Usage menu: use a usage-limit reset now.
-                    else if let Some(account_id) = id.strip_prefix("usage_reset_now__") {
-                        info!("Usage reset requested from tray for {}", account_id);
+                    // Usage menu: use one reset of a kind now:
+                    // usage_reset_use__<account>|<offer> (no offer when the
+                    // provider gave a count only).
+                    else if let Some(target) = id.strip_prefix("usage_reset_use__") {
+                        let (account_id, offer_id) = target.split_once('|').unwrap_or((target, ""));
+                        info!(
+                            "Usage reset requested from tray for {} ({})",
+                            account_id, offer_id
+                        );
                         let app_clone = app.clone();
                         let account_id = account_id.to_string();
+                        let offer_id = (!offer_id.is_empty()).then(|| offer_id.to_string());
                         tauri::async_runtime::spawn(async move {
                             let Some(tracker) =
                                 app_clone.try_state::<Arc<lr_usage::UsageTracker>>()
@@ -350,7 +357,7 @@ pub fn setup_tray<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
                                 return;
                             };
                             let tracker = tracker.inner().clone();
-                            match tracker.redeem_now(&account_id, None).await {
+                            match tracker.redeem_now(&account_id, offer_id.as_deref()).await {
                                 Ok(event) => {
                                     info!("Usage reset for {}: {}", account_id, event.outcome)
                                 }

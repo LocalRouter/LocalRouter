@@ -263,6 +263,44 @@ pub fn window_label(id: &str) -> String {
     }
 }
 
+/// What a usage-limit reset is called after the limits it clears, as it
+/// reads in running text: `Fable reset`, `weekly + 5-hour reset`,
+/// `full reset` (every limit).
+///
+/// Claude's grants for the limit of its overage-included models
+/// (`seven_day_overage_included`) are called Fable resets, as Claude Code
+/// calls them.
+pub fn reset_kind_name(clears: &[String]) -> String {
+    if clears.is_empty() {
+        return "full reset".to_string();
+    }
+    // Longest limit first, whatever order the provider listed them in.
+    let rank = |id: &str| match id {
+        "monthly" => 0,
+        "seven_day" => 1,
+        id if id.starts_with("seven_day_") => 2,
+        "five_hour" => 4,
+        _ => 3,
+    };
+    let mut ids: Vec<&String> = clears.iter().collect();
+    ids.sort_by_key(|id| rank(id));
+    ids.dedup();
+    let names: Vec<String> = ids
+        .into_iter()
+        .map(|id| match id.as_str() {
+            "five_hour" => "5-hour".to_string(),
+            "seven_day" => "weekly".to_string(),
+            "monthly" => "monthly".to_string(),
+            "seven_day_overage_included" => "Fable".to_string(),
+            other => match other.strip_prefix("seven_day_") {
+                Some(model) => title_case(model),
+                None => title_case(other),
+            },
+        })
+        .collect();
+    format!("{} reset", names.join(" + "))
+}
+
 /// Typical window lengths for well-known ids.
 pub fn window_secs_for(id: &str) -> Option<i64> {
     if id == "five_hour" || id.starts_with("five_hour_") {
@@ -393,6 +431,27 @@ mod tests {
         assert_eq!(window_label("codex_other_primary"), "Codex Other Primary");
         assert_eq!(window_secs_for("seven_day_opus"), Some(604_800));
         assert_eq!(window_secs_for("monthly"), None);
+    }
+
+    #[test]
+    fn resets_are_named_after_what_they_clear() {
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(reset_kind_name(&[]), "full reset");
+        assert_eq!(
+            reset_kind_name(&ids(&["seven_day_overage_included"])),
+            "Fable reset"
+        );
+        assert_eq!(
+            reset_kind_name(&ids(&["seven_day", "five_hour"])),
+            "weekly + 5-hour reset"
+        );
+        assert_eq!(
+            reset_kind_name(&ids(&["five_hour", "seven_day"])),
+            "weekly + 5-hour reset"
+        );
+        assert_eq!(reset_kind_name(&ids(&["five_hour"])), "5-hour reset");
+        assert_eq!(reset_kind_name(&ids(&["seven_day_opus"])), "Opus reset");
+        assert_eq!(reset_kind_name(&ids(&["extra_thing"])), "Extra Thing reset");
     }
 
     #[test]

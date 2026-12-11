@@ -150,6 +150,7 @@ import type {
   UsageAccountView,
   UsagePollStatus,
   UsageResetEvent,
+  UsageResetKindView,
   UsageResetOffer,
   UsageSnapshot,
   UsageTrackingConfig,
@@ -177,24 +178,53 @@ let mockUsageConfig: UsageTrackingConfig = {
   reset_rearm_remaining_percent: 10,
 }
 
-// Usage resets left per demo account (spent by redeem_usage_reset).
+// Uses left per demo reset (spent by redeem_usage_reset): Claude has Fable
+// resets and its weekly session reset, ChatGPT full resets.
 const mockResetsLeft: Record<string, number> = {
-  'anthropic:subscription': 1,
-  'openai:subscription': 2,
+  'demo-fable': 2,
+  session_reset: 1,
+  'demo-credit': 2,
 }
 let mockLastReset: Record<string, UsageResetEvent> = {}
 
-function mockResetFields(id: string, provider: string): Pick<UsageAccountView, 'resets' | 'reset_state'> {
-  const left = mockResetsLeft[id] ?? 0
+/** `reset_kinds` for demo offers, grouped by what they clear (lr-usage view.rs `reset_kinds`). */
+function mockResetKinds(offers: UsageResetOffer[], windowIds: string[]): UsageResetKindView[] {
+  const NAMES: Record<string, string> = { five_hour: '5-hour', seven_day: 'weekly', seven_day_overage_included: 'Fable' }
+  const key = (clears: string[]) => [...clears].sort().join(',')
+  const kinds: UsageResetKindView[] = []
+  for (const o of offers.filter(o => o.count > 0)) {
+    const same = kinds.find(k => key(k.clears) === key(o.clears))
+    if (same) {
+      same.count += o.count
+      continue
+    }
+    kinds.push({
+      name: o.clears.length === 0 ? 'full reset' : `${o.clears.map(c => NAMES[c] ?? c).join(' + ')} reset`,
+      count: o.count,
+      expires_at: o.expires_at,
+      usable_now: o.usable_now,
+      offer_id: o.id,
+      clears: o.clears,
+      windows: windowIds.filter(w => o.clears.length === 0 || o.clears.includes(w) || (w.startsWith('seven_day_') && o.clears.includes('seven_day'))),
+      nothing_to_clear: false,
+    })
+  }
+  return kinds
+}
+
+function mockResetFields(id: string, provider: string, windowIds: string[]): Pick<UsageAccountView, 'resets' | 'reset_kinds' | 'reset_state'> {
   const now = Math.floor(Date.now() / 1000)
-  const offers: UsageResetOffer[] =
-    left === 0
-      ? []
-      : provider === 'anthropic'
-        ? [{ id: 'session_reset', title: 'Weekly session reset', count: 1, expires_at: now + 4 * 86_400, clears: ['five_hour'], usable_now: true }]
-        : [{ id: 'demo-credit', title: 'Full reset (Weekly + 5 hr)', count: left, expires_at: now + 20 * 86_400, clears: [], usable_now: true }]
+  const listed: UsageResetOffer[] =
+    provider === 'anthropic'
+      ? [
+          { id: 'demo-fable', title: 'New model launch: Fable resets', count: mockResetsLeft['demo-fable'] ?? 0, expires_at: now + 30 * 86_400, clears: ['seven_day_overage_included'], usable_now: true },
+          { id: 'session_reset', title: 'Weekly session reset', count: mockResetsLeft.session_reset ?? 0, expires_at: now + 4 * 86_400, clears: ['five_hour'], usable_now: true },
+        ]
+      : [{ id: 'demo-credit', title: 'Full reset (Weekly + 5 hr)', count: mockResetsLeft['demo-credit'] ?? 0, expires_at: now + 20 * 86_400, clears: [], usable_now: true }]
+  const offers = listed.filter(o => o.count > 0)
   return {
-    resets: { available: left, offers },
+    resets: { available: offers.reduce((sum, o) => sum + o.count, 0), offers },
+    reset_kinds: mockResetKinds(offers, windowIds),
     reset_state: {
       phase: 'armed',
       auto: mockUsageConfig.auto_reset_accounts.includes(id),
@@ -272,6 +302,7 @@ function mockUsageAccount(partial: Partial<UsageAccountView> & Pick<UsageAccount
     },
     value_multiplier: null,
     resets: null,
+    reset_kinds: [],
     reset_state: null,
     ...partial,
   }
@@ -303,7 +334,7 @@ function mockUsageSnapshot(): UsageSnapshot {
         credits: { label: 'Extra usage', balance_usd: null, limit_usd: 20.5, used_usd: 3.25, unlimited: false, currency: 'USD' },
         spend: { last_24h_usd: 31.8, last_7d_usd: 268.4, last_30d_usd: 912.6, month_to_date_usd: 402.1, requests_30d: 18_420, tokens_30d: 912_000_000, daily_usd: Array.from({ length: 30 }, (_, i) => 15 + ((i * 7) % 23)) },
         value_multiplier: 4.56,
-        ...mockResetFields('anthropic:subscription', 'anthropic'),
+        ...mockResetFields('anthropic:subscription', 'anthropic', ['five_hour', 'seven_day', 'seven_day_fable']),
       }),
       mockUsageAccount({
         id: 'openai:subscription',
@@ -321,7 +352,7 @@ function mockUsageSnapshot(): UsageSnapshot {
         ],
         spend: { last_24h_usd: 18.1, last_7d_usd: 141.9, last_30d_usd: 488.0, month_to_date_usd: 210.4, requests_30d: 6_210, tokens_30d: 402_000_000, daily_usd: Array.from({ length: 30 }, (_, i) => 8 + ((i * 5) % 17)) },
         value_multiplier: 2.44,
-        ...mockResetFields('openai:subscription', 'openai'),
+        ...mockResetFields('openai:subscription', 'openai', ['five_hour', 'seven_day']),
       }),
       mockUsageAccount({
         id: 'openai:api',
@@ -4648,15 +4679,16 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
   },
   'forget_usage_account': () => true,
   'redeem_usage_reset': (args?: InvokeArgs): UsageResetEvent => {
-    const { accountId } = (args ?? {}) as unknown as RedeemUsageResetParams
-    const left = mockResetsLeft[accountId] ?? 0
+    const { accountId, offerId } = (args ?? {}) as unknown as RedeemUsageResetParams
+    const offer = offerId ?? (accountId.startsWith('anthropic') ? 'session_reset' : 'demo-credit')
+    const left = mockResetsLeft[offer] ?? 0
     const event: UsageResetEvent = {
       at: Math.floor(Date.now() / 1000),
       trigger: 'manual',
       ok: left > 0,
       outcome: left > 0 ? 'reset' : 'no_credit',
     }
-    if (left > 0) mockResetsLeft[accountId] = left - 1
+    if (left > 0) mockResetsLeft[offer] = left - 1
     mockLastReset = { ...mockLastReset, [accountId]: event }
     setTimeout(() => emit('usage-limits-changed', null), 200)
     return event

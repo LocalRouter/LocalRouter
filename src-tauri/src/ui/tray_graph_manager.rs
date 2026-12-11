@@ -1579,6 +1579,7 @@ impl TrayGraphManager {
                 menu_text.push_str(&crate::ui::tray_usage::usage_menu_signature(
                     &snapshot,
                     stats.usage_shows,
+                    now.timestamp(),
                 ));
             }
             let changed = *self.last_menu_text.read() != menu_text;

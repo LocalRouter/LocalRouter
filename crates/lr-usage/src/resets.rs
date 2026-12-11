@@ -188,19 +188,38 @@ pub struct ResetStateView {
     pub last: Option<ResetEvent>,
 }
 
+/// Whether `offer` clears the limit on `window`: it clears every window,
+/// names this one, or clears the weekly limit and `window` is a
+/// model-scoped weekly one (`seven_day_<model>`). Ids are compared exactly:
+/// a reset for one model's limit never counts for another window.
+pub fn offer_clears(offer: &ResetOffer, window: &str) -> bool {
+    clears_window(&offer.clears, window)
+}
+
+/// [`offer_clears`] for a reset that clears `clears`.
+pub fn clears_window(clears: &[String], window: &str) -> bool {
+    clears.is_empty()
+        || clears.iter().any(|c| c == window)
+        || (window.starts_with("seven_day_") && clears.iter().any(|c| c == "seven_day"))
+}
+
+/// Whether `offer` helps whatever limit was reached: it clears every window
+/// or the weekly one. Used when the limit is not known.
+fn offer_is_broad(offer: &ResetOffer) -> bool {
+    offer.clears.is_empty() || offer.clears.iter().any(|c| c == "seven_day")
+}
+
 /// The offer to use for a limit on `window`: one usable now that clears it,
 /// preferring the free weekly session reset, then the one expiring first.
+/// With no window known, only a reset that clears the weekly limit (or every
+/// limit) qualifies, so a reset for one model's limit is never spent on it.
 pub fn choose_offer<'a>(
     inventory: &'a ResetInventory,
     window: Option<&str>,
 ) -> Option<&'a ResetOffer> {
     let clears = |o: &ResetOffer| match window {
-        None => true,
-        Some(w) => {
-            o.clears.is_empty()
-                || o.clears.iter().any(|c| c == w)
-                || (w.starts_with("seven_day") && o.clears.iter().any(|c| c == "seven_day"))
-        }
+        None => offer_is_broad(o),
+        Some(w) => offer_clears(o, w),
     };
     inventory
         .offers
@@ -357,7 +376,9 @@ impl UsageTracker {
     }
 
     /// Use a reset for `account_id` now (the user asked). `offer_id` picks
-    /// one; `None` takes the best one.
+    /// one; `None` takes the best one that clears the weekly limit (or the
+    /// provider's default when it gave a count only), and refuses when the
+    /// account only lists resets for narrower limits.
     pub async fn redeem_now(
         self: &Arc<Self>,
         account_id: &str,
@@ -382,7 +403,16 @@ impl UsageTracker {
                     .cloned()
                     .ok_or_else(|| "That reset is no longer available".to_string())?,
             ),
-            None => choose_offer(&inventory, None).cloned(),
+            None => {
+                let best = choose_offer(&inventory, None).cloned();
+                if best.is_none() && !inventory.offers.is_empty() {
+                    return Err(
+                        "None of this account's resets clears the weekly limit; choose one"
+                            .to_string(),
+                    );
+                }
+                best
+            }
         };
         {
             let mut guards = self.reset_guards.lock();
@@ -549,6 +579,71 @@ mod tests {
         };
         assert!(has_reset_for(&count_only, Some("seven_day")));
         assert!(!has_reset_for(&ResetInventory::default(), None));
+    }
+
+    #[test]
+    fn model_resets_only_clear_their_own_limit() {
+        let fable = offer("fable", &["seven_day_overage_included"], true, Some(100));
+        assert!(offer_clears(&fable, "seven_day_overage_included"));
+        assert!(!offer_clears(&fable, "seven_day"));
+        assert!(!offer_clears(&fable, "seven_day_fable"));
+        assert!(!offer_clears(&fable, "five_hour"));
+        let weekly = offer("weekly", &["seven_day"], true, None);
+        assert!(offer_clears(&weekly, "seven_day"));
+        assert!(offer_clears(&weekly, "seven_day_opus"));
+        assert!(!offer_clears(&weekly, "five_hour"));
+        assert!(offer_clears(&offer("all", &[], true, None), "monthly"));
+
+        let inv = ResetInventory::from_offers(vec![fable.clone()]);
+        assert_eq!(
+            choose_offer(&inv, Some("seven_day_overage_included"))
+                .unwrap()
+                .id,
+            "fable"
+        );
+        // A hit on another limit, or on an unknown one, never spends it.
+        assert!(choose_offer(&inv, Some("seven_day")).is_none());
+        assert!(choose_offer(&inv, None).is_none());
+        assert!(!has_reset_for(&inv, None));
+        // With a broad reset listed too, the unknown limit takes that one.
+        let both = ResetInventory::from_offers(vec![
+            fable,
+            offer("weekly", &["seven_day", "five_hour"], true, Some(900)),
+        ]);
+        assert_eq!(choose_offer(&both, None).unwrap().id, "weekly");
+    }
+
+    #[tokio::test]
+    async fn reset_now_without_a_choice_never_spends_a_model_reset() {
+        let tracker = Arc::new(UsageTracker::new(UsageTrackingConfig::default()));
+        let account = AccountRef::subscription("anthropic");
+        tracker.apply(
+            &account,
+            &UsageReport {
+                windows: vec![window(100.0)],
+                resets: Some(ResetInventory::from_offers(vec![offer(
+                    "fable",
+                    &["seven_day_overage_included"],
+                    true,
+                    None,
+                )])),
+                ..Default::default()
+            },
+            crate::types::DataSource::ProviderApi,
+        );
+        let executor = Arc::new(CountingExecutor {
+            calls: AtomicUsize::new(0),
+            outcome: RedeemOutcome::Reset,
+            delay_ms: 0,
+        });
+        tracker.set_reset_executor(executor.clone());
+        let key = account.id();
+        assert!(tracker.redeem_now(&key, None).await.is_err());
+        assert_eq!(executor.calls.load(Ordering::SeqCst), 0);
+        // Picking it explicitly uses it.
+        let event = tracker.redeem_now(&key, Some("fable")).await.unwrap();
+        assert!(event.ok);
+        assert_eq!(executor.calls.load(Ordering::SeqCst), 1);
     }
 
     fn headers(pairs: &[(&'static str, &'static str)]) -> http::HeaderMap {

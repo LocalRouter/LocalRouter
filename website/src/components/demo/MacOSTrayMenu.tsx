@@ -7,7 +7,8 @@
  * Key sync points:
  * - Menu item labels and icons (TRAY_INDENT, ICON_PAD patterns)
  * - Menu structure (headers, separators, submenus)
- * - Usage row + submenu (request lines, per-subscription windows, resets, auto-reset)
+ * - Usage row + submenu (request lines, per-subscription windows, one row per kind of
+ *   reset with the reset-mark icon, the auto-reset row with the armed mark)
  * - Clients row + submenu (client submenus, Add & Copy Key)
  * - Client submenu structure (Copy ID, settings, quick toggles, MCP, skills, coding agents)
  */
@@ -16,6 +17,7 @@ import { useState } from 'react'
 import { ChevronRight, Copy, Settings } from 'lucide-react'
 import { mockData } from './mockData'
 import { routingPolicyIssue } from '@app/components/strategy/routing-policy-status'
+import { ResetMarkIcon } from '@app/components/shared/ResetMarkIcon'
 import type { RoutingPolicyIssue } from '@app/types/tauri-commands'
 
 /** RoutingPolicyIssue::label in crates/lr-config/src/routing_policy.rs */
@@ -302,24 +304,36 @@ const DEMO_SUBSCRIPTIONS = [
     id: 'anthropic:subscription',
     short: 'Claude',
     title: 'Claude Max 20x',
-    windows: ['5-hour session 37% · resets Thu 18:00', 'Weekly 45% · resets Tue 09:00 · on pace for 82%'],
+    windows: [
+      '5-hour session 37% · renews Thu 18:00',
+      'Weekly 45% · renews Tue 09:00 · on pace for 82%',
+      'Weekly · Fable 18% · renews Tue 09:00 · on pace for 33%',
+    ],
     fullest: 45,
-    resets: 1,
+    resets: [
+      { kind: 'Fable reset', left: 2, until: 'Jan 10' },
+      { kind: '5-hour reset', left: 1, until: 'Mon 09:00' },
+    ],
   },
   {
     id: 'openai:subscription',
     short: 'Codex',
     title: 'ChatGPT Pro',
-    windows: ['5-hour session 12% · resets Thu 20:10', 'Weekly 61% · resets Sun 14:00 · on pace for 98%'],
+    windows: ['5-hour session 12% · renews Thu 20:10', 'Weekly 61% · renews Sun 14:00 · on pace for 98%'],
     fullest: 61,
-    resets: 2,
+    resets: [{ kind: 'full reset', left: 2, until: 'Dec 31' }],
   },
 ]
 
+/** The reset mark as tray_menu.rs draws it in the menu (gray, not a template image). */
+function MarkIcon({ armed = false }: { armed?: boolean }) {
+  return <ResetMarkIcon armed={armed} className="inline-block h-3.5 w-3.5 text-gray-500" />
+}
+
 function UsageSubmenu({ onClose }: { onClose: () => void }) {
   const [auto, setAuto] = useState<Record<string, boolean>>({ 'openai:subscription': true })
-  const [resets, setResets] = useState<Record<string, number>>(
-    Object.fromEntries(DEMO_SUBSCRIPTIONS.map((a) => [a.id, a.resets])),
+  const [left, setLeft] = useState<Record<string, number>>(
+    Object.fromEntries(DEMO_SUBSCRIPTIONS.flatMap((a) => a.resets.map((r) => [`${a.id}|${r.kind}`, r.left]))),
   )
   return (
     <div className="py-1">
@@ -337,7 +351,9 @@ function UsageSubmenu({ onClose }: { onClose: () => void }) {
         />
       ))}
       {DEMO_SUBSCRIPTIONS.map((a) => {
-        const left = resets[a.id] ?? 0
+        const kinds = a.resets
+          .map((r) => ({ ...r, key: `${a.id}|${r.kind}`, left: left[`${a.id}|${r.kind}`] ?? 0 }))
+          .filter((r) => r.left > 0)
         return (
           <div key={a.id}>
             <Separator />
@@ -345,19 +361,21 @@ function UsageSubmenu({ onClose }: { onClose: () => void }) {
             {a.windows.map((w) => (
               <MenuItem key={w} label={`${TRAY_INDENT}${w}`} onClick={onClose} />
             ))}
-            <MenuItem
-              label={`\u2009\u2009↻\u2009\u2009 ${left === 0 ? 'No resets available' : `${left} reset${left === 1 ? '' : 's'} available`}`}
-              disabled
-            />
-            <MenuItem
-              label={`${TRAY_INDENT}Reset now`}
-              disabled={left === 0}
-              onClick={() => setResets({ ...resets, [a.id]: left - 1 })}
-            />
-            <MenuItem
-              label={auto[a.id] ? '✓  Auto-reset at limit' : `${TRAY_INDENT}Auto-reset at limit`}
-              onClick={() => setAuto({ ...auto, [a.id]: !auto[a.id] })}
-            />
+            {kinds.map((r) => (
+              <MenuItem
+                key={r.key}
+                icon={<MarkIcon />}
+                label={`Use ${/^[aeiou]/i.test(r.kind) ? 'an' : 'a'} ${r.kind} now · ${r.left} left · until ${r.until}`}
+                onClick={() => setLeft({ ...left, [r.key]: r.left - 1 })}
+              />
+            ))}
+            {(kinds.length > 0 || auto[a.id]) && (
+              <MenuItem
+                icon={<MarkIcon armed />}
+                label={`Auto-reset at limit: ${auto[a.id] ? 'On' : 'Off'}`}
+                onClick={() => setAuto({ ...auto, [a.id]: !auto[a.id] })}
+              />
+            )}
           </div>
         )
       })}
