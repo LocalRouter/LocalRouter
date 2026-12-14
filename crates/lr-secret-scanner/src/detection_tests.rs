@@ -936,6 +936,50 @@ fn paths_after_secret_keywords_are_not_flagged() {
 }
 
 #[test]
+fn dated_paths_after_password_keywords_are_not_flagged() {
+    for value in [
+        "plan/2026-01-14-PROGRESS.md",
+        "src-tauri/docs2/main.rs",
+        "/var/releases/2026/12/report-14.json",
+        "/usr/local/worker__cache9",
+    ] {
+        assert_not_a_password(value);
+    }
+}
+
+#[test]
+fn versioned_names_after_password_keywords_are_not_flagged() {
+    for value in [
+        "mux-android178-current-main-path",
+        "build_android178_release",
+    ] {
+        assert_not_a_password(value);
+    }
+}
+
+fn assert_not_a_password(value: &str) {
+    assert_clean(value);
+    assert_clean(&format!("password: {value}"));
+    assert_clean(&format!(r#"{{"password":"{value}"}}"#));
+}
+
+#[test]
+fn random_passwords_with_path_and_identifier_punctuation_are_still_flagged() {
+    for value in ["q8Zr2LmX/7vKp4NwT9sY.md", "x8kq6g-p2vm7z-r4tl9w"] {
+        assert_single(
+            &format!("password: {value}"),
+            "generic-password-unquoted",
+            value,
+        );
+        assert_single(
+            &format!(r#"{{"password":"{value}"}}"#),
+            "generic-password-assignment",
+            value,
+        );
+    }
+}
+
+#[test]
 fn base64_secrets_with_slashes_are_still_random() {
     use crate::filters::value_looks_random;
     for random in [

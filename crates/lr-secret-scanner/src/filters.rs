@@ -591,7 +591,7 @@ pub fn value_looks_random(value: &str) -> bool {
     if is_type_annotation(value) || CODE_MARKERS.iter().any(|marker| value.contains(marker)) {
         return false;
     }
-    if is_identifier_like(value) || is_path_like(value) {
+    if is_identifier_like(value) || is_versioned_identifier(value) || is_path_like(value) {
         return false;
     }
     guess_bits(value) >= MIN_GUESS_BITS
@@ -603,11 +603,19 @@ pub fn guess_bits(value: &str) -> f64 {
     zxcvbn::zxcvbn(&sample, &[]).guesses_log10() * std::f64::consts::LOG2_10
 }
 
-/// File paths and shebangs: `#!/usr/bin/env`, `/usr/local/bin/helper`,
-/// `./scripts/run.sh`, `~/.config/app/credentials.json`. Every segment
-/// between separators is a word (optionally with trailing digits, like
-/// `lib64` or `python3`), unlike base64 material, whose segments mix case
-/// and digits at random.
+/// Lowercase names made of at least three delimited words, with optional
+/// version suffixes such as `service-android178-main`.
+fn is_versioned_identifier(value: &str) -> bool {
+    let mut parts = value.split(['-', '_']);
+    parts.clone().nth(2).is_some()
+        && parts.all(|part| {
+            let word = part.trim_end_matches(|c: char| c.is_ascii_digit());
+            word.len() >= 3 && word.bytes().all(|b| b.is_ascii_lowercase())
+        })
+}
+
+/// Recognize rooted paths and shebangs, and relative paths backed by
+/// directory depth or a filename extension.
 fn is_path_like(value: &str) -> bool {
     let rest = value.strip_prefix("#!").unwrap_or(value);
     let anchored = ["/", "./", "../", "~/"]
@@ -618,12 +626,30 @@ fn is_path_like(value: &str) -> bool {
         .map(|segment| segment.trim_start_matches(['~', '.']))
         .filter(|segment| !segment.is_empty())
         .collect();
-    (anchored || segments.len() >= 3)
-        && !segments.is_empty()
-        && segments.iter().all(|segment| {
-            let stem = segment.trim_end_matches(|c: char| c.is_ascii_digit());
-            !stem.is_empty() && is_identifier_like(stem)
-        })
+    let Some((filename, directories)) = segments.split_last() else {
+        return false;
+    };
+    let basename = filename.rsplit_once('.').and_then(|(name, extension)| {
+        ((1..=8).contains(&extension.len()) && extension.bytes().all(|b| b.is_ascii_lowercase()))
+            .then_some(name)
+    });
+    (anchored || segments.len() >= 3 || (!directories.is_empty() && basename.is_some()))
+        && directories
+            .iter()
+            .all(|directory| is_path_segment(directory))
+        && is_path_segment(basename.unwrap_or(filename))
+}
+
+/// A path segment can contain words with numeric suffixes, or numeric
+/// components such as dates and version directories.
+fn is_path_segment(segment: &str) -> bool {
+    if is_identifier_like(segment.trim_end_matches(|c: char| c.is_ascii_digit())) {
+        return true;
+    }
+    segment.split(['-', '_', '.']).all(|part| {
+        let word = part.trim_end_matches(|c: char| c.is_ascii_digit());
+        is_identifier_like(word) || (word.is_empty() && (1..=4).contains(&part.len()))
+    })
 }
 
 /// Names rather than data: letters joined by `_`, `.`, `-` or camelCase,
