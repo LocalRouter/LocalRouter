@@ -141,6 +141,7 @@ section() {
   echo "| macOS (Apple Silicon) | \`LocalRouter_*_aarch64.dmg\` |"
   echo "| Windows | \`LocalRouter_*_x64-setup.exe\` or \`.msi\` |"
   echo "| Linux | \`LocalRouter_*_amd64.AppImage\` or \`.deb\` |"
+  echo "| Server without a UI | \`localrouterd-*-<os>-<arch>.tar.gz\` or \`.zip\` |"
   echo ""
   echo "### Auto-Update"
   echo ""

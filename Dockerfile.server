@@ -1,0 +1,82 @@
+# LocalRouter without a UI: `localrouterd` and the browser UI it serves.
+#
+# Needs no display, so it runs on any Docker host. The image that runs the
+# desktop app itself is ./Dockerfile.
+#
+# Build:  docker build -f Dockerfile.server -t localrouter-server .
+# Run:    see docs/DOCKER.md
+
+# ---- Stage 1: download the release archive -------------------------------
+FROM debian:bookworm-slim AS downloader
+
+# As in ./Dockerfile: the defaults are the stable URLs of the latest release,
+# CI passes the exact ones and their SHA-256, and BuildKit sets TARGETARCH.
+ARG TARGETARCH
+ARG SERVER_URL_AMD64=https://github.com/LocalRouter/LocalRouter/releases/latest/download/localrouterd-linux-x64.tar.gz
+ARG SERVER_URL_ARM64=https://github.com/LocalRouter/LocalRouter/releases/latest/download/localrouterd-linux-arm64.tar.gz
+ARG SERVER_SHA256_AMD64=""
+ARG SERVER_SHA256_ARM64=""
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /tmp/dl
+RUN set -eux; \
+    case "$TARGETARCH" in \
+        amd64) SERVER_URL="$SERVER_URL_AMD64"; SERVER_SHA256="$SERVER_SHA256_AMD64" ;; \
+        arm64) SERVER_URL="$SERVER_URL_ARM64"; SERVER_SHA256="$SERVER_SHA256_ARM64" ;; \
+        *) echo "Unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    curl -fL --retry 5 --retry-delay 5 -o server.tar.gz "$SERVER_URL"; \
+    if [ -n "$SERVER_SHA256" ]; then \
+        echo "$SERVER_SHA256  server.tar.gz" | sha256sum -c -; \
+    else \
+        echo "WARNING: SERVER_SHA256_${TARGETARCH} not set; archive integrity not verified" >&2; \
+    fi; \
+    mkdir server; \
+    tar -xzf server.tar.gz -C server --strip-components=1 --no-same-owner; \
+    test -f server/ui/index.html
+
+# ---- Stage 2: runtime ----------------------------------------------------
+FROM debian:bookworm-slim
+
+# libssl3, libstdc++6 and zlib1g are what the program links. curl is for the
+# health check. tini runs as process 1 to reap what MCP servers and coding
+# agents leave behind.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates curl libssl3 libstdc++6 tini zlib1g \
+    && rm -rf /var/lib/apt/lists/*
+
+# Same user and home as the desktop image, so both can use the same volume
+# (one at a time).
+RUN groupadd -g 1000 app && useradd -m -u 1000 -g 1000 -s /bin/bash app
+
+COPY --from=downloader /tmp/dl/server/localrouterd /usr/local/bin/localrouterd
+COPY --from=downloader /tmp/dl/server/ui /usr/share/localrouter/ui
+COPY --from=downloader /tmp/dl/server/LICENSE /tmp/dl/server/THIRD-PARTY-LICENSES.md /usr/share/doc/localrouter/
+COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+RUN chmod +x /usr/local/bin/docker-entrypoint.sh
+
+# Fail the build, not the container, when a shared library is missing.
+RUN localrouterd --version
+
+# A container has no system keyring: secrets go to
+# ~/.localrouter/secrets.json. Published ports only reach an address other
+# than the container's loopback; the gateway's is set by docker-entrypoint.sh.
+ENV LOCALROUTER_KEYCHAIN=file \
+    LOCALROUTER_CONTROL_HOST=0.0.0.0
+
+USER app
+ENV HOME=/home/app
+WORKDIR /home/app
+
+# Gateway (OpenAI-compatible API and MCP), and control address (UI).
+EXPOSE 3625 3627
+
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s \
+    CMD curl -fsSk --noproxy '*' -o /dev/null "$(localrouterd info | sed -n 's/^Address: *//p')/control/v1/ping" || exit 1
+
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/docker-entrypoint.sh"]
+CMD ["localrouterd"]

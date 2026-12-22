@@ -1,10 +1,11 @@
-# The build context is intentionally tiny — the AppImage is fetched inside
-# the Dockerfile, not copied from the host. The only files that actually
-# need to be in context are the Dockerfile itself and docker-entrypoint.sh.
+# The build context is intentionally tiny — the release assets are fetched
+# inside the Dockerfiles, not copied from the host. The only files that actually
+# need to be in context are the Dockerfiles and docker-entrypoint.sh.
 # Exclude everything else aggressively.
 
 *
 
 !Dockerfile
+!Dockerfile.server
 !docker-entrypoint.sh
 !.dockerignore

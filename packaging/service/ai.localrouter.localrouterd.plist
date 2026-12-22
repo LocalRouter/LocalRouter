@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  LocalRouter without a UI, as a launchd agent: it runs while you are logged in.
+  Installation: see README.md next to this file. HOME_FOLDER stands for your
+  home folder, because launchd does not expand ~.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>ai.localrouter.localrouterd</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/localrouterd/localrouterd</string>
+  </array>
+
+  <!-- Let other machines control this server (HTTPS, access token required).
+       Without this the address is set in Settings > Servers > Remote control.
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>LOCALROUTER_CONTROL_HOST</key>
+    <string>0.0.0.0</string>
+  </dict>
+  -->
+
+  <key>WorkingDirectory</key>
+  <string>HOME_FOLDER</string>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <!-- Restart after a crash, not after a normal exit. -->
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+
+  <!-- Time to stop MCP servers and coding agents. -->
+  <key>ExitTimeOut</key>
+  <integer>60</integer>
+
+  <!-- Otherwise launchd slows down the server and the models it runs. -->
+  <key>ProcessType</key>
+  <string>Interactive</string>
+
+  <!-- launchd allows 256 open files by default. -->
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>8192</integer>
+  </dict>
+
+  <key>StandardOutPath</key>
+  <string>HOME_FOLDER/Library/Logs/localrouterd.log</string>
+  <key>StandardErrorPath</key>
+  <string>HOME_FOLDER/Library/Logs/localrouterd.log</string>
+</dict>
+</plist>

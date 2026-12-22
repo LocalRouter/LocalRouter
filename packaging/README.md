@@ -35,6 +35,18 @@ It refuses to emit a file with an unresolved placeholder, and treats a missing
 release asset as fatal — an empty checksum would otherwise sail through and
 produce a manifest that fails verification on the user's machine.
 
+### localrouterd: the server without a UI
+
+`build-binaries` (release.yml) also builds `localrouterd` for every platform.
+`scripts/package-server.sh` packs it with the browser UI, the licenses and the
+service examples from `service/` into `localrouterd-<version>-<os>-<arch>`
+(`.tar.gz`, `.zip` on Windows). These archives are attached to the release, also
+under names without the version. The macOS programs are signed and notarized.
+
+`docker.yml` packs the Linux archives into the `-server` image
+(`Dockerfile.server`), and the flake offers them as `localrouterd`. No other
+channel has it yet. User documentation is in `docs/REMOTE_SERVER.md`.
+
 ### Flatpak: our own repo, not Flathub
 
 Flatpak supports third-party remotes natively, so LocalRouter hosts its own —
@@ -91,8 +103,13 @@ The store holds the **first** classic-confinement upload until a one-time
   stands down and Settings → Updates shows `nix profile upgrade LocalRouter`.
   A binary running from `/nix/store/` is recognised as Nix even without it.
 
+The server without a UI is `packages.<system>.localrouterd`
+(`nix/localrouterd.nix`), repackaged from its release archive. The flake only
+has it while the pinned release has those archives (`localrouterdSha256` in
+`nix/sources.json`).
+
 Releases reach Nix users by a commit, not a push to another repo:
-`nix/sources.json` pins the version and the per-architecture `.deb` sha256,
+`nix/sources.json` pins the version and the per-architecture asset sha256,
 and the `update-nix` job in `release.yml` re-renders it
 (`publish-packages.sh --only nix`, from `nix/sources.json.tmpl`) and commits
 it to `master` with `GITHUB_TOKEN`. The job skips prereleases, never moves
@@ -258,6 +275,7 @@ machine:
   `--version`, and a headless Xvfb launch with the tray up). The x86_64 pin's
   hash was verified with `nix store prefetch-file`, and the derivation
   evaluates, but it has not been built
+- the flake's `localrouterd` package (needs a release with its archives)
 - the AUR PKGBUILD (needs `makepkg` on Arch)
 - *installing/running* the built flatpak and snap (CI only builds them; the
   snap's classic-confinement library setup in particular — WebKit helper

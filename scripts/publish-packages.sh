@@ -104,9 +104,13 @@ needed_assets() {
       winget)   echo "LocalRouter_${VERSION}_x64-setup.exe" ;;
       # snapcraft downloads the deb itself at build time, but the recipe
       # pins its sha256, which is computed here from the same assets.
-      aur|flatpak|snap|nix)
+      aur|flatpak|snap)
                 echo "LocalRouter_${VERSION}_amd64.deb"
                 echo "LocalRouter_${VERSION}_arm64.deb" ;;
+      nix)      echo "LocalRouter_${VERSION}_amd64.deb"
+                echo "LocalRouter_${VERSION}_arm64.deb"
+                echo "localrouterd-${VERSION}-linux-x64.tar.gz"
+                echo "localrouterd-${VERSION}-linux-arm64.tar.gz" ;;
     esac
   done | sort -u
 }
@@ -178,6 +182,8 @@ SHA_PORTABLE_X64=""
 SHA_NSIS_X64=""
 SHA_DEB_AMD64=""
 SHA_DEB_ARM64=""
+SHA_SERVER_AMD64=""
+SHA_SERVER_ARM64=""
 
 # render_template <template> <destination> [extra sed expressions...]
 #
@@ -200,6 +206,8 @@ render_template() {
     -e "s|__SHA256_X64_NSIS__|$SHA_NSIS_X64|g" \
     -e "s|__SHA256_AMD64__|$SHA_DEB_AMD64|g" \
     -e "s|__SHA256_ARM64__|$SHA_DEB_ARM64|g" \
+    -e "s|__SHA256_SERVER_AMD64__|$SHA_SERVER_AMD64|g" \
+    -e "s|__SHA256_SERVER_ARM64__|$SHA_SERVER_ARM64|g" \
     "$@" \
     "$template" > "$dest"
 
@@ -272,6 +280,8 @@ fi
 if wants nix; then
   SHA_DEB_AMD64="$(asset_sha256 "LocalRouter_${VERSION}_amd64.deb")"
   SHA_DEB_ARM64="$(asset_sha256 "LocalRouter_${VERSION}_arm64.deb")"
+  SHA_SERVER_AMD64="$(asset_sha256 "localrouterd-${VERSION}-linux-x64.tar.gz")"
+  SHA_SERVER_ARM64="$(asset_sha256 "localrouterd-${VERSION}-linux-arm64.tar.gz")"
   render_template "$PACKAGING_DIR/nix/sources.json.tmpl" "$OUT_DIR/nix/sources.json"
 fi
 
