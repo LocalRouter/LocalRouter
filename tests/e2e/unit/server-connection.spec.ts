@@ -164,7 +164,9 @@ test('views load again only when a server unreachable at startup connects', () =
   late.applyStatus(homeStatus())
   expect(late.getSnapshot().epoch).toBe(1)
 
+  // Commands wait while connecting, so nothing has to load again.
   const prompt = setup().store
+  prompt.applyStatus(homeStatus({ state: 'connecting' }))
   prompt.applyStatus(status())
   prompt.applyStatus(status())
   expect(prompt.getSnapshot().epoch).toBe(0)

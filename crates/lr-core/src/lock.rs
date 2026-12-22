@@ -1,29 +1,30 @@
-//! One running core per config directory.
+//! Locks on a config directory: one for its core, one for its desktop app.
 //!
 //! Two cores on the same directory would overwrite each other's settings,
-//! metrics and usage state. The lock is held on an open file, so it goes
+//! metrics and usage state. A lock is held on an open file, so it goes
 //! away with the process however that ends.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-const LOCK_FILE: &str = "core.lock";
+/// Held by the core that uses the directory.
+pub(crate) const CORE: &str = "core.lock";
 
-pub(crate) struct DirLock {
+pub struct DirLock {
     /// `None` where the file system has no locks.
     _file: Option<File>,
 }
 
-/// Another core already uses the directory.
+/// Another process holds the lock.
 #[derive(Debug)]
-pub(crate) struct InUse;
+pub struct InUse;
 
 impl DirLock {
-    /// Lock `dir`, waiting up to `patience` for a core that is shutting down
-    /// (an app restarting itself starts before its predecessor has exited).
-    pub fn acquire(dir: &Path, patience: Duration) -> Result<Self, InUse> {
-        let path = dir.join(LOCK_FILE);
+    /// Take the lock `name` of `dir`, waiting up to `patience` for a process
+    /// that is shutting down.
+    pub fn acquire(dir: &Path, name: &str, patience: Duration) -> Result<Self, InUse> {
+        let path = dir.join(name);
         let file = std::fs::create_dir_all(dir)
             .and_then(|()| OpenOptions::new().create(true).append(true).open(&path));
         let file = match file {
@@ -57,13 +58,13 @@ mod tests {
     #[test]
     fn a_directory_is_locked_once_until_released() {
         let dir = tempfile::tempdir().unwrap();
-        let first = DirLock::acquire(dir.path(), Duration::ZERO).unwrap();
-        assert!(DirLock::acquire(dir.path(), Duration::ZERO).is_err());
+        let first = DirLock::acquire(dir.path(), CORE, Duration::ZERO).unwrap();
+        assert!(DirLock::acquire(dir.path(), CORE, Duration::ZERO).is_err());
         let release = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(200));
             drop(first);
         });
-        assert!(DirLock::acquire(dir.path(), Duration::from_secs(5)).is_ok());
+        assert!(DirLock::acquire(dir.path(), CORE, Duration::from_secs(5)).is_ok());
         release.join().unwrap();
     }
 }

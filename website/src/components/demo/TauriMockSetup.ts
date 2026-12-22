@@ -579,7 +579,7 @@ function demoProviderSignIn(oauthId: string) {
     }
   }
   setTimeout(() => emit('health-status-changed', mockData.healthCache), 10)
-  return { type: 'success', credentials: { provider_id: oauthId, access_token: 'demo-access-token-redacted', refresh_token: null, expires_at: null, account_id: null, created_at: now } }
+  return { type: 'success' }
 }
 
 // Helper to generate mock graph data for metrics

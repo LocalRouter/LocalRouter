@@ -97,6 +97,10 @@ pub struct ServerInfo {
     pub name: String,
     /// `"macos"`, `"windows"` or `"linux"`.
     pub os: String,
+    /// Tells whether the server runs on the UI's machine: the same value
+    /// there as here. `None` when the server cannot tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
     /// What the token used for this request allows.
     pub grants: Vec<Grant>,
 }

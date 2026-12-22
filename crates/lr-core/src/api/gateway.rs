@@ -5,12 +5,13 @@
 use std::sync::{Arc, LazyLock};
 
 use axum::body::Body;
-use axum::extract::{Request, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Extension;
 use futures::StreamExt;
 use lr_control::{Grant, TOKEN_HEADER};
+use lr_server::GatewayConnection;
 
 use super::routes::{failure, missing, Stop};
 use super::{Caller, ControlApi};
@@ -49,9 +50,16 @@ fn message_headers(mut headers: HeaderMap) -> HeaderMap {
 pub(super) async fn forward(
     State(api): State<Arc<ControlApi>>,
     Extension(Stop(stop)): Extension<Stop>,
+    ConnectInfo(connection): ConnectInfo<GatewayConnection>,
     caller: Caller,
     request: Request,
 ) -> Response {
+    let mut tokens_changed = api.tokens_changed.subscribe();
+    // The token may have changed since it was checked.
+    tokens_changed.mark_changed();
+    let token = super::routes::token(request.headers())
+        .unwrap_or_default()
+        .to_string();
     if !caller.may(&NEEDED) {
         return missing(&caller, &NEEDED);
     }
@@ -79,9 +87,25 @@ pub(super) async fn forward(
     };
     let status = answer.status();
     let headers = message_headers(answer.headers().clone());
-    let body = answer
-        .bytes_stream()
-        .take_until(async move { stop.cancelled().await });
+    let body = answer.bytes_stream().take_until(async move {
+        // An MCP event stream stays open, so it outlives what is allowed
+        // unless it is ended.
+        let allowed = || {
+            let caller = api.authenticate(&token, connection.peer.ip());
+            caller.is_some_and(|caller| caller.may(&NEEDED))
+        };
+        let revoked = async {
+            while tokens_changed.changed().await.is_ok() {
+                if !allowed() {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            () = stop.cancelled() => {}
+            () = revoked => {}
+        }
+    });
     (status, headers, Body::from_stream(body)).into_response()
 }
 

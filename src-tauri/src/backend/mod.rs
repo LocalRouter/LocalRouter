@@ -106,9 +106,12 @@ impl ConnectionStatus {
         Self {
             version: Some(info.version.clone()),
             os: Some(info.os.clone()),
-            // A loopback address may be a tunnel or a container.
+            // A loopback address may be a tunnel, and a container may have
+            // been given this machine's identity.
             same_machine: entry.kind == ServerKind::Local
-                || (info.name == lr_core::host_name() && info.os == std::env::consts::OS),
+                || (info.name == lr_core::host_name()
+                    && info.machine.is_some()
+                    && info.machine == lr_utils::machine::id()),
             grants: (!everything).then(|| info.grants.clone()),
             ..Self::new(entry, ConnectionState::Connected)
         }
@@ -722,17 +725,22 @@ mod tests {
             version: "1".into(),
             name: "some-container".into(),
             os: "linux".into(),
+            machine: lr_utils::machine::id(),
             grants: vec![Grant::Read],
         };
         let status = ConnectionStatus::connected(&remote(), &info);
         assert!(!status.same_machine);
         assert_eq!(status.grants, Some(vec![Grant::Read]));
         info.name = lr_core::host_name();
-        info.os = std::env::consts::OS.into();
         info.grants = Grant::ALL.to_vec();
         let status = ConnectionStatus::connected(&remote(), &info);
-        assert!(status.same_machine);
+        assert_eq!(status.same_machine, info.machine.is_some());
         assert_eq!(status.grants, None);
+        // Another machine may have the same name.
+        for machine in [None, Some("other".to_string())] {
+            info.machine = machine;
+            assert!(!ConnectionStatus::connected(&remote(), &info).same_machine);
+        }
     }
 
     #[test]

@@ -33,7 +33,8 @@ When creating or modifying a Tauri command, update **all locations**:
      with `#[command]` from `lr_core_macros`. Add it to the table in
      `crates/lr-core/src/commands.rs` under the grant a remote caller needs.
      A command that returns a stored credential also needs `Secrets`; one that
-     can make the machine run a program needs `Manage`.
+     can make the machine run a program needs `Manage`. If that depends on
+     its arguments, add the rule to `crates/lr-core/src/api/grants.rs`.
      It must not open windows, dialogs or a browser, or read files at a path
      picked on the UI's machine.
      ```rust

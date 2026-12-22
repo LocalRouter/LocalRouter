@@ -14,7 +14,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
-use super::{events, gateway, ui, Caller, ControlApi};
+use super::{events, gateway, grants, ui, Caller, ControlApi};
 use crate::dispatch;
 
 /// Arguments may carry images and audio.
@@ -121,6 +121,7 @@ async fn server_info(caller: Caller) -> Json<ServerInfo> {
         version: crate::VERSION.into(),
         name: host_name(),
         os: std::env::consts::OS.into(),
+        machine: lr_utils::machine::id(),
         grants: caller.grants,
     })
 }
@@ -137,11 +138,16 @@ async fn invoke(
             format!("This server does not know the command {command}"),
         );
     };
+    // First without the arguments: judging those looks at stored credentials.
     if !caller.may(spec.grants) {
         return missing(&caller, spec.grants);
     }
+    let needed = grants::needed(&api.app, spec, &args);
+    if !caller.may(&needed) {
+        return missing(&caller, &needed);
+    }
     let observes = [Grant::Read, Grant::Monitor];
-    if !spec.grants.iter().all(|grant| observes.contains(grant)) {
+    if !needed.iter().all(|grant| observes.contains(grant)) {
         info!("Remote control: {} runs {command}", caller.name);
     }
     let json = [(header::CONTENT_TYPE, "application/json")];

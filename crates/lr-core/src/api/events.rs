@@ -166,6 +166,8 @@ pub(super) async fn stream(
 
     let queue = Arc::new(Queue::new(caller.grants));
     let mut tokens_changed = api.tokens_changed.subscribe();
+    // The token may have changed since it was checked.
+    tokens_changed.mark_changed();
     let attached = Attached {
         sink: api.app.attach_sink(queue.clone()),
         app: api.app.clone(),

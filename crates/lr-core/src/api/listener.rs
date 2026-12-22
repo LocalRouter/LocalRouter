@@ -18,6 +18,13 @@ use super::{routes, tls, ControlApi, Status};
 const BIND_ATTEMPTS: u32 = 20;
 const BIND_PAUSE: Duration = Duration::from_millis(100);
 
+/// Who has no token yet can still open connections, and they come out of the
+/// same supply as the gateway's.
+const MAX_CONNECTIONS: usize = 200;
+/// Below the number of handshakes the listener has in progress at a time, so
+/// one machine cannot keep others out.
+const MAX_CONNECTIONS_PER_PEER: usize = 48;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Listen {
     pub address: SocketAddr,
@@ -133,7 +140,8 @@ pub(super) async fn start(api: Arc<ControlApi>, listen: Listen) -> Result<Runnin
     let app = routes::router(api, stop.clone());
     let stopped = stop.clone();
     tokio::spawn(async move {
-        let listener = GatewayListener::new(tcp, config, None, false);
+        let listener = GatewayListener::new(tcp, config, None, false)
+            .limit(MAX_CONNECTIONS, MAX_CONNECTIONS_PER_PEER);
         let service = app.into_make_service_with_connect_info::<GatewayConnection>();
         if let Err(e) = axum::serve(listener, service)
             .with_graceful_shutdown(stopped.cancelled_owned())

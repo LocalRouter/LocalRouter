@@ -1,11 +1,13 @@
 //! Native gateway TLS and HTTP on one socket.
 
 use std::{
+    collections::HashMap,
     io::{self, BufReader, Write},
     net::{IpAddr, SocketAddr},
     path::Path,
     pin::Pin,
     sync::Arc,
+    task::{self, Poll},
     time::Duration,
 };
 
@@ -23,7 +25,7 @@ use rcgen::{
 use rustls::pki_types::ServerName;
 use time::{Duration as CertificateDuration, OffsetDateTime};
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
 };
 use tokio_rustls::TlsAcceptor;
@@ -165,9 +167,103 @@ pub struct GatewayListener {
     hostname: Option<Arc<str>>,
     allow_remote_http: bool,
     pending: FuturesUnordered<Handshake>,
+    limits: Option<Limits>,
+}
+
+/// Bounds what one listener's connections can take from the process.
+struct Limits {
+    total: usize,
+    per_peer: usize,
+    open: OpenConnections,
+}
+
+type OpenConnections = Arc<parking_lot::Mutex<HashMap<IpAddr, usize>>>;
+
+impl Limits {
+    /// A place for a connection from `peer`, or `None` when it has too many.
+    fn admit(&self, peer: IpAddr) -> Option<Place> {
+        let peer = peer.to_canonical();
+        let mut open = self.open.lock();
+        let of_peer = open.get(&peer).copied().unwrap_or(0);
+        if of_peer >= self.per_peer || open.values().sum::<usize>() >= self.total {
+            return None;
+        }
+        open.insert(peer, of_peer + 1);
+        Some(Place {
+            open: self.open.clone(),
+            peer,
+        })
+    }
+}
+
+/// Held as long as the connection is open.
+struct Place {
+    open: OpenConnections,
+    peer: IpAddr,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut open = self.open.lock();
+        match open.get_mut(&self.peer) {
+            Some(count) if *count > 1 => *count -= 1,
+            _ => drop(open.remove(&self.peer)),
+        }
+    }
+}
+
+fn placed(io: GatewayIo, place: Option<Place>) -> GatewayIo {
+    match place {
+        None => io,
+        Some(place) => Box::new(Placed { io, _place: place }),
+    }
+}
+
+struct Placed {
+    io: GatewayIo,
+    _place: Place,
+}
+
+impl AsyncRead for Placed {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut task::Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Placed {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut task::Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
 }
 
 impl GatewayListener {
+    /// Close connections beyond `total`, or beyond `per_peer` from one
+    /// address, instead of accepting them.
+    pub fn limit(mut self, total: usize, per_peer: usize) -> Self {
+        self.limits = Some(Limits {
+            total,
+            per_peer,
+            open: Default::default(),
+        });
+        self
+    }
+
     pub fn new(
         tcp: TcpListener,
         tls: Option<Arc<rustls::ServerConfig>>,
@@ -180,6 +276,7 @@ impl GatewayListener {
             hostname,
             allow_remote_http,
             pending: FuturesUnordered::new(),
+            limits: None,
         }
     }
 }
@@ -189,10 +286,25 @@ impl Listener for GatewayListener {
     type Addr = GatewayConnection;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let limits = self.limits.as_ref();
+        // `None` for a connection beyond the limits, which closes when dropped.
+        let admit = |peer: SocketAddr| match limits {
+            None => Some(None),
+            Some(limits) => match limits.admit(peer.ip()) {
+                Some(place) => Some(Some(place)),
+                None => {
+                    tracing::debug!(%peer, "Too many connections");
+                    None
+                }
+            },
+        };
         let Some(acceptor) = &self.acceptor else {
-            let (tcp, peer) = Listener::accept(&mut self.tcp).await;
-            let addresses = GatewayConnection::from_socket(&tcp, peer, self.hostname.clone());
-            return (Box::new(tcp), addresses);
+            loop {
+                let (tcp, peer) = Listener::accept(&mut self.tcp).await;
+                let Some(place) = admit(peer) else { continue };
+                let addresses = GatewayConnection::from_socket(&tcp, peer, self.hostname.clone());
+                return (placed(Box::new(tcp), place), addresses);
+            }
         };
         loop {
             tokio::select! {
@@ -205,6 +317,7 @@ impl Listener for GatewayListener {
                 (tcp, peer) = Listener::accept(&mut self.tcp),
                     if self.pending.len() < MAX_PENDING_HANDSHAKES =>
                 {
+                    let Some(place) = admit(peer) else { continue };
                     let acceptor = acceptor.clone();
                     let addresses = GatewayConnection::from_socket(&tcp, peer, self.hostname.clone());
                     let allow_http = self.allow_remote_http || peer.ip().to_canonical().is_loopback();
@@ -214,7 +327,7 @@ impl Listener for GatewayListener {
                             negotiate(tcp, acceptor, allow_http),
                         )
                         .await??;
-                        Ok((io, addresses))
+                        Ok((placed(io, place), addresses))
                     }));
                 }
             }
@@ -270,5 +383,58 @@ impl GatewayConnection {
 impl Connected<IncomingStream<'_, GatewayListener>> for GatewayConnection {
     fn connect_info(stream: IncomingStream<'_, GatewayListener>) -> Self {
         stream.remote_addr().clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn connections_beyond_the_limit_are_closed_until_others_end() {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        let mut listener = GatewayListener::new(tcp, None, None, false).limit(10, 2);
+        let connect = || async { TcpStream::connect(address).await.unwrap() };
+
+        let _first = connect().await;
+        let (first, _) = listener.accept().await;
+        let mut second = connect().await;
+        let (mut accepted, _) = listener.accept().await;
+        second.write_all(b"hi").await.unwrap();
+        let mut read = [0; 2];
+        accepted.read_exact(&mut read).await.unwrap();
+        assert_eq!(&read, b"hi");
+
+        let mut refused = connect().await;
+        let waiting = tokio::time::timeout(Duration::from_millis(100), listener.accept()).await;
+        assert!(waiting.is_err());
+        // Closed: an end or a reset, but no wait.
+        assert!(!matches!(refused.read(&mut read).await, Ok(n) if n > 0));
+
+        drop(first);
+        let _third = connect().await;
+        listener.accept().await;
+    }
+
+    #[test]
+    fn one_peer_cannot_take_every_place() {
+        let limits = Limits {
+            total: 3,
+            per_peer: 2,
+            open: Default::default(),
+        };
+        let (a, b) = ("192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap());
+        let held = [limits.admit(a), limits.admit(a)];
+        assert!(held.iter().all(Option::is_some));
+        assert!(limits.admit("::ffff:192.0.2.1".parse().unwrap()).is_none());
+        let other = limits.admit(b);
+        assert!(other.is_some());
+        assert!(limits.admit(b).is_none());
+        drop(held);
+        assert!(limits.admit(b).is_some());
+        drop(other);
+        assert!(limits.open.lock().is_empty());
     }
 }

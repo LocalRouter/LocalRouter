@@ -7,7 +7,7 @@ use tracing::{info, warn};
 
 use crate::api::{self, ControlApi, ControlOptions};
 use crate::host::AppHandle;
-use crate::lock::DirLock;
+use crate::lock::{self, DirLock};
 use crate::{control, launcher, startup};
 
 /// How long a start waits for a previous core on the same config directory
@@ -51,7 +51,7 @@ impl Core {
             crate::VERSION,
             dir.display()
         );
-        let lock = DirLock::acquire(&dir, LOCK_PATIENCE)
+        let lock = DirLock::acquire(&dir, lock::CORE, LOCK_PATIENCE)
             .map_err(|_| StartError::AlreadyRunning(dir.display().to_string()))?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()

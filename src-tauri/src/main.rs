@@ -4,7 +4,9 @@
 use std::sync::Arc;
 
 use localrouter::backend::{Backend, ServerStore};
+use localrouter::instance::{self, Claim};
 use localrouter::{cli, ui, updater, utils};
+use parking_lot::Mutex;
 use tauri::ipc::{Invoke, InvokeBody, Response};
 use tauri::Manager;
 use tracing::{error, info, warn};
@@ -55,6 +57,15 @@ fn run_gui_mode() -> anyhow::Result<()> {
     info!("Running in PRODUCTION mode");
     let config_dir = utils::paths::config_dir()?;
     info!("Configuration directory: {}", config_dir.display());
+    let instance = match instance::claim(&config_dir) {
+        Claim::Run(instance) => instance,
+        Claim::HandedOver => {
+            info!("LocalRouter is already running; its window is shown");
+            return Ok(());
+        }
+    };
+    let instance = Arc::new(Mutex::new(instance));
+    let running = instance.clone();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_autostart::init(
@@ -72,6 +83,10 @@ fn run_gui_mode() -> anyhow::Result<()> {
             app.manage(backend.clone());
 
             setup_tray(app)?;
+            if let Some(instance) = running.lock().as_mut() {
+                let app = app.clone();
+                instance.on_opened_again(move || ui::tray::show_main_window(&app));
+            }
             if utils::test_mode::is_test_mode() {
                 configure_test_window(app);
             }
@@ -118,8 +133,14 @@ fn run_gui_mode() -> anyhow::Result<()> {
         })
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
-        .run(|app, event| {
+        .run(move |app, event| {
             if let tauri::RunEvent::Exit = event {
+                // From here on, opening the app starts it.
+                drop(instance.lock().take());
+                // Stopping takes a moment. The user is done with the app.
+                for window in app.webview_windows().into_values() {
+                    let _ = window.hide();
+                }
                 app.state::<Arc<Backend>>().shutdown();
             }
         });

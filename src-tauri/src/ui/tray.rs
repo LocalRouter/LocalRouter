@@ -33,6 +33,7 @@ const PLAIN_ICON: &[u8] = include_bytes!("../../icons/32x32.png");
 /// Changes come in bursts; one update covers them.
 const MENU_DEBOUNCE: Duration = Duration::from_millis(100);
 const ICON_DEBOUNCE: Duration = Duration::from_millis(30);
+const MENU_BAR_CHECK: Duration = Duration::from_secs(60);
 
 const SWITCH_PREFIX: &str = "switch_server__";
 /// Asks the main window to switch, where the user can confirm it.
@@ -336,18 +337,34 @@ fn show_menu(app: &AppHandle, menu: Menu<tauri::Wry>) -> tauri::Result<()> {
 }
 
 async fn keep_icon_current(app: AppHandle, changed: Arc<Notify>) {
-    let mut shown: Option<(Vec<u8>, bool, String)> = None;
+    let mut image_shown: Option<(Vec<u8>, bool)> = None;
+    let mut text_shown: Option<String> = None;
     loop {
-        changed.notified().await;
-        tokio::time::sleep(ICON_DEBOUNCE).await;
+        // The menu bar can turn dark or light (another wallpaper or Space)
+        // without anything telling so.
+        let told = tokio::time::timeout(MENU_BAR_CHECK, changed.notified()).await;
+        if told.is_ok() {
+            tokio::time::sleep(ICON_DEBOUNCE).await;
+        }
+        let before = menu_bar_dark(&app);
         probe_menu_bar(&app).await;
-        let wanted = icon(&app).await;
-        if shown.as_ref() == Some(&wanted) {
+        if told.is_err() && menu_bar_dark(&app) == before {
             continue;
         }
-        let (png, template, text) = wanted.clone();
-        match show_icon(&app, png, template, text) {
-            Ok(()) => shown = Some(wanted),
+        let (png, template, text) = icon(&app).await;
+        // Only what changed: macOS measures the item again for each image,
+        // which makes it twitch.
+        let image = (image_shown.as_ref() != Some(&(png.clone(), template)))
+            .then(|| (png.clone(), template));
+        let new_text = (text_shown.as_ref() != Some(&text)).then(|| text.clone());
+        if image.is_none() && new_text.is_none() {
+            continue;
+        }
+        match show_icon(&app, image, new_text) {
+            Ok(()) => {
+                image_shown = Some((png, template));
+                text_shown = Some(text);
+            }
             Err(e) => error!("Failed to update the tray icon: {e}"),
         }
     }
@@ -446,12 +463,19 @@ fn status_item_is_dark(
 }
 
 #[cfg(not(target_os = "macos"))]
-fn show_icon(app: &AppHandle, png: Vec<u8>, template: bool, text: String) -> tauri::Result<()> {
+fn show_icon(
+    app: &AppHandle,
+    image: Option<(Vec<u8>, bool)>,
+    text: Option<String>,
+) -> tauri::Result<()> {
     with_tray(app, move |tray| {
-        let result = tauri::image::Image::from_bytes(&png)
-            .and_then(|icon| tray.set_icon(Some(icon)))
-            .and_then(|()| tray.set_icon_as_template(template))
-            .and_then(|()| tray.set_tooltip(Some(&text)));
+        let show_image = |(png, template): (Vec<u8>, bool)| {
+            tray.set_icon(Some(tauri::image::Image::from_bytes(&png)?))?;
+            tray.set_icon_as_template(template)
+        };
+        let result = image
+            .map_or(Ok(()), show_image)
+            .and_then(|()| text.map_or(Ok(()), |text| tray.set_tooltip(Some(text))));
         if let Err(e) = result {
             error!("Failed to update the tray icon: {e}");
         }
@@ -469,20 +493,27 @@ fn show_icon(app: &AppHandle, png: Vec<u8>, template: bool, text: String) -> tau
 /// animates back on every icon swap. Sizing the image first and installing
 /// it afterwards means the menu bar only ever measures the final size.
 #[cfg(target_os = "macos")]
-fn show_icon(app: &AppHandle, png: Vec<u8>, template: bool, text: String) -> tauri::Result<()> {
+fn show_icon(
+    app: &AppHandle,
+    image: Option<(Vec<u8>, bool)>,
+    text: Option<String>,
+) -> tauri::Result<()> {
     /// Height every macOS menu bar icon is scaled to.
     const MENU_BAR_ICON_HEIGHT: f64 = 18.0;
 
     with_tray(app, move |tray| {
         // Runs inline: `with_tray` calls this on the main thread.
         let applied = tray.with_inner_tray_icon(move |inner| {
-            if let Err(e) =
-                set_status_item_image(inner.ns_status_item(), &png, MENU_BAR_ICON_HEIGHT, template)
-            {
-                error!("Failed to set tray icon: {e}");
+            if let Some((png, template)) = image {
+                let item = inner.ns_status_item();
+                if let Err(e) = set_status_item_image(item, &png, MENU_BAR_ICON_HEIGHT, template) {
+                    error!("Failed to set tray icon: {e}");
+                }
             }
-            if let Err(e) = inner.set_tooltip(Some(&text)) {
-                error!("Failed to set tray tooltip: {e}");
+            if let Some(text) = text {
+                if let Err(e) = inner.set_tooltip(Some(&text)) {
+                    error!("Failed to set tray tooltip: {e}");
+                }
             }
         });
         if let Err(e) = applied {

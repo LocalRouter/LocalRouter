@@ -46,7 +46,10 @@ differs, this section is right. User guide: `docs/REMOTE_SERVER.md`.
 - There is no scope table and no `@/lib/backend` wrapper. The desktop app's
   invoke handler takes its own commands and passes every other name to the
   active server, so no frontend call changed.
-- A failed sign-in is not rate limited: tokens are 256 random bits.
+- A failed sign-in is not rate limited: tokens are 256 random bits. The
+  control address limits connections per machine and in total.
+- What a call needs because of its arguments (choosing a program to run,
+  sending a stored key to another address) is in `api/grants.rs`.
 - Changing commands are not written to an audit log.
 - A certificate of your own is not supported; the self-signed one is pinned
   by fingerprint. Plain HTTP works only from the same machine.
@@ -60,6 +63,8 @@ differs, this section is right. User guide: `docs/REMOTE_SERVER.md`.
 - `src-tauri/src/backend/` owns the active server, the saved ones
   (`ui-connection.yaml`, tokens in the keychain) and reconnecting. The app
   opens on the server used last; there is no separate "default at launch".
+- Opening the app while it runs shows its window (`instance.rs`). A second
+  process could not start a server on the same configuration.
 - A switch does not relaunch the app when the built-in server is slow to
   stop.
 - `relay.rs` forwards a loopback address with a secret path to the remote

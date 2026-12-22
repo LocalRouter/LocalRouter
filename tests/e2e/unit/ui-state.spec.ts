@@ -148,6 +148,35 @@ test('a slow backend load times out instead of blocking startup', async () => {
   expect(store.get('k')).toBe(true)
 })
 
+test('a backend that starts late still provides the values', async () => {
+  const backend = new FakeBackend({ k: 'server', late: 1 })
+  const { promise, resolve } = Promise.withResolvers<void>()
+  const slow: UiStateBackend = { load: () => promise.then(() => backend.load()), save: (key, value) => backend.save(key, value) }
+  const store = new UiStateStore(slow, new FakeMirror({ k: '"stale"', late: '0', mine: '1' }), 20)
+  await store.init()
+  expect(store.get('k')).toBe('stale')
+  let notified = 0
+  store.subscribe('k', () => notified++)
+  resolve()
+  await expect.poll(() => store.get('k')).toBe('server')
+  expect(notified).toBe(1)
+  expect(store.get('mine')).toBe(1)
+  await store.whenIdle()
+  expect(backend.data).toEqual({ k: 'server', late: 1, mine: 1 })
+})
+
+test('after a failed load, reading does not replace what the backend may have', async () => {
+  const backend = new FakeBackend({ k: 'server' })
+  backend.failLoad = true
+  const store = new UiStateStore(backend, new FakeMirror({ k: '"stale"' }))
+  await store.init()
+  store.set('other', 1)
+  await store.whenIdle()
+  expect(store.get('k')).toBe('stale')
+  await store.whenIdle()
+  expect(backend.data).toEqual({ k: 'server', other: 1 })
+})
+
 test('a failed backend write keeps the value in memory and localStorage', async () => {
   const backend = new FakeBackend()
   backend.failSave = true

@@ -9,6 +9,7 @@
 
 mod events;
 mod gateway;
+mod grants;
 mod listener;
 mod routes;
 pub mod settings;

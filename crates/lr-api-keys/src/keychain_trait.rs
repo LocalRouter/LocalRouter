@@ -126,26 +126,64 @@ fn durable_redacted_secret_storage() -> AppResult<Arc<dyn KeychainStorage>> {
         Ok("system") => false,
         _ => cfg!(debug_assertions),
     };
-    if in_file {
-        type FileStores = Mutex<HashMap<std::path::PathBuf, Arc<dyn KeychainStorage>>>;
-        static STORES: std::sync::OnceLock<FileStores> = std::sync::OnceLock::new();
-        let name = if cfg!(debug_assertions) {
-            "redacted-secrets.debug.json"
-        } else {
-            "redacted-secrets.json"
-        };
-        let path = lr_utils::paths::config_dir()?.join(name);
-        let mut stores = STORES
-            .get_or_init(Mutex::default)
-            .lock()
-            .expect("redacted secret files");
-        if let Some(storage) = stores.get(&path) {
-            return Ok(storage.clone());
-        }
-        let storage: Arc<dyn KeychainStorage> = Arc::new(FileKeychain::new(path.clone())?);
-        stores.insert(path, storage.clone());
-        return Ok(storage);
+    if !in_file {
+        return system_redacted_secret_storage();
     }
+    type FileStores = Mutex<HashMap<std::path::PathBuf, Arc<dyn KeychainStorage>>>;
+    static STORES: std::sync::OnceLock<FileStores> = std::sync::OnceLock::new();
+    let name = if cfg!(debug_assertions) {
+        "redacted-secrets.debug.json"
+    } else {
+        "redacted-secrets.json"
+    };
+    let path = lr_utils::paths::config_dir()?.join(name);
+    let mut stores = STORES
+        .get_or_init(Mutex::default)
+        .lock()
+        .expect("redacted secret files");
+    if let Some(storage) = stores.get(&path) {
+        return Ok(storage.clone());
+    }
+    let file: Arc<dyn KeychainStorage> = Arc::new(FileKeychain::new(path.clone())?);
+    let storage: Arc<dyn KeychainStorage> = if cfg!(debug_assertions) {
+        file
+    } else {
+        // Release builds used to keep these in the system keychain only.
+        match system_redacted_secret_storage() {
+            Ok(earlier) => Arc::new(WithEarlierStorage { file, earlier }),
+            Err(_) => file,
+        }
+    };
+    stores.insert(path, storage.clone());
+    Ok(storage)
+}
+
+/// Keeps entries in a file, and still finds those of an earlier storage.
+struct WithEarlierStorage {
+    file: Arc<dyn KeychainStorage>,
+    earlier: Arc<dyn KeychainStorage>,
+}
+impl KeychainStorage for WithEarlierStorage {
+    fn store(&self, s: &str, a: &str, v: &str) -> AppResult<()> {
+        self.file.store(s, a, v)
+    }
+    fn get(&self, s: &str, a: &str) -> AppResult<Option<String>> {
+        match self.file.get(s, a)? {
+            Some(value) => Ok(Some(value)),
+            // A machine without a system keychain has nothing there.
+            None => Ok(self.earlier.get(s, a).unwrap_or(None)),
+        }
+    }
+    fn delete(&self, s: &str, a: &str) -> AppResult<()> {
+        self.file.delete(s, a)?;
+        if matches!(self.earlier.get(s, a), Ok(Some(_))) {
+            self.earlier.delete(s, a)?;
+        }
+        Ok(())
+    }
+}
+
+fn system_redacted_secret_storage() -> AppResult<Arc<dyn KeychainStorage>> {
     let reset_namespace = lr_utils::paths::config_dir()
         .map_err(|error| error.to_string())
         .and_then(|path| read_redaction_namespace(&path.join("redacted-secrets.namespace")))
@@ -1297,5 +1335,22 @@ mod credential_file_error_privacy_tests {
             .cause
             .contains("JSON object containing string values"));
         assert!(notice.cause.contains("line 1 column"));
+    }
+
+    #[test]
+    fn entries_of_an_earlier_storage_are_found_and_deleted() {
+        let file = Arc::new(MockKeychain::new());
+        let earlier = Arc::new(MockKeychain::new());
+        earlier.store("s", "old", "1").unwrap();
+        let both = WithEarlierStorage {
+            file: file.clone(),
+            earlier: earlier.clone(),
+        };
+        both.store("s", "new", "2").unwrap();
+        assert_eq!(earlier.get("s", "new").unwrap(), None);
+        assert_eq!(both.get("s", "old").unwrap().as_deref(), Some("1"));
+        assert_eq!(both.get("s", "new").unwrap().as_deref(), Some("2"));
+        both.delete("s", "old").unwrap();
+        assert_eq!(both.get("s", "old").unwrap(), None);
     }
 }

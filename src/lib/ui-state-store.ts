@@ -41,7 +41,8 @@ export class UiStateStore {
   private earlyReads = new Map<string, { raw: string; value: unknown }>()
   private backendKeys = new Set<string>()
   private loaded = false
-  private backendAvailable = false
+  /** Which keys the backend has is only known once its map is here. */
+  private mapLoaded = false
   private initPromise: Promise<void> | null = null
   private listeners = new Map<string, Set<Listener>>()
   private pendingWrites = new Map<string, unknown>()
@@ -53,7 +54,11 @@ export class UiStateStore {
     private readonly loadTimeoutMs = 3000,
   ) {}
 
-  /** Loads the backend map once. Never rejects; a failure leaves localStorage as the source. */
+  /**
+   * Loads the backend map once. Resolves when it is there, has failed or takes
+   * too long; never rejects. Until it is there, localStorage is the source. A
+   * late map still counts: the server may take a while to start.
+   */
   init(): Promise<void> {
     if (!this.initPromise) {
       this.initPromise = this.load()
@@ -63,32 +68,41 @@ export class UiStateStore {
 
   private async load() {
     let timer: ReturnType<typeof setTimeout> | undefined
-    try {
-      const map = await Promise.race([
-        this.backend.load(),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error('timed out loading UI state')), this.loadTimeoutMs)
-        }),
-      ])
-      if (map && typeof map === 'object') {
-        for (const [key, value] of Object.entries(map)) {
-          if (value === null || value === undefined) continue
-          this.backendKeys.add(key)
-          // A value set while the map was loading is newer; its write is queued.
-          if (this.values.has(key)) continue
-          this.values.set(key, value)
-          this.writeMirror(key, value)
-        }
+    const loading = this.backend.load().then(
+      (map) => this.apply(map),
+      (error) => {
+        console.warn('UI state backend unavailable; using localStorage only:', error)
+        this.finishLoading()
+      },
+    )
+    await Promise.race([
+      loading,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, this.loadTimeoutMs)
+      }),
+    ])
+    clearTimeout(timer)
+  }
+
+  private apply(map: Record<string, unknown>) {
+    if (map && typeof map === 'object') {
+      for (const [key, value] of Object.entries(map)) {
+        if (value === null || value === undefined) continue
+        this.backendKeys.add(key)
+        // A value set while the map was loading is newer; its write is queued.
+        if (this.values.has(key)) continue
+        this.values.set(key, value)
+        this.writeMirror(key, value)
       }
-      this.backendAvailable = true
-    } catch (error) {
-      console.warn('UI state backend unavailable; using localStorage only:', error)
-    } finally {
-      clearTimeout(timer)
-      this.loaded = true
-      this.earlyReads.clear()
-      this.notifyAll()
     }
+    this.mapLoaded = true
+    this.finishLoading()
+  }
+
+  private finishLoading() {
+    this.loaded = true
+    this.earlyReads.clear()
+    this.notifyAll()
   }
 
   /** The stored value for `key`, or `undefined` if nothing is stored. */
@@ -106,7 +120,7 @@ export class UiStateStore {
       return value
     }
     this.values.set(key, value)
-    if (this.backendAvailable && !this.backendKeys.has(key)) {
+    if (this.mapLoaded && !this.backendKeys.has(key)) {
       // Adopt a value saved before the backend store existed.
       this.enqueueWrite(key, value)
     }
@@ -161,7 +175,6 @@ export class UiStateStore {
       // The write endpoint may be available even when the initial load timed out.
       try {
         await this.backend.save(key, value)
-        this.backendAvailable = true
         this.backendKeys.add(key)
       } catch (error) {
         console.warn(`Failed to save UI state "${key}":`, error)

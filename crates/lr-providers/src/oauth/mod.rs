@@ -77,7 +77,8 @@ pub enum OAuthFlowResult {
     },
     /// OAuth flow completed successfully
     Success {
-        /// OAuth credentials
+        /// OAuth credentials. Kept out of what a UI is told.
+        #[serde(skip_serializing)]
         credentials: OAuthCredentials,
     },
     /// OAuth flow failed

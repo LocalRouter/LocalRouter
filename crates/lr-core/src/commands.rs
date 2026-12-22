@@ -3,7 +3,8 @@
 //! A command that returns a stored credential, or a configuration that may
 //! contain one, needs `Secrets` on top. Whatever can make this machine run a
 //! program (MCP servers, skills, coding agents, engines) or change the
-//! control API needs `Manage`.
+//! control API needs `Manage`. What a call needs because of its arguments is
+//! in `api/grants.rs`.
 
 use lr_core_macros::command_table;
 
@@ -27,6 +28,8 @@ pub static TABLE: &[CommandSpec] = command_table! {
         crate::control::commands::get_feature_endpoint_matrix,
         crate::control::commands::get_api_path_support,
         crate::control::commands::get_server_config,
+        // Each item needs what the command it stands for needs.
+        crate::control::tray::tray_menu_action,
         // Only of use to who knows the secret of a sign-in in progress.
         crate::control::commands_sign_in::oauth_relay_callback,
         crate::control::commands_mcp_metrics::get_mcp_method_breakdown,
@@ -400,6 +403,10 @@ pub static TABLE: &[CommandSpec] = command_table! {
         crate::control::commands_replay::replay_judge,
     }
     Manage + Secrets {
+        // Its holder may use every MCP server, skill and coding agent.
+        crate::control::commands::get_internal_test_token,
+        crate::control::commands_reverse_proxy::configure_client_reverse_proxy,
+        crate::control::commands::configure_client_proxy,
         crate::api::settings::create_control_token,
     }
     Monitor + Secrets {
@@ -414,13 +421,9 @@ pub static TABLE: &[CommandSpec] = command_table! {
         crate::control::commands::rotate_client_secret,
         crate::control::commands::get_client_value,
         crate::control::commands::get_client_proxy_setup,
-        crate::control::commands::configure_client_proxy,
         crate::control::commands_reverse_proxy::get_client_reverse_proxy_setup,
-        crate::control::commands_reverse_proxy::configure_client_reverse_proxy,
-        crate::control::commands::get_internal_test_token,
         crate::control::commands::create_test_client_for_strategy,
         crate::control::commands_push_relay::get_claude_code_mcp_setup,
-        crate::control::tray::tray_menu_action,
     }
     Providers + Secrets {
         crate::control::commands::get_provider_config,

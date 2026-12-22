@@ -94,7 +94,8 @@ export class ServerConnectionStore {
     if (status.state === 'connected') {
       if (!this.everConnected && this.startedUnconnected) epoch++
       this.everConnected = true
-    } else if (!this.everConnected) {
+    } else if (!this.everConnected && status.state !== 'connecting') {
+      // While connecting, commands wait instead of failing.
       this.startedUnconnected = true
     }
     this.update({ status, epoch })

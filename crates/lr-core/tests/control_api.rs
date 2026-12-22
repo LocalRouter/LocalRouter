@@ -166,6 +166,26 @@ fn a_ui_in_another_process_controls_the_core() {
                 "{command}"
             );
         }
+        // Allowed, unless the arguments ask for more.
+        let recipes = json!({ "recipeId": "no-such-engine" });
+        assert!(matches!(
+            limited.invoke("engine_status", &recipes).await,
+            Err(InvokeError::Rejected(_))
+        ));
+        for (command, args) in [
+            ("engine_status", json!({ "recipeId": "x", "binaryPath": "/bin/ls" })),
+            ("tray_menu_action", json!({ "id": "toggle_server" })),
+        ] {
+            assert!(
+                matches!(
+                    limited.invoke(command, &args).await,
+                    Err(InvokeError::Client(ClientError::Forbidden(_)))
+                ),
+                "{command}"
+            );
+        }
+        let page = json!({ "id": "open_skills_page" });
+        ok(&limited, "tray_menu_action", page).await;
         let gateway = limited.gateway(reqwest::Method::GET, "/health");
         assert_eq!(gateway.send().await.unwrap().status(), 403);
 
@@ -188,6 +208,42 @@ fn a_ui_in_another_process_controls_the_core() {
         });
         assert!(matches!(end.await.unwrap(), ClientError::Unreachable(_)));
         assert_eq!(limited.info().await.unwrap_err(), ClientError::Unauthorized);
+
+        // Without the right to read keys, a stored one cannot be redirected.
+        let created = ok(
+            &local,
+            "create_control_token",
+            json!({ "name": "Models", "grants": ["providers"] }),
+        )
+        .await;
+        let models = client(&url, created["token"].as_str().unwrap(), Some(&fingerprint));
+        let provider = |config: Value| {
+            json!({ "instanceName": "Mine", "providerType": "openai_compatible", "config": config })
+        };
+        let first = provider(json!({ "base_url": "http://127.0.0.1:9/v1", "api_key": "k" }));
+        ok(&models, "create_provider_instance", first).await;
+        let elsewhere = json!({ "base_url": "http://127.0.0.1:8/v1" });
+        assert!(matches!(
+            models.invoke("update_provider_instance", &provider(elsewhere.clone())).await,
+            Err(InvokeError::Client(ClientError::Forbidden(_)))
+        ));
+        ok(&local, "update_provider_instance", provider(elsewhere)).await;
+
+        // An open gateway stream ends with its token.
+        let everything = json!({ "name": "Desk", "grants": ["configuration", "secrets"] });
+        let created = ok(&local, "create_control_token", everything).await;
+        let desk = client(&url, created["token"].as_str().unwrap(), Some(&fingerprint));
+        let key = ok(&local, "get_internal_test_token", json!({})).await;
+        let stream = desk
+            .gateway(reqwest::Method::GET, "/")
+            .bearer_auth(key.as_str().unwrap())
+            .header("accept", "text/event-stream");
+        let mut stream = stream.send().await.unwrap();
+        assert_eq!(stream.status(), 200);
+        stream.chunk().await.unwrap().expect("an MCP event stream begins");
+        ok(&local, "revoke_control_token", json!({ "id": created["id"] })).await;
+        let ended = async { while let Ok(Some(_)) = stream.chunk().await {} };
+        tokio::time::timeout(Duration::from_secs(10), ended).await.unwrap();
 
         // What the command line decided cannot be changed from a UI.
         let update = |port: u16, enabled: bool| {

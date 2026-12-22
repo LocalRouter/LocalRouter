@@ -6,6 +6,7 @@
 
 pub mod backend;
 pub mod cli;
+pub mod instance;
 pub mod ui;
 pub mod updater;
 

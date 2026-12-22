@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use lr_control::Grant;
 use lr_core_macros::command;
 use lr_server::{ServerManager, ServerStatus};
 use serde::{Deserialize, Serialize};
@@ -71,7 +72,7 @@ pub fn get_tray_presentation(
 
 /// A menu item's id, parsed.
 #[derive(Debug, PartialEq, Eq)]
-enum TrayAction<'a> {
+pub(crate) enum TrayAction<'a> {
     CreateAndCopyApiKey,
     ToggleServer,
     CopyMcpUrl {
@@ -138,7 +139,30 @@ enum TrayAction<'a> {
 }
 
 impl<'a> TrayAction<'a> {
-    fn parse(id: &'a str) -> Option<Self> {
+    /// What a remote caller must hold to do this.
+    pub(crate) fn grants(&self) -> &'static [Grant] {
+        match self {
+            Self::Navigate { .. } | Self::ShowWindow | Self::CopyClientId { .. } => &[],
+            Self::CreateAndCopyApiKey
+            | Self::CopyClientSecret { .. }
+            | Self::CopyMcpUrl { .. }
+            | Self::CopyProxyUrl { .. }
+            | Self::CopyProxyCaPath { .. }
+            | Self::CopyProxyCommand { .. } => &[Grant::Configuration, Grant::Secrets],
+            Self::AddMcp { .. }
+            | Self::ToggleMcp { .. }
+            | Self::ToggleSkill { .. }
+            | Self::ToggleRateLimit { .. }
+            | Self::ToggleFreeTier { .. }
+            | Self::ToggleDecisionRouting { .. }
+            | Self::ToggleCatalogCompression { .. }
+            | Self::ToggleClientEnabled { .. } => &[Grant::Configuration],
+            Self::ToggleServer | Self::ToggleCodingAgent { .. } => &[Grant::Manage],
+            Self::UseReset { .. } | Self::ToggleAutoReset { .. } => &[Grant::Providers],
+        }
+    }
+
+    pub(crate) fn parse(id: &'a str) -> Option<Self> {
         let navigate = |event, payload: serde_json::Value| Self::Navigate { event, payload };
         let none = serde_json::Value::Null;
         Some(match id {
