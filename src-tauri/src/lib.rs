@@ -1,13 +1,16 @@
-//! LocalRouter Library
+//! The LocalRouter desktop app.
 //!
-//! Re-exports from workspace crates for backward compatibility.
-//! The actual implementations live in the lr-* crates.
+//! The server lives in `lr-core` and the lr-* crates it builds on, which are
+//! re-exported here. This crate adds the windows, the tray, updates, and the
+//! choice of which server they control.
 
-// Modules that remain in src-tauri
+pub mod backend;
 pub mod cli;
-pub mod launcher;
+pub mod instance;
 pub mod ui;
 pub mod updater;
+
+pub use lr_core::{control, launcher};
 
 // Re-exports from workspace crates
 pub use lr_api_keys as api_keys;

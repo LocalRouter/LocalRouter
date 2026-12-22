@@ -1,7 +1,7 @@
 import { useState, useEffect } from "react"
 import { invoke } from "@tauri-apps/api/core"
-import { open } from "@tauri-apps/plugin-dialog"
 import { toast } from "sonner"
+import { pickPath } from "@/lib/pick-path"
 import { RefreshCw, Folder, Plus, Trash2, FolderOpen, Loader2, Store, FilePlus, Import } from "lucide-react"
 import { Button } from "@/components/ui/Button"
 import { Input } from "@/components/ui/Input"
@@ -155,12 +155,12 @@ export function AddSkillsDialog({
 
   const handleBrowse = async () => {
     try {
-      const selected = await open({
+      const selected = await pickPath({
         directory: true,
         multiple: false,
         title: "Select Skill Folder or File",
       })
-      if (selected && typeof selected === "string") {
+      if (selected) {
         await handleAddPath(selected)
       }
     } catch (error) {

@@ -3,7 +3,7 @@ import {
   Info, PlayCircle, Settings, LayoutDashboard, Plug, MessageSquare,
   Cable, Blocks, Sparkles, Palette, HeartPulse,
   ScrollText, Download, FileCheck, Server, Cpu, GitCompare,
-  Search, Bot, History, Wand2, Store, Users, Coins, Brain, Gauge,
+  Search, Bot, History, Wand2, Store, Users, Coins, Brain, Gauge, ServerCog,
 } from "lucide-react"
 import { FEATURES } from "./features"
 
@@ -27,6 +27,7 @@ export const TAB_ICONS = {
   logs: ScrollText,
   updates: Download,
   licenses: FileCheck,
+  servers: ServerCog,
   providers: Server,
   allModels: Cpu,
   compatibility: GitCompare,

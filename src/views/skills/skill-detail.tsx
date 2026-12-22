@@ -1,6 +1,8 @@
 import { useState, useEffect } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { toast } from "sonner"
+import { CopyButton } from "@/components/servers/CopyButton"
+import { useServerConnection } from "@/hooks/useServerConnection"
 import { ExternalLink, ChevronDown, ChevronRight, FileText, FileCode, Image, Folder, FolderOpen, FlaskConical, Play, BookOpen, Loader2 } from "lucide-react"
 import { TAB_ICONS, TAB_ICON_CLASS } from "@/constants/tab-icons"
 import { Button } from "@/components/ui/Button"
@@ -101,6 +103,8 @@ export function SkillDetail({
       return next
     })
   }
+
+  const { sameMachine } = useServerConnection()
 
   const handleOpenPath = async (path: string) => {
     try {
@@ -267,15 +271,21 @@ export function SkillDetail({
                         {skill.skill_dir}
                       </p>
                     </div>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="h-7 text-xs shrink-0"
-                      onClick={() => handleOpenPath(skill.skill_dir)}
-                    >
-                      <ExternalLink className="h-3 w-3 mr-1" />
-                      Open folder
-                    </Button>
+                    {sameMachine ? (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="h-7 text-xs shrink-0"
+                        onClick={() => handleOpenPath(skill.skill_dir)}
+                      >
+                        <ExternalLink className="h-3 w-3 mr-1" />
+                        Open folder
+                      </Button>
+                    ) : (
+                      <CopyButton variant="outline" className="h-7 text-xs shrink-0" value={skill.skill_dir} label="Copy path">
+                        Copy path
+                      </CopyButton>
+                    )}
                   </CardHeader>
                   <CardContent>
                     <div className="rounded-md border border-border/50 bg-muted/20 py-1">
@@ -283,7 +293,7 @@ export function SkillDetail({
                         files={skillFiles}
                         expanded={expandedFiles}
                         onToggle={toggleFileExpanded}
-                        onReveal={handleRevealPath}
+                        onReveal={sameMachine ? handleRevealPath : undefined}
                       />
                     </div>
                   </CardContent>
@@ -413,7 +423,8 @@ function FileTree({
   files: SkillFileInfo[]
   expanded: Set<string>
   onToggle: (key: string) => void
-  onReveal: (path: string) => void
+  /** Shows a file in the file explorer; without it the path can be copied. */
+  onReveal?: (path: string) => void
 }) {
   const root: FileTreeNode = { name: "", fullPath: "", children: {} }
   for (const file of files) {
@@ -484,14 +495,22 @@ function FileTree({
                 <span className="truncate">{entry.name}</span>
                 {getCategoryBadge(file.category)}
               </button>
-              <button
-                className="mr-2 p-1 rounded text-muted-foreground hover:text-foreground opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity"
-                title="Show in file explorer"
-                aria-label={`Show ${entry.name} in file explorer`}
-                onClick={() => onReveal(file.path)}
-              >
-                <FolderOpen className="h-3.5 w-3.5" />
-              </button>
+              {onReveal ? (
+                <button
+                  className="mr-2 p-1 rounded text-muted-foreground hover:text-foreground opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity"
+                  title="Show in file explorer"
+                  aria-label={`Show ${entry.name} in file explorer`}
+                  onClick={() => onReveal(file.path)}
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                </button>
+              ) : (
+                <CopyButton
+                  className="mr-2 h-5 px-1 text-muted-foreground opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+                  value={file.path}
+                  label={`Copy path of ${entry.name}`}
+                />
+              )}
             </div>
             {expanded.has(file.name) && file.content_preview && (
               <pre

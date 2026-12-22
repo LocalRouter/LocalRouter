@@ -121,7 +121,7 @@ test('stream notifications reach the stream they belong to', async () => {
     Client.prototype.connect = async function () {}
     Client.prototype.close = async function () { this.onclose?.() }
     Client.prototype.request = function () { return new Promise(() => {}) } as typeof Client.prototype.request
-    const wrapper = new McpClientWrapper({ serverPort: 3625, clientToken: 'unit-test-only', pushTest: true })
+    const wrapper = new McpClientWrapper({ gatewayUrl: 'http://localhost:3625', clientToken: 'unit-test-only', pushTest: true })
     await wrapper.connect()
     const received: PushNotification[] = []
     const handle = wrapper.streamEvents('localrouter__test.event', null, n => received.push(n))

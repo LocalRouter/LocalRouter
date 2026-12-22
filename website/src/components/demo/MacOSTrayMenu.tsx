@@ -1,8 +1,9 @@
 /**
  * macOS Tray Menu component for website demo
  *
- * !! SYNC WITH: src-tauri/src/ui/tray_menu.rs !!
- * When tray_menu.rs changes, update this component to match.
+ * !! SYNC WITH: crates/lr-core/src/control/tray_menu.rs and, for the server
+ * submenu, src-tauri/src/ui/tray.rs !!
+ * When they change, update this component to match.
  *
  * Key sync points:
  * - Menu item labels and icons (TRAY_INDENT, ICON_PAD patterns)
@@ -10,6 +11,7 @@
  * - Usage row + submenu (request lines, per-subscription windows, one row per kind of
  *   reset with the reset-mark icon, the auto-reset row with the armed mark)
  * - Clients row + submenu (client submenus, Add & Copy Key)
+ * - Server submenu (only with more than one saved server)
  * - Client submenu structure (Copy ID, settings, quick toggles, MCP, skills, coding agents)
  */
 
@@ -135,7 +137,7 @@ function ClientSubmenu({ client }: { client: (typeof mockData.clients)[0] }) {
         const strategy = mockData.strategies.find(s => s.id === client.strategy_id)
         if (!strategy) return null
         const hasRateLimits = strategy.rate_limits && strategy.rate_limits.length > 0
-        // Mirrors decision_routing_tray_entry in src-tauri/src/ui/tray_menu.rs.
+        // Mirrors decision_routing_tray_entry in crates/lr-core/src/control/tray_menu.rs.
         const autoPermission: string = strategy.auto_config?.permission ?? 'off'
         const policy = autoPermission !== 'off' ? strategy.auto_config?.routing_policy ?? null : null
         const routingIssue = routingPolicyIssue(policy)
@@ -383,7 +385,10 @@ function UsageSubmenu({ onClose }: { onClose: () => void }) {
   )
 }
 
+const DEMO_SERVERS = ['Built-in server', 'Home server']
+
 export function MacOSTrayMenu({ onClose }: MacOSTrayMenuProps) {
+  const [server, setServer] = useState(DEMO_SERVERS[0])
   const [openSubmenu, setOpenSubmenu] = useState<string | null>(null)
   const [openClient, setOpenClient] = useState<string | null>(null)
 
@@ -440,6 +445,23 @@ export function MacOSTrayMenu({ onClose }: MacOSTrayMenuProps) {
         </SubmenuItem>
 
         <Separator />
+
+        {/* Which server the app controls */}
+        <SubmenuItem
+          label={`Server: ${server}`}
+          isOpen={openSubmenu === 'server'}
+          onToggle={() => setOpenSubmenu(openSubmenu === 'server' ? null : 'server')}
+        >
+          <div className="py-1">
+            {DEMO_SERVERS.map((name) => (
+              <MenuItem
+                key={name}
+                label={`${name === server ? '✓  ' : TRAY_INDENT}${name}`}
+                onClick={() => setServer(name)}
+              />
+            ))}
+          </div>
+        </SubmenuItem>
 
         {/* Quit */}
         <MenuItem icon="⏻" label="Quit" />

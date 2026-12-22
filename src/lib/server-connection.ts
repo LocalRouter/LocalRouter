@@ -1,0 +1,349 @@
+/**
+ * Which server this app controls, whether it is reachable, and switching to
+ * another one.
+ *
+ * Kept free of React and Tauri imports so it can be unit tested;
+ * `useServerConnection` wires it to the desktop app.
+ */
+
+import type { ConnectionStatus, ControlGrant, DetectedServer, ServerEntry } from '../types/tauri-commands'
+
+export interface ServerBackend {
+  getStatus(): Promise<ConnectionStatus>
+  listServers(): Promise<ServerEntry[]>
+  detectLocal(): Promise<DetectedServer | null>
+  addLocal(): Promise<ServerEntry>
+  /** Rejects when the server cannot be reached; the current one stays active. */
+  switchTo(id: string): Promise<void>
+}
+
+export type ServerFormTarget = { mode: 'add' } | { mode: 'edit'; server: ServerEntry }
+
+export interface ServerConnectionState {
+  /** Null until the first answer, or when the desktop app cannot say. */
+  status: ConnectionStatus | null
+  servers: ServerEntry[]
+  /** A server process running on this machine, if one was found. */
+  detected: DetectedServer | null
+  /** Id of the server being switched to. */
+  switchingTo: string | null
+  /** Pairing with the detected server is in progress. */
+  addingLocal: boolean
+  /** Waiting for the user to accept that the built-in gateway stops. */
+  confirming: ServerEntry | null
+  /** The add/edit dialog, when open. */
+  form: ServerFormTarget | null
+  /**
+   * Increases when a server that was not reachable at startup connects, so
+   * views that loaded nothing can load again.
+   */
+  epoch: number
+}
+
+export interface ServerConnectionCallbacks {
+  onError(title: string, error: unknown): void
+}
+
+export class ServerConnectionStore {
+  private state: ServerConnectionState = {
+    status: null,
+    servers: [],
+    detected: null,
+    switchingTo: null,
+    addingLocal: false,
+    confirming: null,
+    form: null,
+    epoch: 0,
+  }
+  private listeners = new Set<() => void>()
+  private statusRevision = 0
+  private serversRequest = 0
+  private everConnected = false
+  private startedUnconnected = false
+  private loading: Promise<void> | null = null
+
+  constructor(
+    private readonly backend: ServerBackend,
+    private readonly callbacks: ServerConnectionCallbacks,
+  ) {}
+
+  getSnapshot = (): ServerConnectionState => this.state
+
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener)
+    return () => {
+      this.listeners.delete(listener)
+    }
+  }
+
+  /** Loads the status and the server list once. Never rejects. */
+  ready(): Promise<void> {
+    if (!this.loading) this.loading = this.refresh()
+    return this.loading
+  }
+
+  /** Reloads both. Never rejects: a failure keeps what is already known. */
+  async refresh(): Promise<void> {
+    await Promise.all([this.refreshStatus(), this.refreshServers()])
+  }
+
+  /** Takes a status pushed by the desktop app. */
+  applyStatus(status: ConnectionStatus) {
+    this.statusRevision++
+    let { epoch } = this.state
+    if (status.state === 'connected') {
+      if (!this.everConnected && this.startedUnconnected) epoch++
+      this.everConnected = true
+    } else if (!this.everConnected && status.state !== 'connecting') {
+      // While connecting, commands wait instead of failing.
+      this.startedUnconnected = true
+    }
+    this.update({ status, epoch })
+  }
+
+  async refreshServers(): Promise<void> {
+    const request = ++this.serversRequest
+    try {
+      const servers = await this.backend.listServers()
+      if (request === this.serversRequest && Array.isArray(servers)) this.update({ servers })
+    } catch (error) {
+      console.error('Failed to list servers:', error)
+    }
+  }
+
+  /** Looks for a server process on this machine. Never rejects. */
+  async detectLocal(): Promise<void> {
+    try {
+      this.update({ detected: (await this.backend.detectLocal()) ?? null })
+    } catch (error) {
+      console.error('Failed to look for a local server:', error)
+      this.update({ detected: null })
+    }
+  }
+
+  /** Id of the server this app controls now. */
+  currentId(): string | null {
+    return this.state.status?.server_id ?? this.state.servers.find((server) => server.active)?.id ?? null
+  }
+
+  /**
+   * Switches to `target`, asking first when that stops the built-in gateway.
+   * Requesting the current server reconnects to it.
+   */
+  async requestSwitch(target: Pick<ServerEntry, 'id'> & Partial<ServerEntry>): Promise<void> {
+    if (this.state.switchingTo) return
+    if (this.stopsBuiltinGateway(target.id)) {
+      const entry = this.state.servers.find((server) => server.id === target.id) ?? target
+      this.update({ confirming: { name: 'the selected server', kind: 'remote', url: null, fingerprint: null, active: false, ...entry } })
+      return
+    }
+    await this.performSwitch(target.id)
+  }
+
+  async confirmSwitch(): Promise<void> {
+    const target = this.state.confirming
+    if (!target) return
+    this.update({ confirming: null })
+    await this.performSwitch(target.id)
+  }
+
+  cancelSwitch() {
+    this.update({ confirming: null })
+  }
+
+  /** Pairs with the detected server and switches to it. */
+  async connectToDetected(): Promise<void> {
+    if (this.state.addingLocal || this.state.switchingTo) return
+    this.update({ addingLocal: true })
+    let entry: ServerEntry
+    try {
+      entry = await this.backend.addLocal()
+    } catch (error) {
+      this.callbacks.onError('Could not connect to the server on this computer', error)
+      return
+    } finally {
+      this.update({ addingLocal: false })
+    }
+    await Promise.all([this.refreshServers(), this.detectLocal()])
+    await this.requestSwitch(entry)
+  }
+
+  openForm(form: ServerFormTarget) {
+    this.update({ form })
+  }
+
+  closeForm() {
+    this.update({ form: null })
+  }
+
+  /**
+   * Leaving the built-in server shuts down its gateway. One that never started
+   * has nothing to lose.
+   */
+  private stopsBuiltinGateway(targetId: string): boolean {
+    const { status, servers } = this.state
+    const current = this.currentId()
+    if (current === null || current === targetId) return false
+    const kind = status?.kind ?? servers.find((server) => server.id === current)?.kind
+    return kind === 'builtin' && status?.state !== 'failed'
+  }
+
+  private async performSwitch(id: string): Promise<void> {
+    const name = this.state.servers.find((server) => server.id === id)?.name
+    this.update({ switchingTo: id })
+    try {
+      // The desktop app reloads this page once the switch is done.
+      await this.backend.switchTo(id)
+    } catch (error) {
+      this.callbacks.onError(name ? `Could not connect to ${name}` : 'Could not switch servers', error)
+    } finally {
+      this.update({ switchingTo: null })
+    }
+    await this.refresh()
+  }
+
+  private async refreshStatus(): Promise<void> {
+    const revision = this.statusRevision
+    try {
+      const status = await this.backend.getStatus()
+      // A status pushed while the request was in flight is newer.
+      if (status && revision === this.statusRevision) this.applyStatus(status)
+    } catch (error) {
+      console.error('Failed to load the connection status:', error)
+    }
+  }
+
+  private update(patch: Partial<ServerConnectionState>) {
+    this.state = { ...this.state, ...patch }
+    this.listeners.forEach((listener) => listener())
+  }
+}
+
+/** Assumes this machine until the desktop app says otherwise. */
+export function isSameMachine(status: ConnectionStatus | null): boolean {
+  return status?.same_machine ?? true
+}
+
+export type StatusTone = 'ok' | 'pending' | 'error' | 'unknown'
+
+export function statusTone(status: ConnectionStatus | null): StatusTone {
+  switch (status?.state) {
+    case 'connected':
+      return 'ok'
+    case 'connecting':
+    case 'disconnected':
+      return 'pending'
+    case 'unauthorized':
+    case 'incompatible':
+    case 'failed':
+      return 'error'
+    default:
+      return 'unknown'
+  }
+}
+
+export function statusLabel(status: ConnectionStatus | null): string {
+  switch (status?.state) {
+    case 'connected':
+      return 'Connected'
+    case 'connecting':
+      return 'Connecting…'
+    case 'disconnected':
+      return 'Reconnecting…'
+    case 'unauthorized':
+      return 'Access token rejected'
+    case 'incompatible':
+      return 'Incompatible version'
+    case 'failed':
+      return 'Not running'
+    default:
+      return 'Status unknown'
+  }
+}
+
+export interface ConnectionProblem {
+  /** `progress` resolves by itself; `error` needs the user. */
+  tone: 'progress' | 'error'
+  title: string
+  description: string
+  detail: string | null
+  /** Entering a new token is the likely fix. */
+  canEditToken: boolean
+}
+
+/** What to tell the user when the server is not connected; null when it is. */
+export function connectionProblem(status: ConnectionStatus | null): ConnectionProblem | null {
+  if (!status || status.state === 'connected') return null
+  const name = status.server_name
+  const base = { detail: status.error, canEditToken: false }
+  switch (status.state) {
+    case 'connecting':
+      return {
+        ...base,
+        tone: 'progress',
+        title: status.kind === 'builtin' ? 'Starting the built-in server…' : `Connecting to ${name}…`,
+        description: 'This page fills in once the server answers.',
+      }
+    case 'disconnected':
+      return {
+        ...base,
+        tone: 'progress',
+        title: `Lost the connection to ${name}. Reconnecting…`,
+        description: 'What you see may be out of date, and changes cannot be saved until the connection is back.',
+      }
+    case 'unauthorized':
+      return {
+        ...base,
+        tone: 'error',
+        title: `${name} rejected the access token`,
+        description:
+          status.kind === 'local'
+            ? 'Its token changed or was revoked. Retry to connect again.'
+            : 'It may have been revoked. Create a new token on the server and enter it here.',
+        canEditToken: status.kind === 'remote',
+      }
+    case 'incompatible':
+      return {
+        ...base,
+        tone: 'error',
+        title: `${name} runs a version this app cannot control`,
+        description: `${status.version ? `The server runs LocalRouter ${status.version}. ` : ''}Install the same LocalRouter version on both sides.`,
+      }
+    case 'failed':
+      return {
+        ...base,
+        tone: 'error',
+        title: 'The built-in server did not start',
+        description: 'Apps that use this computer’s gateway cannot reach it.',
+      }
+  }
+}
+
+export const CONTROL_GRANTS: { id: ControlGrant; label: string; description: string }[] = [
+  { id: 'read', label: 'Read', description: 'See settings and status, without credentials or traffic' },
+  { id: 'monitor', label: 'Monitor', description: 'See recorded traffic, logs, metrics and usage' },
+  { id: 'configuration', label: 'Configuration', description: 'Change clients, routing, MCP servers, skills and settings' },
+  { id: 'providers', label: 'Providers', description: 'Change providers, their credentials and models' },
+  { id: 'intercept', label: 'Intercept', description: 'Answer approval requests' },
+  { id: 'manage', label: 'Manage', description: 'Run programs on the server’s machine, change the machine, and manage remote control' },
+  { id: 'secrets', label: 'Secrets', description: 'Reveal API keys and other credentials in plain text' },
+]
+
+export const ALL_GRANTS: ControlGrant[] = CONTROL_GRANTS.map((grant) => grant.id)
+export const READ_ONLY_GRANTS: ControlGrant[] = ['read', 'monitor']
+
+/** Short summary of a token's access. Null means everything. */
+export function grantsLabel(grants: readonly string[] | null): string {
+  if (grants === null || ALL_GRANTS.every((grant) => grants.includes(grant))) return 'Full control'
+  if (grants.length === READ_ONLY_GRANTS.length && READ_ONLY_GRANTS.every((grant) => grants.includes(grant))) {
+    return 'Read-only'
+  }
+  const labels = grants.map((grant) => CONTROL_GRANTS.find((known) => known.id === grant)?.label ?? grant)
+  return labels.length ? labels.join(', ') : 'No access'
+}
+
+/** Addresses only programs on the same machine can reach. */
+export function isLoopbackHost(host: string): boolean {
+  const bare = host.trim().toLowerCase().replace(/^\[|\]$/g, '')
+  return bare === 'localhost' || bare === '::1' || /^127(\.\d{1,3}){3}$/.test(bare)
+}

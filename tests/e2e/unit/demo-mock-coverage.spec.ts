@@ -75,35 +75,41 @@ test.describe('demo mock coverage analysis', () => {
 
   test.beforeAll(() => {
     root = mkdtempSync(path.join(tmpdir(), 'demo-mock-coverage-'))
-    write('src-tauri/src/main.rs', `
-      fn main() {
-          tauri::Builder::default()
-              .invoke_handler(tauri::generate_handler![
-                  ui::commands::plain,
-                  // ui::commands::commented_out,
-                  ui::commands::generic,
-                  /* ui::commands::block_commented, */
-                  ui::commands::multiline,
-                  #[cfg(debug_assertions)]
-                  ui::commands_debug::aliased,
-                  ui::commands::ternary_a,
-                  ui::commands::ternary_b,
-                  ui::commands::from_const,
-                  ui::commands::from_let_a,
-                  ui::commands::from_let_b,
-                  ui::commands::returned_a,
-                  ui::commands::returned_b,
-                  ui::commands::option_a,
-                  ui::commands::positional_a,
-                  ui::commands::imported_const,
-                  ui::commands::website_only,
-                  ui::commands::unmocked,
-                  ui::commands::never_invoked,
-                  ui::commands::never_invoked_but_mocked,
-                  ui::commands::in_test_file_only,
-              ])
-              .run(tauri::generate_context!());
-      }
+    write('crates/lr-core/src/commands.rs', `
+      use lr_core_macros::command_table;
+      pub static TABLE: &[CommandSpec] = command_table! {
+          Read {
+              crate::control::commands::plain,
+              // crate::control::commands::commented_out,
+              crate::control::commands::generic,
+              /* crate::control::commands::block_commented, */
+              crate::control::commands::multiline,
+              #[cfg(debug_assertions)]
+              crate::control::commands_debug::aliased,
+              crate::control::commands::ternary_a,
+              crate::control::commands::ternary_b,
+              crate::control::commands::from_const,
+              crate::control::commands::from_let_a,
+          }
+          Configuration + Secrets {
+              crate::control::commands::from_let_b,
+              crate::control::commands::returned_a,
+              crate::control::commands::returned_b,
+              crate::control::commands::option_a,
+              crate::control::commands::positional_a,
+              crate::control::commands::imported_const,
+              crate::control::commands::website_only,
+              crate::control::commands::unmocked
+          }
+      };
+    `)
+    write('src-tauri/src/ui/commands.rs', `
+      macro_rules! host_commands { ($($name:ident),* $(,)?) => {}; }
+      host_commands![
+          never_invoked,
+          never_invoked_but_mocked,
+          in_test_file_only,
+      ];
     `)
     write('website/src/components/demo/TauriMockSetup.ts', `
       import { mockSibling } from './mockSibling'

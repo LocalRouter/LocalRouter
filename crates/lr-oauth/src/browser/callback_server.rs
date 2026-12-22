@@ -397,7 +397,9 @@ impl CallbackServerManager {
             guard.shutdown_tx = Some(shutdown_tx);
         }
 
+        let waiting = super::relay::Waiting::on(port);
         tokio::spawn(async move {
+            let _waiting = waiting;
             let server = axum::serve(listener, app).with_graceful_shutdown(async move {
                 let _ = shutdown_rx.await;
             });

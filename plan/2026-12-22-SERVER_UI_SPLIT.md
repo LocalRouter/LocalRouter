@@ -19,6 +19,79 @@ The same React UI serves both modes; it does not know which one it is in,
 except where the host machine matters (file paths, opening a browser, OAuth
 callbacks).
 
+## Status: implemented (phases 0–7)
+
+The rest of this document is the design as planned. Where the implementation
+differs, this section is right. User guide: `docs/REMOTE_SERVER.md`.
+
+**Crates**
+
+- `crates/lr-core` is the server without a UI: startup, shutdown, commands,
+  tray model, approvals, the MCP bridge and the control API. `Core::start`
+  and `Core::shutdown` are the whole lifecycle. It has its own small stand-in
+  for Tauri's `AppHandle` / `State` / `Emitter` (`host.rs`), so command bodies
+  moved unchanged. There is no `HostBridge`: what needs the UI's machine is a
+  command of the desktop app instead.
+- `crates/lr-core-macros` has `#[command]` and `command_table!`. The table in
+  `crates/lr-core/src/commands.rs` names every server command under the
+  grants it needs, so a command cannot be reachable without one.
+- `crates/lr-control` holds the wire protocol and the client, not the
+  handlers.
+- `crates/localrouterd` is the daemon.
+
+**Transport**
+
+- Events are lines of JSON on an ordinary HTTP response, not a WebSocket: one
+  direction is enough, and it needs no other protocol through proxies.
+- There is no scope table and no `@/lib/backend` wrapper. The desktop app's
+  invoke handler takes its own commands and passes every other name to the
+  active server, so no frontend call changed.
+- A failed sign-in is not rate limited: tokens are 256 random bits. The
+  control address limits connections per machine and in total.
+- What a call needs because of its arguments (choosing a program to run,
+  sending a stored key to another address) is in `api/grants.rs`.
+- Changing commands are not written to an audit log.
+- A certificate of your own is not supported; the self-signed one is pinned
+  by fingerprint. Plain HTTP works only from the same machine.
+- Grants: `read`, `monitor`, `configuration`, `providers`, `intercept`,
+  `manage`, `secrets`.
+- Port 3627 (debug builds 33627). Off by default in the app, always on in
+  `localrouterd`.
+
+**Desktop app**
+
+- `src-tauri/src/backend/` owns the active server, the saved ones
+  (`ui-connection.yaml`, tokens in the keychain) and reconnecting. The app
+  opens on the server used last; there is no separate "default at launch".
+- Opening the app while it runs shows its window (`instance.rs`). A second
+  process could not start a server on the same configuration.
+- A switch does not relaunch the app when the built-in server is slow to
+  stop.
+- `relay.rs` forwards a loopback address with a secret path to the remote
+  gateway for Try It Out, and catches the browser's return from a sign-in and
+  hands it to the server. If that port is taken, the user pastes the address
+  the browser ended on.
+- A local service is found through its endpoint file in the config directory
+  rather than by probing a port; its owner needs no token.
+- When a connection returns, approvals that the server no longer has are
+  ended.
+
+**Browser UI (phase 7)**
+
+- The control address serves the same frontend. `src/browser/` stands in for
+  Tauri: sign-in with a token, commands and events over the control API,
+  approvals as frames in the page. What belongs to the desktop app is hidden.
+
+**Answers used for the open questions**: a separate control port; several UIs
+at once, the first answer to an approval counts; the browser UI is included.
+Not decided and not built: shipping `localrouterd` in the desktop bundle with
+"Install as background service". `docs/REMOTE_SERVER.md` and
+`packaging/service/` describe the manual installation.
+
+**Not verified here** (needs the release pipeline or another machine): signed
+and notarized `localrouterd` archives, the Windows and Linux builds, the Docker
+image, the Nix package, and the systemd and launchd units.
+
 ## Current state (measured 2026-12-22)
 
 - **Commands**: 398 `#[tauri::command]` functions in `src-tauri/src/ui/commands*.rs`;

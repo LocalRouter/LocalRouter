@@ -1,8 +1,10 @@
 import { Settings as SettingsIcon } from "lucide-react"
+import { isBrowserUi } from "@/browser/environment"
 import { TAB_ICONS, TAB_ICON_CLASS } from "@/constants/tab-icons"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 // LoggingTab removed — logs feature is deprecated (replaced by Monitor view)
 import { GeneralTab } from "./general-tab"
+import { ServersTab } from "./servers-tab"
 import { UpdatesTab } from "./updates-tab"
 import { AppearanceTab } from "./appearance-tab"
 import { HealthChecksTab } from "./health-checks-tab"
@@ -37,15 +39,21 @@ export function SettingsView({ activeSubTab, onTabChange }: SettingsViewProps) {
       >
         <TabsList>
           <TabsTrigger value="general"><TAB_ICONS.settings className={TAB_ICON_CLASS} />General</TabsTrigger>
-          <TabsTrigger value="appearance"><TAB_ICONS.appearance className={TAB_ICON_CLASS} />Appearance</TabsTrigger>
+          <TabsTrigger value="servers"><TAB_ICONS.servers className={TAB_ICON_CLASS} />Servers</TabsTrigger>
+          {/* The tray icon and updates are the app's. */}
+          {!isBrowserUi() && <TabsTrigger value="appearance"><TAB_ICONS.appearance className={TAB_ICON_CLASS} />Appearance</TabsTrigger>}
           <TabsTrigger value="usage"><TAB_ICONS.usage className={TAB_ICON_CLASS} />Usage</TabsTrigger>
           <TabsTrigger value="health-checks"><TAB_ICONS.healthChecks className={TAB_ICON_CLASS} />Health Checks</TabsTrigger>
-          <TabsTrigger value="updates"><TAB_ICONS.updates className={TAB_ICON_CLASS} />Updates</TabsTrigger>
+          {!isBrowserUi() && <TabsTrigger value="updates"><TAB_ICONS.updates className={TAB_ICON_CLASS} />Updates</TabsTrigger>}
           <TabsTrigger value="licenses"><TAB_ICONS.licenses className={TAB_ICON_CLASS} />Licenses</TabsTrigger>
         </TabsList>
 
         <TabsContent value="general">
           <GeneralTab />
+        </TabsContent>
+
+        <TabsContent value="servers">
+          <ServersTab />
         </TabsContent>
 
         <TabsContent value="appearance">

@@ -2,7 +2,8 @@
 /**
  * Compares three sets of Tauri command names:
  *
- *   registered - the `tauri::generate_handler![...]` list in src-tauri/src/main.rs
+ *   registered - the server's `command_table!` in crates/lr-core/src/commands.rs and
+ *                the desktop app's own `host_commands![...]` in src-tauri/src/ui/commands.rs
  *   invoked    - commands the frontend calls through `invoke(...)` in src/ and website/src/
  *   mocked     - keys of the website demo dispatcher (`mockHandlers` in
  *                website/src/components/demo/TauriMockSetup.ts, spreads included)
@@ -34,7 +35,11 @@ import ts from 'typescript'
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
-const HANDLER_FILE = 'src-tauri/src/main.rs'
+const COMMAND_LISTS = [
+  // Grants, then the commands that need them: `Read + Monitor { path::name, ... }`
+  { file: 'crates/lr-core/src/commands.rs', marker: 'command_table! {', close: '}' },
+  { file: 'src-tauri/src/ui/commands.rs', marker: 'host_commands![', close: ']' },
+]
 const MOCK_ENTRY = 'website/src/components/demo/TauriMockSetup.ts'
 const MOCK_OBJECT = 'mockHandlers'
 const FRONTEND_ROOTS = ['src', 'website/src']
@@ -83,36 +88,35 @@ function stripRustComments(source) {
 }
 
 export function registeredCommands(root = REPO_ROOT) {
-  const source = stripRustComments(fs.readFileSync(path.join(root, HANDLER_FILE), 'utf8'))
   const names = new Set()
-  const marker = 'generate_handler!['
-  let from = 0
-  let found = false
-  for (;;) {
-    const start = source.indexOf(marker, from)
-    if (start === -1) break
-    found = true
+  for (const { file, marker, close } of COMMAND_LISTS) {
+    const source = stripRustComments(fs.readFileSync(path.join(root, file), 'utf8'))
+    const start = source.indexOf(marker)
+    if (start === -1) throw new Error(`No ${marker} list found in ${file}`)
+    const open = marker.at(-1)
     let depth = 1
     let i = start + marker.length
     while (i < source.length && depth > 0) {
-      if (source[i] === '[') depth++
-      else if (source[i] === ']') depth--
+      if (source[i] === open) depth++
+      else if (source[i] === close) depth--
       i++
     }
     const body = source.slice(start + marker.length, i - 1)
+      // Drop attributes such as `#[cfg(...)]` and the grants in front of a group.
+      .replace(/#\[[^\]]*\]/g, '')
+      .replace(/[A-Za-z+\s]*\{/g, '')
+      .replaceAll('}', ',')
     for (const raw of body.split(',')) {
-      // Drop attributes such as `#[cfg(...)]` in front of an entry.
-      const entry = raw.replace(/#\[[^\]]*\]/g, '').trim()
+      const entry = raw.trim()
       if (!entry) continue
       const name = entry.split('::').pop().trim()
       if (!/^[a-z_][a-z0-9_]*$/.test(name)) {
-        throw new Error(`Unrecognized generate_handler! entry: "${entry}"`)
+        throw new Error(`Unrecognized entry in ${file}: "${entry}"`)
       }
+      if (names.has(name)) throw new Error(`Command ${name} is registered twice`)
       names.add(name)
     }
-    from = i
   }
-  if (!found) throw new Error(`No generate_handler! list found in ${HANDLER_FILE}`)
   return names
 }
 

@@ -6,6 +6,8 @@ import { Sidebar, type View } from "./sidebar"
 import { Header } from "./header"
 import { CommandPalette } from "./command-palette"
 import { Toaster } from "@/components/ui/sonner"
+import { ConnectionBanner } from "@/components/servers"
+import { ViewErrorBoundary } from "./view-error-boundary"
 import { useIncrementalModels } from "@/hooks/useIncrementalModels"
 
 interface Client {
@@ -180,9 +182,11 @@ export function AppShell({
         {/* Header */}
         <Header onOpenCommandPalette={() => setCommandOpen(true)} />
 
+        <ConnectionBanner onManageServers={() => handleViewChange('settings', 'servers')} />
+
         {/* Content */}
         <main className="flex-1 min-h-0 overflow-auto p-4">
-          {children}
+          <ViewErrorBoundary key={activeView}>{children}</ViewErrorBoundary>
         </main>
       </div>
 

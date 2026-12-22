@@ -430,6 +430,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub proxy: ProxyConfig,
 
+    /// Control API for UIs outside this process
+    #[serde(default, skip_serializing_if = "crate::ControlConfig::is_default")]
+    pub control: crate::ControlConfig,
+
     /// Multi-hop duplicate request detection
     #[serde(default)]
     pub request_dedupe: RequestDedupeConfig,
@@ -5157,6 +5161,7 @@ impl Default for AppConfig {
             version: CONFIG_VERSION,
             server: ServerConfig::default(),
             proxy: ProxyConfig::default(),
+            control: crate::ControlConfig::default(),
             request_dedupe: RequestDedupeConfig::default(),
             providers: Vec::new(), // Empty by default, discovered on first startup
             logging: LoggingConfig::default(),

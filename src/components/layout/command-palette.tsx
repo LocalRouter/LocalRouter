@@ -13,6 +13,7 @@ import {
   FileText,
   ScrollText,
   Info,
+  ServerCog,
 } from "lucide-react"
 import { ProvidersIcon, McpIcon, SkillsIcon, CodingAgentsIcon } from "@/components/icons/category-icons"
 import { FEATURES } from "@/constants/features"
@@ -26,6 +27,9 @@ import {
   CommandSeparator,
   CommandShortcut,
 } from "@/components/ui/command"
+import { serverConnection, useServerConnection } from "@/hooks/useServerConnection"
+import { isBrowserUi } from "@/browser/environment"
+import { ServerKindIcon, serverSubtitle } from "@/components/servers/server-status"
 import type { View } from "./sidebar"
 import { MCP_SERVER_TEMPLATES } from "@/components/mcp/McpServerTemplates"
 import { CLIENT_TEMPLATES } from "@/components/client/ClientTemplates"
@@ -67,6 +71,9 @@ export function CommandPalette({
   mcpServers = [],
   strategies: _strategies = [], // DEPRECATED: Strategy UI hidden
 }: CommandPaletteProps) {
+  const { servers, currentId } = useServerConnection()
+  const otherServers = servers.filter((server) => server.id !== currentId)
+
   const runCommand = React.useCallback(
     (command: () => void) => {
       onOpenChange(false)
@@ -164,12 +171,12 @@ export function CommandPalette({
 
         {/* Settings shortcuts */}
         <CommandGroup heading="Settings">
-          <CommandItem
+          {!isBrowserUi() && <CommandItem
             onSelect={() => runCommand(() => onViewChange('settings', 'updates'))}
           >
             <RefreshCw className="mr-2 h-4 w-4" />
             <span>Updates</span>
-          </CommandItem>
+          </CommandItem>}
           <CommandItem
             onSelect={() => runCommand(() => onViewChange('settings', 'logging'))}
           >
@@ -187,6 +194,27 @@ export function CommandPalette({
           >
             <Info className="mr-2 h-4 w-4" />
             <span>About</span>
+          </CommandItem>
+        </CommandGroup>
+
+        <CommandSeparator />
+
+        {/* Servers this app can control */}
+        <CommandGroup heading="Servers">
+          {otherServers.map((server) => (
+            <CommandItem
+              key={server.id}
+              value={`Switch to ${server.name} server ${server.id}`}
+              onSelect={() => runCommand(() => void serverConnection.requestSwitch(server))}
+            >
+              <ServerKindIcon kind={server.kind} className="mr-2 h-4 w-4" />
+              <span>Switch to {server.name}</span>
+              <span className="ml-2 truncate text-xs text-muted-foreground">{serverSubtitle(server)}</span>
+            </CommandItem>
+          ))}
+          <CommandItem onSelect={() => runCommand(() => onViewChange('settings', 'servers'))}>
+            <ServerCog className="mr-2 h-4 w-4" />
+            <span>Manage servers</span>
           </CommandItem>
         </CommandGroup>
 

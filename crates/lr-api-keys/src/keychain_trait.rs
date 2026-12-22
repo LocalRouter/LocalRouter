@@ -63,9 +63,9 @@ pub trait KeychainStorage: Send + Sync {
 /// [`crate::chunked`].
 pub struct SystemKeychain;
 
-/// Reversible originals use native credentials in release builds. Development
-/// honors the same file/system choice as other debug credentials, using a
-/// separate file so independently cached client credentials cannot overwrite it.
+/// Reversible originals use the same kind of storage as other credentials: the
+/// native one in release builds, a file in development, or what
+/// `LOCALROUTER_KEYCHAIN` says. They have a separate file so independently cached client credentials cannot overwrite it.
 pub fn redacted_secret_storage() -> Arc<dyn KeychainStorage> {
     type Stores = parking_lot::Mutex<HashMap<String, Arc<dyn KeychainStorage>>>;
     static STORES: std::sync::OnceLock<Stores> = std::sync::OnceLock::new();
@@ -121,22 +121,69 @@ impl KeychainStorage for LazySecretStorage {
     }
 }
 fn durable_redacted_secret_storage() -> AppResult<Arc<dyn KeychainStorage>> {
-    #[cfg(debug_assertions)]
-    if std::env::var("LOCALROUTER_KEYCHAIN").as_deref() != Ok("system") {
-        type DebugStores = Mutex<HashMap<std::path::PathBuf, Arc<dyn KeychainStorage>>>;
-        static STORES: std::sync::OnceLock<DebugStores> = std::sync::OnceLock::new();
-        let path = lr_utils::paths::config_dir()?.join("redacted-secrets.debug.json");
-        let mut stores = STORES
-            .get_or_init(Mutex::default)
-            .lock()
-            .expect("debug credential stores");
-        if let Some(storage) = stores.get(&path) {
-            return Ok(storage.clone());
-        }
-        let storage: Arc<dyn KeychainStorage> = Arc::new(FileKeychain::new(path.clone())?);
-        stores.insert(path, storage.clone());
-        return Ok(storage);
+    let in_file = match std::env::var("LOCALROUTER_KEYCHAIN").as_deref() {
+        Ok("file") => true,
+        Ok("system") => false,
+        _ => cfg!(debug_assertions),
+    };
+    if !in_file {
+        return system_redacted_secret_storage();
     }
+    type FileStores = Mutex<HashMap<std::path::PathBuf, Arc<dyn KeychainStorage>>>;
+    static STORES: std::sync::OnceLock<FileStores> = std::sync::OnceLock::new();
+    let name = if cfg!(debug_assertions) {
+        "redacted-secrets.debug.json"
+    } else {
+        "redacted-secrets.json"
+    };
+    let path = lr_utils::paths::config_dir()?.join(name);
+    let mut stores = STORES
+        .get_or_init(Mutex::default)
+        .lock()
+        .expect("redacted secret files");
+    if let Some(storage) = stores.get(&path) {
+        return Ok(storage.clone());
+    }
+    let file: Arc<dyn KeychainStorage> = Arc::new(FileKeychain::new(path.clone())?);
+    let storage: Arc<dyn KeychainStorage> = if cfg!(debug_assertions) {
+        file
+    } else {
+        // Release builds used to keep these in the system keychain only.
+        match system_redacted_secret_storage() {
+            Ok(earlier) => Arc::new(WithEarlierStorage { file, earlier }),
+            Err(_) => file,
+        }
+    };
+    stores.insert(path, storage.clone());
+    Ok(storage)
+}
+
+/// Keeps entries in a file, and still finds those of an earlier storage.
+struct WithEarlierStorage {
+    file: Arc<dyn KeychainStorage>,
+    earlier: Arc<dyn KeychainStorage>,
+}
+impl KeychainStorage for WithEarlierStorage {
+    fn store(&self, s: &str, a: &str, v: &str) -> AppResult<()> {
+        self.file.store(s, a, v)
+    }
+    fn get(&self, s: &str, a: &str) -> AppResult<Option<String>> {
+        match self.file.get(s, a)? {
+            Some(value) => Ok(Some(value)),
+            // A machine without a system keychain has nothing there.
+            None => Ok(self.earlier.get(s, a).unwrap_or(None)),
+        }
+    }
+    fn delete(&self, s: &str, a: &str) -> AppResult<()> {
+        self.file.delete(s, a)?;
+        if matches!(self.earlier.get(s, a), Ok(Some(_))) {
+            self.earlier.delete(s, a)?;
+        }
+        Ok(())
+    }
+}
+
+fn system_redacted_secret_storage() -> AppResult<Arc<dyn KeychainStorage>> {
     let reset_namespace = lr_utils::paths::config_dir()
         .map_err(|error| error.to_string())
         .and_then(|path| read_redaction_namespace(&path.join("redacted-secrets.namespace")))
@@ -556,11 +603,16 @@ impl CachedKeychain {
     /// - "file" -> Force file-based storage
     /// - "system" -> Force system keyring
     pub fn auto() -> AppResult<Self> {
+        Self::auto_or_file(lr_utils::paths::secrets_file()?)
+    }
+
+    /// Like [`Self::auto`], with another file for file-based storage. Every
+    /// instance caches its whole file, so two in one process need two files.
+    pub fn auto_or_file(secrets_path: std::path::PathBuf) -> AppResult<Self> {
         // Check environment variable first (allows override)
         match std::env::var("LOCALROUTER_KEYCHAIN").as_deref() {
             Ok("file") => {
                 warn!("Using file-based keychain storage (env var override)");
-                let secrets_path = lr_utils::paths::secrets_file()?;
                 return Self::file(secrets_path);
             }
             Ok("system") => {
@@ -574,12 +626,12 @@ impl CachedKeychain {
         #[cfg(debug_assertions)]
         {
             warn!("Using file-based keychain storage (DEVELOPMENT MODE)");
-            let secrets_path = lr_utils::paths::secrets_file()?;
             Self::file(secrets_path)
         }
 
         #[cfg(not(debug_assertions))]
         {
+            let _ = secrets_path;
             debug!("Using system keyring for secure storage");
             Ok(Self::system())
         }
@@ -1283,5 +1335,22 @@ mod credential_file_error_privacy_tests {
             .cause
             .contains("JSON object containing string values"));
         assert!(notice.cause.contains("line 1 column"));
+    }
+
+    #[test]
+    fn entries_of_an_earlier_storage_are_found_and_deleted() {
+        let file = Arc::new(MockKeychain::new());
+        let earlier = Arc::new(MockKeychain::new());
+        earlier.store("s", "old", "1").unwrap();
+        let both = WithEarlierStorage {
+            file: file.clone(),
+            earlier: earlier.clone(),
+        };
+        both.store("s", "new", "2").unwrap();
+        assert_eq!(earlier.get("s", "new").unwrap(), None);
+        assert_eq!(both.get("s", "old").unwrap().as_deref(), Some("1"));
+        assert_eq!(both.get("s", "new").unwrap().as_deref(), Some("2"));
+        both.delete("s", "old").unwrap();
+        assert_eq!(both.get("s", "old").unwrap(), None);
     }
 }

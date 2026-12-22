@@ -1,7 +1,8 @@
 import { useState } from "react"
 import { invoke } from "@tauri-apps/api/core"
-import { open } from "@tauri-apps/plugin-dialog"
 import { toast } from "sonner"
+import { pickPath } from "@/lib/pick-path"
+import { MachineName } from "@/components/servers/ServerHostNotice"
 import { Button } from "@/components/ui/Button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/Input"
@@ -37,7 +38,7 @@ export function GatewayTlsSettings({ tls, listenHosts, onChange }: GatewayTlsSet
   const browse = async (field: "certificate_path" | "private_key_path") => {
     if (tls.mode !== "pem") return
     try {
-      const path = await open({ multiple: false, directory: false })
+      const path = await pickPath({ multiple: false, directory: false })
       if (path) onChange({ ...tls, [field]: path, trust_certificate_path: null })
     } catch (error) {
       toast.error(String(error))
@@ -106,7 +107,7 @@ export function GatewayTlsSettings({ tls, listenHosts, onChange }: GatewayTlsSet
           )}
           <details className="space-y-2 text-xs text-muted-foreground">
             <summary className="cursor-pointer font-medium">Use a Tailscale certificate</summary>
-            <p>Enable HTTPS certificates in your tailnet’s DNS settings. Run <code>tailscale cert</code> with this machine’s full Tailscale DNS name, then choose the resulting certificate and key here. After renewing, restart the gateway to load the new files.</p>
+            <p>Enable HTTPS certificates in your tailnet’s DNS settings. Run <code>tailscale cert</code> with the full Tailscale DNS name of <MachineName local="this machine" />, then choose the resulting certificate and key here. After renewing, restart the gateway to load the new files.</p>
           </details>
           <label className="flex items-center gap-2 text-sm">
             <Checkbox checked={tls.allow_remote_http} onCheckedChange={checked => onChange({

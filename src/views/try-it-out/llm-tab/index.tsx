@@ -29,6 +29,7 @@ import {
 } from "@/components/ui/collapsible"
 import { cn } from "@/lib/utils"
 import { createOpenAIClient } from "@/lib/openai-client"
+import { reachableGatewayUrl } from "@/lib/gateway-url"
 import { ReplayPanel } from "./replay-panel"
 import type { ReplayInput } from "@/types/tauri-commands"
 import { ChatPanel, type ModelParameters } from "./chat-panel"
@@ -322,7 +323,7 @@ interface LlmTabProps {
 export function LlmTab({ initialReplay, initialMode, initialProvider, initialClientId, hideModeSwitcher, hideProviderSelector, baseUrlOverride }: LlmTabProps) {
   const [activeSubtab, setActiveSubtab] = useState(initialReplay ? "replay" : "chat")
   const [mode, setMode] = useState<TestMode>(initialMode ?? "client")
-  const [serverPort, setServerPort] = useState<number | null>(null)
+  const [gatewayUrl, setGatewayUrl] = useState<string | null>(null)
 
   // Client mode state
   const [clients, setClients] = useState<Client[]>([])
@@ -368,8 +369,7 @@ export function LlmTab({ initialReplay, initialMode, initialProvider, initialCli
     const init = async () => {
       try {
         const serverConfig = await invoke<ServerConfig>("get_server_config")
-        const port = serverConfig.actual_port ?? serverConfig.port
-        setServerPort(port)
+        setGatewayUrl(await reachableGatewayUrl(serverConfig))
 
         // Load all needed data
         // DEPRECATED: Strategy loading removed - 1:1 client-to-strategy relationship
@@ -494,13 +494,13 @@ export function LlmTab({ initialReplay, initialMode, initialProvider, initialCli
     }
 
     const token = getAuthToken()
-    if (!token || !serverPort) return null
+    if (!token || !gatewayUrl) return null
 
     return createOpenAIClient({
       apiKey: token,
-      baseURL: `http://localhost:${serverPort}/v1`,
+      baseURL: `${gatewayUrl}/v1`,
     })
-  }, [getAuthToken, serverPort, baseUrlOverride])
+  }, [getAuthToken, gatewayUrl, baseUrlOverride])
 
   const modelScope = JSON.stringify([mode, selectedClientId, selectedProvider, baseUrlOverride])
   const [loadedModelScope, setLoadedModelScope] = useState("")
@@ -540,7 +540,7 @@ export function LlmTab({ initialReplay, initialMode, initialProvider, initialCli
 
   // Fetch models when auth changes
   useEffect(() => {
-    if (mode === "direct" && selectedProvider && serverPort) {
+    if (mode === "direct" && selectedProvider && gatewayUrl) {
       // For direct mode, filter to provider's models
       const filtered = providerModels.filter(m => m.provider === selectedProvider)
       setModels(filtered.map(m => ({ id: m.id, object: "model", owned_by: m.provider })))
@@ -551,7 +551,7 @@ export function LlmTab({ initialReplay, initialMode, initialProvider, initialCli
         return prev
       })
       setLoadingModels(false)
-    } else if (mode === "all" && serverPort) {
+    } else if (mode === "all" && gatewayUrl) {
       // For "all" mode, show all provider models in a single combined dropdown
       setModels(providerModels.map(m => ({ id: m.id, object: "model", owned_by: m.provider })))
       setLoadedModelScope(modelScope)
@@ -566,7 +566,7 @@ export function LlmTab({ initialReplay, initialMode, initialProvider, initialCli
     }
     return () => { modelRequest.current += 1 }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, selectedProvider, serverPort, providerModels, openaiClient, fetchModels])
+  }, [mode, selectedProvider, gatewayUrl, providerModels, openaiClient, fetchModels])
 
   // Refresh models: use API for client mode, incremental refresh for direct/all
   const handleRefresh = useCallback(() => {

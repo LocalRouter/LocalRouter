@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { toast } from "sonner"
+import { MachineName } from "@/components/servers/ServerHostNotice"
 import { ExternalLink, KeyRound } from "lucide-react"
 import { FEATURES } from "@/constants/features"
 import { TAB_ICONS, TAB_ICON_CLASS } from "@/constants/tab-icons"
@@ -315,7 +316,7 @@ export function SecretScanningView({ activeSubTab, onTabChange }: SecretScanning
               <CardHeader className="pb-2">
                 <CardTitle className="text-base">Detection Patterns ({patterns.length})</CardTitle>
                 <CardDescription>
-                  Bundled Gitleaks {patterns.find(pattern => pattern.source === 'Gitleaks')?.source_version ?? ''} content rules plus LocalRouter’s format and false-positive checks. Scanning runs entirely on this device.
+                  Bundled Gitleaks {patterns.find(pattern => pattern.source === 'Gitleaks')?.source_version ?? ''} content rules plus LocalRouter’s format and false-positive checks. Scanning runs entirely on <MachineName local="this device" />.
                 </CardDescription>
               </CardHeader>
               <CardContent className="pt-0">

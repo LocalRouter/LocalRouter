@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-shell'
+import { SignInReturn } from '@/components/servers/SignInReturn'
 import { isValidHttpUrl } from '@/utils/url'
 import Button from './ui/Button'
 import { EyeIcon, EyeSlashIcon } from '@heroicons/react/24/outline'
@@ -294,6 +295,7 @@ export function OAuthSettingsControls({
                       Copy Link
                     </Button>
                   </div>
+                  <SignInReturn authUrl={result.verification_url} />
                 </div>
               )}
             </div>

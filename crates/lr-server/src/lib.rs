@@ -24,7 +24,9 @@ mod body_limits;
 mod content_scan;
 mod gateway_tls;
 mod secret_placeholders;
-pub use gateway_tls::{generate_gateway_certificate, load_gateway_tls};
+pub use gateway_tls::{
+    generate_gateway_certificate, load_gateway_tls, GatewayConnection, GatewayListener,
+};
 pub use secret_placeholders::attach_monitor as attach_secret_monitor;
 
 use std::net::SocketAddr;

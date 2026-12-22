@@ -22,16 +22,16 @@
  * See AGENTS.md "Adding/Modifying Tauri Commands" for full checklist.
  */
 
-/** Rust: src-tauri/src/ui/commands_clients.rs - DecodedSecretJwt */
+/** Rust: crates/lr-core/src/control/commands_clients.rs - DecodedSecretJwt */
 export interface DecodedSecretJwt { header: Record<string, unknown>; payload: Record<string, unknown> }
 
-/** Rust: src-tauri/src/ui/commands_icons.rs - PNG data URL or no discovered icon. */
+/** Rust: crates/lr-core/src/control/commands_icons.rs - PNG data URL or no discovered icon. */
 export type DiscoveredResourceIcon = string | null
 
 /** Rust: src-tauri/src/ui/commands.rs - show_approval_popup returns (). */
 export type ShowApprovalPopupResult = null
 
-/** Rust: src-tauri/src/ui/commands.rs - get_server_status returns this string. */
+/** Rust: crates/lr-core/src/control/commands.rs - get_server_status returns this string. */
 export type ServerStatus = 'running' | 'stopped'
 
 /** Rust: crates/lr-mcp/src/gateway/sampling_approval.rs - SamplingMessagePreview struct */
@@ -66,7 +66,7 @@ export interface ElicitationDetails {
 }
 
 /**
- * Rust: src-tauri/src/ui/commands_ui_state.rs - get_ui_state returns
+ * Rust: crates/lr-core/src/control/commands_ui_state.rs - get_ui_state returns
  * BTreeMap<String, serde_json::Value> (durable UI state, `ui_state.json`).
  */
 export type UiStateMap = Record<string, unknown>
@@ -149,7 +149,7 @@ export interface GatewayIndexingPermissions {
 
 /**
  * Virtual MCP server indexing info for UI display.
- * Rust: src-tauri/src/ui/commands.rs - VirtualMcpIndexingInfo struct
+ * Rust: crates/lr-core/src/control/commands.rs - VirtualMcpIndexingInfo struct
  */
 export interface VirtualMcpIndexingInfo {
   id: string
@@ -159,7 +159,7 @@ export interface VirtualMcpIndexingInfo {
 
 /**
  * Single virtual MCP tool indexing info.
- * Rust: src-tauri/src/ui/commands.rs - VirtualMcpToolIndexingInfo struct
+ * Rust: crates/lr-core/src/control/commands.rs - VirtualMcpToolIndexingInfo struct
  */
 export interface VirtualMcpToolIndexingInfo {
   name: string
@@ -224,7 +224,7 @@ export interface SetClientToolsIndexingParams {
 
 // =============================================================================
 // Client Types
-// Rust: src-tauri/src/ui/commands_clients.rs
+// Rust: crates/lr-core/src/control/commands_clients.rs
 // =============================================================================
 
 /**
@@ -272,9 +272,9 @@ export type McpMode = 'off' | 'gateway' | 'via_llm'
 
 /**
  * Client information returned from list_clients and create_client.
- * Rust: src-tauri/src/ui/commands_clients.rs - ClientInfo struct
+ * Rust: crates/lr-core/src/control/commands_clients.rs - ClientInfo struct
  */
-/** Rust: src-tauri/src/ui/commands_clients.rs - ClientSecurityStatus */
+/** Rust: crates/lr-core/src/control/commands_clients.rs - ClientSecurityStatus */
 export interface ClientSecurityStatus {
   enabled: boolean
   has_credential: boolean
@@ -296,9 +296,9 @@ export interface ProviderPrivacyAssessment {
   expires_at: number | null
   reason: string | null
 }
-/** Rust: src-tauri/src/ui/commands_clients.rs - ClientPrivacyProvider */
+/** Rust: crates/lr-core/src/control/commands_clients.rs - ClientPrivacyProvider */
 export interface ClientPrivacyProvider { instance_name: string; enabled: boolean; assessment: ProviderPrivacyAssessment }
-/** Rust: src-tauri/src/ui/commands_clients.rs - ClientPrivacyStatus */
+/** Rust: crates/lr-core/src/control/commands_clients.rs - ClientPrivacyStatus */
 export interface ClientPrivacyStatus {
   local_only: boolean
   no_retention: boolean
@@ -353,7 +353,7 @@ export interface ClientInfo {
 
 /**
  * Effective (inheritance-resolved) configuration for a client.
- * Rust: src-tauri/src/ui/commands_clients.rs - ClientEffectiveConfig struct
+ * Rust: crates/lr-core/src/control/commands_clients.rs - ClientEffectiveConfig struct
  */
 export interface ClientEffectiveConfig {
   strategy_name: string
@@ -367,7 +367,7 @@ export interface ClientEffectiveConfig {
 
 /**
  * App capabilities: installation status and supported modes.
- * Rust: src-tauri/src/ui/commands_clients.rs - AppCapabilities struct
+ * Rust: crates/lr-core/src/control/commands_clients.rs - AppCapabilities struct
  */
 export interface AppCapabilities {
   installed: boolean
@@ -379,7 +379,7 @@ export interface AppCapabilities {
 
 /**
  * Result of a configure or launch operation.
- * Rust: src-tauri/src/ui/commands_clients.rs - LaunchResult struct
+ * Rust: crates/lr-core/src/control/commands_clients.rs - LaunchResult struct
  */
 export interface LaunchResult {
   success: boolean
@@ -443,7 +443,7 @@ export interface RoutingDecision {
   classifier_cost_usd: number | null
   classifier_cost_estimated: boolean | null
 }
-/** Rust: src-tauri/src/ui/commands_decision_routing.rs */
+/** Rust: crates/lr-core/src/control/commands_decision_routing.rs */
 export interface RoutingCandidateExplanation {
   provider: string
   model: string
@@ -548,22 +548,22 @@ export interface RouteRevision { revision:number; label:string; published_at:num
 /** Rust: crates/lr-config/src/named_routes.rs - NamedRouteVersions */
 export interface NamedRouteVersions { draft:RouteSnapshot | null; active_revision:number | null; revisions:RouteRevision[]; next_revision:number }
 
-/** Rust: src-tauri/src/ui/commands_named_routes.rs - NamedRouteStatus */
+/** Rust: crates/lr-core/src/control/commands_named_routes.rs - NamedRouteStatus */
 export interface NamedRouteStatus { strategy_id:string; fingerprint:string; active:RouteSnapshot; published_revision:number | null; modified_since_publication:boolean; versions:NamedRouteVersions }
-/** Rust: src-tauri/src/ui/commands_named_routes.rs - NamedRouteAction */
+/** Rust: crates/lr-core/src/control/commands_named_routes.rs - NamedRouteAction */
 export type NamedRouteAction = { action:'save_draft'; snapshot:RouteSnapshot } | { action:'discard_draft' } | { action:'publish'; label:string } | { action:'rollback'; revision:number } | { action:'remove_revision'; revision:number }
 
 /** Rust: crates/lr-config/src/routing_profiles.rs */
 export interface RoutingProfileBinding { profile_id: string; revision: number }
 /** Rust: crates/lr-config/src/routing_profiles.rs */
 export interface RoutingProfile { id: string; name: string; active: RouteSnapshot; versions: NamedRouteVersions }
-/** Rust: src-tauri/src/ui/commands_routing_profiles.rs */
+/** Rust: crates/lr-core/src/control/commands_routing_profiles.rs */
 export interface RoutingProfileClient { client_id: string; client_name: string; strategy_id: string; issues: string[] }
-/** Rust: src-tauri/src/ui/commands_routing_profiles.rs */
+/** Rust: crates/lr-core/src/control/commands_routing_profiles.rs */
 export interface RoutingProfileStatus { profile: RoutingProfile; fingerprint: string; clients: RoutingProfileClient[]; revision_clients: Record<string, RoutingProfileClient[]> }
-/** Rust: src-tauri/src/ui/commands_routing_profiles.rs */
+/** Rust: crates/lr-core/src/control/commands_routing_profiles.rs */
 export interface RoutingProfilesState { profiles: RoutingProfileStatus[]; strategy: Strategy | null; strategy_fingerprint: string | null; strategy_clients: RoutingProfileClient[] }
-/** Rust: src-tauri/src/ui/commands_routing_profiles.rs */
+/** Rust: crates/lr-core/src/control/commands_routing_profiles.rs */
 export type RoutingProfileAction = NamedRouteAction | { action: 'rename'; name: string } | { action: 'delete' }
 
 export interface Strategy {
@@ -584,7 +584,7 @@ export interface Strategy {
 
 // =============================================================================
 // Free Tier Types
-// Rust: crates/lr-config/src/types.rs, src-tauri/src/ui/commands_free_tier.rs
+// Rust: crates/lr-config/src/types.rs, crates/lr-core/src/control/commands_free_tier.rs
 // =============================================================================
 
 /**
@@ -698,7 +698,7 @@ export type FreeModelDecidedBy =
 /**
  * Whether a model is free for free-tier-only strategies, and why.
  * Rust: crates/lr-providers/src/free_models.rs - FreeModelDecision struct
- * (ModelFreeTierInfo in src-tauri/src/ui/commands_providers.rs)
+ * (ModelFreeTierInfo in crates/lr-core/src/control/commands_providers.rs)
  */
 export interface ModelFreeTierInfo {
   is_free: boolean
@@ -720,7 +720,7 @@ export interface FreeModelRuleError {
 
 /**
  * One model in the free-model rules preview.
- * Rust: src-tauri/src/ui/commands_free_tier.rs - FreeModelPreviewRow struct
+ * Rust: crates/lr-core/src/control/commands_free_tier.rs - FreeModelPreviewRow struct
  */
 export interface FreeModelPreviewRow {
   model_id: string
@@ -732,7 +732,7 @@ export interface FreeModelPreviewRow {
 
 /**
  * Result of preview_free_model_rules.
- * Rust: src-tauri/src/ui/commands_free_tier.rs - FreeModelRulesPreview struct
+ * Rust: crates/lr-core/src/control/commands_free_tier.rs - FreeModelRulesPreview struct
  */
 export interface FreeModelRulesPreview {
   models: FreeModelPreviewRow[]
@@ -746,7 +746,7 @@ export interface FreeModelRulesPreview {
 
 /**
  * Provider free tier status for UI display.
- * Rust: src-tauri/src/ui/commands_free_tier.rs - ProviderFreeTierStatus struct
+ * Rust: crates/lr-core/src/control/commands_free_tier.rs - ProviderFreeTierStatus struct
  */
 export interface ProviderFreeTierStatus {
   provider_instance: string
@@ -942,7 +942,7 @@ export interface GgufVariant {
   complete: boolean
 }
 
-/** Rust: src-tauri/src/ui/commands_local_models.rs - LocalRepoDetails struct */
+/** Rust: crates/lr-core/src/control/commands_local_models.rs - LocalRepoDetails struct */
 export interface LocalRepoDetails {
   id: string
   /** Commit SHA; pass back as `revision` */
@@ -1011,7 +1011,7 @@ export interface HardwareInfo {
   gpu_budget_bytes: number | null
 }
 
-/** Rust: src-tauri/src/ui/commands_local_models.rs - RemoteModelInspection struct */
+/** Rust: crates/lr-core/src/control/commands_local_models.rs - RemoteModelInspection struct */
 export interface RemoteModelInspection {
   summary: GgufSummary
   kind: LocalModelKind
@@ -1047,7 +1047,7 @@ export interface DownloadJobView {
 
 /**
  * Payload of the `local-model-download-finished` event.
- * Rust: src-tauri/src/ui/commands_local_models.rs - DownloadFinishedEvent struct
+ * Rust: crates/lr-core/src/control/commands_local_models.rs - DownloadFinishedEvent struct
  */
 export interface DownloadFinishedEvent {
   job: DownloadJobView
@@ -1059,7 +1059,7 @@ export interface DownloadFinishedEvent {
 
 /**
  * Payload of the `local-models-library-changed` event.
- * Rust: src-tauri/src/ui/commands_local_models.rs - LibraryChangedEvent struct
+ * Rust: crates/lr-core/src/control/commands_local_models.rs - LibraryChangedEvent struct
  */
 export interface LibraryChangedEvent {
   added_models: string[]
@@ -1088,7 +1088,7 @@ export interface LibraryEntry {
   installed_at: string
 }
 
-/** Rust: src-tauri/src/ui/commands_local_models.rs - LocalLibraryView struct */
+/** Rust: crates/lr-core/src/control/commands_local_models.rs - LocalLibraryView struct */
 export interface LocalLibraryView {
   entries: LibraryEntry[]
   disk_usage_bytes: number
@@ -1134,14 +1134,14 @@ export interface HfAccount {
   expires_at: number | null
 }
 
-/** Rust: src-tauri/src/ui/commands_local_models.rs - HfSignInStart struct */
+/** Rust: crates/lr-core/src/control/commands_local_models.rs - HfSignInStart struct */
 export interface HfSignInStart {
   flow_id: string
   /** Open in the browser */
   auth_url: string
 }
 
-/** Rust: src-tauri/src/ui/commands_local_models.rs - HfSignInStatus struct */
+/** Rust: crates/lr-core/src/control/commands_local_models.rs - HfSignInStatus struct */
 export interface HfSignInStatus {
   state: 'pending' | 'success' | 'error' | 'timeout' | 'cancelled'
   message: string | null
@@ -1228,7 +1228,7 @@ export interface ModelCapabilities {
 
 /**
  * Detailed model info with pricing and free-tier status.
- * Rust: src-tauri/src/ui/commands_providers.rs - DetailedModelInfo struct
+ * Rust: crates/lr-core/src/control/commands_providers.rs - DetailedModelInfo struct
  */
 export interface DetailedModelInfo {
   display_name: string
@@ -1260,7 +1260,7 @@ export interface ModelPricing {
 
 // =============================================================================
 // Per-provider model settings (manual models, visibility, overrides)
-// Rust: crates/lr-config/src/types.rs, src-tauri/src/ui/commands_providers.rs
+// Rust: crates/lr-config/src/types.rs, crates/lr-core/src/control/commands_providers.rs
 // =============================================================================
 
 /**
@@ -1323,7 +1323,7 @@ export type ManagedModelSource = 'discovered' | 'manual' | 'manual_and_discovere
 
 /**
  * One model of a provider instance with its settings applied.
- * Rust: src-tauri/src/ui/commands_providers.rs - ManagedModelInfo struct
+ * Rust: crates/lr-core/src/control/commands_providers.rs - ManagedModelInfo struct
  */
 export interface ManagedModelInfo {
   id: string
@@ -1341,7 +1341,7 @@ export interface ManagedModelInfo {
 
 /**
  * A provider instance's models, for its Models tab.
- * Rust: src-tauri/src/ui/commands_providers.rs - ProviderManagedModels struct
+ * Rust: crates/lr-core/src/control/commands_providers.rs - ProviderManagedModels struct
  */
 export interface ProviderManagedModels {
   models: ManagedModelInfo[]
@@ -1360,7 +1360,7 @@ export interface ProviderManagedModels {
 
 // =============================================================================
 // MCP Server Types
-// Rust: src-tauri/src/ui/commands_mcp.rs, crates/lr-mcp/src/manager.rs
+// Rust: crates/lr-core/src/control/commands_mcp.rs, crates/lr-mcp/src/manager.rs
 // =============================================================================
 
 /**
@@ -1387,7 +1387,7 @@ export type McpAuthConfig =
 
 /**
  * MCP server information.
- * Rust: src-tauri/src/ui/commands_mcp.rs - McpServerInfo struct
+ * Rust: crates/lr-core/src/control/commands_mcp.rs - McpServerInfo struct
  */
 export interface McpServerInfo {
   id: string
@@ -1405,7 +1405,7 @@ export interface McpServerInfo {
 
 /**
  * MCP server capabilities (tools, resources, prompts).
- * Rust: src-tauri/src/ui/commands_mcp.rs - McpServerCapabilities struct
+ * Rust: crates/lr-core/src/control/commands_mcp.rs - McpServerCapabilities struct
  */
 export interface McpServerCapabilities {
   tools: McpTool[]
@@ -1414,7 +1414,7 @@ export interface McpServerCapabilities {
   server_name: string
 }
 
-/** Rust: src-tauri/src/ui/commands_mcp.rs - McpGatewaySettingsResponse struct */
+/** Rust: crates/lr-core/src/control/commands_mcp.rs - McpGatewaySettingsResponse struct */
 export interface McpGatewaySettingsResponse {
   sampling: 'passthrough' | 'direct_allow' | 'direct_ask' | 'off'
   elicitation_mode: 'passthrough' | 'direct' | 'off'
@@ -1490,13 +1490,13 @@ export interface SkillInfo {
 
 /**
  * Kind of a configured skill source.
- * Rust: src-tauri/src/ui/commands.rs - SkillSourceKind enum
+ * Rust: crates/lr-core/src/control/commands.rs - SkillSourceKind enum
  */
 export type SkillSourceKind = 'user' | 'marketplace' | 'archive' | 'directory'
 
 /**
  * A configured skill source path and its discovered skills.
- * Rust: src-tauri/src/ui/commands.rs - SkillSourceInfo struct
+ * Rust: crates/lr-core/src/control/commands.rs - SkillSourceInfo struct
  */
 export interface SkillSourceInfo {
   /** Source path exactly as configured (key for source-level permissions) */
@@ -1511,7 +1511,7 @@ export interface SkillSourceInfo {
 
 /**
  * Skill tool info returned from get_skill_tools.
- * Rust: src-tauri/src/ui/commands.rs - SkillToolInfo struct
+ * Rust: crates/lr-core/src/control/commands.rs - SkillToolInfo struct
  */
 export interface SkillToolInfo {
   name: string
@@ -1520,7 +1520,7 @@ export interface SkillToolInfo {
 
 /**
  * Skill file info returned from get_skill_files.
- * Rust: src-tauri/src/ui/commands.rs - SkillFileInfo struct
+ * Rust: crates/lr-core/src/control/commands.rs - SkillFileInfo struct
  */
 export interface SkillFileInfo {
   /** Path relative to the skill directory */
@@ -1544,7 +1544,7 @@ export interface SkillsConfig {
 
 // =============================================================================
 // Push Relay Types
-// Rust: crates/lr-config/src/push_relay.rs, src-tauri/src/ui/commands_push_relay.rs
+// Rust: crates/lr-config/src/push_relay.rs, crates/lr-core/src/control/commands_push_relay.rs
 // =============================================================================
 
 /**
@@ -1579,7 +1579,7 @@ export type EventDeliveryMode = 'push' | 'poll' | 'webhook'
  * only global control), the Claude Channels rate and how much event history
  * each client keeps. Every other limit is internal to the relay and not
  * configurable.
- * Rust: src-tauri/src/ui/commands_push_relay.rs - PushRelayConfigView struct
+ * Rust: crates/lr-core/src/control/commands_push_relay.rs - PushRelayConfigView struct
  */
 export interface PushRelayConfig {
   /** Off with no client override enabling anything turns Push Relay off entirely */
@@ -1594,7 +1594,7 @@ export interface PushRelayConfig {
 
 /**
  * One event type an upstream offers.
- * Rust: src-tauri/src/ui/commands_push_relay.rs - PushEventTypeInfo struct
+ * Rust: crates/lr-core/src/control/commands_push_relay.rs - PushEventTypeInfo struct
  */
 export interface PushEventTypeInfo {
   /** The upstream's own (unqualified) event name */
@@ -1607,7 +1607,7 @@ export interface PushEventTypeInfo {
 
 /**
  * Remembered push capabilities of one MCP server.
- * Rust: src-tauri/src/ui/commands_push_relay.rs - PushSourceInfo struct
+ * Rust: crates/lr-core/src/control/commands_push_relay.rs - PushSourceInfo struct
  */
 export interface PushSourceInfo {
   server_id: string
@@ -1634,7 +1634,7 @@ export type PushIngressState = 'listening' | 'connecting' | 'reconnecting' | 'id
 
 /**
  * Live ingress of one upstream event type.
- * Rust: src-tauri/src/ui/commands_push_relay.rs - PushEventIngressStatus struct
+ * Rust: crates/lr-core/src/control/commands_push_relay.rs - PushEventIngressStatus struct
  */
 export interface PushEventIngressStatus {
   /** The upstream's own event name (`channel.message` for Claude Code channel messages) */
@@ -1654,7 +1654,7 @@ export interface PushEventIngressStatus {
 
 /**
  * What LocalRouter is doing with one MCP server's push right now, from the running relay.
- * Rust: src-tauri/src/ui/commands_push_relay.rs - McpServerPushStatus struct
+ * Rust: crates/lr-core/src/control/commands_push_relay.rs - McpServerPushStatus struct
  */
 export interface McpServerPushStatus {
   server_id: string
@@ -1676,7 +1676,7 @@ export interface McpServerPushStatus {
 
 /**
  * A server in a client's push tree, with the client's MCP access to it.
- * Rust: src-tauri/src/ui/commands_push_relay.rs - ClientPushServerAccess struct
+ * Rust: crates/lr-core/src/control/commands_push_relay.rs - ClientPushServerAccess struct
  */
 export interface ClientPushServerAccess {
   server_id: string
@@ -1687,7 +1687,7 @@ export interface ClientPushServerAccess {
 
 /**
  * A client's Push Relay settings and what they resolve to.
- * Rust: src-tauri/src/ui/commands_push_relay.rs - ClientPushSettings struct
+ * Rust: crates/lr-core/src/control/commands_push_relay.rs - ClientPushSettings struct
  */
 export interface ClientPushSettings {
   client_id: string
@@ -1702,7 +1702,7 @@ export interface ClientPushSettings {
 
 /**
  * LocalRouter's entry in Claude Code's config and how to launch Claude.
- * Rust: src-tauri/src/ui/commands_push_relay.rs - ClaudeCodeMcpSetup struct
+ * Rust: crates/lr-core/src/control/commands_push_relay.rs - ClaudeCodeMcpSetup struct
  */
 export interface ClaudeCodeMcpSetup {
   /** http = tools only; stdio_bridge = tools and Channels */
@@ -1713,7 +1713,7 @@ export interface ClaudeCodeMcpSetup {
 }
 
 // --- Held events (Ask) ---------------------------------------------------------
-// Rust: src-tauri/src/ui/commands_push_relay.rs. The `push-approvals-changed`
+// Rust: crates/lr-core/src/control/commands_push_relay.rs. The `push-approvals-changed`
 // event fires whenever the held queue changes.
 
 /**
@@ -1740,7 +1740,7 @@ export type PushIngressMode = 'push' | 'poll' | 'channel' | 'test'
 
 /**
  * What send_push_test_event sent.
- * Rust: src-tauri/src/ui/commands_push_relay.rs - PushTestEventResult struct
+ * Rust: crates/lr-core/src/control/commands_push_relay.rs - PushTestEventResult struct
  */
 export interface PushTestEventResult {
   /** Namespaced event id, `localrouter__test-…` */
@@ -1754,7 +1754,7 @@ export interface PushTestEventResult {
 /**
  * A Claude Code channel message (`notifications/claude/channel`) as a STDIO
  * bridge session receives it, rendered by the relay.
- * Rust: src-tauri/src/ui/commands_push_relay.rs - PushChannelPreview struct
+ * Rust: crates/lr-core/src/control/commands_push_relay.rs - PushChannelPreview struct
  */
 export interface PushChannelPreview {
   content: string
@@ -1770,7 +1770,7 @@ export type PushEgressMode = 'stream' | 'poll' | 'channel' | 'webhook' | 'tools'
 
 /**
  * One held (Ask) event awaiting a decision for one client.
- * Rust: src-tauri/src/ui/commands_push_relay.rs - PendingPushApproval struct
+ * Rust: crates/lr-core/src/control/commands_push_relay.rs - PendingPushApproval struct
  */
 export interface PendingPushApproval {
   /** The held event's id; pass to submit_push_approval */
@@ -1848,7 +1848,7 @@ export type PushApprovalAction =
 
 /**
  * Effective context management configuration (every field resolved).
- * Rust: src-tauri/src/ui/commands.rs - ContextManagementConfigView struct
+ * Rust: crates/lr-core/src/control/commands.rs - ContextManagementConfigView struct
  */
 export interface ContextManagementConfig {
   catalog_compression: boolean
@@ -1874,7 +1874,7 @@ export interface UpdateContextManagementConfigParams {
   vectorSearchEnabled?: boolean
 }
 
-/** Rust: src-tauri/src/ui/commands.rs - CatalogCompressionPreview */
+/** Rust: crates/lr-core/src/control/commands.rs - CatalogCompressionPreview */
 export interface CatalogCompressionPreview {
   welcome_message: string
   welcome_message_uncompressed: string
@@ -1890,7 +1890,7 @@ export interface CatalogCompressionPreview {
   servers: PreviewServerEntry[]
 }
 
-/** Rust: src-tauri/src/ui/commands.rs - PreviewServerEntry */
+/** Rust: crates/lr-core/src/control/commands.rs - PreviewServerEntry */
 export interface PreviewServerEntry {
   name: string
   is_virtual: boolean
@@ -1987,7 +1987,7 @@ export interface ActiveSessionInfo {
 
 // =============================================================================
 // Response RAG Preview Types
-// Rust: src-tauri/src/ui/commands.rs, crates/lr-context/src/types.rs
+// Rust: crates/lr-core/src/control/commands.rs, crates/lr-context/src/types.rs
 // =============================================================================
 
 /** Content type for search hits */
@@ -2054,7 +2054,7 @@ export interface RagSourceInfo {
   code_chunk_count: number
 }
 
-/** Rust: src-tauri/src/ui/commands.rs - RagPreviewIndexResult */
+/** Rust: crates/lr-core/src/control/commands.rs - RagPreviewIndexResult */
 export interface RagPreviewIndexResult {
   compressed_preview: string
   index_result: RagIndexResult
@@ -2221,12 +2221,12 @@ export interface HealthCacheState {
 
 // =============================================================================
 // Server Configuration Types
-// Rust: src-tauri/src/ui/commands.rs
+// Rust: crates/lr-core/src/control/commands.rs
 // =============================================================================
 
 /**
  * Server configuration information.
- * Rust: src-tauri/src/ui/commands.rs - ServerConfigInfo struct
+ * Rust: crates/lr-core/src/control/commands.rs - ServerConfigInfo struct
  */
 export interface ServerConfigInfo {
   host: string
@@ -2261,7 +2261,7 @@ export type GatewayTlsConfig =
 
 /**
  * Available runtimes detected on the system.
- * Rust: src-tauri/src/ui/commands.rs - AvailableRuntimes struct
+ * Rust: crates/lr-core/src/control/commands.rs - AvailableRuntimes struct
  */
 export interface AvailableRuntimes {
   npx: boolean
@@ -2271,7 +2271,7 @@ export interface AvailableRuntimes {
 
 /**
  * Network interface information.
- * Rust: src-tauri/src/ui/commands.rs - NetworkInterface struct
+ * Rust: crates/lr-core/src/control/commands.rs - NetworkInterface struct
  */
 export interface NetworkInterface {
   name: string
@@ -2281,7 +2281,7 @@ export interface NetworkInterface {
 
 // =============================================================================
 // Logging Types
-// Rust: crates/lr-monitoring/src/logger.rs, src-tauri/src/ui/commands.rs
+// Rust: crates/lr-monitoring/src/logger.rs, crates/lr-core/src/control/commands.rs
 // =============================================================================
 
 /**
@@ -2323,7 +2323,7 @@ export interface McpAccessLogEntry {
 
 /**
  * Logging configuration response.
- * Rust: src-tauri/src/ui/commands.rs - LoggingConfigResponse struct
+ * Rust: crates/lr-core/src/control/commands.rs - LoggingConfigResponse struct
  */
 export interface LoggingConfigResponse {
   enabled: boolean
@@ -2356,12 +2356,12 @@ export interface UpdateConfig {
 
 // =============================================================================
 // Tray & UI Types
-// Rust: src-tauri/src/ui/commands.rs
+// Rust: crates/lr-core/src/control/commands.rs
 // =============================================================================
 
 /**
  * Tray graph settings.
- * Rust: src-tauri/src/ui/commands.rs - TrayGraphSettings struct
+ * Rust: crates/lr-core/src/control/commands.rs - TrayGraphSettings struct
  */
 export interface TrayGraphSettings {
   enabled: boolean
@@ -2425,13 +2425,13 @@ export interface TrayStatsConfig {
   reset_indicator?: TrayResetIndicator
 }
 
-/** Rust: src-tauri/src/ui/commands.rs - TrayPlatformInfo struct */
+/** Rust: crates/lr-core/src/control/commands.rs - TrayPlatformInfo struct */
 export interface TrayPlatformInfo {
   os: string
   default_layout: TrayLayout
 }
 
-/** Rust: src-tauri/src/ui/commands.rs - TrayStatsSettings struct */
+/** Rust: crates/lr-core/src/control/commands.rs - TrayStatsSettings struct */
 export interface TrayStatsSettings {
   config: TrayStatsConfig
   platform: TrayPlatformInfo
@@ -2439,7 +2439,7 @@ export interface TrayStatsSettings {
   providers: TrayProviderColor[]
 }
 
-/** Rust: src-tauri/src/ui/commands.rs - TrayProviderColor struct */
+/** Rust: crates/lr-core/src/control/commands.rs - TrayProviderColor struct */
 export interface TrayProviderColor {
   /** Name traffic is recorded under (the `provider_colors` key) */
   name: string
@@ -2453,12 +2453,12 @@ export interface TrayProviderColor {
 
 // =============================================================================
 // OAuth Types
-// Rust: src-tauri/src/ui/commands.rs
+// Rust: crates/lr-core/src/control/commands.rs
 // =============================================================================
 
 /**
  * OAuth flow result.
- * Rust: src-tauri/src/ui/commands.rs - OAuthFlowResult struct
+ * Rust: crates/lr-core/src/control/commands.rs - OAuthFlowResult struct
  */
 export interface OAuthFlowResult {
   flow_id: string
@@ -2467,7 +2467,7 @@ export interface OAuthFlowResult {
 
 /**
  * MCP OAuth browser flow result.
- * Rust: src-tauri/src/ui/commands_mcp.rs - OAuthBrowserFlowResult struct
+ * Rust: crates/lr-core/src/control/commands_mcp.rs - OAuthBrowserFlowResult struct
  */
 export interface OAuthBrowserFlowResult {
   auth_url: string
@@ -2477,7 +2477,7 @@ export interface OAuthBrowserFlowResult {
 
 /**
  * MCP OAuth browser flow status.
- * Rust: src-tauri/src/ui/commands_mcp.rs - OAuthBrowserFlowStatus struct
+ * Rust: crates/lr-core/src/control/commands_mcp.rs - OAuthBrowserFlowStatus struct
  */
 export type OAuthBrowserFlowStatus =
   | { type: 'Pending' }
@@ -2625,7 +2625,7 @@ export interface InstalledSkill {
 
 // =============================================================================
 // Firewall Approval Types
-// Rust: src-tauri/src/ui/commands_clients.rs
+// Rust: crates/lr-core/src/control/commands_clients.rs
 // =============================================================================
 
 /**
@@ -2636,7 +2636,7 @@ export type FirewallApprovalAction = 'deny' | 'deny_session' | 'deny_always' | '
 
 // =============================================================================
 // Active Connections Types
-// Rust: src-tauri/src/ui/commands.rs
+// Rust: crates/lr-core/src/control/commands.rs
 // =============================================================================
 
 /**
@@ -2668,12 +2668,12 @@ export interface ModelPricingOverride {
 
 // =============================================================================
 // Inline OAuth Flow Types (for MCP server creation)
-// Rust: src-tauri/src/ui/commands_mcp.rs
+// Rust: crates/lr-core/src/control/commands_mcp.rs
 // =============================================================================
 
 // =============================================================================
 // MCP OAuth Discovery
-// Rust: src-tauri/src/ui/commands_mcp.rs
+// Rust: crates/lr-core/src/control/commands_mcp.rs
 // =============================================================================
 
 /** Rust: crates/lr-mcp/src/discovery.rs - McpConnectionDiscovery */
@@ -2725,6 +2725,144 @@ export interface PendingInstallInfo {
 }
 
 // =============================================================================
+// Servers & Connection Types (answered by the desktop app itself)
+// =============================================================================
+
+/**
+ * Where a server runs: inside this app, as a separate process on this machine
+ * (paired through its local token file), or anywhere else.
+ */
+export type ServerKind = 'builtin' | 'local' | 'remote'
+
+/** A server this app can control. Returned by list_servers, add_server and add_local_server */
+export interface ServerEntry {
+  /** "builtin" or a UUID */
+  id: string
+  name: string
+  kind: ServerKind
+  url: string | null
+  /** SHA-256 of the pinned certificate, "AB:CD:…" */
+  fingerprint: string | null
+  active: boolean
+}
+
+/** "failed" means the built-in server did not start. */
+export type ConnectionState =
+  | 'connected'
+  | 'connecting'
+  | 'disconnected'
+  | 'unauthorized'
+  | 'incompatible'
+  | 'failed'
+
+/** Returned by get_connection_status; payload of `connection-status-changed` */
+export interface ConnectionStatus {
+  server_id: string
+  server_name: string
+  kind: ServerKind
+  state: ConnectionState
+  error: string | null
+  version: string | null
+  os: string | null
+  /** The server runs on the machine this UI runs on */
+  same_machine: boolean
+  /** What this UI may do on the server; null means everything */
+  grants: ControlGrant[] | null
+}
+
+/**
+ * Result of test_server. While the certificate is not trusted, name, version
+ * and grants are empty: the token is never sent to an unverified server.
+ */
+export interface ServerProbe {
+  name: string
+  version: string
+  os: string
+  compatible: boolean
+  grants: ControlGrant[]
+  /** SHA-256 of the certificate the server presented, "AB:CD:…" */
+  fingerprint: string | null
+  /** CA-trusted, or equal to the fingerprint that was passed in */
+  certificate_trusted: boolean
+}
+
+/** A server process found on this machine. Returned by detect_local_server */
+export interface DetectedServer {
+  url: string
+  version: string
+  pid: number
+  /** Id of the server entry when it was already added */
+  added_id: string | null
+}
+
+// =============================================================================
+// Remote Control Types (answered by the active server)
+// =============================================================================
+
+/** What a control token allows. Rust: crates/lr-core/src/dispatch.rs - Grant enum */
+export type ControlGrant =
+  | 'read'
+  | 'monitor'
+  | 'configuration'
+  | 'providers'
+  | 'intercept'
+  | 'manage'
+  | 'secrets'
+
+export type ControlTlsMode = 'off' | 'self_signed'
+
+/** A token another UI uses to control this server */
+export interface ControlTokenInfo {
+  id: string
+  name: string
+  grants: ControlGrant[]
+  created_at: string
+  last_used_at: string | null
+}
+
+/** Returned by get_control_settings and update_control_settings */
+export interface ControlSettings {
+  enabled: boolean
+  /** Headless server: remote control is its only UI and cannot be disabled */
+  required: boolean
+  host: string
+  port: number
+  tls: ControlTlsMode
+  /** Where it currently listens */
+  url: string | null
+  error: string | null
+  fingerprint: string | null
+  tokens: ControlTokenInfo[]
+}
+
+/** Returned by create_control_token. The token is shown only once. */
+export interface CreatedControlToken {
+  id: string
+  token: string
+}
+
+/** One file or folder on the server. */
+export interface DirEntry {
+  name: string
+  path: string
+  is_dir: boolean
+  size: number | null
+}
+
+/** Rust: crates/lr-core/src/control/commands_sign_in.rs - OAuthCallbackAnswer struct */
+export interface OAuthCallbackAnswer {
+  status: number
+  html: string
+}
+
+/** Returned by list_dir */
+export interface DirListing {
+  path: string
+  parent: string | null
+  entries: DirEntry[]
+}
+
+// =============================================================================
 // =============================================================================
 //
 //                        COMMAND REQUEST PARAMETERS
@@ -2740,7 +2878,7 @@ export interface PendingInstallInfo {
 
 // =============================================================================
 // Client Commands
-// Rust: src-tauri/src/ui/commands_clients.rs
+// Rust: crates/lr-core/src/control/commands_clients.rs
 // =============================================================================
 
 /** Params for create_client */
@@ -2799,7 +2937,7 @@ export interface GetClientEffectiveConfigParams {
 
 /**
  * HTTPS inspection-proxy setup details for a client.
- * Rust: src-tauri/src/ui/commands_clients.rs - ProxySetupInfo struct
+ * Rust: crates/lr-core/src/control/commands_clients.rs - ProxySetupInfo struct
  */
 export interface ProxySetupInfo {
   /** Whether the proxy listener is currently running. */
@@ -2832,12 +2970,12 @@ export interface ProxySetupInfo {
 
 /**
  * Trust state of the proxy root CA in the OS trust store.
- * Rust: src-tauri/src/launcher/ca_trust.rs - TrustState enum
+ * Rust: crates/lr-core/src/launcher/ca_trust.rs - TrustState enum
  */
 export type CaTrustState = 'trusted' | 'not_trusted' | 'unknown'
 
 /**
- * Rust: src-tauri/src/launcher/ca_trust.rs - CaTrustStatus struct
+ * Rust: crates/lr-core/src/launcher/ca_trust.rs - CaTrustStatus struct
  */
 export interface CaTrustStatus {
   state: CaTrustState
@@ -2850,7 +2988,7 @@ export interface CaTrustStatus {
 
 /**
  * State of one client's reverse-proxy listener.
- * Rust: src-tauri/src/launcher/reverse_proxy.rs - ReverseListenerState struct
+ * Rust: crates/lr-core/src/launcher/reverse_proxy.rs - ReverseListenerState struct
  */
 export interface ReverseListenerState {
   running: boolean
@@ -2862,7 +3000,7 @@ export interface ReverseListenerState {
 
 /**
  * Reverse-proxy setup details for a client.
- * Rust: src-tauri/src/ui/commands_reverse_proxy.rs - ReverseProxySetupInfo struct
+ * Rust: crates/lr-core/src/control/commands_reverse_proxy.rs - ReverseProxySetupInfo struct
  */
 export interface ReverseProxySetupInfo {
   /** Display name of the wrapped provider ("Ollama"). */
@@ -2994,7 +3132,7 @@ export interface SyncClientConfigParams {
 
 // =============================================================================
 // Strategy Commands
-// Rust: src-tauri/src/ui/commands_clients.rs
+// Rust: crates/lr-core/src/control/commands_clients.rs
 // =============================================================================
 
 /** Params for create_strategy */
@@ -3032,7 +3170,7 @@ export interface DeleteStrategyParams {
 }
 
 /** Status of one client for a specific Optimize feature.
- * Rust: src-tauri/src/ui/commands_clients.rs - ClientFeatureStatus struct */
+ * Rust: crates/lr-core/src/control/commands_clients.rs - ClientFeatureStatus struct */
 export interface ClientFeatureStatus {
   client_id: string
   client_name: string
@@ -3054,7 +3192,7 @@ export interface GetFeatureClientsStatusParams {
 
 // =============================================================================
 // Permission Commands
-// Rust: src-tauri/src/ui/commands_clients.rs
+// Rust: crates/lr-core/src/control/commands_clients.rs
 // =============================================================================
 
 /** Permission level for MCP permissions */
@@ -3143,7 +3281,7 @@ export interface ClearClientModelChildPermissionsParams {
 
 // =============================================================================
 // Provider Commands
-// Rust: src-tauri/src/ui/commands_providers.rs
+// Rust: crates/lr-core/src/control/commands_providers.rs
 // =============================================================================
 
 /** Params for create_provider_instance */
@@ -3205,7 +3343,7 @@ export interface ModelsRefreshStartedPayload {
 
 // =============================================================================
 // MCP Server Commands
-// Rust: src-tauri/src/ui/commands_mcp.rs
+// Rust: crates/lr-core/src/control/commands_mcp.rs
 // =============================================================================
 
 /** Params for create_mcp_server */
@@ -3253,7 +3391,7 @@ export interface GetMcpServerCapabilitiesParams {
 
 // =============================================================================
 // MCP OAuth Commands
-// Rust: src-tauri/src/ui/commands_mcp.rs
+// Rust: crates/lr-core/src/control/commands_mcp.rs
 // =============================================================================
 
 /** Params for start_mcp_oauth_browser_flow */
@@ -3311,7 +3449,7 @@ export interface PreviewRoutingPolicyParams {
 
 // =============================================================================
 // Skills Commands
-// Rust: src-tauri/src/ui/commands.rs
+// Rust: crates/lr-core/src/control/commands.rs
 // =============================================================================
 
 /** Params for add_skill_source */
@@ -3366,7 +3504,7 @@ export interface GetSkillFilesParams {
 
 // =============================================================================
 // Metrics Commands
-// Rust: src-tauri/src/ui/commands_metrics.rs
+// Rust: crates/lr-core/src/control/commands_metrics.rs
 // =============================================================================
 
 /** Params for get_global_metrics */
@@ -3410,7 +3548,7 @@ export interface GetStrategyMetricsParams {
 
 // =============================================================================
 // MCP Metrics Commands
-// Rust: src-tauri/src/ui/commands_mcp_metrics.rs
+// Rust: crates/lr-core/src/control/commands_mcp_metrics.rs
 // =============================================================================
 
 /** Params for get_global_mcp_metrics */
@@ -3441,7 +3579,7 @@ export interface GetMcpMethodBreakdownParams {
 
 // =============================================================================
 // Logging Commands
-// Rust: src-tauri/src/ui/commands.rs
+// Rust: crates/lr-core/src/control/commands.rs
 // =============================================================================
 
 /** Params for get_llm_logs */
@@ -3468,7 +3606,7 @@ export interface UpdateLoggingConfigParams {
 
 // =============================================================================
 // Server Config Commands
-// Rust: src-tauri/src/ui/commands.rs
+// Rust: crates/lr-core/src/control/commands.rs
 // =============================================================================
 
 /** Params for update_server_config */
@@ -3496,7 +3634,7 @@ export interface GenerateGatewayTlsCertificateParams {
 
 // =============================================================================
 // Update Config Commands
-// Rust: src-tauri/src/ui/commands.rs
+// Rust: crates/lr-core/src/control/commands.rs
 // =============================================================================
 
 /** Params for update_update_config */
@@ -3514,7 +3652,7 @@ export interface SkipUpdateVersionParams {
 
 // =============================================================================
 // OAuth Commands
-// Rust: src-tauri/src/ui/commands.rs
+// Rust: crates/lr-core/src/control/commands.rs
 // =============================================================================
 
 /** Params for start_oauth_flow */
@@ -3532,7 +3670,7 @@ export interface GetOAuthTokenParams {
   providerId: string
 }
 
-/** Rust: src-tauri/src/ui/commands.rs - OAuthCredentialView struct */
+/** Rust: crates/lr-core/src/control/commands.rs - OAuthCredentialView struct */
 export interface OAuthCredentialView {
   access_token: string
   expires_at?: number | null
@@ -3541,12 +3679,12 @@ export interface OAuthCredentialView {
 
 // =============================================================================
 // OAuth Client Commands
-// Rust: src-tauri/src/ui/commands.rs
+// Rust: crates/lr-core/src/control/commands.rs
 // =============================================================================
 
 // =============================================================================
 // Firewall Commands
-// Rust: src-tauri/src/ui/commands_clients.rs
+// Rust: crates/lr-core/src/control/commands_clients.rs
 // =============================================================================
 
 /** Params for submit_firewall_approval */
@@ -3593,7 +3731,7 @@ export interface DebugSetTrayOverlayParams {
 
 // =============================================================================
 // Marketplace Commands
-// Rust: src-tauri/src/ui/commands_marketplace.rs
+// Rust: crates/lr-core/src/control/commands_marketplace.rs
 // =============================================================================
 
 /** Params for marketplace_set_mcp_enabled */
@@ -3669,7 +3807,7 @@ export interface MarketplaceInstallRespondParams {
 
 // =============================================================================
 // Tray Graph Commands
-// Rust: src-tauri/src/ui/commands.rs
+// Rust: crates/lr-core/src/control/commands.rs
 // =============================================================================
 
 /** Params for update_tray_graph_settings */
@@ -3693,12 +3831,90 @@ export interface RenderTrayStatsPreviewParams {
 
 // =============================================================================
 // Pricing Override Commands
-// Rust: src-tauri/src/ui/commands.rs
+// Rust: crates/lr-core/src/control/commands.rs
 // =============================================================================
 
 // =============================================================================
+// Server & Connection Commands (answered by the desktop app itself)
+// =============================================================================
+
+/** Params for test_server */
+export interface TestServerParams {
+  url: string
+  token: string | null
+  fingerprint: string | null
+  /** When editing: reuse the stored token if `token` is null */
+  id: string | null
+}
+
+/** Params for add_server */
+export interface AddServerParams {
+  name: string
+  url: string
+  token: string
+  fingerprint: string | null
+}
+
+/** Params for update_server. A null token keeps the stored one. */
+export interface UpdateServerParams {
+  id: string
+  name: string
+  url: string
+  token: string | null
+  fingerprint: string | null
+}
+
+/** Params for remove_server */
+export interface RemoveServerParams {
+  id: string
+}
+
+/** Params for switch_server */
+export interface SwitchServerParams {
+  id: string
+}
+
+/** Params for await_oauth_sign_in. Returns false when the user has to paste the address the browser ends at. */
+export interface AwaitOAuthSignInParams {
+  authUrl: string
+}
+
+// =============================================================================
+// Remote Control Commands (answered by the active server)
+// =============================================================================
+
+/** Params for update_control_settings */
+export interface UpdateControlSettingsParams {
+  enabled: boolean
+  host: string
+  port: number
+  tls: ControlTlsMode
+}
+
+/** Params for create_control_token */
+export interface CreateControlTokenParams {
+  name: string
+  grants: ControlGrant[]
+}
+
+/** Params for revoke_control_token */
+export interface RevokeControlTokenParams {
+  id: string
+}
+
+/** Params for oauth_relay_callback: the loopback address a sign-in sent the browser to */
+export interface OAuthRelayCallbackParams {
+  callbackUrl: string
+}
+
+/** Params for list_dir. A null path lists the home folder. */
+export interface ListDirParams {
+  path: string | null
+}
+
+// =============================================================================
 // Utility Commands
-// Rust: src-tauri/src/ui/commands.rs
+// Rust: crates/lr-core/src/control/commands.rs
 // =============================================================================
 
 /** Params for open_path */
@@ -3869,7 +4085,7 @@ export interface PullProviderModelParams {
 
 // =============================================================================
 // Free Tier Commands
-// Rust: src-tauri/src/ui/commands_free_tier.rs
+// Rust: crates/lr-core/src/control/commands_free_tier.rs
 // =============================================================================
 
 /** Params for set_provider_free_tier */
@@ -3914,7 +4130,7 @@ export interface ProviderModelPullProgress {
 
 // =============================================================================
 // Coding Agents Types
-// Rust: src-tauri/src/ui/commands_coding_agents.rs
+// Rust: crates/lr-core/src/control/commands_coding_agents.rs
 // =============================================================================
 
 /**
@@ -3942,7 +4158,7 @@ export type CodingPermissionMode = 'auto' | 'supervised' | 'plan'
 
 /**
  * Coding agent info returned from list_coding_agents.
- * Rust: src-tauri/src/ui/commands_coding_agents.rs - CodingAgentInfo struct
+ * Rust: crates/lr-core/src/control/commands_coding_agents.rs - CodingAgentInfo struct
  */
 export interface CodingAgentInfo {
   agentType: CodingAgentType
@@ -3958,7 +4174,7 @@ export interface CodingAgentInfo {
 
 /**
  * Coding session info returned from list_coding_sessions.
- * Rust: src-tauri/src/ui/commands_coding_agents.rs - CodingSessionInfo struct
+ * Rust: crates/lr-core/src/control/commands_coding_agents.rs - CodingSessionInfo struct
  */
 export interface CodingSessionInfo {
   sessionId: string
@@ -3972,7 +4188,7 @@ export interface CodingSessionInfo {
 
 // =============================================================================
 // Coding Agents Command Parameters
-// Rust: src-tauri/src/ui/commands_coding_agents.rs
+// Rust: crates/lr-core/src/control/commands_coding_agents.rs
 // =============================================================================
 
 /** Params for get_coding_agent_version */
@@ -3982,7 +4198,7 @@ export interface GetCodingAgentVersionParams {
 
 /**
  * Tool definition returned from get_coding_agent_tool_definitions.
- * Rust: src-tauri/src/ui/commands_coding_agents.rs - ToolDefinition struct
+ * Rust: crates/lr-core/src/control/commands_coding_agents.rs - ToolDefinition struct
  */
 export interface ToolDefinition {
   name: string
@@ -4298,7 +4514,7 @@ export interface UsageSnapshot {
   accounts: UsageAccountView[]
 }
 
-/** Rust: src-tauri/src/ui/usage_poller.rs - UsagePollStatus struct */
+/** Rust: crates/lr-core/src/control/usage_poller.rs - UsagePollStatus struct */
 export interface UsagePollStatus {
   id: string
   label: string
@@ -4393,7 +4609,7 @@ export interface SetPeriodicHealthEnabledParams {
 
 // =============================================================================
 // Sidebar Command Parameters
-// Rust: src-tauri/src/ui/commands.rs
+// Rust: crates/lr-core/src/control/commands.rs
 // =============================================================================
 
 /** Params for set_sidebar_expanded */
@@ -4478,7 +4694,7 @@ export interface UpdateClientCompressionConfigParams {
 // JSON Repair
 // ============================================================================
 
-/** Rust: src-tauri/src/ui/commands.rs - JsonRepairConfig (via lr_config) */
+/** Rust: crates/lr-core/src/control/commands.rs - JsonRepairConfig (via lr_config) */
 export interface JsonRepairConfig {
   enabled: boolean
   syntax_repair: boolean
@@ -4537,7 +4753,7 @@ export interface TestJsonRepairParams {
 
 // =============================================================================
 // Local Provider Discovery Types
-// Rust: crates/lr-providers/src/factory.rs, src-tauri/src/ui/commands.rs
+// Rust: crates/lr-providers/src/factory.rs, crates/lr-core/src/control/commands.rs
 // =============================================================================
 
 /** Rust: crates/lr-providers/src/factory.rs - DiscoveredProvider struct */
@@ -4547,7 +4763,7 @@ export interface DiscoveredProvider {
   base_url: string
 }
 
-/** Rust: src-tauri/src/ui/commands.rs - DiscoverProviderResult struct */
+/** Rust: crates/lr-core/src/control/commands.rs - DiscoverProviderResult struct */
 export interface DiscoverProviderResult {
   discovered: DiscoveredProvider[]
   added: string[]
@@ -4827,7 +5043,7 @@ export interface GetProviderFeatureSupportParams {
 
 /**
  * Per-path LocalRouter endpoint support for a provider instance.
- * Rust: src-tauri/src/ui/commands_providers.rs - ApiPathSupport struct
+ * Rust: crates/lr-core/src/control/commands_providers.rs - ApiPathSupport struct
  */
 export interface ApiPathSupport {
   realtime: SupportLevel
@@ -4990,7 +5206,7 @@ export interface UpdateMemoryConfigParams {
   configJson: string
 }
 
-/** Rust: src-tauri/src/ui/commands.rs - MemoryClientInfo */
+/** Rust: crates/lr-core/src/control/commands.rs - MemoryClientInfo */
 export interface MemoryClientInfo {
   client_id: string
   client_name: string
@@ -4998,7 +5214,7 @@ export interface MemoryClientInfo {
   total_lines: number
 }
 
-/** Rust: src-tauri/src/ui/commands.rs - CompactionStatsResult */
+/** Rust: crates/lr-core/src/control/commands.rs - CompactionStatsResult */
 export interface CompactionStatsResult {
   active_sessions: number
   pending_compaction: number

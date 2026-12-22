@@ -27,19 +27,32 @@ Local OpenAI-compatible API gateway with intelligent routing, multi-provider sup
 
 When creating or modifying a Tauri command, update **all locations**:
 
-1. **Rust backend** (`src-tauri/src/ui/commands*.rs`)
-   ```rust
-   #[derive(Serialize)]
-   pub struct MyResult { pub field: String }
+1. **Rust backend.** Decide first where the command runs:
 
-   #[tauri::command]
-   pub async fn my_command(my_param: String) -> Result<MyResult, String> { ... }
-   ```
+   - **On the server** (almost everything): `crates/lr-core/src/control/commands*.rs`,
+     with `#[command]` from `lr_core_macros`. Add it to the table in
+     `crates/lr-core/src/commands.rs` under the grant a remote caller needs.
+     A command that returns a stored credential also needs `Secrets`; one that
+     can make the machine run a program needs `Manage`. If that depends on
+     its arguments, add the rule to `crates/lr-core/src/api/grants.rs`.
+     It must not open windows, dialogs or a browser, or read files at a path
+     picked on the UI's machine.
+     ```rust
+     #[derive(Serialize)]
+     pub struct MyResult { pub field: String }
+
+     #[command]
+     pub async fn my_command(my_param: String) -> Result<MyResult, String> { ... }
+     ```
+   - **On the machine of the UI** (windows, clipboard, saved servers, app
+     updates, start at login): `src-tauri/src/ui/commands.rs`, with
+     `#[tauri::command]`, registered there. Answer it for the browser UI in
+     `src/browser/bridge.ts`, or hide what uses it with `isBrowserUi()`.
 
 2. **TypeScript types** (`src/types/tauri-commands.ts`)
    ```typescript
    // Response type (top of file, with other response types)
-   /** Rust: src-tauri/src/ui/commands.rs - MyResult struct */
+   /** Rust: crates/lr-core/src/control/commands.rs - MyResult struct */
    export interface MyResult { field: string }
 
    // Request params (bottom of file, in "Command Parameters" section)
@@ -94,7 +107,11 @@ validation must use the same compiler; the local Clippy command also includes
 all targets.
 
 For desktop frontend changes, install dependencies using `npm ci` when needed,
-then run `npm run test:unit` and `npm run build`. For packaging script changes,
+then run `npm run test:unit` and `npm run build`. For changes to the server
+switcher, `src/browser/` or the control API, also run
+`npx playwright test --config=tests/e2e/servers.config.ts` and, after
+`npm run build` and `cargo build -p localrouterd`,
+`npx playwright test --config=tests/e2e/browser-ui.config.ts`. For packaging script changes,
 run `python3 -B -m unittest discover -s tests/scripts -v`.
 
 For website or shared frontend changes, ensure root and website dependencies
@@ -133,12 +150,21 @@ existing release-triggered Docker/package delivery remains part of a release.
 
 ### Backend (~67k LOC, multi-crate workspace)
 
-Backend logic lives in `crates/`; `src-tauri/src` is a thin Tauri shell
-(`lib.rs` re-exports the crates, only `cli`, `launcher`, `ui`, `updater`
-are local modules).
+Backend logic lives in `crates/`. `lr-core` is the whole server without a UI.
+Two programs run it: the desktop app (`src-tauri`, a Tauri shell) and
+`localrouterd` (no UI, no Tauri). The desktop app runs the core in its own
+process (the built-in server) or controls another LocalRouter through the
+control API; the user switches in the sidebar. No crate under `crates/` may
+depend on Tauri (a test in `lr-events` checks this).
 
 ```
 crates/
+├── lr-core/        # The server without a UI: startup/, control/ (commands, tray
+│                   # model, approvals), commands.rs (command table), api/ (control API)
+├── lr-core-macros/ # #[command] and command_table!
+├── lr-control/     # Control API: protocol, grants, client
+├── localrouterd/   # The server as a program of its own, for machines without a UI
+├── lr-events/      # EventSink: how crates tell UIs about changes
 ├── lr-server/      # Axum, OpenAI API, OpenAPI (routes/, middleware/, openapi/)
 ├── lr-providers/   # 19 providers, feature adapters, OAuth (features/, oauth/)
 ├── lr-mcp/         # MCP proxy (bridge/, gateway/, transport/)
@@ -150,8 +176,8 @@ crates/
 └── ...             # skills, memory, guardrails, oauth, types, utils, more
 
 src-tauri/src/
-├── ui/             # Tauri commands, tray
-├── launcher/       # App startup wiring
+├── backend/        # Saved servers, switching, connection, relay to a remote gateway
+├── ui/             # Commands of this machine, tray, approval windows
 ├── updater/        # App updates
 └── cli.rs          # CLI entry
 ```
@@ -162,6 +188,7 @@ src/
 ├── views/          # dashboard, clients, resources, mcp-servers, settings, try-it-out
 ├── components/     # ui/, wizard/, connection-graph/, shared/
 ├── hooks/          # Custom React hooks
+├── browser/        # The same UI in a browser: sign-in, Tauri stand-in over the control API
 └── utils/          # Helpers
 ```
 
@@ -171,7 +198,9 @@ src/
 - Providers: `crates/lr-providers/`
 - MCP: `crates/lr-mcp/`
 - OpenAPI: `crates/lr-server/src/openapi/`
-- Tauri commands: `src-tauri/src/ui/`
+- Commands of the server: `crates/lr-core/src/control/`, table in `crates/lr-core/src/commands.rs`
+- Commands of the UI's machine: `src-tauri/src/ui/commands.rs`
+- Control API: `crates/lr-core/src/api/` (user guide: `docs/REMOTE_SERVER.md`)
 
 ---
 
@@ -203,7 +232,20 @@ cargo tauri dev --no-watch   # preferred: no backend auto-rebuild, frontend stil
 cargo tauri dev              # only when you WANT auto-rebuild on Rust changes
 ```
 
-Dev ports: app/server `33625`, HTTPS inspection proxy `33626`.
+Dev ports: app/server `33625`, HTTPS inspection proxy `33626`, control API
+`33627` (release builds: `3625`, `3626`, `3627`). The control API is off by
+default in the app and always on in `localrouterd`.
+
+To work on the server without the app, or on the browser UI:
+
+```bash
+npm run build                                  # the UI it serves
+cargo run -p localrouterd -- --ui-dir dist     # then open https://127.0.0.1:33627
+cargo run -p localrouterd -- token create dev  # the token to sign in with
+```
+
+It uses the same config directory as the dev app, and only one of them can
+run on it at a time; `LOCALROUTER_ENV=<name>` gives it its own.
 
 ## API Endpoints (port 3625)
 
@@ -405,7 +447,7 @@ The website includes a Windows XP demo that showcases LocalRouter. The source is
 - **Key files**:
   - `src/WinXP/apps/LocalRouter/index.js` - LocalRouter app component
   - `src/WinXP/apps/index.js` - App registry and icons
-  - `src/WinXP/Footer/TrayMenu.js` - System tray menu (synced with `src-tauri/src/ui/tray_menu.rs`)
+  - `src/WinXP/Footer/TrayMenu.js` - System tray menu (synced with `crates/lr-core/src/control/tray_menu.rs`)
   - `src/WinXP/Footer/index.js` - Taskbar with tray icon
   - `src/assets/windowsIcons/localrouter.svg` - LocalRouter icon
 
@@ -422,7 +464,7 @@ This script:
 3. Updates index.html with LocalRouter metadata
 
 ### Important Notes
-- The tray menu should stay in sync with `src-tauri/src/ui/tray_menu.rs`
+- The tray menu should stay in sync with `crates/lr-core/src/control/tray_menu.rs`
 - Uses mock data for demo purposes (clients, strategies, MCP servers, skills)
 - The LocalRouter app embeds `/demo` in an iframe
 

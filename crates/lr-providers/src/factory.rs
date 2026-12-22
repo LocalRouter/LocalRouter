@@ -4299,7 +4299,7 @@ mod tests {
 
     /// Every factory the app registers, for invariants that must hold across
     /// all of them. Keep in sync with the `register_factory` calls in
-    /// `src-tauri/src/main.rs`.
+    /// `crates/lr-core/src/startup/mod.rs`.
     /// Every remote provider type bills to a usage account, and every type
     /// Settings → Usage offers to poll is a real provider type.
     #[test]

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Container entrypoint for LocalRouter.
+# Container entrypoint for LocalRouter, with (Dockerfile) and without a UI
+# (Dockerfile.server).
 #
 # On first boot, the app would otherwise default to server.host: 127.0.0.1,
 # which is unreachable from outside the container — the user would have to

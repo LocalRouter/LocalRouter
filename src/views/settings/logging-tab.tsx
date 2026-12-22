@@ -7,6 +7,8 @@ import { useState, useEffect, useMemo } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { listenSafe } from "@/hooks/useTauriListener"
 import { toast } from "sonner"
+import { CopyButton } from "@/components/servers/CopyButton"
+import { useServerConnection } from "@/hooks/useServerConnection"
 import { FolderOpen, Search, X } from "lucide-react"
 import { TAB_ICONS, TAB_ICON_CLASS } from "@/constants/tab-icons"
 import { Button } from "@/components/ui/Button"
@@ -253,6 +255,8 @@ export function LoggingTab() {
     }
   }
 
+  const { sameMachine } = useServerConnection()
+
   const handleOpenFolder = async () => {
     setIsOpening(true)
     try {
@@ -342,15 +346,19 @@ export function LoggingTab() {
               <code className="flex-1 text-xs font-mono bg-muted px-3 py-2 rounded truncate">
                 {config.log_dir || "Not configured"}
               </code>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={handleOpenFolder}
-                disabled={isOpening || !config.log_dir}
-              >
-                <FolderOpen className="h-4 w-4 mr-1" />
-                {isOpening ? "Opening..." : "Open"}
-              </Button>
+              {sameMachine ? (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={handleOpenFolder}
+                  disabled={isOpening || !config.log_dir}
+                >
+                  <FolderOpen className="h-4 w-4 mr-1" />
+                  {isOpening ? "Opening..." : "Open"}
+                </Button>
+              ) : (
+                config.log_dir && <CopyButton variant="outline" value={config.log_dir} label="Copy path" />
+              )}
             </div>
           </div>
         </CardContent>

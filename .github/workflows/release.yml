@@ -231,6 +231,64 @@ jobs:
           cp "target/${{ matrix.settings.target }}/release/LocalRouter.exe" \
              "target/${{ matrix.settings.target }}/release/bundle/portable/LocalRouter.exe"
 
+      # The server without a UI (crates/localrouterd). Built after the app, it
+      # reuses the compiled dependencies and the frontend in dist/, and on
+      # macOS the signing certificate imported above.
+      - name: Build localrouterd
+        shell: bash
+        env:
+          # What `tauri build` sets from tauri.conf.json; ignored off macOS.
+          MACOSX_DEPLOYMENT_TARGET: '10.15'
+        run: cargo build --release --package localrouterd --target ${{ matrix.settings.target }}
+
+      - name: Sign and notarize localrouterd (macOS)
+        if: matrix.settings.platform == 'macos-latest'
+        env:
+          BINARY: target/${{ matrix.settings.target }}/release/localrouterd
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          # A library found through Homebrew exists only on this runner.
+          if otool -L "$BINARY" | grep -E '/opt/homebrew/|/usr/local/'; then
+            echo "::error::localrouterd links a library of the build machine"
+            exit 1
+          fi
+          codesign --force --options runtime --timestamp \
+            --identifier ai.localrouter.localrouterd \
+            --sign "$APPLE_SIGNING_IDENTITY" "$BINARY"
+          codesign --verify --strict --verbose=2 "$BINARY"
+
+          # A bare program cannot carry the notarization ticket; macOS looks
+          # it up online. The zip only transports the program to Apple.
+          ditto -c -k "$BINARY" "$RUNNER_TEMP/localrouterd.zip"
+          for attempt in 1 2 3; do
+            status="$(xcrun notarytool submit "$RUNNER_TEMP/localrouterd.zip" \
+              --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" \
+              --team-id "$APPLE_TEAM_ID" --wait --output-format json \
+              | jq -r .status || true)"
+            if [ "$status" = "Accepted" ]; then
+              exit 0
+            fi
+            echo "::warning::notarization attempt $attempt ended as '$status'"
+            if [ "$attempt" -lt 3 ]; then
+              sleep 60
+            fi
+          done
+          exit 1
+
+      # Next to the app's bundles, where the artifact upload below sees it.
+      - name: Package localrouterd
+        shell: bash
+        run: |
+          scripts/package-server.sh \
+            --version "${{ needs.version-bump.outputs.version }}" \
+            --target ${{ matrix.settings.target }} \
+            --binary-dir target/${{ matrix.settings.target }}/release \
+            --ui-dir dist \
+            --out-dir target/${{ matrix.settings.target }}/release/bundle/server
+
       - name: Cleanup keychain (macOS)
         if: always() && matrix.settings.platform == 'macos-latest'
         run: |
@@ -358,6 +416,9 @@ jobs:
             done
           fi
 
+          # --- Server without a UI (scripts/package-server.sh names the archives) ---
+          find artifacts -type f -path "*/server/localrouterd-*" -exec cp {} release-assets/ \;
+
           # Create version-agnostic copies for stable download URLs
           cd release-assets
           for f in *_aarch64.dmg; do [ -f "$f" ] && cp "$f" "LocalRouter_aarch64.dmg"; done
@@ -368,6 +429,7 @@ jobs:
           for f in *_amd64.AppImage; do [ -f "$f" ] && cp "$f" "LocalRouter_amd64.AppImage"; done
           for f in *_arm64.deb; do [ -f "$f" ] && cp "$f" "LocalRouter_arm64.deb"; done
           for f in *_"${VERSION}"_aarch64.AppImage; do [ -f "$f" ] && cp "$f" "LocalRouter_aarch64.AppImage"; done
+          for f in localrouterd-"${VERSION}"-*; do [ -f "$f" ] && cp "$f" "localrouterd-${f#localrouterd-"${VERSION}"-}"; done
           cd ..
 
           echo "Release assets prepared:"
@@ -643,7 +705,7 @@ jobs:
 
   # The Nix flake lives in this repository (flake.nix -> packaging/nix), so
   # `nix run github:LocalRouter/LocalRouter` always reads master. Publishing
-  # to Nix therefore means committing the new version + .deb hashes to
+  # to Nix therefore means committing the new version + asset hashes to
   # packaging/nix/sources.json on master. Independent of publish-packages,
   # which is gated on PACKAGING_PAT; this only needs GITHUB_TOKEN, like the
   # version-bump commit. Prereleases are skipped so flake users stay on the
@@ -666,8 +728,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # Without --assets-dir the script downloads just the two .debs it
-          # hashes, via gh.
+          # Without --assets-dir the script downloads just the .debs and
+          # localrouterd archives it hashes, via gh.
           ./scripts/publish-packages.sh \
             --version "${{ needs.version-bump.outputs.version }}" \
             --only nix \

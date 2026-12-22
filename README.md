@@ -67,8 +67,8 @@ sudo snap install localrouter --classic
 nix run github:LocalRouter/LocalRouter               # try it without installing
 nix profile install github:LocalRouter/LocalRouter
 
-# Docker
-docker pull ghcr.io/localrouter/localrouter:latest
+# Docker (server without a UI, controlled from a browser or the desktop app)
+docker pull ghcr.io/localrouter/localrouter:latest-server
 ```
 
 Or download an installer directly from
@@ -80,6 +80,10 @@ When LocalRouter is installed through a package manager it detects this and
 disables its built-in updater, so upgrades always flow through the channel you
 installed from. See [`packaging/`](packaging/README.md) for how each channel is
 published.
+
+LocalRouter can also run without a window (`localrouterd`), on the same or
+another machine, controlled from the desktop app or a browser. See
+[Running LocalRouter as a separate server](docs/REMOTE_SERVER.md).
 
 ---
 
@@ -136,7 +140,21 @@ See [AGENTS.md](AGENTS.md) for detailed architecture documentation.
 
 ## Docker
 
-A Linux container image is published to GHCR with each release:
+Two container images are published to GHCR with each release. The server image
+runs on any Docker host:
+
+```bash
+docker run -d --name localrouter --stop-timeout 60 \
+  -v localrouter-home:/home/app \
+  -p 127.0.0.1:3625:3625 -p 127.0.0.1:3627:3627 \
+  ghcr.io/localrouter/localrouter:latest-server
+docker exec localrouter localrouterd token create laptop
+```
+
+Then open `https://localhost:3627`, or add that address in the desktop app, and
+enter the token.
+
+The desktop image runs the app itself:
 
 ```bash
 xhost +SI:localuser:$(whoami)
@@ -149,7 +167,7 @@ docker run --rm -it \
   ghcr.io/localrouter/localrouter:latest
 ```
 
-X11 forwarding is required, so this works on Linux hosts only. See
+It needs X11 forwarding, so it works on Linux hosts only. See
 [docs/DOCKER.md](docs/DOCKER.md) for full instructions and limitations.
 
 ---

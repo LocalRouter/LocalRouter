@@ -5,6 +5,7 @@ import { Power, Copy } from "lucide-react"
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/Card"
 import { Label } from "@/components/ui/label"
 import { Switch } from "@/components/ui/Toggle"
+import { isBrowserUi } from "@/browser/environment"
 import { ServerTab } from "./server-tab"
 import type {
   RequestDedupeConfig,
@@ -72,8 +73,8 @@ export function GeneralTab() {
 
   return (
     <div className="space-y-6 max-w-2xl">
-      {/* Startup */}
-      <Card>
+      {/* Startup of the app on this computer */}
+      {!isBrowserUi() && <Card>
         <CardHeader className="pb-3">
           <CardTitle className="text-sm flex items-center gap-2">
             <Power className="h-4 w-4" />
@@ -99,7 +100,7 @@ export function GeneralTab() {
             />
           </div>
         </CardContent>
-      </Card>
+      </Card>}
 
       {/* Duplicate request detection */}
       <Card>

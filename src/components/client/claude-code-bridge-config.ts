@@ -2,7 +2,7 @@
  * Claude Code MCP entries. The STDIO bridge is the default because Claude
  * Code accepts pushed events (Channels) only from a stdio server using the
  * pre-2026-07-28 handshake; HTTP serves tools only. Mirrors
- * src-tauri/src/launcher/integrations/claude_code.rs.
+ * crates/lr-core/src/launcher/integrations/claude_code.rs.
  */
 
 /** How Claude Code must be launched to load LocalRouter's channel. */

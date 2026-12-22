@@ -1,6 +1,8 @@
 name: Docker
 
-# Build and push the LocalRouter AppImage container to GHCR.
+# Build and push the LocalRouter containers to GHCR: the desktop app (its
+# AppImage, Dockerfile) and, under the same tags with the suffix "-server",
+# the server without a UI (Dockerfile.server).
 #
 # release.yml's post-release job dispatches this workflow after each
 # successful release (see the "Trigger Docker image build" step there).
@@ -41,6 +43,9 @@ jobs:
     runs-on: ubuntu-latest
     # arm64 stages run under QEMU emulation, which slows apt-get considerably.
     timeout-minutes: 45
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      is_prerelease: ${{ steps.ver.outputs.is_prerelease }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -163,6 +168,85 @@ jobs:
           echo "  amd64: ${{ steps.ver.outputs.appimage_url_amd64 }}"
           echo "  arm64: ${{ steps.ver.outputs.appimage_url_arm64 }}"
 
+  # Runs after the desktop image so that a problem here cannot hold it back.
+  # Releases without localrouterd archives fail in "Compute archive checksums".
+  build-and-push-server:
+    name: Build and push server image
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      VERSION: ${{ needs.build-and-push.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute archive checksums
+        id: sums
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p /tmp/server
+          gh release download "v${VERSION}" --repo "${GITHUB_REPOSITORY}" \
+            --dir /tmp/server \
+            --pattern "localrouterd-${VERSION}-linux-x64.tar.gz" \
+            --pattern "localrouterd-${VERSION}-linux-arm64.tar.gz"
+          SHA_AMD64="$(sha256sum "/tmp/server/localrouterd-${VERSION}-linux-x64.tar.gz" | cut -d' ' -f1)"
+          SHA_ARM64="$(sha256sum "/tmp/server/localrouterd-${VERSION}-linux-arm64.tar.gz" | cut -d' ' -f1)"
+          for sum in "$SHA_AMD64" "$SHA_ARM64"; do
+            if ! [[ "$sum" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "Error: implausible sha256 '$sum'"
+              exit 1
+            fi
+          done
+          echo "sha256_amd64=$SHA_AMD64" >> "$GITHUB_OUTPUT"
+          echo "sha256_arm64=$SHA_ARM64" >> "$GITHUB_OUTPUT"
+          rm -rf /tmp/server
+
+      - name: Set up QEMU (for arm64 image stages)
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image tags
+        id: tags
+        env:
+          IS_PRERELEASE: ${{ needs.build-and-push.outputs.is_prerelease }}
+        run: |
+          TAGS="${IMAGE_NAME}:${VERSION}-server,${IMAGE_NAME}:v${VERSION}-server"
+          if [ "$IS_PRERELEASE" != "true" ]; then
+            TAGS="${TAGS},${IMAGE_NAME}:latest-server"
+          fi
+          echo "tags=$TAGS" >> "$GITHUB_OUTPUT"
+          echo "Tags: $TAGS"
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile.server
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}
+          build-args: |
+            SERVER_URL_AMD64=https://github.com/${{ github.repository }}/releases/download/v${{ env.VERSION }}/localrouterd-${{ env.VERSION }}-linux-x64.tar.gz
+            SERVER_URL_ARM64=https://github.com/${{ github.repository }}/releases/download/v${{ env.VERSION }}/localrouterd-${{ env.VERSION }}-linux-arm64.tar.gz
+            SERVER_SHA256_AMD64=${{ steps.sums.outputs.sha256_amd64 }}
+            SERVER_SHA256_ARM64=${{ steps.sums.outputs.sha256_arm64 }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ env.VERSION }}
+            org.opencontainers.image.licenses=AGPL-3.0-or-later
+            org.opencontainers.image.description=LocalRouter server without a UI, controlled from the LocalRouter app or a browser
+
   verify-runtime:
     name: Verify startup - ${{ matrix.settings.arch }}
     needs: build-and-push
@@ -209,3 +293,47 @@ jobs:
             --appimage-extract-and-run --version \
             | tee "$RUNNER_TEMP/localrouter-version-${VERIFY_ARCH}.log"
           grep -Fx "localrouter ${verify_version}" "$RUNNER_TEMP/localrouter-version-${VERIFY_ARCH}.log"
+
+  verify-server-runtime:
+    name: Verify server startup - ${{ matrix.settings.arch }}
+    needs: [build-and-push, build-and-push-server]
+    if: ${{ !cancelled() && needs.build-and-push-server.result == 'success' }}
+    permissions: {}
+    strategy:
+      fail-fast: false
+      matrix:
+        settings:
+          - runner: ubuntu-22.04
+            arch: amd64
+          - runner: ubuntu-22.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.settings.runner }}
+    timeout-minutes: 10
+    steps:
+      - name: Verify the published server starts, serves its UI and stops cleanly
+        env:
+          VERSION: ${{ needs.build-and-push.outputs.version }}
+          VERIFY_ARCH: ${{ matrix.settings.arch }}
+        run: |
+          set -euo pipefail
+          image="${IMAGE_NAME}:${VERSION}-server"
+          docker pull --platform "linux/${VERIFY_ARCH}" "$image"
+          docker run -d --name server --platform "linux/${VERIFY_ARCH}" \
+            --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges --memory 2g \
+            --tmpfs /home/app:rw,mode=1777,size=256m --tmpfs /tmp \
+            "$image"
+          trap 'docker logs server' EXIT
+          docker exec server localrouterd --version | grep -Fx "localrouterd ${VERSION}"
+          for _ in $(seq 60); do
+            if docker exec server curl -fsS http://127.0.0.1:3627/control/v1/ping; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec server curl -fsS -o /dev/null http://127.0.0.1:3627/
+          docker exec server curl -fsS -o /dev/null http://127.0.0.1:3625/health
+          token="$(docker exec server localrouterd token create verify)"
+          [ -n "$token" ]
+          docker stop --time 60 server
+          [ "$(docker inspect -f '{{.State.ExitCode}}' server)" = 0 ]

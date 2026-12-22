@@ -1,49 +1,9 @@
-//! UI integration module
-//!
-//! Tauri commands and system tray management.
+//! The desktop app's own part of the UI: windows, tray and the commands only
+//! it can answer. Everything about the server is behind [`crate::backend`].
 
-pub mod admin_mcp;
 pub mod commands;
-pub mod commands_clients;
-pub mod commands_coding_agents;
-pub mod commands_engines;
-pub mod commands_free_tier;
-pub mod commands_local_models;
-pub mod commands_marketplace;
-pub mod commands_mcp;
-pub mod commands_mcp_metrics;
-pub mod commands_metrics;
-pub mod commands_monitor;
-pub mod commands_providers;
-pub mod commands_push_relay;
-pub mod commands_reverse_proxy;
-pub mod commands_secret_store;
-pub mod commands_usage;
-pub mod event_sink;
-pub mod health_checks;
-mod input_validation;
 pub mod popup_activation;
-mod skill_paths;
+pub mod popups;
 pub mod tray;
-pub mod tray_colors;
-pub mod tray_font;
-pub mod tray_format;
-pub mod tray_graph;
-pub mod tray_graph_manager;
-pub mod tray_menu;
 pub mod tray_menu_keeper;
 pub mod tray_support;
-pub mod tray_usage;
-pub mod usage_poller;
-pub mod usage_resets;
-
-pub mod commands_decision_routing;
-pub mod commands_named_routes;
-
-pub mod commands_replay;
-
-pub mod commands_routing_profiles;
-
-pub mod commands_icons;
-
-pub mod commands_ui_state;

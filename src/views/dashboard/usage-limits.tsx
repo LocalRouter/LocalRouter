@@ -12,6 +12,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
+import { MachineName } from '@/components/servers/ServerHostNotice'
 import { Switch } from '@/components/ui/switch'
 import ProviderIcon from '@/components/ProviderIcon'
 import { ResetMarkIcon } from '@/components/shared/ResetMarkIcon'
@@ -251,8 +252,8 @@ function CliLoginsButton({ onEnabled }: { onEnabled: () => void }) {
         </Button>
       </TooltipTrigger>
       <TooltipContent className="max-w-xs text-xs">
-        Ask Anthropic and OpenAI for your subscription usage with the CLIs&apos; saved logins on
-        this computer.
+        Ask Anthropic and OpenAI for your subscription usage with the CLIs&apos; saved logins on{" "}
+        <MachineName local="this computer" />.
       </TooltipContent>
     </Tooltip>
   )

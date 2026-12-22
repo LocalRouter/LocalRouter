@@ -157,7 +157,9 @@ export function FirewallApproval() {
         const requestId = label.replace("firewall-approval-", "")
 
         // Subscribe before loading to cover a session ending during the load.
-        const stop = await window.listen("firewall-approval-ended", () => {
+        // Every window hears about every request; null means it is ours.
+        const stop = await window.listen<string | null>("firewall-approval-ended", (event) => {
+          if (event.payload != null && event.payload !== requestId) return
           if (!submittingRef.current) markInactive()
         })
         if (disposed) { stop(); return }

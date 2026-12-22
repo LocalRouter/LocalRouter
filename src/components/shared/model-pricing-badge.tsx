@@ -1,4 +1,5 @@
 import { knownPrice } from '@/components/strategy/policy-model-catalog'
+import { MachineName } from "@/components/servers/ServerHostNotice"
 import type { FreeTierKind, ModelFreeTierInfo } from "@/types/tauri-commands"
 
 export const FREE_TIER_LABELS: Record<string, string> = {
@@ -141,7 +142,7 @@ function FullVariant({
     return (
       <div className="flex items-center gap-2">
         <PricingPill kind={kind} freeModel={freeModel} />
-        <span className="text-sm text-muted-foreground">Runs locally on your machine</span>
+        <span className="text-sm text-muted-foreground">Runs locally on <MachineName local="your machine" /></span>
       </div>
     )
   }

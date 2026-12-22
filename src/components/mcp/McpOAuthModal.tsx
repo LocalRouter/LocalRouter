@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-shell';
+import { SignInReturn } from '@/components/servers/SignInReturn';
 import type { OAuthBrowserFlowResult, OAuthBrowserFlowStatus, StartMcpOAuthBrowserFlowParams, PollMcpOAuthBrowserStatusParams, CancelMcpOAuthBrowserFlowParams } from '@/types/tauri-commands';
 
 interface McpOAuthModalProps {
@@ -211,6 +212,8 @@ export const McpOAuthModal: React.FC<McpOAuthModalProps> = ({
                 </div>
               </div>
             )}
+
+            <SignInReturn authUrl={flowResult?.auth_url} />
 
             <div className="flex items-center justify-center space-x-2 text-gray-500 dark:text-gray-400">
               <div className="animate-spin rounded-full h-5 w-5 border-b-2 border-blue-500 dark:border-blue-400"></div>

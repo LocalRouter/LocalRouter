@@ -99,7 +99,7 @@ export interface ClientTemplate {
    * intercepted host. Undefined = not supported.
    *
    * Per-template mechanisms and caveats live in the backend
-   * (`src-tauri/src/launcher/proxy_setup.rs`); the research behind each
+   * (`crates/lr-core/src/launcher/proxy_setup.rs`); the research behind each
    * decision is in `plan/2026-07-29-HTTPS_PROXY_CLIENT_AUTOCONFIG_RESEARCH.md`.
    */
   supportsProxy?: boolean
@@ -111,7 +111,7 @@ export interface ClientTemplate {
    *
    * Only local providers qualify — there is a port on this machine to take
    * over. Per-provider relocation mechanics live in the backend
-   * (`src-tauri/src/launcher/reverse_setup.rs`).
+   * (`crates/lr-core/src/launcher/reverse_setup.rs`).
    */
   supportsReverseProxy?: boolean
   /** Ports involved in the wrap: what apps use, and where the provider moves. */

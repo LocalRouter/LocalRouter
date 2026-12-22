@@ -1,4 +1,5 @@
 import { useEffect, useId, useState } from 'react'
+import { MachineName } from '@/components/servers/ServerHostNotice'
 import { Input } from '@/components/ui/Input'
 import LegacySelect from '@/components/ui/Select'
 import KeyValueInput from '@/components/ui/KeyValueInput'
@@ -32,7 +33,7 @@ export function McpAuthFields(props: Props) {
       <div>
         <label htmlFor={`${id}-secret`} className="block text-sm font-medium mb-2">Client Secret</label>
         <Input id={`${id}-secret`} type="password" value={props.clientSecret} onChange={e => props.onClientSecretChange(e.target.value)} placeholder={props.editing ? 'Enter new secret to update (leave empty to keep existing)' : 'your-oauth-client-secret'} required={props.method === 'oauth_pregenerated' && !props.editing} />
-        <p className="text-xs text-muted-foreground mt-1">{props.editing ? 'Leave blank to keep the saved secret. ' : ''}{props.method === 'oauth_browser' ? 'Only supply a secret if the server requires one. ' : ''}Credentials are stored in your system keychain.</p>
+        <p className="text-xs text-muted-foreground mt-1">{props.editing ? 'Leave blank to keep the saved secret. ' : ''}{props.method === 'oauth_browser' ? 'Only supply a secret if the server requires one. ' : ''}Credentials are stored in <MachineName local="your system keychain" remote={name => `the keychain of ${name}`} />.</p>
       </div>
     </div>
   )
@@ -73,7 +74,7 @@ export function McpAuthFields(props: Props) {
       )}
       {props.method === 'custom_headers' && (
         <div>
-          <p className="text-xs text-muted-foreground mb-2">Enter the exact headers required by the server, such as X-API-Key. Values are stored in your system keychain.{props.editing ? ' Blank values keep existing saved headers; remove a row to remove that header.' : ''}</p>
+          <p className="text-xs text-muted-foreground mb-2">Enter the exact headers required by the server, such as X-API-Key. Values are stored in <MachineName local="your system keychain" remote={name => `the keychain of ${name}`} />.{props.editing ? ' Blank values keep existing saved headers; remove a row to remove that header.' : ''}</p>
           <KeyValueInput value={props.headers} onChange={props.onHeadersChange} keyPlaceholder="Header Name" valuePlaceholder="Header Value" secretValue />
         </div>
       )}

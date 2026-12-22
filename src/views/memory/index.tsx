@@ -1,6 +1,8 @@
 import { useState, useEffect, useCallback } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { toast } from "sonner"
+import { MachineName } from "@/components/servers/ServerHostNotice"
+import { useServerConnection } from "@/hooks/useServerConnection"
 import { FolderOpen, Loader2, ExternalLink } from "lucide-react"
 import { FEATURES } from "@/constants/features"
 import { ExperimentalBadge } from "@/components/shared/ExperimentalBadge"
@@ -131,6 +133,8 @@ export function MemoryView({ activeSubTab, onTabChange }: MemoryViewProps) {
     }
   }, [])
 
+  const { sameMachine } = useServerConnection()
+
   const openMemoryFolder = async () => {
     try {
       await invoke("open_memory_folder")
@@ -191,16 +195,18 @@ export function MemoryView({ activeSubTab, onTabChange }: MemoryViewProps) {
                 </p>
                 <ul className="list-disc list-inside space-y-1 ml-2">
                   <li>Memory is <strong>not enabled by default</strong> &mdash; each client must opt in individually</li>
-                  <li>All data stays local &mdash; stored in the LocalRouter config directory</li>
+                  <li>All data stays local &mdash; stored in the LocalRouter config directory on <MachineName local="this machine" /></li>
                   <li>Transcripts are plain-text markdown files you can review, edit, or delete at any time</li>
                 </ul>
-                <button
-                  onClick={openMemoryFolder}
-                  className="text-xs text-orange-600 dark:text-orange-500 hover:underline flex items-center gap-1 mt-1"
-                >
-                  <FolderOpen className="h-3 w-3" />
-                  Open memory folder
-                </button>
+                {sameMachine && (
+                  <button
+                    onClick={openMemoryFolder}
+                    className="text-xs text-orange-600 dark:text-orange-500 hover:underline flex items-center gap-1 mt-1"
+                  >
+                    <FolderOpen className="h-3 w-3" />
+                    Open memory folder
+                  </button>
+                )}
               </CardContent>
             </Card>
 

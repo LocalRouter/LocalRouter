@@ -24,6 +24,8 @@ import { JsonRepairView } from './views/json-repair'
 import { SecretScanningView } from './views/secret-scanning'
 import { MarketplaceView } from './views/marketplace'
 import { OptimizeOverviewView } from './views/optimize-overview'
+import { PathPickerDialog, ServerFormDialog, SwitchServerDialog } from './components/servers'
+import { serverConnection, useServerConnection } from './hooks/useServerConnection'
 import { ClientCreationWizard } from './components/wizard/ClientCreationWizard'
 
 const DebugView = import.meta.env.DEV
@@ -55,32 +57,29 @@ function App() {
   const [activeSubTab, setActiveSubTab] = useState<string | null>(null)
   const [showSetupWizard, setShowSetupWizard] = useState(false)
   const [appReady, setAppReady] = useState(false)
+  const { epoch } = useServerConnection()
 
   const handleViewChange = (view: View, subTab: string | null = null) => {
     setActiveView(view)
     setActiveSubTab(subTab)
   }
 
-  // Check if setup wizard should be shown (first-run detection)
+  // Load the remembered UI state (folded sections, dock side) first, so views
+  // render in their saved state with no flicker. Never rejects, and gives up
+  // after a few seconds when nothing answers.
   useEffect(() => {
-    const checkSetupWizard = async () => {
-      // Load the remembered UI state (folded sections, dock side) alongside,
-      // so views render in their saved state with no flicker. Never rejects.
-      const uiStateLoaded = uiState.init()
-      try {
-        const shown = await invoke<boolean>('get_setup_wizard_shown')
-        if (!shown) {
-          setShowSetupWizard(true)
-        }
-      } catch (error) {
-        console.error('Failed to check setup wizard status:', error)
-      } finally {
-        await uiStateLoaded
-        setAppReady(true)
-      }
-    }
-    checkSetupWizard()
+    void uiState.init().then(() => setAppReady(true))
   }, [])
+
+  // Check if setup wizard should be shown (first-run detection). Separate from
+  // the above: an unreachable server must not keep the views from rendering.
+  useEffect(() => {
+    invoke<boolean>('get_setup_wizard_shown')
+      .then((shown) => {
+        if (!shown) setShowSetupWizard(true)
+      })
+      .catch((error) => console.error('Failed to check setup wizard status:', error))
+  }, [epoch])
 
   const handleWizardComplete = async (clientId: string) => {
     try {
@@ -166,6 +165,11 @@ function App() {
         console.log('Opening Updates tab from tray menu')
         setActiveView('settings')
         setActiveSubTab('updates')
+      }),
+
+      // A server chosen in the tray menu's "Server" submenu
+      listenSafe<string>('switch-server-requested', (event) => {
+        void serverConnection.requestSwitch({ id: event.payload })
       }),
 
       // Subscribe to open-usage-limits event from tray menu (usage limit lines)
@@ -428,7 +432,9 @@ function App() {
 
   return (
     <>
+      {/* Mounts again once a server that was unreachable at startup connects. */}
       <AppShell
+        key={epoch}
         activeView={activeView}
         activeSubTab={activeSubTab}
         onViewChange={handleViewChange}
@@ -448,6 +454,10 @@ function App() {
         onComplete={handleWizardComplete}
         showWelcome={true}
       />
+
+      <SwitchServerDialog />
+      <ServerFormDialog />
+      <PathPickerDialog />
     </>
   )
 }

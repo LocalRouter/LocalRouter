@@ -1,0 +1,26 @@
+[package]
+name = "localrouterd"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "LocalRouter without a UI, controlled from the desktop app or a browser"
+
+[dependencies]
+lr-core = { workspace = true }
+lr-config = { workspace = true }
+lr-control = { workspace = true }
+lr-utils = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true, features = ["env"] }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+tempfile = "3.8"
+
+[lints]
+workspace = true

@@ -6,21 +6,27 @@ import { FirewallApproval } from './views/firewall-approval'
 import { SamplingApproval } from './views/sampling-approval'
 import { ElicitationForm } from './views/elicitation-form'
 
-// Check window label to determine which view to render
-const windowLabel = (window as any).__TAURI_INTERNALS__?.metadata?.currentWebview?.label || ''
-const isFirewallApproval = windowLabel.startsWith('firewall-approval-')
-const isSamplingApproval = windowLabel.startsWith('sampling-approval-')
-const isElicitationForm = windowLabel.startsWith('elicitation-form-')
-
+/** Shows the view that belongs to this window. */
 function RootView() {
-  if (isFirewallApproval) return <FirewallApproval />
-  if (isSamplingApproval) return <SamplingApproval />
-  if (isElicitationForm) return <ElicitationForm />
+  const label: string = (window as any).__TAURI_INTERNALS__?.metadata?.currentWebview?.label || ''
+  if (label.startsWith('firewall-approval-')) return <FirewallApproval />
+  if (label.startsWith('sampling-approval-')) return <SamplingApproval />
+  if (label.startsWith('elicitation-form-')) return <ElicitationForm />
   return <App />
 }
 
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <RootView />
-  </StrictMode>,
-)
+async function main() {
+  const root = createRoot(document.getElementById('root')!)
+  if (!('__TAURI_INTERNALS__' in window)) {
+    // A browser, not the desktop app.
+    const { startBrowserUi } = await import('./browser/start')
+    await startBrowserUi(root)
+  }
+  root.render(
+    <StrictMode>
+      <RootView />
+    </StrictMode>,
+  )
+}
+
+void main()

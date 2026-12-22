@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { listenSafe } from "@/hooks/useTauriListener"
+import { reachableGatewayUrl } from "@/lib/gateway-url"
 import { LOCALROUTER_MCP_ID } from "@/constants/localrouter-mcp"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/Card"
@@ -184,7 +185,7 @@ export function McpTab({ innerPath, onPathChange, initialMode, initialDirectTarg
   // Never reuse the previous client's credential while the next lookup is pending.
   const clientApiKey = clientCredential?.clientId === selectedClientId ? clientCredential.secret : null
   const [selectedDirectTarget, setSelectedDirectTarget] = useState<string>("")
-  const [serverPort, setServerPort] = useState<number | null>(null)
+  const [gatewayUrl, setGatewayUrl] = useState<string | null>(null)
   const [internalTestToken, setInternalTestToken] = useState<string | null>(null)
 
   // MCP Client state
@@ -333,7 +334,7 @@ export function McpTab({ innerPath, onPathChange, initialMode, initialDirectTarg
           invoke<SkillInfo[]>("list_skills"),
         ])
 
-        setServerPort(config.actual_port ?? config.port)
+        setGatewayUrl(await reachableGatewayUrl(config))
         const enabledServers = servers.filter((s) => s.enabled)
         setMcpServers(enabledServers)
         const enabledSkills = skillsList.filter(s => s.enabled)
@@ -511,16 +512,16 @@ export function McpTab({ innerPath, onPathChange, initialMode, initialDirectTarg
 
   // Compute whether we have enough settings to connect
   const canConnect = useMemo(() => {
-    if (!serverPort) return false
+    if (!gatewayUrl) return false
     if (mode === "client") return !!(selectedClientId && clientApiKey)
     if (mode === "all") return !!internalTestToken
     if (mode === "direct") return !!(internalTestToken && selectedDirectTarget)
     return false
-  }, [serverPort, mode, selectedClientId, clientApiKey, internalTestToken, selectedDirectTarget])
+  }, [gatewayUrl, mode, selectedClientId, clientApiKey, internalTestToken, selectedDirectTarget])
 
   // Compute connection config to detect changes
   const connectionConfig = useMemo(() => {
-    if (!canConnect || !serverPort) return null
+    if (!canConnect || !gatewayUrl) return null
     const token = mode === "client" ? clientApiKey! : internalTestToken!
 
     // Determine access settings for internal test client modes
@@ -546,7 +547,7 @@ export function McpTab({ innerPath, onPathChange, initialMode, initialDirectTarg
       undefined
 
     return {
-      serverPort,
+      gatewayUrl,
       clientToken: token,
       transportType: "sse" as const,
       mcpAccess,
@@ -557,7 +558,7 @@ export function McpTab({ innerPath, onPathChange, initialMode, initialDirectTarg
       // inherits the global default push permission.
       pushTest: true,
     }
-  }, [canConnect, serverPort, mode, clientApiKey, internalTestToken, selectedDirectTarget])
+  }, [canConnect, gatewayUrl, mode, clientApiKey, internalTestToken, selectedDirectTarget])
 
   // Serialize config for change detection
   const connectionConfigKey = connectionConfig ? JSON.stringify(connectionConfig) : null
@@ -627,8 +628,9 @@ export function McpTab({ innerPath, onPathChange, initialMode, initialDirectTarg
   }, [connectionConfigKey, reconnectCounter, manuallyDisconnected])
 
   const getEndpointUrl = () => {
-    if (!serverPort) return null
-    return `http://localhost:${serverPort}/`
+    // A relayed address works only inside this window.
+    if (!gatewayUrl?.startsWith('http://localhost:')) return null
+    return `${gatewayUrl}/`
   }
 
   const { isConnected, isConnecting, error: connectionError, capabilities } = connectionState

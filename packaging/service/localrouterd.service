@@ -1,0 +1,57 @@
+# LocalRouter without a UI, as a systemd user service.
+#
+# Installation: see README.md next to this file. The notes at the end turn it
+# into a system service.
+
+[Unit]
+Description=LocalRouter server
+Documentation=https://github.com/LocalRouter/LocalRouter/blob/master/docs/REMOTE_SERVER.md
+
+[Service]
+ExecStart=/opt/localrouterd/localrouterd
+WorkingDirectory=~
+
+# API keys go to ~/.localrouter/secrets.json, which only this user can read.
+# The system keyring of a machine without a desktop does not survive a reboot.
+Environment=LOCALROUTER_KEYCHAIN=file
+
+# Let other machines control this server (HTTPS, access token required).
+# Without this the address is set in Settings > Servers > Remote control.
+#Environment=LOCALROUTER_CONTROL_HOST=0.0.0.0
+
+Restart=on-failure
+RestartSec=5
+
+# The server stops its MCP servers and coding agents itself. Whatever is left
+# after it exits, or after the timeout, is killed.
+KillMode=mixed
+TimeoutStopSec=60
+# A coding agent or model that runs out of memory does not end the server.
+OOMPolicy=continue
+LimitNOFILE=65536
+
+# Neither the server nor anything it starts can gain privileges, e.g. with
+# sudo. Remove this if a coding agent or MCP server needs that.
+NoNewPrivileges=yes
+
+# Deliberately no stricter sandbox. MCP servers, skills and coding agents run
+# as children of this service and work on this user's files:
+#   ProtectHome, ProtectSystem=strict   hide or lock the projects they work on
+#   PrivateTmp                          hides files shared through /tmp
+#   PrivateDevices                      hides the GPU from local models
+#   MemoryDenyWriteExecute              stops Node.js and Python JITs
+#   RestrictNamespaces, ProtectKernel*  break the agents' own sandboxes
+# To confine it further, run it as a user of its own (see below).
+
+[Install]
+WantedBy=default.target
+
+# As a system service, started at boot for a user of its own:
+#   1. Copy this file to /etc/systemd/system/localrouterd.service.
+#   2. In [Unit] add:
+#        Wants=network-online.target
+#        After=network-online.target
+#   3. In [Service] add the user, whose home holds settings and API keys:
+#        User=localrouter
+#   4. In [Install] use:
+#        WantedBy=multi-user.target

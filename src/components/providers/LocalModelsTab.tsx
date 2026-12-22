@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { open } from "@tauri-apps/plugin-shell"
-import { open as openFileDialog } from "@tauri-apps/plugin-dialog"
 import { toast } from "sonner"
+import { pickPath } from "@/lib/pick-path"
+import { MachineName } from "@/components/servers/ServerHostNotice"
 import {
   AlertCircle,
   Download,
@@ -236,9 +237,9 @@ function LibrarySection({
   }
 
   const importFile = async () => {
-    let selected: string | string[] | null
+    let selected: string | null
     try {
-      selected = await openFileDialog({
+      selected = await pickPath({
         multiple: false,
         directory: false,
         title: "Import a GGUF model",
@@ -248,7 +249,7 @@ function LibrarySection({
       toast.error(`Could not open the file picker: ${err}`)
       return
     }
-    if (!selected || typeof selected !== "string") return
+    if (!selected) return
     setImporting(true)
     try {
       const entry = await invoke<LibraryEntry>("local_models_import", {
@@ -287,7 +288,7 @@ function LibrarySection({
           <div>
             <CardTitle className="text-base">Library</CardTitle>
             <CardDescription>
-              Models on this machine. They load on the first request and unload when idle; Load
+              Models on <MachineName local="this machine" />. They load on the first request and unload when idle; Load
               starts one now.
               {library && (
                 <>
@@ -921,7 +922,7 @@ function DiscoverSection({
           {hardware && budget != null && (
             <>
               {" "}
-              This machine: {formatBytes(hardware.total_ram_bytes)} memory, about {formatBytes(budget)}{" "}
+              <MachineName local="This machine" />: {formatBytes(hardware.total_ram_bytes)} memory, about {formatBytes(budget)}{" "}
               {hardware.unified_memory ? "usable by the GPU" : "available"} for models.
             </>
           )}

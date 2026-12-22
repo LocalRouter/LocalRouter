@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { listenSafe } from "@/hooks/useTauriListener"
 import { toast } from "sonner"
+import { useServerConnection } from "@/hooks/useServerConnection"
 import { Search, BookOpen, Loader2, FolderOpen, RefreshCw, Trash2, Archive, RotateCcw, Sparkles } from "lucide-react"
 import { Button } from "@/components/ui/Button"
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/Card"
@@ -203,6 +204,8 @@ export function MemorySessionsTab({}: MemorySessionsTabProps) {
     }
   }, [])
 
+  const { sameMachine } = useServerConnection()
+
   const handleOpenFolder = async () => {
     if (!selectedClientId) return
     try {
@@ -372,10 +375,12 @@ export function MemorySessionsTab({}: MemorySessionsTabProps) {
                 </CardHeader>
                 <CardContent>
                   <div className="flex items-center gap-2">
-                    <Button variant="outline" size="sm" onClick={handleOpenFolder}>
-                      <FolderOpen className="h-3.5 w-3.5 mr-1" />
-                      Open Folder
-                    </Button>
+                    {sameMachine && (
+                      <Button variant="outline" size="sm" onClick={handleOpenFolder}>
+                        <FolderOpen className="h-3.5 w-3.5 mr-1" />
+                        Open Folder
+                      </Button>
+                    )}
                     <Button
                       variant="outline"
                       size="sm"

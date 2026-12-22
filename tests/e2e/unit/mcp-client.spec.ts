@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
-import { McpClientWrapper } from '../../../src/lib/mcp-client'
+import { gatewayFetch, McpClientWrapper } from '../../../src/lib/mcp-client'
 
 // Stub the SDK boundary; no transport is ever started and no request is sent.
 const original = {
@@ -19,7 +19,7 @@ test.beforeEach(() => {
   Client.prototype.close = async function () { closed.push(this); this.onclose?.() }
 })
 test.afterEach(() => { Object.assign(Client.prototype, original) })
-const wrapper = () => new McpClientWrapper({ serverPort: 3625, clientToken: 'unit-test-only' })
+const wrapper = () => new McpClientWrapper({ gatewayUrl: 'http://localhost:3625', clientToken: 'unit-test-only' })
 
 test('reads every tools page, including an empty intermediate cursor', async () => {
   const client = wrapper()
@@ -95,4 +95,18 @@ test('transport closure clears connected state and stale capabilities', async ()
   expect(client.getState()).toMatchObject({ isConnected: false, isConnecting: false })
   expect(client.getState().capabilities).toBeUndefined()
   await expect(client.listTools()).rejects.toThrow('Not connected')
+})
+
+test('messages stay within a relayed gateway', async () => {
+  const sent: string[] = []
+  const send = (async (input: string | URL) => { sent.push(String(input)); return new Response() }) as typeof fetch
+  const relayed = gatewayFetch('http://127.0.0.1:4000/secret', send)
+  await relayed('http://127.0.0.1:4000/secret/')
+  await relayed(new URL('http://127.0.0.1:4000/?sessionId=1'))
+  await gatewayFetch('http://localhost:3625', send)('http://localhost:3625/?sessionId=1')
+  expect(sent).toEqual([
+    'http://127.0.0.1:4000/secret/',
+    'http://127.0.0.1:4000/secret/?sessionId=1',
+    'http://localhost:3625/?sessionId=1',
+  ])
 })

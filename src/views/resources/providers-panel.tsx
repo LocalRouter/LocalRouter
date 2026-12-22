@@ -11,6 +11,7 @@ import { LocalModelsTab } from "@/components/providers/LocalModelsTab"
 import { EngineModelsTab } from "@/components/providers/EngineModelsTab"
 import { ProviderModelsTab } from "@/components/providers/ProviderModelsTab"
 import { toast } from "sonner"
+import { MachineName } from "@/components/servers/ServerHostNotice"
 import { CheckCircle, XCircle, AlertCircle, Plus, Loader2, RefreshCw, FlaskConical, Grid, Settings, ArrowLeft, Eye, EyeOff, Copy, Trash2, ExternalLink, Terminal, Boxes, Search } from "lucide-react"
 import { TAB_ICONS, TAB_ICON_CLASS } from "@/constants/tab-icons"
 import {
@@ -1322,7 +1323,7 @@ export function ProvidersPanel({
 
                   const ProviderSection = ({ title, description, providers }: {
                     title: string
-                    description: string
+                    description: React.ReactNode
                     providers: ProviderType[]
                   }) => {
                     if (providers.length === 0) return null
@@ -1345,12 +1346,12 @@ export function ProvidersPanel({
                     <div className="space-y-6">
                       <ProviderSection
                         title="Local Embedded Providers"
-                        description="LocalRouter runs the engine on your machine and manages models directly in-app: browse and download from Hugging Face, load and unload on demand. Install the engine once with your package manager."
+                        description={<>LocalRouter runs the engine on <MachineName local="your machine" /> and manages models directly in-app: browse and download from Hugging Face, load and unload on demand. Install the engine once with your package manager.</>}
                         providers={embeddedProviders}
                       />
                       <ProviderSection
                         title="Local Providers"
-                        description="Connect to models running on your machine"
+                        description={<>Connect to models running on <MachineName local="your machine" /></>}
                         providers={localProviders}
                       />
                       <ProviderSection

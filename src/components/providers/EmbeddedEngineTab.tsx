@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { invoke } from "@tauri-apps/api/core"
-import { open as openFileDialog } from "@tauri-apps/plugin-dialog"
 import { open } from "@tauri-apps/plugin-shell"
 import { toast } from "sonner"
+import { pickPath } from "@/lib/pick-path"
+import { MachineName } from "@/components/servers/ServerHostNotice"
 import {
   CheckCircle,
   XCircle,
@@ -376,9 +377,9 @@ export function EmbeddedEngineTab({ providerType, instanceName, binaryPath }: Em
   }
 
   const chooseFile = async () => {
-    let selected: string | string[] | null
+    let selected: string | null
     try {
-      selected = await openFileDialog({
+      selected = await pickPath({
         multiple: false,
         directory: false,
         title: `Choose the ${status?.display_name ?? "engine"} executable`,
@@ -387,7 +388,7 @@ export function EmbeddedEngineTab({ providerType, instanceName, binaryPath }: Em
       toast.error(`Could not open the file picker: ${err}`)
       return
     }
-    if (!selected || typeof selected !== "string") return
+    if (!selected) return
     await saveBinaryPath(selected)
   }
 
@@ -410,9 +411,10 @@ export function EmbeddedEngineTab({ providerType, instanceName, binaryPath }: Em
             <div>
               <CardTitle className="text-base">Engine</CardTitle>
               <CardDescription>
+                LocalRouter runs this engine on <MachineName local="your machine" />.{" "}
                 {downloads
-                  ? "LocalRouter runs this engine on your machine. Download it here, or choose an executable you already have."
-                  : "LocalRouter runs this engine on your machine. Install it once with your package manager; LocalRouter finds it on your PATH, or choose the executable yourself."}
+                  ? "Download it here, or choose an executable you already have."
+                  : "Install it once with your package manager; LocalRouter finds it on your PATH, or choose the executable yourself."}
               </CardDescription>
             </div>
             <Button variant="outline" size="sm" onClick={() => refresh(true)} disabled={loading}>

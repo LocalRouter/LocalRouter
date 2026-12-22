@@ -4,9 +4,9 @@ import { discoverResourceIcon, forgetResourceIcon } from '@/utils/resource-icons
 import { useState, useEffect, useRef, useCallback } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { open } from "@tauri-apps/plugin-shell"
-import { open as openFileDialog } from "@tauri-apps/plugin-dialog"
 import { listenSafe } from "@/hooks/useTauriListener"
 import { toast } from "sonner"
+import { pickPath } from "@/lib/pick-path"
 import { Plus, CheckCircle, XCircle, Loader2, RefreshCw, FlaskConical, Grid, Store, ArrowLeft, Settings2, Copy, Trash2, Brain } from "lucide-react"
 import { TAB_ICONS, TAB_ICON_CLASS } from "@/constants/tab-icons"
 import { McpServerPushCard } from "./mcp-server-push-card"
@@ -170,13 +170,13 @@ export function McpServersPanel({
 
   const handleBrowseCwd = async () => {
     try {
-      const selected = await openFileDialog({
+      const selected = await pickPath({
         directory: true,
         multiple: false,
         defaultPath: cwd || homeDir || undefined,
         title: "Select Fallback Working Directory",
       })
-      if (selected && typeof selected === "string") {
+      if (selected) {
         setCwd(selected)
       }
     } catch (error) {

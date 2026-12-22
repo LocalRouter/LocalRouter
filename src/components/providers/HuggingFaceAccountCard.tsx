@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { open } from "@tauri-apps/plugin-shell"
 import { toast } from "sonner"
+import { SignInReturn } from "@/components/servers/SignInReturn"
+import { MachineName } from "@/components/servers/ServerHostNotice"
 import { ExternalLink, Eye, EyeOff, KeyRound, Loader2, LogIn, LogOut, UserCheck } from "lucide-react"
 import { Badge } from "@/components/ui/Badge"
 import { Button } from "@/components/ui/Button"
@@ -60,6 +62,7 @@ interface HuggingFaceAccountCardProps {
 export function HuggingFaceAccountCard({ description }: HuggingFaceAccountCardProps) {
   const account = useHfAccount()
   const [flowId, setFlowId] = useState<string | null>(null)
+  const [authUrl, setAuthUrl] = useState<string | null>(null)
   const [showToken, setShowToken] = useState(false)
   const [tokenVisible, setTokenVisible] = useState(false)
   const [token, setToken] = useState("")
@@ -77,6 +80,7 @@ export function HuggingFaceAccountCard({ description }: HuggingFaceAccountCardPr
     try {
       const start = await invoke<HfSignInStart>("local_models_hf_sign_in")
       setFlowId(start.flow_id)
+      setAuthUrl(start.auth_url)
       await open(start.auth_url)
       stopPolling()
       pollRef.current = setInterval(async () => {
@@ -208,6 +212,7 @@ export function HuggingFaceAccountCard({ description }: HuggingFaceAccountCardPr
                 </>
               )}
             </div>
+            {flowId && <SignInReturn authUrl={authUrl} />}
             {showToken && !flowId && (
               <div className="space-y-2">
                 <div className="flex items-center gap-2">
@@ -247,7 +252,7 @@ export function HuggingFaceAccountCard({ description }: HuggingFaceAccountCardPr
                   >
                     huggingface.co/settings/tokens <ExternalLink className="h-3 w-3" />
                   </button>
-                  . The token is stored in your system keychain.
+                  . The token is stored in <MachineName local="your system keychain" remote={(name) => `the keychain of ${name}`} />.
                 </p>
               </div>
             )}

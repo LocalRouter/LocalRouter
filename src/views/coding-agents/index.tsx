@@ -2,6 +2,9 @@ import { useState, useEffect, useCallback, useRef } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { listenSafe } from "@/hooks/useTauriListener"
 import { toast } from "sonner"
+import { CopyButton } from "@/components/servers/CopyButton"
+import { ServerHostNotice } from "@/components/servers/ServerHostNotice"
+import { useServerConnection } from "@/hooks/useServerConnection"
 import { Loader2, Copy, Check, Terminal, CheckCircle2, XCircle, ExternalLink, Square } from "lucide-react"
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/Card"
 import { Badge } from "@/components/ui/Badge"
@@ -337,6 +340,8 @@ export function CodingAgentsView({ activeSubTab, onTabChange }: CodingAgentsView
     setTimeout(() => setCopiedId(false), 2000)
   }
 
+  const { sameMachine } = useServerConnection()
+
   const handleOpenPath = async (path: string) => {
     try {
       await invoke("open_path", { path } satisfies OpenPathParams as Record<string, unknown>)
@@ -392,6 +397,9 @@ export function CodingAgentsView({ activeSubTab, onTabChange }: CodingAgentsView
         <p className="text-sm text-muted-foreground">
           Locally installed coding agents exposed as MCP tools through the unified gateway.
         </p>
+        <ServerHostNotice className="mt-2 max-w-2xl">
+          {(server) => <>Agents are found on and run on {server}, with its files and folders.</>}
+        </ServerHostNotice>
       </div>
 
       <Tabs
@@ -924,14 +932,22 @@ export function CodingAgentsView({ activeSubTab, onTabChange }: CodingAgentsView
                             <p className="text-sm text-muted-foreground">
                               {sessionDetail.workingDirectory}
                             </p>
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              className="h-5 px-1.5 text-xs text-muted-foreground"
-                              onClick={() => handleOpenPath(sessionDetail.workingDirectory)}
-                            >
-                              <ExternalLink className="h-3 w-3" />
-                            </Button>
+                            {sameMachine ? (
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                className="h-5 px-1.5 text-xs text-muted-foreground"
+                                onClick={() => handleOpenPath(sessionDetail.workingDirectory)}
+                              >
+                                <ExternalLink className="h-3 w-3" />
+                              </Button>
+                            ) : (
+                              <CopyButton
+                                className="h-5 px-1.5 text-xs text-muted-foreground"
+                                value={sessionDetail.workingDirectory}
+                                label="Copy path"
+                              />
+                            )}
                           </div>
                         </div>
                         {(sessionDetail.status === "active" || sessionDetail.status === "awaiting_input") && (
