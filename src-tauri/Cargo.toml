@@ -19,6 +19,7 @@ tauri-build = { version = "2.2", features = [] }
 lr-core = { workspace = true }
 lr-control = { workspace = true }
 lr-events = { workspace = true }
+lr-service = { workspace = true }
 
 # Re-exported by lib.rs
 lr-replay = { workspace = true }

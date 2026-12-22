@@ -4,5 +4,6 @@ export const check = async () => null
 export class Update {
   available = false
   version = ''
-  async downloadAndInstall() {}
+  async download() {}
+  async install() {}
 }

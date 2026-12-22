@@ -239,7 +239,7 @@ pub async fn start_auto_install_timer(app: AppHandle, backend: Arc<Backend>) {
     loop {
         tokio::time::sleep(AUTO_INSTALL_POLL).await;
 
-        let (last_request_at, pending_requests) = backend.activity();
+        let (last_request_at, pending_requests) = backend.activity().await;
         let window_focused = app
             .get_webview_window("main")
             .and_then(|window| window.is_focused().ok())
@@ -287,7 +287,7 @@ async fn install_available_update(
     app: &AppHandle,
     config_manager: &ConfigManager,
     skipped_version: Option<&str>,
-    backend: &Backend,
+    backend: &Arc<Backend>,
 ) -> Result<(), String> {
     let update = app
         .updater()
@@ -315,14 +315,22 @@ async fn install_available_update(
         update.version,
         AUTO_INSTALL_IDLE.as_secs() / 3600
     );
-    update
-        .download_and_install(|_, _| {}, || {})
+    let package = update
+        .download(|_, _| {}, || {})
         .await
         .map_err(|e| e.to_string())?;
+    let installed = match backend.prepare_update().await {
+        Ok(()) => update.install(package).map_err(|e| e.to_string()),
+        Err(e) => Err(e),
+    };
+    if installed.is_err() {
+        backend.resume_after_failed_update().await;
+        return installed;
+    }
 
     // A request may have arrived during the download; let it finish.
     loop {
-        let (last_request_at, pending_requests) = backend.activity();
+        let (last_request_at, pending_requests) = backend.activity().await;
         let quiet = Utc::now() - last_request_at;
         if pending_requests == 0
             && quiet >= chrono::Duration::from_std(RESTART_QUIET).expect("constant fits")

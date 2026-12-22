@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test'
-import type { ConnectionState, ConnectionStatus, ServerEntry } from '../../../src/types/tauri-commands'
+import type { BackgroundService, ConnectionState, ConnectionStatus, ServerEntry } from '../../../src/types/tauri-commands'
 import {
   ALL_GRANTS,
   connectionProblem,
@@ -38,6 +38,10 @@ function setup(patch: Partial<ServerBackend> = {}) {
       detectLocal: async () => null,
       addLocal: async () => { throw 'no server found' },
       switchTo: async (id) => { switched.push(id) },
+      getService: async () => null,
+      installService: async () => {},
+      removeService: async () => {},
+      restartService: async () => {},
       ...patch,
     },
     { onError: (title, error) => errors.push([title, error]) },
@@ -127,6 +131,39 @@ test('the detected local server is paired and then switched to', async () => {
   await failing.store.connectToDetected()
   expect(failing.store.getSnapshot().addingLocal).toBe(false)
   expect(failing.errors).toEqual([['Could not connect to the server on this computer', 'no server found']])
+})
+
+test('the built-in server is only reached by removing the background service', async () => {
+  let installed = true
+  const { store, switched } = setup({
+    getStatus: async () => homeStatus(),
+    getService: async (): Promise<BackgroundService> => ({ unavailable: null, installed, running: installed, version: '1.0.0' }),
+    removeService: async () => { installed = false },
+  })
+  await store.ready()
+  await store.requestSwitch(builtin)
+  expect(store.getSnapshot().serviceDialog).toBe('remove')
+  store.closeServiceDialog()
+  expect([switched, installed]).toEqual([[], true])
+
+  await store.requestSwitch(builtin)
+  const removing = store.confirmServiceDialog()
+  expect(store.getSnapshot()).toMatchObject({ serviceDialog: null, serviceTask: 'remove' })
+  // Nothing else changes the server meanwhile.
+  await store.requestSwitch(home)
+  await removing
+  expect(store.getSnapshot()).toMatchObject({ serviceTask: null, service: { installed: false } })
+  await store.requestSwitch(builtin)
+  expect(switched).toEqual(['builtin'])
+})
+
+test('a service that cannot be installed says why', async () => {
+  const { store, errors } = setup({ installService: async () => { throw 'port 3627 is in use' } })
+  await store.ready()
+  store.openServiceDialog('install')
+  await store.confirmServiceDialog()
+  expect(store.getSnapshot().serviceTask).toBeNull()
+  expect(errors).toEqual([['The background service was not installed', 'port 3627 is in use']])
 })
 
 test('failing commands leave usable defaults', () => silenceErrors(async () => {

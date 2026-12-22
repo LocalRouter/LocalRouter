@@ -5235,6 +5235,7 @@ dependencies = [
  "lr-router",
  "lr-secret-scanner",
  "lr-server",
+ "lr-service",
  "lr-skills",
  "lr-types",
  "lr-utils",
@@ -5564,6 +5565,7 @@ dependencies = [
  "lr-router",
  "lr-secret-scanner",
  "lr-server",
+ "lr-service",
  "lr-skills",
  "lr-truststore",
  "lr-types",
@@ -6134,6 +6136,15 @@ dependencies = [
  "utoipa",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "lr-service"
+version = "0.0.208"
+dependencies = [
+ "libc",
+ "tempfile",
+ "winreg 0.55.0",
 ]
 
 [[package]]

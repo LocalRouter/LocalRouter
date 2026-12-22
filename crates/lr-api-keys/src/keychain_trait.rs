@@ -74,8 +74,12 @@ pub fn redacted_secret_storage() -> Arc<dyn KeychainStorage> {
         .as_ref()
         .ok()
         .and_then(|p| fs::read_to_string(p.join("redacted-secrets.namespace")).ok());
+    // Everything that decides about the backend, which is chosen once.
+    let in_file = path
+        .as_ref()
+        .is_ok_and(|p| crate::handover::uses_file(&p.join("secrets.json")));
     let key = format!(
-        "{:?}|{:?}|{:?}",
+        "{:?}|{:?}|{:?}|{in_file}",
         path,
         std::env::var("LOCALROUTER_KEYCHAIN"),
         namespace
@@ -124,7 +128,9 @@ fn durable_redacted_secret_storage() -> AppResult<Arc<dyn KeychainStorage>> {
     let in_file = match std::env::var("LOCALROUTER_KEYCHAIN").as_deref() {
         Ok("file") => true,
         Ok("system") => false,
-        _ => cfg!(debug_assertions),
+        _ => {
+            cfg!(debug_assertions) || crate::handover::uses_file(&lr_utils::paths::secrets_file()?)
+        }
     };
     if !in_file {
         return system_redacted_secret_storage();
@@ -183,7 +189,7 @@ impl KeychainStorage for WithEarlierStorage {
     }
 }
 
-fn system_redacted_secret_storage() -> AppResult<Arc<dyn KeychainStorage>> {
+pub(crate) fn system_redacted_secret_storage() -> AppResult<Arc<dyn KeychainStorage>> {
     let reset_namespace = lr_utils::paths::config_dir()
         .map_err(|error| error.to_string())
         .and_then(|path| read_redaction_namespace(&path.join("redacted-secrets.namespace")))
@@ -409,8 +415,23 @@ impl KeychainStorage for NonInteractiveSystemKeychain {
 #[derive(Clone)]
 pub struct FileKeychain {
     file_path: Arc<std::path::PathBuf>,
-    storage: Arc<Mutex<HashMap<String, String>>>,
+    storage: Arc<Mutex<FileContents>>,
 }
+
+/// The secrets as last read or written.
+#[derive(Default)]
+struct FileContents {
+    secrets: HashMap<String, String>,
+    version: FileVersion,
+}
+
+/// Tells one write of the file from the next: every write replaces the file.
+/// `None` without a file.
+type FileVersion = Option<(Option<std::time::SystemTime>, u64, u64)>;
+
+/// Held while a secrets file is read or changed. Several instances use the
+/// same file, and each change writes the whole file.
+static SECRETS_FILE_LOCK: Mutex<()> = Mutex::new(());
 
 impl FileKeychain {
     /// Create a new file-based keychain
@@ -420,12 +441,12 @@ impl FileKeychain {
     pub fn new(file_path: std::path::PathBuf) -> AppResult<Self> {
         let keychain = Self {
             file_path: Arc::new(file_path.clone()),
-            storage: Arc::new(Mutex::new(HashMap::new())),
+            storage: Arc::new(Mutex::new(FileContents::default())),
         };
 
         // Load existing secrets from file if it exists
         if file_path.exists() {
-            keychain.load_from_file()?;
+            keychain.with_current(|_| Ok(()))?;
         } else {
             warn!(
                 "FileKeychain: secrets file does not exist, will create on first write: {}",
@@ -441,8 +462,58 @@ impl FileKeychain {
         format!("{}:{}", service, account)
     }
 
+    fn version(&self) -> FileVersion {
+        let file = fs::metadata(self.file_path.as_ref()).ok()?;
+        #[cfg(unix)]
+        let inode = std::os::unix::fs::MetadataExt::ino(&file);
+        #[cfg(not(unix))]
+        let inode = 0;
+        Some((file.modified().ok(), file.len(), inode))
+    }
+
+    /// Run `use_secrets` on what the file contains now, which another
+    /// instance or process may have changed.
+    fn with_current<T>(
+        &self,
+        use_secrets: impl FnOnce(&mut FileContents) -> AppResult<T>,
+    ) -> AppResult<T> {
+        let _guard = SECRETS_FILE_LOCK.lock().unwrap();
+        let mut storage = self.storage.lock().unwrap();
+        let version = self.version();
+        if version != storage.version {
+            storage.secrets = match version {
+                Some(_) => self.load_from_file()?,
+                None => HashMap::new(),
+            };
+            storage.version = version;
+        }
+        use_secrets(&mut storage)
+    }
+
+    /// Change the secrets in the file. On failure nothing changes.
+    fn change(&self, change: impl FnOnce(&mut HashMap<String, String>)) -> AppResult<()> {
+        self.with_current(|storage| {
+            let mut updated = storage.secrets.clone();
+            change(&mut updated);
+            self.save_to_file(&updated)?;
+            storage.secrets = updated;
+            storage.version = self.version();
+            Ok(())
+        })
+    }
+
+    /// Store several secrets, by service and account, in one write.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn store_all(&self, secrets: HashMap<(String, String), String>) -> AppResult<()> {
+        self.change(|known| {
+            for ((service, account), secret) in secrets {
+                known.insert(Self::make_key(&service, &account), secret);
+            }
+        })
+    }
+
     /// Load secrets from file
-    fn load_from_file(&self) -> AppResult<()> {
+    fn load_from_file(&self) -> AppResult<HashMap<String, String>> {
         let contents = fs::read_to_string(self.file_path.as_ref()).map_err(|e| {
             lr_types::AppError::Internal(format!("Failed to read secrets file: {}", e))
         })?;
@@ -467,15 +538,13 @@ impl FileKeychain {
             })?
         };
 
-        let mut storage = self.storage.lock().unwrap();
-        *storage = data;
         debug!(
             "FileKeychain: loaded {} secrets from {}",
-            storage.len(),
+            data.len(),
             self.file_path.display()
         );
 
-        Ok(())
+        Ok(data)
     }
 
     /// Persist a complete snapshot before publishing it to readers.
@@ -522,29 +591,26 @@ impl FileKeychain {
 
 impl KeychainStorage for FileKeychain {
     fn store(&self, service: &str, account: &str, secret: &str) -> AppResult<()> {
-        let key = Self::make_key(service, account);
-        let mut storage = self.storage.lock().unwrap();
-        let mut updated = storage.clone();
-        updated.insert(key, secret.to_string());
-        self.save_to_file(&updated)?;
-        *storage = updated;
+        self.change(|secrets| {
+            secrets.insert(Self::make_key(service, account), secret.to_string());
+        })?;
         trace!("FileKeychain: stored {}:{}", service, account);
         Ok(())
     }
 
     fn get(&self, service: &str, account: &str) -> AppResult<Option<String>> {
         let key = Self::make_key(service, account);
-        let storage = self.storage.lock().unwrap();
-        Ok(storage.get(&key).cloned())
+        let current = self.with_current(|storage| Ok(storage.secrets.get(&key).cloned()));
+        current.or_else(|e| {
+            warn!("FileKeychain: using the secrets read earlier: {e}");
+            Ok(self.storage.lock().unwrap().secrets.get(&key).cloned())
+        })
     }
 
     fn delete(&self, service: &str, account: &str) -> AppResult<()> {
-        let key = Self::make_key(service, account);
-        let mut storage = self.storage.lock().unwrap();
-        let mut updated = storage.clone();
-        updated.remove(&key);
-        self.save_to_file(&updated)?;
-        *storage = updated;
+        self.change(|secrets| {
+            secrets.remove(&Self::make_key(service, account));
+        })?;
         trace!("FileKeychain: deleted {}:{}", service, account);
         Ok(())
     }
@@ -597,7 +663,9 @@ impl CachedKeychain {
     ///
     /// Automatically detects development vs production builds:
     /// - Debug builds (cargo tauri dev) -> File-based storage in ~/.localrouter-dev/secrets.json
-    /// - Release builds -> System keyring (Keychain, Credential Manager, Secret Service)
+    /// - Release builds -> System keyring (Keychain, Credential Manager, kernel keyring)
+    /// - Release builds on Linux whose credentials were moved to the file for a
+    ///   background service (see [`crate::handover`]) -> that file
     ///
     /// Can be overridden with `LOCALROUTER_KEYCHAIN` environment variable:
     /// - "file" -> Force file-based storage
@@ -606,8 +674,7 @@ impl CachedKeychain {
         Self::auto_or_file(lr_utils::paths::secrets_file()?)
     }
 
-    /// Like [`Self::auto`], with another file for file-based storage. Every
-    /// instance caches its whole file, so two in one process need two files.
+    /// Like [`Self::auto`], with another file for file-based storage.
     pub fn auto_or_file(secrets_path: std::path::PathBuf) -> AppResult<Self> {
         // Check environment variable first (allows override)
         match std::env::var("LOCALROUTER_KEYCHAIN").as_deref() {
@@ -631,7 +698,9 @@ impl CachedKeychain {
 
         #[cfg(not(debug_assertions))]
         {
-            let _ = secrets_path;
+            if crate::handover::uses_file(&secrets_path) {
+                return Self::file(secrets_path);
+            }
             debug!("Using system keyring for secure storage");
             Ok(Self::system())
         }
@@ -1352,5 +1421,25 @@ mod credential_file_error_privacy_tests {
         assert_eq!(both.get("s", "new").unwrap().as_deref(), Some("2"));
         both.delete("s", "old").unwrap();
         assert_eq!(both.get("s", "old").unwrap(), None);
+    }
+
+    #[test]
+    fn instances_on_one_file_keep_each_others_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secrets.json");
+        let [one, two] = [(); 2].map(|()| FileKeychain::new(path.clone()).unwrap());
+        one.store("s", "a", "1").unwrap();
+        two.store("s", "b", "2").unwrap();
+        one.store("s", "c", "3").unwrap();
+        one.delete("s", "a").unwrap();
+        for keychain in [&one, &two] {
+            assert_eq!(keychain.get("s", "a").unwrap(), None);
+            assert_eq!(keychain.get("s", "b").unwrap().as_deref(), Some("2"));
+            assert_eq!(keychain.get("s", "c").unwrap().as_deref(), Some("3"));
+        }
+        // An unreadable file is not replaced.
+        fs::write(&path, "{ broken").unwrap();
+        assert!(one.store("s", "d", "4").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{ broken");
     }
 }

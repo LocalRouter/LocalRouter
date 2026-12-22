@@ -6,6 +6,7 @@
 //! [`Backend::deliver`]. Neither side can tell the two kinds apart.
 
 mod relay;
+pub mod service;
 mod store;
 
 use std::sync::Arc;
@@ -227,7 +228,19 @@ impl Backend {
     /// Bring up the server used last.
     pub async fn start(self: &Arc<Self>) {
         let _switching = self.switching.lock().await;
-        let entry = self.store.active();
+        let mut entry = self.store.active();
+        if entry.kind == ServerKind::Builtin && Self::has_service() {
+            // Both cannot run. An install or removal was cut short.
+            match self.store.add_local(service::NAME) {
+                Ok(local) => {
+                    if let Err(e) = self.store.set_active(&local.id) {
+                        warn!("The next start will look for the service again: {e}");
+                    }
+                    entry = local;
+                }
+                Err(e) => warn!("The background service is not in the list of servers: {e}"),
+            }
+        }
         if entry.kind == ServerKind::Builtin {
             if let Err(e) = self.start_builtin(&entry).await {
                 error!("The built-in server did not start: {e}");
@@ -243,6 +256,18 @@ impl Backend {
     pub async fn switch(self: &Arc<Self>, id: &str) -> Result<(), String> {
         let _switching = self.switching.lock().await;
         let entry = self.store.find(id).ok_or("There is no such server")?;
+        if entry.kind == ServerKind::Builtin && Self::has_service() {
+            return Err(
+                "The background service runs instead of the built-in server. \
+                 Remove it first, under Settings > Servers."
+                    .into(),
+            );
+        }
+        self.switch_to(&entry).await
+    }
+
+    /// [`Self::switch`] while the server may change.
+    async fn switch_to(self: &Arc<Self>, entry: &ServerEntry) -> Result<(), String> {
         info!("Switching to {:?} server {}", entry.kind, entry.name);
         let current = self.status();
         let same = current.server_id == entry.id;
@@ -252,9 +277,9 @@ impl Backend {
             }
             // Starts next to the current server, which is only left once
             // this one runs.
-            if let Err(e) = self.start_builtin(&entry).await {
+            if let Err(e) = self.start_builtin(entry).await {
                 if same {
-                    self.failed(&entry, e.clone());
+                    self.failed(entry, e.clone());
                 }
                 return Err(e);
             }
@@ -264,9 +289,7 @@ impl Backend {
                     retry.notify_one();
                 }
             }
-            let entered = enter(&self.store, &entry)
-                .await
-                .map_err(|e| e.to_string())?;
+            let entered = enter(&self.store, entry).await.map_err(|e| e.to_string())?;
             if same && current.state == ConnectionState::Connected {
                 return Ok(());
             }
@@ -274,6 +297,12 @@ impl Backend {
             self.end_session(Session::None).await;
             self.follow(entry.clone(), Some(entered));
         }
+        self.switched(entry);
+        Ok(())
+    }
+
+    /// Show the server that is in use now, and remember it.
+    fn switched(self: &Arc<Self>, entry: &ServerEntry) {
         if let Err(e) = self.store.set_active(&entry.id) {
             warn!("The next start will use the previous server: {e}");
         }
@@ -287,7 +316,6 @@ impl Backend {
         }
         // Approvals may have been announced before their popups were closed.
         self.show_pending_approvals();
-        Ok(())
     }
 
     /// Use the changed settings of the server in use.
@@ -517,9 +545,16 @@ impl Backend {
         ConfigManager::load().await.map_err(|e| e.to_string())
     }
 
-    /// When a client last used the built-in gateway, and how many requests
-    /// are in progress. Restarting the app interrupts no other server.
-    pub fn activity(&self) -> (DateTime<Utc>, usize) {
+    /// When a client last used the gateway that an update of the app
+    /// interrupts, and how many requests are in progress. That is the
+    /// built-in one or the background service, which restarts with the app.
+    pub async fn activity(&self) -> (DateTime<Utc>, usize) {
+        if Self::has_service() {
+            let activity = self.service_activity().await;
+            return activity.map_or((self.started_at, 0), |activity| {
+                (activity.last_request_at, activity.pending_requests)
+            });
+        }
         let store = match &*self.route.borrow() {
             Route::Builtin(core) => core
                 .try_state::<Arc<lr_server::ServerManager>>()

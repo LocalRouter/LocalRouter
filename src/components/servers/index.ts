@@ -1,3 +1,4 @@
+export { BackgroundServiceDialog } from "./BackgroundServiceDialog"
 export { ConnectionBanner } from "./ConnectionBanner"
 export { CopyButton } from "./CopyButton"
 export { PathPickerDialog } from "./PathPickerDialog"

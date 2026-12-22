@@ -138,6 +138,10 @@ impl ServerStore {
             .collect()
     }
 
+    pub fn builtin(&self) -> ServerEntry {
+        self.list().swap_remove(0)
+    }
+
     pub fn find(&self, id: &str) -> Option<ServerEntry> {
         self.list().into_iter().find(|entry| entry.id == id)
     }

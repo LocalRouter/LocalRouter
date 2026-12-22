@@ -81,8 +81,9 @@ disables its built-in updater, so upgrades always flow through the channel you
 installed from. See [`packaging/`](packaging/README.md) for how each channel is
 published.
 
-LocalRouter can also run without a window (`localrouterd`), on the same or
-another machine, controlled from the desktop app or a browser. See
+The gateway can keep running without the app: **Settings → Servers → Install as
+background service**. A server can also run on another machine (`localrouterd`),
+controlled from the desktop app or a browser. See
 [Running LocalRouter as a separate server](docs/REMOTE_SERVER.md).
 
 ---

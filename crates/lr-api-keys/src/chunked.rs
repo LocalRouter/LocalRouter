@@ -78,8 +78,10 @@ pub(crate) const PLATFORM_LIMIT: Option<EntryLimit> = None;
 
 /// Account holding part `index` (1-based) of a chunked secret.
 pub(crate) fn chunk_account(account: &str, index: usize) -> String {
-    format!("{account}#localrouter-chunk-{index}")
+    format!("{account}{CHUNK_SEPARATOR}{index}")
 }
+
+pub(crate) const CHUNK_SEPARATOR: &str = "#localrouter-chunk-";
 
 /// Store `secret`, splitting it across entries when it exceeds `limit`.
 pub(crate) fn store<S: RawEntryStore + ?Sized>(

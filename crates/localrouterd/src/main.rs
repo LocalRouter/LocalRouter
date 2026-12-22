@@ -15,7 +15,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use lr_config::{ConfigManager, ControlTls};
 use lr_control::{EndpointFile, Grant};
 use lr_core::api::{settings, ControlOptions, UiAssets};
-use lr_core::Core;
+use lr_core::{service, Core};
 use tracing::{info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -111,7 +111,7 @@ fn grant(name: &str) -> Result<Grant, String> {
 // Not async: the core owns a runtime of its own.
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    use_file_keychain();
+    service::use_file_keychain();
     let runtime = || tokio::runtime::Runtime::new();
     if cli.mcp_bridge {
         init_logging();
@@ -122,15 +122,6 @@ fn main() -> anyhow::Result<()> {
         Some(Command::Run(args)) => run(args),
         Some(Command::Token(command)) => runtime()?.block_on(token(command)),
         Some(Command::Info) => show_info(),
-    }
-}
-
-/// On Linux the system keychain is the kernel's keyring, which is emptied when
-/// the user logs out or the machine restarts. A service must outlive both, so
-/// credentials go to a file only its user can read.
-fn use_file_keychain() {
-    if cfg!(target_os = "linux") && std::env::var_os("LOCALROUTER_KEYCHAIN").is_none() {
-        std::env::set_var("LOCALROUTER_KEYCHAIN", "file");
     }
 }
 
@@ -149,21 +140,11 @@ fn init_logging() {
 
 fn run(args: RunArgs) -> anyhow::Result<()> {
     init_logging();
-    // Listen for signals first: one may arrive while the core starts.
-    let signals = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()?;
-    let stop = signals.block_on(async { stop_signal() })?;
-    let stop = signals.spawn(stop);
-    // As in the desktop app: runs alongside the start.
-    lr_utils::binary::warm_shell_env();
-
     let ui = ui::find(args.ui_dir)?;
     if ui.is_none() {
         info!("No browser UI installed; use the LocalRouter app to control this server");
     }
-    let core = Core::start(ControlOptions {
+    let options = ControlOptions {
         required: true,
         host: args.control_host,
         port: args.control_port,
@@ -172,12 +153,8 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
             Tls::SelfSigned => ControlTls::SelfSigned,
         }),
         ui: ui.map(|ui| Arc::new(ui) as Arc<dyn UiAssets>),
-    })?;
-    announce(&core);
-
-    signals.block_on(stop)?;
-    core.shutdown();
-    Ok(())
+    };
+    service::run(options, None, announce)
 }
 
 /// Tell the user how to connect, as far as there is something left to do.
@@ -199,26 +176,6 @@ fn announce(core: &Core) {
              localrouterd token create <name>"
         );
     }
-}
-
-/// Resolves when the process is asked to stop.
-fn stop_signal() -> std::io::Result<impl std::future::Future<Output = ()> + Send + 'static> {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut terminate = signal(SignalKind::terminate())?;
-        let mut interrupt = signal(SignalKind::interrupt())?;
-        Ok(async move {
-            tokio::select! {
-                _ = terminate.recv() => {}
-                _ = interrupt.recv() => {}
-            }
-        })
-    }
-    #[cfg(not(unix))]
-    Ok(async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
 }
 
 /// Tokens are part of the configuration. A running server notices the edit.

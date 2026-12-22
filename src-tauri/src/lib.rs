@@ -5,6 +5,7 @@
 //! choice of which server they control.
 
 pub mod backend;
+pub mod background;
 pub mod cli;
 pub mod instance;
 pub mod ui;
@@ -30,3 +31,12 @@ pub use lr_types as types;
 pub use lr_utils as utils;
 
 pub use lr_replay as replay;
+
+/// What is logged unless `RUST_LOG` says otherwise.
+pub fn log_filter() -> tracing_subscriber::EnvFilter {
+    tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        "localrouter=info,lr_core=info,lr_mcp=info,lr_server=info,lr_providers=info,\
+         lr_clients=info,lr_router=info"
+            .into()
+    })
+}

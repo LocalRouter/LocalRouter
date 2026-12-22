@@ -2,6 +2,7 @@ import { useState, useEffect } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { check, Update } from "@tauri-apps/plugin-updater"
 import { relaunch } from "@tauri-apps/plugin-process"
+import { installUpdate } from "@/lib/install-update"
 import { toast } from "sonner"
 import { RefreshCw, Download, SkipForward, Package } from "lucide-react"
 import { Button } from "@/components/ui/Button"
@@ -144,7 +145,7 @@ export function UpdatesTab() {
     setIsDownloading(true)
 
     try {
-      await updateAvailable.downloadAndInstall((event) => {
+      await installUpdate(updateAvailable, (event) => {
         switch (event.event) {
           case "Started":
             setDownloadProgress(0)
@@ -208,7 +209,7 @@ export function UpdatesTab() {
     setIsDownloading(true)
 
     try {
-      await skippedUpdate.downloadAndInstall((event) => {
+      await installUpdate(skippedUpdate, (event) => {
         switch (event.event) {
           case "Started":
             setDownloadProgress(0)

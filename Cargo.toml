@@ -37,6 +37,7 @@ members = [
     "crates/lr-core",
     "crates/lr-core-macros",
     "crates/lr-control",
+    "crates/lr-service",
     "crates/localrouterd",
 ]
 resolver = "2"
@@ -78,6 +79,7 @@ lr-truststore = { path = "crates/lr-truststore" }
 lr-events = { path = "crates/lr-events" }
 lr-core = { path = "crates/lr-core" }
 lr-control = { path = "crates/lr-control" }
+lr-service = { path = "crates/lr-service" }
 lr-core-macros = { path = "crates/lr-core-macros" }
 lr-catalog = { path = "crates/lr-catalog" }
 lr-config = { path = "crates/lr-config" }

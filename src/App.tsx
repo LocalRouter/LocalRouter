@@ -24,7 +24,8 @@ import { JsonRepairView } from './views/json-repair'
 import { SecretScanningView } from './views/secret-scanning'
 import { MarketplaceView } from './views/marketplace'
 import { OptimizeOverviewView } from './views/optimize-overview'
-import { PathPickerDialog, ServerFormDialog, SwitchServerDialog } from './components/servers'
+import { installUpdate } from './lib/install-update'
+import { BackgroundServiceDialog, PathPickerDialog, ServerFormDialog, SwitchServerDialog } from './components/servers'
 import { serverConnection, useServerConnection } from './hooks/useServerConnection'
 import { ClientCreationWizard } from './components/wizard/ClientCreationWizard'
 
@@ -269,7 +270,7 @@ function App() {
           const update = await check()
           if (update?.available) {
             toast.info(`Installing update ${update.version}...`)
-            await update.downloadAndInstall()
+            await installUpdate(update)
             await invoke('set_update_notification', { available: false })
             await relaunch()
           } else {
@@ -456,6 +457,7 @@ function App() {
       />
 
       <SwitchServerDialog />
+      <BackgroundServiceDialog />
       <ServerFormDialog />
       <PathPickerDialog />
     </>

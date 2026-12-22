@@ -23,7 +23,8 @@ interface ServerMenuProps {
 
 /** Lists every server; picking one switches to it. */
 export function ServerMenu({ children, onManageServers, side = "bottom", align = "start" }: ServerMenuProps) {
-  const { status, servers, currentId, detected, switchingTo, addingLocal } = useServerConnection()
+  const { status, servers, currentId, detected, switchingTo, addingLocal, serviceTask } = useServerConnection()
+  const busy = switchingTo !== null || serviceTask !== null
 
   return (
     // Not modal: items open dialogs, which must not inherit the menu's locks.
@@ -43,7 +44,7 @@ export function ServerMenu({ children, onManageServers, side = "bottom", align =
         {servers.map((server) => (
           <DropdownMenuItem
             key={server.id}
-            disabled={switchingTo !== null}
+            disabled={busy}
             onSelect={() => {
               if (server.id !== currentId) void serverConnection.requestSwitch(server)
             }}
@@ -62,7 +63,7 @@ export function ServerMenu({ children, onManageServers, side = "bottom", align =
         ))}
         {detected && !detected.added_id && (
           <DropdownMenuItem
-            disabled={addingLocal || switchingTo !== null}
+            disabled={addingLocal || busy}
             onSelect={() => void serverConnection.connectToDetected()}
           >
             <MonitorCheck className="mr-2 h-4 w-4 shrink-0 text-muted-foreground" />

@@ -15,6 +15,7 @@ pub mod dispatch;
 pub mod host;
 pub mod launcher;
 pub mod lock;
+pub mod service;
 mod startup;
 
 pub use crate::core::{Core, StartError};

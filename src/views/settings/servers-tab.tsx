@@ -22,6 +22,7 @@ import { serverConnection, useServerConnection } from "@/hooks/useServerConnecti
 import { grantsLabel, statusLabel } from "@/lib/server-connection"
 import type { RemoveServerParams, ServerEntry } from "@/types/tauri-commands"
 import { errorMessage } from "@/utils/errors"
+import { BackgroundServiceCard } from "./background-service-card"
 import { RemoteControlSettings } from "./remote-control-settings"
 
 export function ServersTab() {
@@ -58,12 +59,14 @@ function BrowserSession() {
 }
 
 function AppServers() {
-  const { status, servers, currentId, detected, switchingTo, addingLocal } = useServerConnection()
+  const { status, servers, currentId, detected, switchingTo, addingLocal, service, serviceTask } = useServerConnection()
+  const busy = switchingTo !== null || serviceTask !== null
   const [removing, setRemoving] = useState<ServerEntry | null>(null)
 
   useEffect(() => {
     void serverConnection.refreshServers()
     void serverConnection.detectLocal()
+    void serverConnection.refreshService()
   }, [])
 
   const removeServer = async (server: ServerEntry) => {
@@ -124,7 +127,7 @@ function AppServers() {
                     {!isCurrent && (
                       <Button
                         variant="outline"
-                        disabled={switchingTo !== null}
+                        disabled={busy}
                         onClick={() => void serverConnection.requestSwitch(server)}
                       >
                         {switchingTo === server.id && <Loader2 className="h-3 w-3 mr-1 animate-spin" />}
@@ -141,15 +144,18 @@ function AppServers() {
                         >
                           <Pencil className="h-3 w-3" />
                         </Button>
-                        <Button
-                          variant="ghost"
-                          title={isCurrent ? "Switch to another server before removing this one" : "Remove"}
-                          aria-label={`Remove ${server.name}`}
-                          disabled={isCurrent}
-                          onClick={() => setRemoving(server)}
-                        >
-                          <Trash2 className="h-3 w-3" />
-                        </Button>
+                        {/* The background service has its own way to be removed. */}
+                        {!(server.kind === "local" && service?.installed) && (
+                          <Button
+                            variant="ghost"
+                            title={isCurrent ? "Switch to another server before removing this one" : "Remove"}
+                            aria-label={`Remove ${server.name}`}
+                            disabled={isCurrent}
+                            onClick={() => setRemoving(server)}
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </Button>
+                        )}
                       </>
                     )}
                   </div>
@@ -168,7 +174,7 @@ function AppServers() {
               </div>
               <Button
                 variant="outline"
-                disabled={addingLocal || switchingTo !== null}
+                disabled={addingLocal || busy}
                 onClick={() => void serverConnection.connectToDetected()}
               >
                 {addingLocal && <Loader2 className="h-3 w-3 mr-1 animate-spin" />}
@@ -178,6 +184,8 @@ function AppServers() {
           )}
         </CardContent>
       </Card>
+
+      <BackgroundServiceCard />
 
       <RemoteControlSettings />
 

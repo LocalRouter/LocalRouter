@@ -4,15 +4,14 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use lr_control::{probe_certificate, Client, ClientError, Grant, Target};
+use lr_control::{Client, ClientError, Grant, Target};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, State};
 
 use super::{popup_activation, tray};
-use crate::backend::{
-    local_endpoint, Backend, ConnectionStatus, ServerEntry, ServerKind, SERVERS_CHANGED,
-};
+use crate::backend::service::{running_local_server, BackgroundService};
+use crate::backend::{Backend, ConnectionStatus, ServerEntry, ServerKind, SERVERS_CHANGED};
 
 /// Registers the commands below, and lists their names.
 macro_rules! host_commands {
@@ -35,6 +34,12 @@ host_commands![
     detect_local_server,
     add_local_server,
     switch_server,
+    get_background_service,
+    install_background_service,
+    remove_background_service,
+    restart_background_service,
+    prepare_update,
+    resume_after_failed_update,
     get_gateway_base_url,
     await_oauth_sign_in,
     set_start_on_boot,
@@ -246,16 +251,9 @@ pub async fn remove_server(
 pub async fn detect_local_server(
     backend: State<'_, Arc<Backend>>,
 ) -> Result<Option<DetectedServer>, String> {
-    let Some(endpoint) = local_endpoint() else {
+    let Some(endpoint) = running_local_server().await else {
         return Ok(None);
     };
-    // The file outlives a server that was killed.
-    if probe_certificate(&endpoint.url, endpoint.fingerprint.as_deref())
-        .await
-        .is_err()
-    {
-        return Ok(None);
-    }
     Ok(Some(DetectedServer {
         url: endpoint.url,
         version: endpoint.version,
@@ -277,6 +275,59 @@ pub async fn add_local_server(
 #[tauri::command]
 pub async fn switch_server(id: String, backend: State<'_, Arc<Backend>>) -> Result<(), String> {
     backend.switch(&id).await
+}
+
+/// The service that keeps the gateway running without this app.
+#[tauri::command]
+pub async fn get_background_service(
+    backend: State<'_, Arc<Backend>>,
+) -> Result<BackgroundService, String> {
+    backend.background_service().await
+}
+
+/// Move the server of this computer into the background service.
+#[tauri::command]
+pub async fn install_background_service(
+    app: AppHandle,
+    backend: State<'_, Arc<Backend>>,
+) -> Result<(), String> {
+    let result = backend.install_service().await;
+    servers_changed(&app);
+    result
+}
+
+/// Move the server of this computer back into this app.
+#[tauri::command]
+pub async fn remove_background_service(
+    app: AppHandle,
+    backend: State<'_, Arc<Backend>>,
+) -> Result<(), String> {
+    let result = backend.remove_service().await;
+    servers_changed(&app);
+    result
+}
+
+#[tauri::command]
+pub async fn restart_background_service(
+    app: AppHandle,
+    backend: State<'_, Arc<Backend>>,
+) -> Result<(), String> {
+    let result = backend.restart_service().await;
+    servers_changed(&app);
+    result
+}
+
+/// Call this between downloading an update and installing it.
+#[tauri::command]
+pub async fn prepare_update(backend: State<'_, Arc<Backend>>) -> Result<(), String> {
+    backend.prepare_update().await
+}
+
+/// Undo [`prepare_update`] when the installation failed.
+#[tauri::command]
+pub async fn resume_after_failed_update(backend: State<'_, Arc<Backend>>) -> Result<(), String> {
+    backend.resume_after_failed_update().await;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

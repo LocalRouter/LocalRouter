@@ -154,7 +154,8 @@ Backend logic lives in `crates/`. `lr-core` is the whole server without a UI.
 Two programs run it: the desktop app (`src-tauri`, a Tauri shell) and
 `localrouterd` (no UI, no Tauri). The desktop app runs the core in its own
 process (the built-in server) or controls another LocalRouter through the
-control API; the user switches in the sidebar. No crate under `crates/` may
+control API; as its background service it runs the core without a window
+(`localrouter --server`); the user switches in the sidebar. No crate under `crates/` may
 depend on Tauri (a test in `lr-events` checks this).
 
 ```
@@ -163,6 +164,7 @@ crates/
 │                   # model, approvals), commands.rs (command table), api/ (control API)
 ├── lr-core-macros/ # #[command] and command_table!
 ├── lr-control/     # Control API: protocol, grants, client
+├── lr-service/     # Background service per system: launchd, systemd, Windows Run key
 ├── localrouterd/   # The server as a program of its own, for machines without a UI
 ├── lr-events/      # EventSink: how crates tell UIs about changes
 ├── lr-server/      # Axum, OpenAI API, OpenAPI (routes/, middleware/, openapi/)
@@ -176,7 +178,9 @@ crates/
 └── ...             # skills, memory, guardrails, oauth, types, utils, more
 
 src-tauri/src/
-├── backend/        # Saved servers, switching, connection, relay to a remote gateway
+├── backend/        # Saved servers, switching, connection, relay to a remote gateway,
+│                   # installing the background service
+├── background.rs   # Server mode of the app (`--server`)
 ├── ui/             # Commands of this machine, tray, approval windows
 ├── updater/        # App updates
 └── cli.rs          # CLI entry

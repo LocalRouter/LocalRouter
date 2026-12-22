@@ -8,7 +8,8 @@ another one.
 There are two ways to get a server that others can control:
 
 - **`localrouterd`**, a program without a UI. Use it on a machine without a
-  display, in a container, or as a background service.
+  display or in a container. To keep the server of your own computer running
+  without the app, use the app's [background service](#background-service).
 - **A desktop app with remote control turned on.** Use it to control the
   LocalRouter on your workstation from another machine.
 
@@ -169,35 +170,55 @@ warning.
 
 A desktop app with remote control turned on serves the browser UI too.
 
-## Server on the same machine
+## Background service
 
-You can run `localrouterd` as a background service and use the desktop app only
-as its UI. The gateway then keeps running when you quit the app.
+The desktop app can move this computer's server into a background service. The
+gateway then starts when you log in and keeps running when you quit the app.
 
-Only one server can use a configuration folder (`~/.localrouter`) at a time. To
-move from the built-in server to a service with the same settings:
+Open **Settings → Servers** and choose **Install as background service**. The
+app stops its built-in server, starts the service and controls it from then
+on. Apps keep working, because the gateway address, the settings and the keys
+stay the same. **Remove service** moves the server back into the app.
+Switching to the built-in server offers the same, because only one of the two
+can run. After you remove the service, the app always uses its built-in server.
 
-1. Quit the desktop app.
-2. Start the service. See [packaging/service](../packaging/service/README.md).
-3. Open the desktop app. It reports that its built-in server did not start,
-   because the folder is in use.
-4. In the server switcher, choose **Connect to the server running on this
-   computer**.
+The service is the app's own program, started with `--server`:
 
-This needs no token and no fingerprint check: the app reads both from a file
-that only your user can read. Apps keep working, because the gateway address
-and the clients' keys are the same.
+| | macOS | Linux | Windows |
+| --- | --- | --- | --- |
+| Registered as | launchd agent `ai.localrouter.server` | systemd user unit `localrouter-server.service` | `LocalRouter Server` in the registry's `Run` key |
+| After a crash | restarts | restarts | starts with the app, or when you log in |
 
-To go back, stop the service first, then switch to the built-in server.
+- It runs while you are logged in. On Linux, `loginctl enable-linger` keeps it
+  running without a login session.
+- After an update of the app it restarts with the new version, once no request
+  is in progress.
+- Its log is `~/.localrouter/logs/server.log`.
+- The control address is always on, by default for this computer only.
+- Remove the service before you uninstall the app.
 
-**API keys on Linux.** The desktop app saves API keys in the system keyring,
-and `localrouterd` saves them in `~/.localrouter/secrets.json`, because the
-keyring is emptied when the machine restarts. Enter the keys again
-after you switch, or start the desktop app with `LOCALROUTER_KEYCHAIN=file`
-from the beginning.
+The Flatpak, Snap, Docker and Nix packages cannot install it, and neither can
+a Linux system without systemd. There, run `localrouterd` yourself.
 
-**API keys on macOS.** macOS can ask once per key whether `localrouterd` may
-use it. The question appears on the screen of the server's Mac.
+**API keys on Linux.** The desktop app saves API keys in the kernel's keyring,
+which is emptied when the machine restarts. Installing the service copies them
+to `~/.localrouter/secrets.json`, which only your user can read. The app uses
+that file from then on, also after you remove the service.
+
+### localrouterd on the same machine
+
+You can also run `localrouterd` yourself, for example as a
+[service](../packaging/service/README.md) for a user without the desktop app.
+Only one server can use a configuration folder (`~/.localrouter`) at a time, so
+quit the desktop app before you start it. The app then reports that its
+built-in server did not start. In the server switcher, choose **Connect to the
+server running on this computer**. This needs no token and no fingerprint
+check: the app reads both from a file that only your user can read.
+
+To go back, stop `localrouterd` first, then switch to the built-in server.
+
+On macOS the system can ask once per API key whether `localrouterd` may use
+it. The question appears on the screen of the server's Mac.
 
 To run a second, independent server, set `LOCALROUTER_ENV=<name>`. It then uses
 `~/.localrouter-<name>`. Give it other gateway and control ports, and add it to
@@ -249,6 +270,9 @@ the desktop app with its address and a token.
 
 **"Another LocalRouter is already running with this configuration folder"**:
 quit the desktop app or stop the service that uses it.
+
+**The background service does not start**: the app shows the reason, and
+`~/.localrouter/logs/server.log` has more. Port 3627 must be free.
 
 **The app rejects an `http://` address**: only addresses of the same machine
 can be used without encryption. Use `https://`.

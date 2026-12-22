@@ -35,6 +35,14 @@ It refuses to emit a file with an unresolved placeholder, and treats a missing
 release asset as fatal — an empty checksum would otherwise sail through and
 produce a manifest that fails verification on the user's machine.
 
+### The app's background service
+
+The desktop app can register itself (`localrouter --server`) as a launchd
+agent, a systemd user unit or a Windows `Run` entry
+(`src-tauri/src/backend/service.rs`, `crates/lr-service`). No package installs
+or contains anything for it. A package whose program has no stable path must be
+refused in `backend/service.rs`.
+
 ### localrouterd: the server without a UI
 
 `build-binaries` (release.yml) also builds `localrouterd` for every platform.

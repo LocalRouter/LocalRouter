@@ -503,6 +503,8 @@ which scans every `crates/*/Cargo.toml`.
    bundle **ship `localrouterd`** and offer "Install as background service"
    (launchd / systemd user unit / Windows service) from the switcher, or
    should users install the service separately?
+   **Decided and built**: the app installs a service that runs its own
+   program, see [2026-12-22-BACKGROUND_SERVICE.md](2026-12-22-BACKGROUND_SERVICE.md).
 
 ## Execution steps
 
