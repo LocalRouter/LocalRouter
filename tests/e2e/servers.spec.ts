@@ -47,20 +47,20 @@ async function switchToHomeServer(page: Page) {
 
 test('the switcher asks before leaving the built-in server', async ({ page }, testInfo) => {
   await page.goto('/demo')
-  await expect(switcher(page)).toHaveAccessibleName(/This computer.*Connected/)
+  await expect(switcher(page)).toHaveAccessibleName(/Built-in server.*Connected/)
   await switcher(page).click()
-  await expect(page.getByRole('menuitem', { name: /This computer/ }).getByLabel('Current server')).toBeVisible()
+  await expect(page.getByRole('menuitem', { name: /Built-in server/ }).getByLabel('Current server')).toBeVisible()
   await expect(page.getByRole('menuitem', { name: /Connect to the server running on this computer/ })).toBeVisible()
   await page.screenshot({ path: testInfo.outputPath('switcher.png') })
   await page.getByRole('menuitem', { name: /Home server/ }).click()
   await expect(page.getByRole('alertdialog')).toContainText('Apps that use this computer’s gateway')
   await page.getByRole('alertdialog').getByRole('button', { name: 'Cancel' }).click()
-  await expect(switcher(page)).toHaveAccessibleName(/This computer/)
+  await expect(switcher(page)).toHaveAccessibleName(/Built-in server/)
   await switchToHomeServer(page)
   // Going back needs no confirmation.
   await switcher(page).click()
-  await page.getByRole('menuitem', { name: /This computer/ }).click()
-  await expect(switcher(page)).toHaveAccessibleName(/This computer.*Connected/)
+  await page.getByRole('menuitem', { name: /Built-in server/ }).click()
+  await expect(switcher(page)).toHaveAccessibleName(/Built-in server.*Connected/)
 })
 
 test('a failed switch keeps the current server and says why', async ({ page }) => {
@@ -71,7 +71,7 @@ test('a failed switch keeps the current server and says why', async ({ page }) =
   await page.getByRole('alertdialog').getByRole('button', { name: 'Switch' }).click()
   await expect(page.getByText('Could not connect to Home server')).toBeVisible()
   await expect(page.getByText('Connection refused', { exact: true })).toBeVisible()
-  await expect(switcher(page)).toHaveAccessibleName(/This computer/)
+  await expect(switcher(page)).toHaveAccessibleName(/Built-in server/)
 })
 
 test('the collapsed sidebar still switches servers', async ({ page }, testInfo) => {
@@ -202,7 +202,7 @@ for (const [state, title] of [
   test(`a ${state} server is explained even when every server command fails`, async ({ page }, testInfo) => {
     const builtin = state === 'failed'
     const status = {
-      server_id: builtin ? 'builtin' : 'home', server_name: builtin ? 'This computer' : 'Home server',
+      server_id: builtin ? 'builtin' : 'home', server_name: builtin ? 'Built-in server' : 'Home server',
       kind: builtin ? 'builtin' : 'remote', state, error: 'The exact reason', version: null, os: null,
       same_machine: builtin, grants: null,
     }

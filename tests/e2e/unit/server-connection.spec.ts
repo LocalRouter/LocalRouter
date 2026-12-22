@@ -18,11 +18,11 @@ import {
   resolveControlDraft,
 } from '../../../src/lib/control-settings'
 
-const builtin: ServerEntry = { id: 'builtin', name: 'This computer', kind: 'builtin', url: null, fingerprint: null, active: true }
+const builtin: ServerEntry = { id: 'builtin', name: 'Built-in server', kind: 'builtin', url: null, fingerprint: null, active: true }
 const home: ServerEntry = { id: 'home', name: 'Home server', kind: 'remote', url: 'https://10.0.0.2:3627', fingerprint: 'AB:CD', active: false }
 
 const status = (patch: Partial<ConnectionStatus> = {}): ConnectionStatus => ({
-  server_id: 'builtin', server_name: 'This computer', kind: 'builtin', state: 'connected', error: null,
+  server_id: 'builtin', server_name: 'Built-in server', kind: 'builtin', state: 'connected', error: null,
   version: '1.0.0', os: 'macos', same_machine: true, grants: null, ...patch,
 })
 const homeStatus = (patch: Partial<ConnectionStatus> = {}) =>
@@ -102,7 +102,7 @@ test('a switch reports progress, runs once at a time and surfaces the rejection'
   await switching
   expect(store.getSnapshot().switchingTo).toBeNull()
   expect(store.getSnapshot().status?.server_id).toBe('home')
-  expect(errors).toEqual([['Could not connect to This computer', 'connection refused']])
+  expect(errors).toEqual([['Could not connect to Built-in server', 'connection refused']])
 })
 
 test('the detected local server is paired and then switched to', async () => {

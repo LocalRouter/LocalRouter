@@ -3,7 +3,7 @@
  * arrow (a ring open at the upper right, with an arrowhead at the gap's right
  * end), with a dot in its middle when LocalRouter uses resets automatically
  * at the limit. Same shapes as `reset_mark_shape` in
- * src-tauri/src/ui/tray_graph.rs, in its 12 × 11 box.
+ * crates/lr-core/src/control/tray_graph.rs, in its 12 × 11 box.
  */
 export function ResetMarkIcon({ armed = false, className }: { armed?: boolean; className?: string }) {
   return (

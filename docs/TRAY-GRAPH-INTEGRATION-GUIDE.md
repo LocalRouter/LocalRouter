@@ -6,14 +6,14 @@ The tray graph implementation has been fixed and tested. The final step is to in
 
 ## Files Modified (Already Complete)
 
-1. **`src-tauri/src/ui/tray.rs`** - Core implementation fixed
+1. **`crates/lr-core/src/control/tray.rs`** - Core implementation fixed
    - Added `accumulated_tokens` field to `TrayGraphManager`
    - Added `record_tokens()` public method
    - Fixed Fast mode to use only real-time tokens (no metrics)
    - Fixed Medium mode to use metrics for initial load only
    - Fixed interpolation bug that caused 13.7% data loss
 
-2. **`src-tauri/src/ui/tray_graph.rs`** - Graph generation (unchanged)
+2. **`crates/lr-core/src/control/tray_graph.rs`** - Graph generation (unchanged)
 
 3. **Tests** - All 22 comprehensive tests passing ✅
 

@@ -34,7 +34,7 @@ const newId = () => crypto.randomUUID()
 const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString()
 
 let servers: Omit<ServerEntry, 'active'>[] = [
-  { id: 'builtin', name: 'This computer', kind: 'builtin', url: null, fingerprint: null },
+  { id: 'builtin', name: 'Built-in server', kind: 'builtin', url: null, fingerprint: null },
   {
     id: '5b0f8f3e-6f0c-4c1e-9d0a-2f6a7f1f6c11',
     name: 'Home server',

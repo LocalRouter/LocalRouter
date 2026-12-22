@@ -845,7 +845,7 @@ export function AppearanceTab() {
   }
 
   const calculateTimeWindow = (refreshRateSecs: number): string => {
-    // 30 bars per panel (see GRAPH_WIDTH in src-tauri/src/ui/tray_graph.rs)
+    // 30 bars per panel (see GRAPH_WIDTH in crates/lr-core/src/control/tray_graph.rs)
     const totalSecs = 30 * refreshRateSecs
     if (totalSecs < 60) {
       return `${totalSecs} seconds`
