@@ -3,13 +3,13 @@
 //! Writes MCP request/response logs in JSON Lines format with automatic daily rotation.
 
 use chrono::{DateTime, Utc};
+use lr_events::{EventSlot, SharedEventSink};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tauri::Emitter;
 use tracing::{info, warn};
 
 use lr_types::{AppError, AppResult};
@@ -122,8 +122,8 @@ pub struct McpAccessLogger {
     /// Maximum number of days to keep logs
     retention_days: u32,
 
-    /// Optional Tauri app handle for emitting events
-    app_handle: Arc<RwLock<Option<tauri::AppHandle>>>,
+    /// Sink for real-time UI events (attached after host initialization)
+    events: EventSlot,
 
     /// Whether access logging is enabled
     enabled: Arc<RwLock<bool>>,
@@ -149,7 +149,7 @@ impl McpAccessLogger {
             writer: Arc::new(Mutex::new(None)),
             current_date: Arc::new(Mutex::new(String::new())),
             retention_days,
-            app_handle: Arc::new(RwLock::new(None)),
+            events: EventSlot::new(),
             enabled: Arc::new(RwLock::new(enabled)),
         })
     }
@@ -168,9 +168,9 @@ impl McpAccessLogger {
         *self.enabled.write() = enabled;
     }
 
-    /// Set the Tauri app handle for event emission
-    pub fn set_app_handle(&self, handle: tauri::AppHandle) {
-        *self.app_handle.write() = Some(handle);
+    /// Attach the sink that receives `mcp-log-entry` events
+    pub fn set_event_sink(&self, sink: SharedEventSink) {
+        self.events.set(sink);
     }
 
     /// Get the OS-specific log directory (shared with LLM logs)
@@ -221,12 +221,8 @@ impl McpAccessLogger {
     pub fn log(&self, entry: &McpAccessLogEntry) -> AppResult<()> {
         // Skip logging if disabled (but still emit events for real-time UI)
         if !self.is_enabled() {
-            // Still emit Tauri event for real-time UI even when file logging is disabled
-            if let Some(handle) = self.app_handle.read().as_ref() {
-                if let Err(e) = handle.emit("mcp-log-entry", entry) {
-                    warn!("Failed to emit MCP log event: {}", e);
-                }
-            }
+            // Still emit the event for real-time UI even when file logging is disabled
+            self.events.emit("mcp-log-entry", entry);
             return Ok(());
         }
 
@@ -246,12 +242,9 @@ impl McpAccessLogger {
                 .map_err(|e| AppError::Internal(format!("Failed to flush MCP log: {}", e)))?;
         }
 
-        // Emit Tauri event if app handle is available
-        if let Some(handle) = self.app_handle.read().as_ref() {
-            if let Err(e) = handle.emit("mcp-log-entry", entry) {
-                warn!("Failed to emit MCP log event: {}", e);
-            }
-        }
+        // The file line is the event payload: both are `serde_json::to_string(entry)`
+        drop(writer_guard);
+        self.events.emit_json("mcp-log-entry", json);
 
         Ok(())
     }

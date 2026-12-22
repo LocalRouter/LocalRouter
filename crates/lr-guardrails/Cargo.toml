@@ -16,11 +16,9 @@ reqwest = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }
 regex = { workspace = true }
-tauri = { workspace = true, optional = true }
 
 [features]
 default = []
-tauri-support = ["tauri"]
 
 [dev-dependencies]
 tempfile = "3.8"

@@ -19,6 +19,7 @@ pub mod commands_push_relay;
 pub mod commands_reverse_proxy;
 pub mod commands_secret_store;
 pub mod commands_usage;
+pub mod event_sink;
 pub mod health_checks;
 mod input_validation;
 pub mod popup_activation;

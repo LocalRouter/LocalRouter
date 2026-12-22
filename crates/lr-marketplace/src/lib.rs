@@ -82,9 +82,6 @@ pub struct MarketplaceService {
     /// Persistent cache
     cache: RwLock<MarketplaceCache>,
 
-    /// Optional Tauri app handle for event emission
-    app_handle: RwLock<Option<tauri::AppHandle>>,
-
     /// Callback for performing actual MCP server installation
     mcp_install_callback: RwLock<Option<McpInstallCallback>>,
 
@@ -111,7 +108,6 @@ impl MarketplaceService {
             config: RwLock::new(config),
             data_dir,
             cache: RwLock::new(cache),
-            app_handle: RwLock::new(None),
             mcp_install_callback: RwLock::new(None),
             skill_install_callback: RwLock::new(None),
             install_locks: Default::default(),
@@ -140,7 +136,6 @@ impl MarketplaceService {
             config: RwLock::new(config),
             data_dir,
             cache: RwLock::new(cache),
-            app_handle: RwLock::new(None),
             mcp_install_callback: RwLock::new(None),
             skill_install_callback: RwLock::new(None),
             install_locks: Default::default(),
@@ -185,11 +180,6 @@ impl MarketplaceService {
                 warn!("Failed to serialize marketplace cache: {}", e);
             }
         }
-    }
-
-    /// Set the Tauri app handle for event emission
-    pub fn set_app_handle(&self, handle: tauri::AppHandle) {
-        *self.app_handle.write() = Some(handle);
     }
 
     /// Update the marketplace config
@@ -526,7 +516,6 @@ impl Clone for MarketplaceService {
             config: RwLock::new(self.config.read().clone()),
             data_dir: self.data_dir.clone(),
             cache: RwLock::new(self.cache.read().clone()),
-            app_handle: RwLock::new(self.app_handle.read().clone()),
             mcp_install_callback: RwLock::new(self.mcp_install_callback.read().clone()),
             skill_install_callback: RwLock::new(self.skill_install_callback.read().clone()),
             install_locks: self.install_locks.clone(),

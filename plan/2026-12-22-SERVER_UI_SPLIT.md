@@ -277,14 +277,28 @@ Each phase ships independently and leaves Built-in mode fully working.
 
 ### Phase 0 — Decouple core crates from Tauri
 
+**Status: implemented.** `crates/lr-events` provides `EventSink`,
+`EventSinkExt::emit` (serializes with `serde_json::to_string`, as Tauri's
+`Emitter::emit` does), the shared late-bound `EventSlot`, and
+`RecordingSink` for tests. The desktop's `ui::event_sink::TauriEventSink`
+forwards with `Emitter::emit_str`, so webview payloads are byte-identical.
+`set_app_handle` became `set_event_sink` on `ConfigManager`, `SkillManager`,
+`AppState`, `SseConnectionManager`, `AccessLogger`, `McpAccessLogger` and
+`HealthCacheManager`; `CompressionService::download` takes an optional sink.
+`ConfigManager` keeps a plain `Option` (clones taken before the sink is
+attached still do not emit). The unused marketplace handle and the unused
+`lr-guardrails/tauri-support` feature are gone. The guard is the
+`lr-events` integration test `core_crates_do_not_depend_on_a_ui_framework`,
+which scans every `crates/*/Cargo.toml`.
+
 - New `lr-events` (or module in `lr-types`): `EventSink` trait
   (`emit(name, serde_json::Value)`), plus a typed `CoreEvent` enum listing the
   ~30 events with their payload types.
 - Replace every `Option<tauri::AppHandle>` used for emitting in `lr-config`,
   `lr-server`, `lr-providers`, `lr-monitoring`, `lr-compression`,
   `lr-marketplace`, `lr-skills`, `lr-guardrails` with `Arc<dyn EventSink>`.
-- Remove `tauri` from those crates' `Cargo.toml`. CI check:
-  `cargo tree -p lr-server -i tauri` must be empty.
+- Remove `tauri` from those crates' `Cargo.toml`, guarded by a test that
+  fails if any `crates/*/Cargo.toml` declares or enables it.
 - Desktop provides `TauriEventSink(AppHandle)`; tests use a recording sink.
 
 ### Phase 1 — Extract core startup (`lr-core`)

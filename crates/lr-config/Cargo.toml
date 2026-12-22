@@ -9,6 +9,7 @@ description = "Configuration management for LocalRouter"
 
 [dependencies]
 lr-types = { workspace = true }
+lr-events = { workspace = true }
 lr-utils = { workspace = true }
 lr-api-keys = { workspace = true }
 serde = { workspace = true }
@@ -21,7 +22,6 @@ parking_lot = { workspace = true }
 tokio = { workspace = true }
 notify = { workspace = true }
 dirs = { workspace = true }
-tauri = { workspace = true }
 shell-words = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }

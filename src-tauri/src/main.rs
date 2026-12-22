@@ -728,8 +728,11 @@ async fn run_gui_mode() -> anyhow::Result<()> {
         .setup(move |app| {
             info!("Tauri app initialized");
 
-            // Set app handle on config manager for event emission
-            config_manager.set_app_handle(app.handle().clone());
+            // One sink delivers every core event to the webview.
+            let event_sink = ui::event_sink::TauriEventSink::shared(app.handle().clone());
+
+            // Attach the event sink to the config manager
+            config_manager.set_event_sink(event_sink.clone());
 
             // Sync the OS launch-at-login state with the config setting
             // (default on). The OS state can drift (e.g. removed via macOS
@@ -913,7 +916,7 @@ async fn run_gui_mode() -> anyhow::Result<()> {
 
             // Initialize skill manager and script executor
             let mut skill_manager = skills::SkillManager::new();
-            skill_manager.set_app_handle(app.handle().clone());
+            skill_manager.set_event_sink(event_sink.clone());
             let skills_config = config_manager.get().skills.clone();
             skill_manager.initial_scan(&skills_config.paths, &skills_config.disabled_skills);
             skill_manager.start_cleanup_task();
@@ -1511,8 +1514,8 @@ async fn run_gui_mode() -> anyhow::Result<()> {
                 // The secret scanner is built in AppState::new, before the
                 // server accepts requests.
 
-                // Set app handle on AppState for event emission
-                app_state.set_app_handle(app.handle().clone());
+                // Attach the event sink to AppState
+                app_state.set_event_sink(event_sink.clone());
 
                 // Manage the MCP via LLM manager separately for Tauri command access
                 app.manage(app_state.mcp_via_llm_manager.clone());
@@ -1945,9 +1948,9 @@ async fn run_gui_mode() -> anyhow::Result<()> {
                 }
             });
 
-            // Set app handle on server state for event emission
+            // Attach the event sink to the server state
             if let Some(state) = server_manager.get_built_state() {
-                state.set_app_handle(app.handle().clone());
+                state.set_event_sink(event_sink.clone());
 
                 // Spawn background aggregation task for metrics
                 let metrics_db = state.metrics_collector.db();

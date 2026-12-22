@@ -33,6 +33,7 @@ members = [
     "crates/lr-replay",
     "crates/lr-batches",
     "crates/lr-truststore",
+    "crates/lr-events",
 ]
 resolver = "2"
 
@@ -70,6 +71,7 @@ lr-replay = { path = "crates/lr-replay" }
 lr-types = { path = "crates/lr-types" }
 lr-utils = { path = "crates/lr-utils" }
 lr-truststore = { path = "crates/lr-truststore" }
+lr-events = { path = "crates/lr-events" }
 lr-catalog = { path = "crates/lr-catalog" }
 lr-config = { path = "crates/lr-config" }
 lr-api-keys = { path = "crates/lr-api-keys" }
@@ -82,7 +84,7 @@ lr-skills = { path = "crates/lr-skills" }
 lr-router = { path = "crates/lr-router" }
 lr-server = { path = "crates/lr-server" }
 lr-marketplace = { path = "crates/lr-marketplace" }
-lr-guardrails = { path = "crates/lr-guardrails", features = ["tauri-support"] }
+lr-guardrails = { path = "crates/lr-guardrails" }
 lr-coding-agents = { path = "crates/lr-coding-agents" }
 lr-compression = { path = "crates/lr-compression" }
 lr-json-repair = { path = "crates/lr-json-repair" }

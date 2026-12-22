@@ -2,11 +2,11 @@
 
 use hf_hub::api::tokio::Api;
 use hf_hub::{Repo, RepoType};
+use lr_events::{EventSinkExt, SharedEventSink};
 use lr_utils::model_manifest::{self, ManifestFile, ModelManifest};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter};
 use tokio::sync::Mutex;
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
@@ -31,7 +31,7 @@ pub async fn download_model(
     model_path: &Path,
     tokenizer_path: &Path,
     model_size: &str,
-    app_handle: Option<AppHandle>,
+    events: Option<SharedEventSink>,
 ) -> Result<(), String> {
     let lock_result = DOWNLOAD_LOCK.try_lock();
     if lock_result.is_err() {
@@ -53,10 +53,10 @@ pub async fn download_model(
         .await
         .map_err(|e| format!("Failed to create tokenizer directory: {}", e))?;
 
-    if let Some(ref handle) = app_handle {
-        let _ = handle.emit(
+    if let Some(ref sink) = events {
+        sink.emit(
             "compression-download-progress",
-            serde_json::json!({ "progress": 0.0, "current_file": "model.safetensors" }),
+            &serde_json::json!({ "progress": 0.0, "current_file": "model.safetensors" }),
         );
     }
 
@@ -82,10 +82,10 @@ pub async fn download_model(
         revision: revision.clone(),
         files: Default::default(),
     };
-    if let Some(ref handle) = app_handle {
-        let _ = handle.emit(
+    if let Some(ref sink) = events {
+        sink.emit(
             "compression-download-progress",
-            serde_json::json!({ "progress": 0.7, "current_file": "tokenizer.json" }),
+            &serde_json::json!({ "progress": 0.7, "current_file": "tokenizer.json" }),
         );
     }
 
@@ -96,10 +96,10 @@ pub async fn download_model(
         tokenizer_downloads.push((*file, download_with_retry(&repo, file).await?));
 
         let progress = 0.7 + 0.3 * (idx + 1) as f32 / tokenizer_files.len() as f32;
-        if let Some(ref handle) = app_handle {
-            let _ = handle.emit(
+        if let Some(ref sink) = events {
+            sink.emit(
                 "compression-download-progress",
-                serde_json::json!({ "progress": progress, "current_file": file }),
+                &serde_json::json!({ "progress": progress, "current_file": file }),
             );
         }
     }
@@ -130,8 +130,8 @@ pub async fn download_model(
         .and_then(|()| model_manifest::write(tokenizer_path, &tokenizer_manifest))
         .map_err(|e| format!("Failed to record the downloaded model: {}", e))?;
 
-    if let Some(ref handle) = app_handle {
-        let _ = handle.emit("compression-download-complete", ());
+    if let Some(ref sink) = events {
+        sink.emit("compression-download-complete", &());
     }
 
     info!("LLMLingua-2 model downloaded successfully");

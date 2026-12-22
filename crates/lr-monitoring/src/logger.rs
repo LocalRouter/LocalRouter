@@ -3,6 +3,7 @@
 //! Writes request/response logs in JSON Lines format with automatic daily rotation.
 
 use chrono::{DateTime, Utc};
+use lr_events::{EventSlot, SharedEventSink};
 use lr_types::{current_outbound_trace, RequestTrace};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -10,7 +11,6 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tauri::Emitter;
 use tracing::{info, warn};
 
 use lr_types::{AppError, AppResult};
@@ -157,8 +157,8 @@ pub struct AccessLogger {
     /// Maximum number of days to keep logs
     retention_days: u32,
 
-    /// Optional Tauri app handle for emitting events
-    app_handle: Arc<RwLock<Option<tauri::AppHandle>>>,
+    /// Sink for real-time UI events (attached after host initialization)
+    events: EventSlot,
 
     /// Whether access logging is enabled
     enabled: Arc<RwLock<bool>>,
@@ -183,7 +183,7 @@ impl AccessLogger {
             writer: Arc::new(Mutex::new(None)),
             current_date: Arc::new(Mutex::new(String::new())),
             retention_days,
-            app_handle: Arc::new(RwLock::new(None)),
+            events: EventSlot::new(),
             enabled: Arc::new(RwLock::new(enabled)),
         })
     }
@@ -202,9 +202,9 @@ impl AccessLogger {
         *self.enabled.write() = enabled;
     }
 
-    /// Set the Tauri app handle for event emission
-    pub fn set_app_handle(&self, handle: tauri::AppHandle) {
-        *self.app_handle.write() = Some(handle);
+    /// Attach the sink that receives `llm-log-entry` events
+    pub fn set_event_sink(&self, sink: SharedEventSink) {
+        self.events.set(sink);
     }
 
     /// Get the OS-specific log directory
@@ -296,12 +296,8 @@ impl AccessLogger {
     pub fn log(&self, entry: &AccessLogEntry) -> AppResult<()> {
         // Skip logging if disabled (but still emit events for real-time UI)
         if !self.is_enabled() {
-            // Still emit Tauri event for real-time UI even when file logging is disabled
-            if let Some(handle) = self.app_handle.read().as_ref() {
-                if let Err(e) = handle.emit("llm-log-entry", entry) {
-                    warn!("Failed to emit LLM log event: {}", e);
-                }
-            }
+            // Still emit the event for real-time UI even when file logging is disabled
+            self.events.emit("llm-log-entry", entry);
             return Ok(());
         }
 
@@ -321,12 +317,9 @@ impl AccessLogger {
                 .map_err(|e| AppError::Internal(format!("Failed to flush log: {}", e)))?;
         }
 
-        // Emit Tauri event if app handle is available
-        if let Some(handle) = self.app_handle.read().as_ref() {
-            if let Err(e) = handle.emit("llm-log-entry", entry) {
-                warn!("Failed to emit LLM log event: {}", e);
-            }
-        }
+        // The file line is the event payload: both are `serde_json::to_string(entry)`
+        drop(writer_guard);
+        self.events.emit_json("llm-log-entry", json);
 
         Ok(())
     }
@@ -456,7 +449,7 @@ mod tests {
             writer: Arc::new(Mutex::new(None)),
             current_date: Arc::new(Mutex::new(String::new())),
             retention_days: 30,
-            app_handle: Arc::new(RwLock::new(None)),
+            events: EventSlot::new(),
             enabled: Arc::new(RwLock::new(true)),
         };
         (logger, temp_dir)
@@ -578,5 +571,54 @@ mod tests {
         let today = Utc::now().format("%Y-%m-%d").to_string();
         let log_file_today = logger.get_log_file_path(&today);
         assert!(log_file_today.exists());
+    }
+
+    #[test]
+    fn log_emits_the_written_line_as_the_event_payload() {
+        let (logger, _temp_dir) = create_test_logger();
+        let sink = lr_events::RecordingSink::new();
+        logger.set_event_sink(sink.clone());
+
+        let entry = AccessLogEntry::success(
+            "my-app-123",
+            "openai",
+            "gpt-4",
+            150,
+            500,
+            0.0325,
+            1234,
+            "req_abc123",
+        );
+        logger.log(&entry).unwrap();
+
+        let events = sink.named("llm-log-entry");
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].payload_json,
+            serde_json::to_string(&entry).unwrap()
+        );
+        let today = Utc::now().format("%Y-%m-%d").to_string();
+        let line = fs::read_to_string(logger.get_log_file_path(&today)).unwrap();
+        assert_eq!(line.trim_end(), events[0].payload_json);
+    }
+
+    #[test]
+    fn log_still_emits_when_file_logging_is_disabled() {
+        let (logger, _temp_dir) = create_test_logger();
+        logger.set_enabled(false);
+        let sink = lr_events::RecordingSink::new();
+        logger.set_event_sink(sink.clone());
+
+        let entry = AccessLogEntry::error("my-app-123", "openai", "gpt-4", 500, 1234, "req_abc123");
+        logger.log(&entry).unwrap();
+
+        let events = sink.named("llm-log-entry");
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].payload_json,
+            serde_json::to_string(&entry).unwrap()
+        );
+        let today = Utc::now().format("%Y-%m-%d").to_string();
+        assert!(!logger.get_log_file_path(&today).exists());
     }
 }

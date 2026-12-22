@@ -20,8 +20,8 @@ pub struct SkillManager {
 
     change_callback: RwLock<Option<ChangeCallback>>,
 
-    /// Optional Tauri app handle for event emission
-    app_handle: Option<tauri::AppHandle>,
+    /// Optional sink for UI events
+    event_sink: Option<lr_events::SharedEventSink>,
 
     /// Extraction directories pending cleanup: path -> time superseded
     pending_cleanup: Arc<DashMap<PathBuf, Instant>>,
@@ -59,7 +59,7 @@ impl SkillManager {
     pub fn with_extraction_root(root: PathBuf) -> Self {
         Self {
             skills: Arc::new(RwLock::new(Arc::new(Vec::new()))),
-            app_handle: None,
+            event_sink: None,
             change_callback: RwLock::new(None),
             pending_cleanup: Arc::new(DashMap::new()),
             source_errors: RwLock::new(HashMap::new()),
@@ -73,9 +73,9 @@ impl SkillManager {
         *self.change_callback.write() = Some(callback);
     }
 
-    /// Set the Tauri app handle for event emission
-    pub fn set_app_handle(&mut self, handle: tauri::AppHandle) {
-        self.app_handle = Some(handle);
+    /// Attach the sink that receives `skills-changed` events
+    pub fn set_event_sink(&mut self, sink: lr_events::SharedEventSink) {
+        self.event_sink = Some(sink);
     }
 
     /// Start the background cleanup task for old extraction directories.
@@ -283,11 +283,9 @@ impl SkillManager {
         if let Some(callback) = callback {
             callback();
         }
-        if let Some(ref handle) = self.app_handle {
-            use tauri::Emitter;
-            if let Err(e) = handle.emit("skills-changed", ()) {
-                warn!("Failed to emit skills-changed event: {}", e);
-            }
+        if let Some(ref sink) = self.event_sink {
+            use lr_events::EventSinkExt;
+            sink.emit("skills-changed", &());
         }
     }
 }

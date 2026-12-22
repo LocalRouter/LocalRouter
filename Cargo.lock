@@ -5230,6 +5230,7 @@ dependencies = [
  "lr-context",
  "lr-embeddings",
  "lr-engines",
+ "lr-events",
  "lr-guardrails",
  "lr-json-repair",
  "lr-local-models",
@@ -5440,6 +5441,7 @@ dependencies = [
  "dirs 5.0.1",
  "hf-hub",
  "lr-config",
+ "lr-events",
  "lr-utils",
  "once_cell",
  "parking_lot",
@@ -5447,7 +5449,6 @@ dependencies = [
  "safetensors",
  "serde",
  "serde_json",
- "tauri",
  "tokenizers",
  "tokio",
  "tracing",
@@ -5461,6 +5462,7 @@ dependencies = [
  "chrono",
  "dirs 5.0.1",
  "lr-api-keys",
+ "lr-events",
  "lr-types",
  "lr-utils",
  "notify",
@@ -5470,7 +5472,6 @@ dependencies = [
  "serde_yaml",
  "sha2 0.10.9",
  "shell-words",
- "tauri",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
@@ -5546,6 +5547,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lr-events"
+version = "0.0.208"
+dependencies = [
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
 name = "lr-guardrails"
 version = "0.0.208"
 dependencies = [
@@ -5555,7 +5566,6 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
- "tauri",
  "tempfile",
  "tokio",
  "tracing",
@@ -5611,7 +5621,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
- "tauri",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
@@ -5740,12 +5749,12 @@ dependencies = [
  "dashmap",
  "dirs 5.0.1",
  "image",
+ "lr-events",
  "lr-types",
  "parking_lot",
  "rusqlite",
  "serde",
  "serde_json",
- "tauri",
  "tempfile",
  "tokio",
  "tracing",
@@ -5797,6 +5806,7 @@ dependencies = [
  "lr-catalog",
  "lr-config",
  "lr-engines",
+ "lr-events",
  "lr-local-models",
  "lr-oauth",
  "lr-types",
@@ -5811,7 +5821,6 @@ dependencies = [
  "serde_json_path",
  "serial_test",
  "sha2 0.10.9",
- "tauri",
  "tempfile",
  "tokio",
  "tracing",
@@ -5978,6 +5987,7 @@ dependencies = [
  "lr-compression",
  "lr-config",
  "lr-embeddings",
+ "lr-events",
  "lr-guardrails",
  "lr-json-repair",
  "lr-mcp",
@@ -6004,7 +6014,6 @@ dependencies = [
  "serde_path_to_error",
  "serde_yaml",
  "sha2 0.10.9",
- "tauri",
  "tempfile",
  "time",
  "tokio",
@@ -6028,6 +6037,7 @@ dependencies = [
  "chrono",
  "dashmap",
  "lr-config",
+ "lr-events",
  "lr-types",
  "lr-utils",
  "notify",
@@ -6037,7 +6047,6 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sha2 0.10.9",
- "tauri",
  "tempfile",
  "tokio",
  "tracing",

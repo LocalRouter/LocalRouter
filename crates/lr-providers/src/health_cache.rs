@@ -5,13 +5,13 @@
 //! triggering health checks on every request.
 
 use chrono::{DateTime, Utc};
+use lr_events::{EventSlot, SharedEventSink};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter};
 use tokio::sync::Notify;
 use tracing::{debug, info};
 
@@ -216,8 +216,8 @@ type HealthProbeSlots =
 pub struct HealthCacheManager {
     /// Cached health state
     cache: Arc<RwLock<HealthCacheState>>,
-    /// Tauri app handle for emitting events (set after app initialization)
-    app_handle: Arc<RwLock<Option<AppHandle>>>,
+    /// Event sink for UI notifications (attached after host initialization)
+    events: EventSlot,
     /// Tracks when each provider was last marked unhealthy (for debounce)
     last_marked_unhealthy: Arc<RwLock<HashMap<String, Instant>>>,
     /// Notifier for recovery task - signaled when a provider is marked unhealthy
@@ -232,7 +232,7 @@ impl HealthCacheManager {
     pub fn new() -> Self {
         Self {
             cache: Arc::new(RwLock::new(HealthCacheState::default())),
-            app_handle: Arc::new(RwLock::new(None)),
+            events: EventSlot::new(),
             last_marked_unhealthy: Arc::new(RwLock::new(HashMap::new())),
             recovery_notify: Arc::new(Notify::new()),
             probes: Arc::default(),
@@ -240,9 +240,9 @@ impl HealthCacheManager {
         }
     }
 
-    /// Set the Tauri app handle for event emission
-    pub fn set_app_handle(&self, handle: AppHandle) {
-        *self.app_handle.write() = Some(handle);
+    /// Attach the sink that receives `health-status-changed` events
+    pub fn set_event_sink(&self, sink: SharedEventSink) {
+        self.events.set(sink);
     }
 
     /// Get the current cached health state
@@ -498,11 +498,9 @@ impl HealthCacheManager {
 
     /// Emit health-status-changed event to frontend
     fn emit_status_changed(&self) {
-        if let Some(handle) = self.app_handle.read().as_ref() {
+        if self.events.is_set() {
             let state = self.cache.read().clone();
-            if let Err(e) = handle.emit("health-status-changed", &state) {
-                tracing::error!("Failed to emit health-status-changed event: {}", e);
-            }
+            self.events.emit("health-status-changed", &state);
         }
     }
 }
@@ -517,7 +515,7 @@ impl Clone for HealthCacheManager {
     fn clone(&self) -> Self {
         Self {
             cache: self.cache.clone(),
-            app_handle: self.app_handle.clone(),
+            events: self.events.clone(),
             last_marked_unhealthy: self.last_marked_unhealthy.clone(),
             recovery_notify: self.recovery_notify.clone(),
             probes: self.probes.clone(),

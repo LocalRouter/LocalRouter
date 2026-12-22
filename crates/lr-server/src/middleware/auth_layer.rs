@@ -1,10 +1,10 @@
 //! Tower-based authentication layer for Tauri HTTP compatibility
 
 use axum::body::Body;
+use axum::http::{Request, Response, StatusCode};
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use tauri::http::{Request, Response, StatusCode};
 use tower::{Layer, Service};
 
 use crate::middleware::client_auth::{ClientAuthContext, LoggedClientId};
@@ -70,7 +70,7 @@ where
             );
             let result:Result<Response<Body>,S::Error>=async move {
             // Skip authentication for OPTIONS requests (CORS preflight)
-            if req.method() == tauri::http::Method::OPTIONS {
+            if req.method() == axum::http::Method::OPTIONS {
                 return inner.call(req).await;
             }
 
@@ -113,7 +113,7 @@ where
                                 !v.is_empty() && !v.bytes().any(|b| b.is_ascii_whitespace())
                             })
                             .and_then(|v| {
-                                tauri::http::HeaderValue::from_str(&format!("Bearer {v}")).ok()
+                                axum::http::HeaderValue::from_str(&format!("Bearer {v}")).ok()
                             });
                         let Some(bearer) = bearer else {
                             return Ok(create_error_response(
@@ -123,7 +123,7 @@ where
                             ));
                         };
                         req.headers_mut()
-                            .insert(tauri::http::header::AUTHORIZATION, bearer);
+                            .insert(axum::http::header::AUTHORIZATION, bearer);
                     }
                 }
             }

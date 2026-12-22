@@ -10,6 +10,7 @@ description = "AI model provider implementations for LocalRouter"
 [dependencies]
 httpdate = "1"
 lr-types = { workspace = true }
+lr-events = { workspace = true }
 lr-catalog = { workspace = true }
 lr-utils = { workspace = true }
 lr-api-keys = { workspace = true }
@@ -40,7 +41,6 @@ anyhow = { workspace = true }
 sha2 = { workspace = true }
 jsonschema = { workspace = true }
 image = { workspace = true }
-tauri = { workspace = true }
 regex = { workspace = true }
 serde_json_path = { workspace = true }
 

@@ -4,13 +4,13 @@
 //! Supports file watching and event emission for real-time config updates.
 
 use chrono::Utc;
+use lr_events::{EventSinkExt, SharedEventSink};
 use lr_types::{AppError, AppResult};
 use parking_lot::RwLock;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter};
 use tokio::sync::Mutex as AsyncMutex;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 mod upstream_tools;
@@ -94,7 +94,9 @@ pub enum ReloadOutcome {
 pub struct ConfigManager {
     config: Arc<RwLock<AppConfig>>,
     config_path: PathBuf,
-    app_handle: Option<AppHandle>,
+    /// Receives config events. Copied by `clone`, so clones made before
+    /// [`ConfigManager::set_event_sink`] do not emit.
+    event_sink: Option<SharedEventSink>,
     /// Optional callback to sync clients to ClientManager when config changes
     client_sync_callback: Option<ClientSyncCallback>,
     /// Mutex to serialize disk writes, preventing concurrent save races.
@@ -110,13 +112,13 @@ pub struct ConfigManager {
     synced: Arc<parking_lot::Mutex<AppConfig>>,
 }
 
-// Manual Debug implementation since AppHandle doesn't implement Debug
+// Manual Debug implementation since the event sink doesn't implement Debug
 impl std::fmt::Debug for ConfigManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConfigManager")
             .field("config", &self.config)
             .field("config_path", &self.config_path)
-            .field("app_handle", &self.app_handle.is_some())
+            .field("event_sink", &self.event_sink.is_some())
             .field("client_sync_callback", &self.client_sync_callback.is_some())
             .field("save_mutex", &"AsyncMutex<()>")
             .finish()
@@ -129,7 +131,7 @@ impl Clone for ConfigManager {
         Self {
             config: self.config.clone(),
             config_path: self.config_path.clone(),
-            app_handle: self.app_handle.clone(),
+            event_sink: self.event_sink.clone(),
             client_sync_callback: self.client_sync_callback.clone(),
             save_mutex: self.save_mutex.clone(),
             reload_gate: self.reload_gate.clone(),
@@ -145,7 +147,7 @@ impl ConfigManager {
             synced: Arc::new(parking_lot::Mutex::new(config.clone())),
             config: Arc::new(RwLock::new(config)),
             config_path,
-            app_handle: None,
+            event_sink: None,
             client_sync_callback: None,
             save_mutex: Arc::new(AsyncMutex::new(())),
             reload_gate: Arc::new(parking_lot::Mutex::new(ReloadGate::default())),
@@ -178,12 +180,12 @@ impl ConfigManager {
         }
     }
 
-    /// Set the Tauri app handle for event emission
+    /// Attach the sink that receives config events
     ///
-    /// This enables the config manager to emit events to the frontend when the config changes.
+    /// This enables the config manager to notify the UI when the config changes.
     /// Call this during app setup, after the ConfigManager is created.
-    pub fn set_app_handle(&mut self, app_handle: AppHandle) {
-        self.app_handle = Some(app_handle);
+    pub fn set_event_sink(&mut self, sink: SharedEventSink) {
+        self.event_sink = Some(sink);
     }
 
     /// Set a callback to sync clients when config changes
@@ -210,8 +212,8 @@ impl ConfigManager {
     /// app's own saves are recognized by content and do not cause a reload.
     /// See [`Self::reload_from_disk`] for what happens to a bad edit.
     ///
-    /// Call after [`Self::set_app_handle`] (the watcher emits through this
-    /// instance's handle), inside a Tokio runtime. Watching stops when the
+    /// Call after [`Self::set_event_sink`] (the watcher emits through this
+    /// instance's sink), inside a Tokio runtime. Watching stops when the
     /// returned handle is dropped.
     pub fn start_watching(&self) -> AppResult<ConfigWatcher> {
         self.start_watching_with(Debounce::default())
@@ -454,13 +456,8 @@ impl ConfigManager {
     }
 
     fn emit_merge_conflict(&self, message: &str) {
-        if let Some(ref handle) = self.app_handle {
-            if let Err(e) = handle.emit(EVENT_CONFIG_MERGE_CONFLICT, message) {
-                error!(
-                    "Failed to emit {} event: {}",
-                    EVENT_CONFIG_MERGE_CONFLICT, e
-                );
-            }
+        if let Some(ref sink) = self.event_sink {
+            sink.emit(EVENT_CONFIG_MERGE_CONFLICT, message);
         }
     }
 
@@ -637,29 +634,22 @@ impl ConfigManager {
     }
 
     fn emit_config_reloaded(&self, applied: bool) {
-        if let Some(ref handle) = self.app_handle {
-            if let Err(e) = handle.emit(EVENT_CONFIG_RELOADED, ConfigReloaded { applied }) {
-                error!("Failed to emit {} event: {}", EVENT_CONFIG_RELOADED, e);
-            }
+        if let Some(ref sink) = self.event_sink {
+            sink.emit(EVENT_CONFIG_RELOADED, &ConfigReloaded { applied });
         }
     }
 
     fn emit_config_reload_failed(&self, message: &str) {
-        if let Some(ref handle) = self.app_handle {
-            if let Err(e) = handle.emit(EVENT_CONFIG_RELOAD_FAILED, message) {
-                error!("Failed to emit {} event: {}", EVENT_CONFIG_RELOAD_FAILED, e);
-            }
+        if let Some(ref sink) = self.event_sink {
+            sink.emit(EVENT_CONFIG_RELOAD_FAILED, message);
         }
     }
 
     /// Emit config-changed event to frontend
     fn emit_config_changed(&self, config: &AppConfig) {
-        if let Some(ref handle) = self.app_handle {
-            if let Err(e) = handle.emit("config-changed", config) {
-                error!("Failed to emit config-changed event: {}", e);
-            } else {
-                debug!("Emitted config-changed event to frontend");
-            }
+        if let Some(ref sink) = self.event_sink {
+            sink.emit("config-changed", config);
+            debug!("Emitted config-changed event to frontend");
         }
     }
 

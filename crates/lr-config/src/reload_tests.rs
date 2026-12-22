@@ -570,3 +570,50 @@ async fn dropping_the_watcher_stops_reloading() {
     tokio::time::sleep(Duration::from_millis(1200)).await;
     assert_eq!(manager.get().server.port, before);
 }
+
+#[tokio::test]
+async fn update_emits_config_changed_with_the_new_config() {
+    let (_dir, mut manager, _) = manager().await;
+    let sink = lr_events::RecordingSink::new();
+    manager.set_event_sink(sink.clone());
+
+    manager.update(|c| c.server.port = 4242).unwrap();
+
+    let events = sink.named("config-changed");
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].payload_json,
+        serde_json::to_string(&manager.get()).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_clone_taken_before_the_sink_is_attached_does_not_emit() {
+    let (_dir, mut manager, _) = manager().await;
+    let early_clone = manager.clone();
+    let sink = lr_events::RecordingSink::new();
+    manager.set_event_sink(sink.clone());
+
+    early_clone.update(|c| c.server.port = 4243).unwrap();
+    assert!(sink.events().is_empty());
+
+    manager.clone().update(|c| c.server.port = 4244).unwrap();
+    assert_eq!(sink.named("config-changed").len(), 1);
+}
+
+#[tokio::test]
+async fn an_applied_outside_edit_emits_changed_then_reloaded() {
+    let (dir, mut manager, _) = manager().await;
+    let sink = lr_events::RecordingSink::new();
+    manager.set_event_sink(sink.clone());
+
+    edit_port(&dir.path().join("settings.yaml"), 5151);
+    manager.reload_from_disk(false).await.unwrap();
+
+    let names: Vec<_> = sink.events().into_iter().map(|e| e.event).collect();
+    assert_eq!(names, ["config-changed", EVENT_CONFIG_RELOADED]);
+    assert_eq!(
+        sink.named(EVENT_CONFIG_RELOADED)[0].payload(),
+        serde_json::json!({ "applied": true })
+    );
+}

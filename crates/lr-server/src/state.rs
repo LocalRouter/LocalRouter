@@ -119,8 +119,8 @@ pub struct SseConnectionManager {
     /// Used to cancel old tasks when a new request arrives for the same client,
     /// preventing lock contention on the gateway session.
     gateway_task_handles: DashMap<String, tokio::task::AbortHandle>,
-    /// Tauri app handle for emitting connection events (optional)
-    app_handle: RwLock<Option<tauri::AppHandle>>,
+    /// Sink for connection events (optional)
+    events: lr_events::EventSlot,
 }
 
 impl SseConnectionManager {
@@ -130,7 +130,7 @@ impl SseConnectionManager {
             next_connection_id: std::sync::atomic::AtomicU64::new(1),
             pending_server_requests: DashMap::new(),
             gateway_task_handles: DashMap::new(),
-            app_handle: RwLock::new(None),
+            events: lr_events::EventSlot::new(),
         }
     }
 
@@ -148,17 +148,14 @@ impl SseConnectionManager {
             .insert(client_id.to_string(), handle);
     }
 
-    /// Set the Tauri app handle for event emission
-    pub fn set_app_handle(&self, handle: tauri::AppHandle) {
-        *self.app_handle.write() = Some(handle);
+    /// Attach the sink for connection events
+    pub fn set_event_sink(&self, sink: lr_events::SharedEventSink) {
+        self.events.set(sink);
     }
 
-    /// Emit an event if the app handle is available
-    fn emit_event(&self, event: &str, payload: impl serde::Serialize + Clone) {
-        if let Some(handle) = self.app_handle.read().as_ref() {
-            use tauri::Emitter;
-            let _ = handle.emit(event, payload);
-        }
+    /// Emit an event if a sink is attached
+    fn emit_event(&self, event: &str, payload: impl serde::Serialize) {
+        self.events.emit(event, &payload);
     }
 
     /// Get list of all active connection client IDs
@@ -819,8 +816,8 @@ pub struct AppState {
     /// MCP access logger for persistent MCP request logging
     pub mcp_access_logger: Arc<McpAccessLogger>,
 
-    /// Tauri app handle for emitting events (set after initialization)
-    pub app_handle: Arc<RwLock<Option<tauri::AppHandle>>>,
+    /// Sink for UI events (attached after host initialization)
+    pub events: lr_events::EventSlot,
 
     /// Transient secret for internal UI testing (never persisted, regenerated on startup)
     /// Used to allow the Tauri frontend to bypass API key restrictions when testing models
@@ -1024,7 +1021,7 @@ impl AppState {
             metrics_collector,
             access_logger: Arc::new(access_logger),
             mcp_access_logger: Arc::new(mcp_access_logger),
-            app_handle: Arc::new(RwLock::new(None)),
+            events: lr_events::EventSlot::new(),
             internal_test_secret: Arc::new(internal_test_secret),
             tray_graph_manager: Arc::new(RwLock::new(None)),
             mcp_notification_broadcast: notification_broadcast.clone(),
@@ -1300,26 +1297,26 @@ impl AppState {
         (*self.internal_test_secret).clone()
     }
 
-    /// Set the Tauri app handle (called after Tauri initialization)
-    pub fn set_app_handle(&self, handle: tauri::AppHandle) {
-        *self.app_handle.write() = Some(handle.clone());
+    /// Attach the UI event sink (called once the host is initialized)
+    pub fn set_event_sink(&self, sink: lr_events::SharedEventSink) {
+        self.events.set(sink.clone());
 
-        // Also set app handle on loggers for event emission
-        self.access_logger.set_app_handle(handle.clone());
-        self.mcp_access_logger.set_app_handle(handle.clone());
-        // Also set app handle on health cache for event emission
-        self.health_cache.set_app_handle(handle.clone());
-        // Also set app handle on SSE connection manager for connection events
-        self.sse_connection_manager.set_app_handle(handle.clone());
-        // Also set app handle on monitor store for event emission
+        // Also attach it to the loggers
+        self.access_logger.set_event_sink(sink.clone());
+        self.mcp_access_logger.set_event_sink(sink.clone());
+        // Also attach it to the health cache
+        self.health_cache.set_event_sink(sink.clone());
+        // Also attach it to the SSE connection manager for connection events
+        self.sse_connection_manager.set_event_sink(sink.clone());
+        // Also attach it to the monitor store
         {
-            let h = handle;
+            let h = sink;
             #[cfg(debug_assertions)]
             let debug_export = debug_monitor_export();
             #[cfg(debug_assertions)]
             let debug_store = Arc::downgrade(&self.monitor_store);
             self.monitor_store.set_emitter(move |event_name, payload| {
-                use tauri::Emitter;
+                use lr_events::EventSinkExt;
                 #[cfg(debug_assertions)]
                 if let Some(file) = &debug_export {
                     if let Ok(summary) =
@@ -1338,7 +1335,8 @@ impl AppState {
                         }
                     }
                 }
-                let _ = h.emit(event_name, payload);
+                // The payload is delivered as a JSON string, as before.
+                h.emit(event_name, &payload);
             });
         }
     }
@@ -1348,23 +1346,19 @@ impl AppState {
         *self.tray_graph_manager.write() = Some(manager);
     }
 
-    /// Emit an event if the app handle is available
+    /// Emit an event if a sink is attached. The payload is delivered as a
+    /// JSON string.
     pub fn emit_event(&self, event: &str, payload: &str) {
-        if let Some(handle) = self.app_handle.read().as_ref() {
-            use tauri::Emitter;
-            let _ = handle.emit(event, payload);
-        }
+        self.events.emit(event, payload);
     }
 
     /// Record client activity (HTTP request, SSE connection, etc.)
     /// Emits a "client-activity" event with the client ID
     pub fn record_client_activity(&self, client_id: &str) {
-        if let Some(handle) = self.app_handle.read().as_ref() {
-            use tauri::Emitter;
-            tracing::debug!("Emitting client-activity event for client: {}", client_id);
-            let _ = handle.emit("client-activity", client_id.to_string());
+        if self.events.emit("client-activity", client_id) {
+            tracing::debug!("Emitted client-activity event for client: {}", client_id);
         } else {
-            tracing::warn!("Cannot emit client-activity: app_handle not set");
+            tracing::warn!("Cannot emit client-activity: event sink not set");
         }
     }
 }
