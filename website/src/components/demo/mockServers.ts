@@ -1,6 +1,7 @@
 import { emit } from '@tauri-apps/api/event'
 import type {
   AddServerParams,
+  BackgroundService,
   ConnectionStatus,
   ControlGrant,
   ControlSettings,
@@ -44,6 +45,7 @@ let servers: Omit<ServerEntry, 'active'>[] = [
   },
 ]
 let activeId = 'builtin'
+let serviceInstalled = false
 
 const entry = (server: Omit<ServerEntry, 'active'>): ServerEntry => ({ ...server, active: server.id === activeId })
 
@@ -176,6 +178,35 @@ export const mockServers = {
     serversChanged()
     return null
   },
+  'get_background_service': (): BackgroundService => ({
+    unavailable: null,
+    installed: serviceInstalled,
+    running: serviceInstalled,
+    version: serviceInstalled ? VERSION : null,
+  }),
+  'install_background_service': async (): Promise<null> => {
+    await wait(900)
+    serviceInstalled = true
+    if (!servers.some((server) => server.kind === 'local')) {
+      servers = [...servers, { id: newId(), name: 'Background service', kind: 'local', url: null, fingerprint: null }]
+    }
+    activeId = servers.find((server) => server.kind === 'local')!.id
+    void emit('connection-status-changed', status())
+    serversChanged()
+    return null
+  },
+  'remove_background_service': async (): Promise<null> => {
+    await wait(900)
+    serviceInstalled = false
+    activeId = 'builtin'
+    servers = servers.filter((server) => server.kind !== 'local')
+    void emit('connection-status-changed', status())
+    serversChanged()
+    return null
+  },
+  'restart_background_service': (): null => null,
+  'prepare_update': (): null => null,
+  'resume_after_failed_update': (): null => null,
   // The demo has no gateway of its own.
   'get_gateway_base_url': (): string | null => null,
   'await_oauth_sign_in': (): boolean => true,

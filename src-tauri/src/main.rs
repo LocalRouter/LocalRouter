@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use localrouter::backend::{Backend, ServerStore};
 use localrouter::instance::{self, Claim};
-use localrouter::{cli, ui, updater, utils};
+use localrouter::{background, cli, ui, updater, utils};
 use parking_lot::Mutex;
 use tauri::ipc::{Invoke, InvokeBody, Response};
 use tauri::Manager;
@@ -17,6 +17,13 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 fn main() -> anyhow::Result<()> {
     // Parse CLI arguments
     let args = cli::Cli::parse_args();
+
+    if args.server {
+        for (name, value) in args.env.iter().filter_map(|set| set.split_once('=')) {
+            std::env::set_var(name, value);
+        }
+        return background::run(context());
+    }
 
     // Initialize logging (always to stderr for bridge mode)
     init_logging();
@@ -32,16 +39,19 @@ fn main() -> anyhow::Result<()> {
     }
 }
 
+/// The app's configuration and frontend. In one place, because every use of
+/// the macro embeds all of it.
+fn context() -> tauri::Context {
+    tauri::generate_context!()
+}
+
 /// Initialize logging to stderr
 ///
 /// In bridge mode, stdout is reserved for JSON-RPC responses,
 /// so all logging must go to stderr.
 fn init_logging() {
     tracing_subscriber::registry()
-        .with(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "localrouter=info,lr_core=info,lr_mcp=info,lr_server=info,lr_providers=info,lr_clients=info,lr_router=info".into()),
-        )
+        .with(localrouter::log_filter())
         .with(
             tracing_subscriber::fmt::layer().with_writer(std::io::stderr), // Always to stderr
         )
@@ -97,6 +107,8 @@ fn run_gui_mode() -> anyhow::Result<()> {
             tauri::async_runtime::spawn(async move {
                 backend.start().await;
                 sync_start_on_boot(&handle, &backend).await;
+                let checked = backend.clone();
+                tokio::spawn(async move { checked.repair_service().await });
                 tokio::spawn(updater::start_update_timer(handle.clone(), backend.clone()));
                 tokio::spawn(updater::start_auto_install_timer(handle, backend));
             });
@@ -131,7 +143,7 @@ fn run_gui_mode() -> anyhow::Result<()> {
                 }
             }
         })
-        .build(tauri::generate_context!())
+        .build(context())
         .expect("error while building tauri application")
         .run(move |app, event| {
             if let tauri::RunEvent::Exit = event {

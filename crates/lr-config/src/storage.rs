@@ -545,6 +545,7 @@ fn referenced_secret_keys(config: &super::AppConfig) -> std::collections::HashSe
 ///
 /// No-op if:
 /// - `LOCALROUTER_KEYCHAIN` is set to `"file"`
+/// - The file is where credentials belong, as on Linux once it exists
 /// - The secrets file does not exist
 #[cfg(not(debug_assertions))]
 fn migrate_secrets_file_to_keychain(config: &super::AppConfig) {
@@ -563,7 +564,7 @@ fn migrate_secrets_file_to_keychain(config: &super::AppConfig) {
         }
     };
 
-    if !secrets_path.exists() {
+    if !secrets_path.exists() || lr_api_keys::handover::uses_file(&secrets_path) {
         return;
     }
 

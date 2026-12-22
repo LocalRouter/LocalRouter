@@ -6,7 +6,7 @@
  * `useServerConnection` wires it to the desktop app.
  */
 
-import type { ConnectionStatus, ControlGrant, DetectedServer, ServerEntry } from '../types/tauri-commands'
+import type { BackgroundService, ConnectionStatus, ControlGrant, DetectedServer, ServerEntry } from '../types/tauri-commands'
 
 export interface ServerBackend {
   getStatus(): Promise<ConnectionStatus>
@@ -15,6 +15,21 @@ export interface ServerBackend {
   addLocal(): Promise<ServerEntry>
   /** Rejects when the server cannot be reached; the current one stays active. */
   switchTo(id: string): Promise<void>
+  /** Null where there is none, as in a browser. */
+  getService(): Promise<BackgroundService | null>
+  /** Both also switch to the server that takes over. */
+  installService(): Promise<void>
+  removeService(): Promise<void>
+  restartService(): Promise<void>
+}
+
+export type ServiceDialog = 'install' | 'remove'
+export type ServiceTask = ServiceDialog | 'restart'
+
+const SERVICE_FAILED: Record<ServiceTask, string> = {
+  install: 'The background service was not installed',
+  remove: 'The background service was not removed',
+  restart: 'The background service did not start',
 }
 
 export type ServerFormTarget = { mode: 'add' } | { mode: 'edit'; server: ServerEntry }
@@ -33,6 +48,12 @@ export interface ServerConnectionState {
   confirming: ServerEntry | null
   /** The add/edit dialog, when open. */
   form: ServerFormTarget | null
+  /** Null until the first answer, or where there is none. */
+  service: BackgroundService | null
+  /** Waiting for the user to accept this change of the service. */
+  serviceDialog: ServiceDialog | null
+  /** What is happening to the service. */
+  serviceTask: ServiceTask | null
   /**
    * Increases when a server that was not reachable at startup connects, so
    * views that loaded nothing can load again.
@@ -53,11 +74,15 @@ export class ServerConnectionStore {
     addingLocal: false,
     confirming: null,
     form: null,
+    service: null,
+    serviceDialog: null,
+    serviceTask: null,
     epoch: 0,
   }
   private listeners = new Set<() => void>()
   private statusRevision = 0
   private serversRequest = 0
+  private serviceRequest = 0
   private everConnected = false
   private startedUnconnected = false
   private loading: Promise<void> | null = null
@@ -84,7 +109,7 @@ export class ServerConnectionStore {
 
   /** Reloads both. Never rejects: a failure keeps what is already known. */
   async refresh(): Promise<void> {
-    await Promise.all([this.refreshStatus(), this.refreshServers()])
+    await Promise.all([this.refreshStatus(), this.refreshServers(), this.refreshService()])
   }
 
   /** Takes a status pushed by the desktop app. */
@@ -111,6 +136,16 @@ export class ServerConnectionStore {
     }
   }
 
+  async refreshService(): Promise<void> {
+    const request = ++this.serviceRequest
+    try {
+      const service = (await this.backend.getService()) ?? null
+      if (request === this.serviceRequest) this.update({ service })
+    } catch (error) {
+      console.error('Failed to look for the background service:', error)
+    }
+  }
+
   /** Looks for a server process on this machine. Never rejects. */
   async detectLocal(): Promise<void> {
     try {
@@ -127,11 +162,16 @@ export class ServerConnectionStore {
   }
 
   /**
-   * Switches to `target`, asking first when that stops the built-in gateway.
+   * Switches to `target`, asking first when that stops the built-in gateway
+   * or removes the background service, which cannot run next to it.
    * Requesting the current server reconnects to it.
    */
   async requestSwitch(target: Pick<ServerEntry, 'id'> & Partial<ServerEntry>): Promise<void> {
-    if (this.state.switchingTo) return
+    if (this.state.switchingTo || this.state.serviceTask) return
+    if (this.isBuiltin(target.id) && this.state.service?.installed) {
+      this.openServiceDialog('remove')
+      return
+    }
     if (this.stopsBuiltinGateway(target.id)) {
       const entry = this.state.servers.find((server) => server.id === target.id) ?? target
       this.update({ confirming: { name: 'the selected server', kind: 'remote', url: null, fingerprint: null, active: false, ...entry } })
@@ -153,7 +193,7 @@ export class ServerConnectionStore {
 
   /** Pairs with the detected server and switches to it. */
   async connectToDetected(): Promise<void> {
-    if (this.state.addingLocal || this.state.switchingTo) return
+    if (this.state.addingLocal || this.state.switchingTo || this.state.serviceTask) return
     this.update({ addingLocal: true })
     let entry: ServerEntry
     try {
@@ -174,6 +214,45 @@ export class ServerConnectionStore {
 
   closeForm() {
     this.update({ form: null })
+  }
+
+  openServiceDialog(serviceDialog: ServiceDialog) {
+    this.update({ serviceDialog })
+  }
+
+  closeServiceDialog() {
+    this.update({ serviceDialog: null })
+  }
+
+  async confirmServiceDialog(): Promise<void> {
+    const task = this.state.serviceDialog
+    if (!task) return
+    this.update({ serviceDialog: null })
+    await this.changeService(task, () =>
+      task === 'install' ? this.backend.installService() : this.backend.removeService(),
+    )
+  }
+
+  restartService(): Promise<void> {
+    return this.changeService('restart', () => this.backend.restartService())
+  }
+
+  private async changeService(task: ServiceTask, change: () => Promise<void>): Promise<void> {
+    if (this.state.serviceTask || this.state.switchingTo) return
+    this.update({ serviceTask: task })
+    try {
+      // The desktop app reloads this page once another server took over.
+      await change()
+    } catch (error) {
+      this.callbacks.onError(SERVICE_FAILED[task], error)
+    } finally {
+      this.update({ serviceTask: null })
+    }
+    await Promise.all([this.refresh(), this.detectLocal()])
+  }
+
+  private isBuiltin(id: string): boolean {
+    return this.state.servers.some((server) => server.id === id && server.kind === 'builtin')
   }
 
   /**

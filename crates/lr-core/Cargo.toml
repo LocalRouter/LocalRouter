@@ -40,6 +40,7 @@ lr-mcp-via-llm = { workspace = true }
 lr-memory = { workspace = true }
 lr-context = { workspace = true }
 lr-events = { workspace = true }
+lr-service = { workspace = true }
 lr-control = { workspace = true }
 
 lr-core-macros = { workspace = true }

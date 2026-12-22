@@ -1,5 +1,9 @@
 # Running localrouterd as a service
 
+The desktop app installs a service for its own computer: **Settings → Servers →
+Install as background service**. These examples are for machines without the
+app.
+
 Both examples expect the unpacked release archive in `/opt/localrouterd`. Keep
 the `ui` folder next to the program; it is the browser UI.
 

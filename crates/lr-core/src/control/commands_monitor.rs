@@ -4,7 +4,9 @@
 //! The store outlives server restarts, so these also work while it is stopped.
 
 use crate::host::State;
+use chrono::{DateTime, Utc};
 use lr_core_macros::command;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 use lr_mcp::gateway::firewall::InterceptRule;
@@ -17,6 +19,26 @@ fn monitor_store(
     server_manager
         .monitor_store()
         .ok_or_else(|| "Server has not started".to_string())
+}
+
+/// How busy the gateway is, for who wants to restart this server.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GatewayActivity {
+    /// When a client request last started or finished; the start of the
+    /// server before the first one.
+    pub last_request_at: DateTime<Utc>,
+    pub pending_requests: usize,
+}
+
+#[command]
+pub async fn get_gateway_activity(
+    server_manager: State<'_, Arc<ServerManager>>,
+) -> Result<GatewayActivity, String> {
+    let store = monitor_store(&server_manager)?;
+    Ok(GatewayActivity {
+        last_request_at: store.last_request_at(),
+        pending_requests: store.pending_requests(),
+    })
 }
 
 /// Get paginated monitor events (summaries for list view).

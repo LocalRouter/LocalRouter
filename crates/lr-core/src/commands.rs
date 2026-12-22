@@ -119,6 +119,7 @@ pub static TABLE: &[CommandSpec] = command_table! {
         crate::control::commands_coding_agents::get_coding_agent_tool_prefix,
     }
     Monitor {
+        crate::control::commands_monitor::get_gateway_activity,
         crate::control::commands_replay::get_response_cache_stats,
         crate::control::commands_replay::clear_response_cache,
         crate::control::commands_replay::replay_list,

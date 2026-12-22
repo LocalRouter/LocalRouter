@@ -1,7 +1,9 @@
 //! CLI argument parsing for LocalRouter
 //!
-//! Supports two modes:
+//! Supports three modes:
 //! - GUI mode (default): Full desktop application
+//! - Server mode (--server): the server without a window, as the background
+//!   service runs it
 //! - Bridge mode (--mcp-bridge): STDIO ↔ HTTP proxy for MCP clients
 
 use clap::Parser;
@@ -25,6 +27,20 @@ pub struct Cli {
     /// Example: localrouter --mcp-bridge --client-id claude_desktop
     #[arg(long)]
     pub mcp_bridge: bool,
+
+    /// Run the server without a window
+    ///
+    /// This is what the background service runs. The app installs that under
+    /// Settings > Servers. Only one LocalRouter can use a configuration folder
+    /// at a time.
+    #[arg(long, conflicts_with = "mcp_bridge")]
+    pub server: bool,
+
+    /// Set an environment variable for the server
+    ///
+    /// For Windows, where a background service has no environment of its own.
+    #[arg(long, value_name = "NAME=VALUE", requires = "server", hide = true)]
+    pub env: Vec<String>,
 
     /// Client ID for bridge mode
     ///
@@ -71,8 +87,21 @@ mod tests {
     #[test]
     fn test_cli_default_mode() {
         let cli = Cli::try_parse_from(["localrouter"]).unwrap();
-        assert!(!cli.mcp_bridge);
+        assert!(!cli.mcp_bridge && !cli.server);
         assert!(cli.client_id.is_none());
+    }
+
+    #[test]
+    fn the_background_service_starts_server_mode() {
+        let argument = crate::backend::service::ARGUMENT;
+        assert!(
+            Cli::try_parse_from(["localrouter", argument])
+                .unwrap()
+                .server
+        );
+        assert!(Cli::try_parse_from(["localrouter", argument, "--mcp-bridge"]).is_err());
+        let with_env = ["localrouter", argument, "--env", "A=1", "--env", "B=2"];
+        assert_eq!(Cli::try_parse_from(with_env).unwrap().env, ["A=1", "B=2"]);
     }
 
     #[test]

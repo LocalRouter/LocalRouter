@@ -9,7 +9,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// Held by the core that uses the directory.
-pub(crate) const CORE: &str = "core.lock";
+pub const CORE: &str = "core.lock";
 
 pub struct DirLock {
     /// `None` where the file system has no locks.

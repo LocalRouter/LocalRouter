@@ -1,7 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
 
 /** Commands the desktop app answers itself, whatever state the server is in. */
-const HOST_COMMANDS = ['list_servers', 'get_connection_status', 'detect_local_server', 'switch_server']
+const HOST_COMMANDS = ['list_servers', 'get_connection_status', 'detect_local_server', 'switch_server', 'get_background_service']
 
 interface Overrides {
   /** Result by command; `{ reject }` makes it fail. */
@@ -80,6 +80,36 @@ test('the collapsed sidebar still switches servers', async ({ page }, testInfo) 
   await expect(switcher(page)).toHaveText('')
   await switchToHomeServer(page)
   await page.screenshot({ path: testInfo.outputPath('collapsed.png') })
+})
+
+test('the background service takes over from the built-in server and gives back', async ({ page }, testInfo) => {
+  await openServers(page)
+  await page.screenshot({ path: testInfo.outputPath('not-installed.png'), fullPage: true })
+  await page.getByRole('button', { name: 'Install as background service' }).click()
+  await page.screenshot({ path: testInfo.outputPath('install.png') })
+  await page.getByRole('alertdialog').getByRole('button', { name: 'Install' }).click()
+  await expect(page.getByText('Installing…')).toBeVisible()
+  await expect(switcher(page)).toHaveAccessibleName(/Background service.*Connected/)
+  await expect(page.getByText(/^Running · LocalRouter/)).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Remove Background service' })).toHaveCount(0)
+  await expect(page.getByText('A LocalRouter server is running on this computer')).toHaveCount(0)
+  await page.screenshot({ path: testInfo.outputPath('installed.png'), fullPage: true })
+
+  // Choosing the built-in server is the other way to remove the service.
+  await switcher(page).click()
+  await page.getByRole('menuitem', { name: /Built-in server/ }).click()
+  await expect(page.getByRole('alertdialog')).toContainText('Remove the background service?')
+  await page.getByRole('alertdialog').getByRole('button', { name: 'Remove' }).click()
+  await expect(switcher(page)).toHaveAccessibleName(/Built-in server.*Connected/)
+  await expect(page.getByRole('button', { name: 'Install as background service' })).toBeEnabled()
+})
+
+test('where a service is impossible, the reason replaces the button', async ({ page }) => {
+  const unavailable = 'Nix manages services itself.'
+  await override(page, { answers: { get_background_service: { unavailable, installed: false, running: false, version: null } } })
+  await openServers(page)
+  await expect(page.getByText(unavailable)).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Install as background service' })).toHaveCount(0)
 })
 
 test('adding a server confirms its fingerprint, then it can be renamed and removed', async ({ page }, testInfo) => {

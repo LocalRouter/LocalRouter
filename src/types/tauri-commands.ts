@@ -2795,6 +2795,20 @@ export interface DetectedServer {
   added_id: string | null
 }
 
+/**
+ * The service that keeps this computer's gateway running without the app.
+ * Returned by get_background_service.
+ * Rust: src-tauri/src/backend/service.rs - BackgroundService struct
+ */
+export interface BackgroundService {
+  /** Why it cannot be installed from this app; null when it can */
+  unavailable: string | null
+  installed: boolean
+  running: boolean
+  /** Of the running server */
+  version: string | null
+}
+
 // =============================================================================
 // Remote Control Types (answered by the active server)
 // =============================================================================

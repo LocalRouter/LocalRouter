@@ -3,7 +3,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { toast } from 'sonner'
 import { listenSafe } from '@/hooks/useTauriListener'
 import { isSameMachine, ServerConnectionStore } from '@/lib/server-connection'
-import type { ConnectionStatus, DetectedServer, ServerEntry, SwitchServerParams } from '@/types/tauri-commands'
+import type { BackgroundService, ConnectionStatus, DetectedServer, ServerEntry, SwitchServerParams } from '@/types/tauri-commands'
 import { errorMessage } from '@/utils/errors'
 
 /** The app's one view of the servers it can control and the one it does. */
@@ -14,6 +14,10 @@ export const serverConnection = new ServerConnectionStore(
     detectLocal: () => invoke<DetectedServer | null>('detect_local_server'),
     addLocal: () => invoke<ServerEntry>('add_local_server'),
     switchTo: (id) => invoke<void>('switch_server', { id } satisfies SwitchServerParams),
+    getService: () => invoke<BackgroundService | null>('get_background_service'),
+    installService: () => invoke<void>('install_background_service'),
+    removeService: () => invoke<void>('remove_background_service'),
+    restartService: () => invoke<void>('restart_background_service'),
   },
   {
     onError: (title, error) => {
@@ -31,9 +35,11 @@ function start() {
   const listeners = [
     listenSafe<ConnectionStatus>('connection-status-changed', (event) => {
       if (event.payload) serverConnection.applyStatus(event.payload)
+      void serverConnection.refreshService()
     }),
     listenSafe('servers-changed', () => {
       void serverConnection.refreshServers()
+      void serverConnection.refreshService()
     }),
   ]
   void Promise.all(listeners.map((listener) => listener.promise)).then(() => serverConnection.ready())
