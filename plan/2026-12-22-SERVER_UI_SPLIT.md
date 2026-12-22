@@ -102,9 +102,15 @@ callbacks).
    which users commonly expose to their LAN for clients. Default bind
    `127.0.0.1`, disabled unless enabled in config or by `localrouterd`
    first-run; non-loopback binds require TLS.
-4. **Mode switch requires an app restart.** Built-in ↔ Remote changes which
-   process owns the config dir, ports and background tasks. A clean restart is
-   far simpler and safer than hot-swapping.
+4. **Switching servers happens in the running app, without a process
+   restart.** A server switcher in the UI (see "Server switcher") moves
+   between Built-in and any saved remote server. Switching tears down the
+   current backend (shuts down the in-process core via `Core::shutdown()`,
+   or disconnects the `RemoteClient`), brings up the new one, then reloads
+   the webview so no view keeps state from the previous server. If the
+   built-in core does not shut down within a timeout (ports or the
+   config-dir lock not released), the app falls back to a full relaunch into
+   the chosen server.
 5. **Separate binary for the daemon.** The Tauri binary dynamically links
    WebKitGTK on Linux and cannot start on a box without it, so a `--headless`
    flag is not enough. `localrouterd` is a new workspace binary with no Tauri
@@ -127,6 +133,77 @@ Core commands are additionally tagged with an admin grant reusing
 `monitor`, `intercept`) plus a new `secrets` grant for anything that returns
 plaintext secrets (reveal redacted secret, export keys). Admin tokens carry a
 grant set, so a read-only "monitor" dashboard token is possible.
+
+## Server switcher
+
+The user picks which server the UI controls from a switcher that is always
+visible, not buried in Settings.
+
+### Where it appears
+
+- **Sidebar header** (`src/components/layout/sidebar.tsx`): a Radix
+  `DropdownMenu` trigger showing the current server's name and connection
+  state (connected / reconnecting / offline), using lucide icons (`Monitor`
+  for Built-in, `Server` for a remote server; no invented logos). Menu:
+  - **Built-in** (this app's own core)
+  - Saved servers, each with name, address and status dot
+  - Detected local server (see below), when one is found and not yet saved
+  - **Add server…** → dialog
+  - **Manage servers…** → Settings → Servers
+- **Tray menu** (`src-tauri/src/ui/tray_menu.rs`): a "Server: <name>"
+  submenu with the same entries, so switching works without opening the
+  window. Keep the winXP demo tray (`src/WinXP/Footer/TrayMenu.js`) in sync.
+- **Settings → Servers**: list of saved servers with edit, remove, test
+  connection, re-pin certificate, rotate token; and "Default at launch"
+  (last used, or a specific entry).
+- **Command palette** (`src/components/layout/command-palette.tsx`):
+  "Switch server: <name>" entries.
+
+### Switching flow
+
+1. The user picks an entry. If the target needs credentials not yet stored,
+   the Add/Edit dialog opens first.
+2. The app checks the target **before** tearing anything down
+   (`GET /control/v1/info`: reachable, token valid, protocol compatible,
+   grants). On failure it stays on the current server and shows why.
+3. A Radix `AlertDialog` confirms when the switch stops something visible:
+   leaving Built-in stops this app's gateway, so local clients pointed at
+   it lose their connection unless the target serves the same address.
+4. Tear down → bring up → webview reload (decision 4). The choice is saved
+   in the desktop-only `ui-connection.yaml`, so the next launch opens on the
+   same server.
+5. While connected to a remote server, the built-in core is **not running**:
+   no gateway port, no background tasks, no config-dir lock held.
+
+### Remote server on the same machine
+
+A remote server may be a `localrouterd` running on this machine (a
+background service, or a second instance under another config dir). It is
+treated like any remote server, with these conveniences and guards:
+
+- **Detection.** When the switcher opens, the app probes only the default
+  loopback control address (`127.0.0.1:<control port>`) and offers
+  "LocalRouter service on this machine" if `info` answers. Loopback only,
+  on user action only, so the privacy policy is unaffected. No LAN
+  discovery.
+- **Pairing without copy/paste.** `localrouterd` writes a local admin token
+  to `<its config dir>/control-token` with `0600` permissions (Windows:
+  owner-only ACL). If the desktop app runs as the same OS user, it reads the
+  file and pairs in one click. Otherwise the user pastes a token as for any
+  remote server.
+- **No TLS on loopback.** Plain HTTP is allowed only for `127.0.0.1` / `::1`.
+- **Shared config dir.** If the local service uses the same config dir as
+  Built-in (`~/.localrouter`), the two can never run at the same time: the
+  config-dir lock (problem 12) stops that. The switcher shows Built-in as
+  unavailable while the service holds the lock ("The LocalRouter service on
+  this machine is using this configuration — connect to it, or stop it to
+  use Built-in"). The same applies to the gateway port: Built-in and a
+  local service both default to 3625, and the switcher reports the clash
+  instead of failing at bind time.
+- **Moving from Built-in to a local service** with the same config dir is
+  the natural path for "run LocalRouter in the background without the app":
+  switch, then the app only acts as a UI. Clients keep working because the
+  service serves the same gateway address from the same config.
 
 ## Remote-mode problems to solve explicitly
 
@@ -254,11 +331,22 @@ Each phase ships independently and leaves Built-in mode fully working.
 - Not listed in the public OpenAPI spec (it's an internal admin protocol);
   document it in `docs/`.
 
-### Phase 4 — Desktop Remote mode
+### Phase 4 — Desktop Remote mode and server switcher
 
-- Settings → "Server": **Built-in** (default) or **Remote** (URL, token,
-  pinned fingerprint, "Test connection"). Stored in a small desktop-only
-  `ui-connection.yaml`; the token in the keychain. Switch → restart.
+- Saved servers in a desktop-only `ui-connection.yaml` (name, URL, pinned
+  fingerprint, default-at-launch, last used); tokens in the keychain.
+  `host` commands: `list_servers`, `add_server`, `update_server`,
+  `remove_server`, `test_server`, `detect_local_server`, `switch_server`,
+  `get_active_server` (TypeScript types + demo mocks per AGENTS.md).
+- `BackendController` in the desktop Rust side owns the active backend
+  (`Builtin(Core)` or `Remote(RemoteClient)`) and performs switches:
+  pre-flight check → teardown → bring-up → webview reload, with the
+  relaunch fallback (decision 4). Tray and windows read the active backend
+  from it.
+- Switcher UI: sidebar dropdown, tray submenu, Settings → Servers, command
+  palette entries (see "Server switcher").
+- Local service detection and `control-token` file pairing; shared
+  config-dir / port clash reporting.
 - Rust `RemoteClient`: HTTP + WebSocket client, TLS pinning, reconnect,
   re-emits remote events as Tauri events, exposes `remote_invoke`.
 - Frontend: `src/lib/backend.ts` exporting `invoke` that routes by scope
@@ -302,7 +390,13 @@ Each phase ships independently and leaves Built-in mode fully working.
 - Integration (Rust): start `CoreServices` + control router in-process, drive
   representative commands over HTTP, assert events over WebSocket; parity
   test Tauri wrapper vs dispatch.
-- Frontend: transport wrapper routing table, reconnect banner, mode switch.
+- Frontend: transport wrapper routing table, reconnect banner, switcher
+  states (connected / reconnecting / offline / Built-in unavailable).
+- Switching: Built-in → remote → Built-in repeatedly without leaking ports,
+  tasks or the config lock; failed pre-flight leaves the current server
+  untouched; shutdown timeout triggers relaunch; local service on the same
+  config dir blocks Built-in with the right message; `control-token` pairing
+  for same user and refusal for another user.
 - Manual: Built-in mode regression pass across all views; Remote mode against
   a Linux daemon in Docker (clients, providers, OAuth provider, MCP OAuth,
   firewall popup, Try It Out, monitor stream, coding agent launch on daemon).
@@ -318,9 +412,10 @@ Each phase ships independently and leaves Built-in mode fully working.
    first-answer-wins for approvals) or one at a time?
 3. Is the optional **browser UI** (Phase 7) wanted soon, or is desktop-only
    remote control enough for now?
-4. Should the desktop bundle **ship `localrouterd`** so a Mac/Windows user
-   can run the core as a background service and use the desktop app only as
-   a remote UI to it?
+4. Since a remote server can be on the same machine: should the desktop
+   bundle **ship `localrouterd`** and offer "Install as background service"
+   (launchd / systemd user unit / Windows service) from the switcher, or
+   should users install the service separately?
 
 ## Execution steps
 
