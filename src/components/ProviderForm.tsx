@@ -2,6 +2,7 @@ import { GatewayRoutingSettings, GATEWAY_CONFIG_KEY } from '@/components/provide
 import { useState, useEffect, useCallback } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-shell'
+import { SignInReturn } from '@/components/servers/SignInReturn'
 import { isValidHttpUrl } from '@/utils/url'
 import Button from './ui/Button'
 import Input from './ui/Input'
@@ -425,6 +426,7 @@ export default function ProviderForm({
                               Copy Link
                             </Button>
                           </div>
+                          <SignInReturn authUrl={oauthResult.verification_url} />
                         </div>
                       )}
                     </div>

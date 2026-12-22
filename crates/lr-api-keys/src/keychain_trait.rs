@@ -63,9 +63,9 @@ pub trait KeychainStorage: Send + Sync {
 /// [`crate::chunked`].
 pub struct SystemKeychain;
 
-/// Reversible originals use native credentials in release builds. Development
-/// honors the same file/system choice as other debug credentials, using a
-/// separate file so independently cached client credentials cannot overwrite it.
+/// Reversible originals use the same kind of storage as other credentials: the
+/// native one in release builds, a file in development, or what
+/// `LOCALROUTER_KEYCHAIN` says. They have a separate file so independently cached client credentials cannot overwrite it.
 pub fn redacted_secret_storage() -> Arc<dyn KeychainStorage> {
     type Stores = parking_lot::Mutex<HashMap<String, Arc<dyn KeychainStorage>>>;
     static STORES: std::sync::OnceLock<Stores> = std::sync::OnceLock::new();
@@ -121,15 +121,24 @@ impl KeychainStorage for LazySecretStorage {
     }
 }
 fn durable_redacted_secret_storage() -> AppResult<Arc<dyn KeychainStorage>> {
-    #[cfg(debug_assertions)]
-    if std::env::var("LOCALROUTER_KEYCHAIN").as_deref() != Ok("system") {
-        type DebugStores = Mutex<HashMap<std::path::PathBuf, Arc<dyn KeychainStorage>>>;
-        static STORES: std::sync::OnceLock<DebugStores> = std::sync::OnceLock::new();
-        let path = lr_utils::paths::config_dir()?.join("redacted-secrets.debug.json");
+    let in_file = match std::env::var("LOCALROUTER_KEYCHAIN").as_deref() {
+        Ok("file") => true,
+        Ok("system") => false,
+        _ => cfg!(debug_assertions),
+    };
+    if in_file {
+        type FileStores = Mutex<HashMap<std::path::PathBuf, Arc<dyn KeychainStorage>>>;
+        static STORES: std::sync::OnceLock<FileStores> = std::sync::OnceLock::new();
+        let name = if cfg!(debug_assertions) {
+            "redacted-secrets.debug.json"
+        } else {
+            "redacted-secrets.json"
+        };
+        let path = lr_utils::paths::config_dir()?.join(name);
         let mut stores = STORES
             .get_or_init(Mutex::default)
             .lock()
-            .expect("debug credential stores");
+            .expect("redacted secret files");
         if let Some(storage) = stores.get(&path) {
             return Ok(storage.clone());
         }
@@ -556,11 +565,16 @@ impl CachedKeychain {
     /// - "file" -> Force file-based storage
     /// - "system" -> Force system keyring
     pub fn auto() -> AppResult<Self> {
+        Self::auto_or_file(lr_utils::paths::secrets_file()?)
+    }
+
+    /// Like [`Self::auto`], with another file for file-based storage. Every
+    /// instance caches its whole file, so two in one process need two files.
+    pub fn auto_or_file(secrets_path: std::path::PathBuf) -> AppResult<Self> {
         // Check environment variable first (allows override)
         match std::env::var("LOCALROUTER_KEYCHAIN").as_deref() {
             Ok("file") => {
                 warn!("Using file-based keychain storage (env var override)");
-                let secrets_path = lr_utils::paths::secrets_file()?;
                 return Self::file(secrets_path);
             }
             Ok("system") => {
@@ -574,12 +588,12 @@ impl CachedKeychain {
         #[cfg(debug_assertions)]
         {
             warn!("Using file-based keychain storage (DEVELOPMENT MODE)");
-            let secrets_path = lr_utils::paths::secrets_file()?;
             Self::file(secrets_path)
         }
 
         #[cfg(not(debug_assertions))]
         {
+            let _ = secrets_path;
             debug!("Using system keyring for secure storage");
             Ok(Self::system())
         }

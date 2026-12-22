@@ -13,6 +13,7 @@ import { gatewayBaseUrl } from '@/utils/gateway-connection'
 import { useState, useEffect, useCallback } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { toast } from "sonner"
+import { ServerHostNotice } from "@/components/servers/ServerHostNotice"
 import { RefreshCw, Cpu, Terminal, Globe, Key, FileJson, Loader2, Rocket, Settings2, ExternalLink, CheckCircle2, XCircle, RefreshCcw, BookOpen, AlertTriangle, Info, ShieldCheck, Network, Play, Square } from "lucide-react"
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/Card"
 import { ExperimentalBadge } from "@/components/shared/ExperimentalBadge"
@@ -1000,7 +1001,7 @@ function ProxyLlmSetup({
   const [trusting, setTrusting] = useState(false)
 
   // Which tools LocalRouter can configure, and their caveats, are decided by
-  // the backend plan (src-tauri/src/launcher/proxy_setup.rs) — not duplicated
+  // the backend plan (crates/lr-core/src/launcher/proxy_setup.rs) — not duplicated
   // here, so the two can't drift.
   const supportsAuto = info?.supports_auto ?? false
   const [innerTab, setInnerTab] = useState("temporary")
@@ -1484,6 +1485,15 @@ export function HowToConnect({
         </div>
       </CardHeader>
       <CardContent className="space-y-4">
+        <ServerHostNotice>
+          {(server) => (
+            <>
+              LocalRouter runs on {server}. Launching or configuring an app and trusting certificates here happens on
+              that machine, and <code>localhost</code> or <code>127.0.0.1</code> in an address refers to it. To connect
+              from another machine, use an address of {server} that LocalRouter listens on.
+            </>
+          )}
+        </ServerHostNotice>
         {showModelsTab && strategyId && <GatewayConnectionSummary strategyId={strategyId} />}
         {/* LLM proxy modes: show proxy instructions instead of the native
             ANTHROPIC_BASE_URL setup. MCP (if a gateway) still renders below. */}

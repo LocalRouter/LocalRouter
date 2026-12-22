@@ -1,0 +1,101 @@
+[package]
+name = "lr-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "LocalRouter's server: startup, control commands and app integrations, without a UI"
+
+[dependencies]
+# Internal crates
+lr-replay = { workspace = true }
+lr-types = { workspace = true }
+lr-utils = { workspace = true }
+lr-catalog = { workspace = true }
+lr-config = { workspace = true }
+lr-api-keys = { workspace = true }
+lr-oauth = { workspace = true }
+lr-clients = { workspace = true }
+lr-providers = { workspace = true }
+lr-engines = { workspace = true }
+lr-local-models = { workspace = true }
+lr-monitoring = { workspace = true }
+lr-mcp = { workspace = true }
+lr-skills = { workspace = true }
+lr-router = { workspace = true }
+lr-server = { workspace = true }
+lr-marketplace = { workspace = true }
+lr-guardrails = { workspace = true }
+lr-secret-scanner = { workspace = true }
+lr-monitor = { workspace = true }
+lr-proxy = { workspace = true }
+lr-truststore = { workspace = true }
+lr-usage = { workspace = true }
+lr-coding-agents = { workspace = true }
+lr-compression = { workspace = true }
+lr-embeddings = { workspace = true }
+lr-json-repair = { workspace = true }
+lr-mcp-via-llm = { workspace = true }
+lr-memory = { workspace = true }
+lr-context = { workspace = true }
+lr-events = { workspace = true }
+lr-control = { workspace = true }
+
+lr-core-macros = { workspace = true }
+
+# External
+tokio = { workspace = true }
+tracing = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+zeroize = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+parking_lot = { workspace = true }
+async-trait = { workspace = true }
+
+reqwest = { workspace = true }
+regex = { workspace = true }
+image = { workspace = true, features = ["ico", "jpeg", "gif", "webp"] }
+base64 = { workspace = true }
+if-addrs = { workspace = true }
+dirs = { workspace = true }
+which = { workspace = true }
+dashmap = { workspace = true }
+serde_yaml = { workspace = true }
+toml = { workspace = true }
+keyring = { workspace = true }
+tokio-util = { workspace = true }
+futures = { workspace = true }
+tempfile = "3.8"
+axum = { workspace = true }
+async-stream = { workspace = true }
+subtle = { workspace = true }
+gethostname = "1.1"
+rcgen = { version = "0.14", features = ["pem", "x509-parser"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+
+[dev-dependencies]
+serial_test = { workspace = true }
+wiremock = "0.6"
+regex = "1.10"
+base64 = { workspace = true }
+futures-util = { workspace = true }
+tokio-tungstenite = { workspace = true }
+keyring = { workspace = true }
+tokio-util = { workspace = true }
+
+# Local TLS provider for full proxy + installed-client lifecycle tests.
+zstd = "0.13"
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
+rustls-pki-types = "1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+
+[lints]
+workspace = true

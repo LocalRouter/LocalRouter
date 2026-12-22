@@ -1,0 +1,709 @@
+//! The server this app controls: one running inside the app, or one it
+//! reaches through the control API.
+//!
+//! Everything else in the app talks to the server through [`Backend`]:
+//! commands go to [`Backend::invoke`], and its events arrive in
+//! [`Backend::deliver`]. Neither side can tell the two kinds apart.
+
+mod relay;
+mod store;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use lr_config::ConfigManager;
+use lr_control::{Client, ClientError, EndpointFile, Grant, InvokeError, ServerInfo, Target};
+use lr_core::api::ControlOptions;
+use lr_core::control::approvals::{
+    ApprovalClosed, ApprovalRequest, APPROVAL_CLOSED, APPROVAL_REQUESTED,
+};
+use lr_core::control::tray::{TrayPlatformInfo, TRAY_MENU_CHANGED, TRAY_PRESENTATION_CHANGED};
+use lr_core::host::{AppHandle as CoreHandle, TrayWatch};
+use lr_core::Core;
+use lr_events::EventSink;
+use parking_lot::Mutex;
+use serde::Serialize;
+use serde_json::Value;
+use tauri::{AppHandle, Emitter, Manager};
+use tokio::sync::{watch, Notify};
+use tracing::{error, info, warn};
+
+use crate::ui::{popups, tray};
+pub use store::{ServerEntry, ServerKind, ServerStore};
+
+pub const STATUS_CHANGED: &str = "connection-status-changed";
+pub const SERVERS_CHANGED: &str = "servers-changed";
+
+/// Pause before reconnecting, doubled up to the second value.
+const RETRY: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(30));
+
+/// Events that make every view load its data again.
+const RELOAD_EVENTS: [&str; 15] = [
+    "clients-changed",
+    "strategies-changed",
+    "providers-changed",
+    "models-changed",
+    "mcp-servers-changed",
+    "skills-changed",
+    "coding-agents-changed",
+    "routing-profiles-changed",
+    "secret-store-changed",
+    "usage-limits-changed",
+    "health-status-changed",
+    "server-status-changed",
+    "metrics-updated",
+    "local-models-library-changed",
+    "control-settings-changed",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionState {
+    Connected,
+    Connecting,
+    /// Not reachable; the app keeps trying.
+    Disconnected,
+    Unauthorized,
+    Incompatible,
+    /// The built-in server did not start.
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConnectionStatus {
+    pub server_id: String,
+    pub server_name: String,
+    pub kind: ServerKind,
+    pub state: ConnectionState,
+    pub error: Option<String>,
+    pub version: Option<String>,
+    pub os: Option<String>,
+    /// Paths and folders of the server are also this app's.
+    pub same_machine: bool,
+    /// What the app may do there; `None` means everything.
+    pub grants: Option<Vec<Grant>>,
+}
+
+impl ConnectionStatus {
+    fn new(entry: &ServerEntry, state: ConnectionState) -> Self {
+        Self {
+            server_id: entry.id.clone(),
+            server_name: entry.name.clone(),
+            kind: entry.kind,
+            state,
+            error: None,
+            version: None,
+            os: None,
+            same_machine: entry.kind != ServerKind::Remote,
+            grants: None,
+        }
+    }
+
+    fn connected(entry: &ServerEntry, info: &ServerInfo) -> Self {
+        let everything = Grant::ALL.iter().all(|grant| info.grants.contains(grant));
+        Self {
+            version: Some(info.version.clone()),
+            os: Some(info.os.clone()),
+            // A loopback address may be a tunnel or a container.
+            same_machine: entry.kind == ServerKind::Local
+                || (info.name == lr_core::host_name() && info.os == std::env::consts::OS),
+            grants: (!everything).then(|| info.grants.clone()),
+            ..Self::new(entry, ConnectionState::Connected)
+        }
+    }
+
+    fn lost(entry: &ServerEntry, error: &ClientError) -> Self {
+        let state = match error {
+            ClientError::Unauthorized => ConnectionState::Unauthorized,
+            ClientError::Incompatible { .. } => ConnectionState::Incompatible,
+            _ => ConnectionState::Disconnected,
+        };
+        Self {
+            error: Some(error.to_string()),
+            ..Self::new(entry, state)
+        }
+    }
+}
+
+/// Where commands go.
+#[derive(Clone)]
+enum Route {
+    /// The server is starting; commands wait.
+    Starting,
+    Builtin(CoreHandle),
+    Remote(Client),
+    Unavailable(String),
+}
+
+/// What must be ended before another server takes over.
+enum Session {
+    None,
+    Builtin {
+        core: Core,
+        _tray: Option<TrayWatch>,
+    },
+    Remote {
+        connection: tokio::task::JoinHandle<()>,
+        retry: Arc<Notify>,
+    },
+}
+
+pub struct Backend {
+    app: AppHandle,
+    pub store: ServerStore,
+    route: watch::Sender<Route>,
+    status: Mutex<ConnectionStatus>,
+    session: Mutex<Session>,
+    /// Held while the server changes.
+    switching: tokio::sync::Mutex<()>,
+    started_at: DateTime<Utc>,
+    /// Where this machine reaches the gateway of a remote server.
+    gateway: tokio::sync::OnceCell<String>,
+    /// Waits for the browser to return from a sign-in.
+    sign_in: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+/// How to enter a server, as saved.
+fn target(store: &ServerStore, entry: &ServerEntry) -> Result<Target, ClientError> {
+    let unreachable = |message: String| ClientError::Unreachable(message);
+    match entry.kind {
+        ServerKind::Builtin => Err(unreachable("the built-in server has no address".into())),
+        ServerKind::Local => {
+            let endpoint = local_endpoint()
+                .ok_or_else(|| unreachable("no LocalRouter server runs on this computer".into()))?;
+            Ok(Target {
+                url: endpoint.url,
+                token: endpoint.token,
+                fingerprint: endpoint.fingerprint,
+            })
+        }
+        ServerKind::Remote => Ok(Target {
+            url: entry.url.clone().unwrap_or_default(),
+            token: store
+                .token(&entry.id)
+                .map_err(unreachable)?
+                .ok_or(ClientError::Unauthorized)?,
+            fingerprint: entry.fingerprint.clone(),
+        }),
+    }
+}
+
+/// The endpoint of another LocalRouter process of this user.
+pub fn local_endpoint() -> Option<EndpointFile> {
+    let endpoint = EndpointFile::read(&lr_utils::paths::config_dir().ok()?)?;
+    (endpoint.pid != std::process::id()).then_some(endpoint)
+}
+
+async fn enter(
+    store: &ServerStore,
+    entry: &ServerEntry,
+) -> Result<(Client, ServerInfo), ClientError> {
+    let client = Client::new(&target(store, entry)?)?;
+    let info = client.info().await?;
+    Ok((client, info))
+}
+
+impl Backend {
+    pub fn new(app: AppHandle, store: ServerStore) -> Arc<Self> {
+        let status = ConnectionStatus::new(&store.active(), ConnectionState::Connecting);
+        Arc::new(Self {
+            app,
+            store,
+            route: watch::Sender::new(Route::Starting),
+            status: Mutex::new(status),
+            session: Mutex::new(Session::None),
+            switching: tokio::sync::Mutex::new(()),
+            started_at: Utc::now(),
+            gateway: Default::default(),
+            sign_in: Mutex::new(None),
+        })
+    }
+
+    /// Bring up the server used last.
+    pub async fn start(self: &Arc<Self>) {
+        let _switching = self.switching.lock().await;
+        let entry = self.store.active();
+        if entry.kind == ServerKind::Builtin {
+            if let Err(e) = self.start_builtin(&entry).await {
+                error!("The built-in server did not start: {e}");
+                self.failed(&entry, e);
+            }
+        } else {
+            self.follow(entry, None);
+        }
+    }
+
+    /// Control another server. On failure the current one stays in use.
+    /// Asking for the current one reconnects to it.
+    pub async fn switch(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        let _switching = self.switching.lock().await;
+        let entry = self.store.find(id).ok_or("There is no such server")?;
+        info!("Switching to {:?} server {}", entry.kind, entry.name);
+        let current = self.status();
+        let same = current.server_id == entry.id;
+        if entry.kind == ServerKind::Builtin {
+            if same && matches!(*self.session.lock(), Session::Builtin { .. }) {
+                return Ok(());
+            }
+            // Starts next to the current server, which is only left once
+            // this one runs.
+            if let Err(e) = self.start_builtin(&entry).await {
+                if same {
+                    self.failed(&entry, e.clone());
+                }
+                return Err(e);
+            }
+        } else {
+            if same {
+                if let Session::Remote { retry, .. } = &*self.session.lock() {
+                    retry.notify_one();
+                }
+            }
+            let entered = enter(&self.store, &entry)
+                .await
+                .map_err(|e| e.to_string())?;
+            if same && current.state == ConnectionState::Connected {
+                return Ok(());
+            }
+            self.set_route(Route::Starting);
+            self.end_session(Session::None).await;
+            self.follow(entry.clone(), Some(entered));
+        }
+        if let Err(e) = self.store.set_active(&entry.id) {
+            warn!("The next start will use the previous server: {e}");
+        }
+        popups::close_all(&self.app);
+        self.emit(SERVERS_CHANGED, ());
+        // Everything on screen is about the previous server.
+        if let Some(window) = self.app.get_webview_window(tray::MAIN_WINDOW) {
+            if let Err(e) = window.reload() {
+                error!("Failed to reload the window: {e}");
+            }
+        }
+        // Approvals may have been announced before their popups were closed.
+        self.show_pending_approvals();
+        Ok(())
+    }
+
+    /// Use the changed settings of the server in use.
+    pub async fn reconnect(self: &Arc<Self>) {
+        let _switching = self.switching.lock().await;
+        let entry = self.store.active();
+        if entry.kind != ServerKind::Builtin && entry.id == self.status().server_id {
+            self.end_session(Session::None).await;
+            self.follow(entry, None);
+        }
+    }
+
+    async fn start_builtin(self: &Arc<Self>, entry: &ServerEntry) -> Result<(), String> {
+        let options = ControlOptions {
+            ui: Some(Arc::new(WindowAssets(self.app.clone()))),
+            ..ControlOptions::default()
+        };
+        let started = tokio::task::spawn_blocking(move || Core::start(options)).await;
+        let core = started
+            .map_err(|e| format!("The built-in server crashed while starting: {e}"))?
+            .map_err(|e| e.to_string())?;
+        let handle = core.handle().clone();
+        let tray =
+            tray::tray_present(&self.app).then(|| lr_core::control::tray::watch_tray(&handle));
+        let session = Session::Builtin { core, _tray: tray };
+        self.end_session(session).await;
+        handle.attach_sink(Arc::new(CoreEvents(self.clone())));
+        self.set_route(Route::Builtin(handle));
+        self.set_status(ConnectionStatus {
+            version: Some(lr_core::VERSION.into()),
+            os: Some(std::env::consts::OS.into()),
+            ..ConnectionStatus::new(entry, ConnectionState::Connected)
+        });
+        self.show_pending_approvals();
+        Ok(())
+    }
+
+    fn failed(&self, entry: &ServerEntry, error: String) {
+        self.set_route(Route::Unavailable(format!(
+            "The built-in server is not running: {error}"
+        )));
+        self.set_status(ConnectionStatus {
+            error: Some(error),
+            ..ConnectionStatus::new(entry, ConnectionState::Failed)
+        });
+    }
+
+    /// Replace the session and end the previous one.
+    async fn end_session(&self, new: Session) {
+        let old = std::mem::replace(&mut *self.session.lock(), new);
+        match old {
+            Session::None => {}
+            Session::Remote { connection, .. } => connection.abort(),
+            Session::Builtin { core, _tray } => {
+                drop(_tray);
+                if let Err(e) = tokio::task::spawn_blocking(move || core.shutdown()).await {
+                    error!("The built-in server crashed while stopping: {e}");
+                }
+            }
+        }
+    }
+
+    /// Stay connected to a server until the session ends.
+    fn follow(self: &Arc<Self>, entry: ServerEntry, entered: Option<(Client, ServerInfo)>) {
+        match &entered {
+            Some((client, info)) => {
+                self.set_route(Route::Remote(client.clone()));
+                self.set_status(ConnectionStatus::connected(&entry, info));
+            }
+            None => self.set_status(ConnectionStatus::new(&entry, ConnectionState::Connecting)),
+        }
+        let retry = Arc::new(Notify::new());
+        *self.session.lock() = Session::Remote {
+            connection: tokio::spawn(stay_connected(self.clone(), entry, entered, retry.clone())),
+            retry,
+        };
+    }
+
+    fn lost(&self, entry: &ServerEntry, error: &ClientError) {
+        let status = ConnectionStatus::lost(entry, error);
+        if self.status().state != status.state {
+            warn!("Not connected to {}: {error}", entry.name);
+        }
+        self.set_route(Route::Unavailable(format!(
+            "Not connected to {}: {error}",
+            entry.name
+        )));
+        self.set_status(status);
+    }
+
+    pub fn status(&self) -> ConnectionStatus {
+        self.status.lock().clone()
+    }
+
+    fn set_status(&self, status: ConnectionStatus) {
+        let changed = {
+            let mut current = self.status.lock();
+            let changed = *current != status;
+            *current = status.clone();
+            changed
+        };
+        if changed {
+            self.emit(STATUS_CHANGED, status);
+        }
+    }
+
+    fn set_route(&self, route: Route) {
+        self.route.send_replace(route);
+        tray::refresh(&self.app);
+    }
+
+    fn emit(&self, event: &str, payload: impl Serialize + Clone) {
+        if let Err(e) = self.app.emit(event, payload) {
+            warn!("Failed to emit {event}: {e}");
+        }
+    }
+
+    async fn route(&self) -> Route {
+        let mut route = self.route.subscribe();
+        let settled = route
+            .wait_for(|route| !matches!(route, Route::Starting))
+            .await;
+        settled.map_or_else(
+            |_| Route::Unavailable("LocalRouter is quitting".into()),
+            |route| route.clone(),
+        )
+    }
+
+    /// Run a command on the server. Returns its result as JSON, or the
+    /// error to reject the frontend's promise with.
+    pub async fn invoke(&self, command: &str, mut args: Value) -> Result<String, Value> {
+        if ["get_tray_stats_settings", "render_tray_stats_preview"].contains(&command) {
+            // The tray is this machine's, wherever the server is.
+            if let (Value::Object(args), Ok(platform)) =
+                (&mut args, serde_json::to_value(TrayPlatformInfo::current()))
+            {
+                args.insert("platform".into(), platform);
+            }
+        }
+        let error = |json: String| serde_json::from_str(&json).unwrap_or(Value::String(json));
+        match self.route().await {
+            Route::Builtin(core) => lr_core::dispatch::dispatch(&core, command, args)
+                .await
+                .map_err(|e| error(e.into_json())),
+            Route::Remote(client) => client.invoke(command, &args).await.map_err(|e| match e {
+                InvokeError::Rejected(json) => error(json),
+                InvokeError::Client(e) => e.to_string().into(),
+            }),
+            Route::Unavailable(message) => Err(message.into()),
+            Route::Starting => Err("The server is still starting".into()),
+        }
+    }
+
+    /// [`Self::invoke`] with typed values.
+    pub async fn call<T: serde::de::DeserializeOwned>(
+        &self,
+        command: &str,
+        args: Value,
+    ) -> Result<T, String> {
+        let result = self.invoke(command, args).await.map_err(|e| match e {
+            Value::String(message) => message,
+            other => other.to_string(),
+        })?;
+        serde_json::from_str(&result).map_err(|e| format!("Unexpected answer to {command}: {e}"))
+    }
+
+    /// Base URL at which this machine reaches the server's gateway, without
+    /// a trailing slash. `None` for the built-in one, which has its own.
+    pub async fn gateway_url(&self) -> Result<Option<String>, String> {
+        if !matches!(self.route().await, Route::Remote(_)) {
+            return Ok(None);
+        }
+        let serve = || relay::serve_gateway(self.route.subscribe());
+        let url = self.gateway.get_or_try_init(serve).await;
+        let url = url.map_err(|e| format!("No free port to reach the gateway through: {e}"))?;
+        Ok(Some(url.clone()))
+    }
+
+    /// Prepare for the browser's return from the sign-in at `auth_url`,
+    /// which leads to this machine although the server that waits for it is
+    /// on another. Returns whether the sign-in can complete by itself.
+    pub async fn await_sign_in(self: &Arc<Self>, auth_url: &str) -> bool {
+        let previous = self.sign_in.lock().take();
+        if let Some(previous) = previous {
+            previous.abort();
+            // Frees its port, which the next sign-in may use again.
+            let _ = previous.await;
+        }
+        if self.status().same_machine {
+            return true;
+        }
+        match relay::await_sign_in(self.clone(), auth_url).await {
+            None => true,
+            Some(Ok(waiting)) => {
+                *self.sign_in.lock() = Some(waiting);
+                true
+            }
+            Some(Err(e)) => {
+                warn!("The browser cannot return from the sign-in: {e}");
+                false
+            }
+        }
+    }
+
+    /// Whether commands are answered right now.
+    pub fn is_available(&self) -> bool {
+        matches!(*self.route.borrow(), Route::Builtin(_) | Route::Remote(_))
+    }
+
+    /// The client of a server outside this app.
+    pub async fn remote(&self) -> Option<Client> {
+        match self.route().await {
+            Route::Remote(client) => Some(client),
+            _ => None,
+        }
+    }
+
+    /// The settings of this app: start at login, updates. They are part of
+    /// the configuration in this machine's config directory, whether the
+    /// built-in server is using it or not.
+    pub async fn settings(&self) -> Result<ConfigManager, String> {
+        if let Route::Builtin(core) = self.route().await {
+            if let Some(config) = core.try_state::<ConfigManager>() {
+                return Ok(config.inner().clone());
+            }
+        }
+        ConfigManager::load().await.map_err(|e| e.to_string())
+    }
+
+    /// When a client last used the built-in gateway, and how many requests
+    /// are in progress. Restarting the app interrupts no other server.
+    pub fn activity(&self) -> (DateTime<Utc>, usize) {
+        let store = match &*self.route.borrow() {
+            Route::Builtin(core) => core
+                .try_state::<Arc<lr_server::ServerManager>>()
+                .and_then(|server| server.monitor_store()),
+            _ => None,
+        };
+        store.map_or((self.started_at, 0), |store| {
+            (store.last_request_at(), store.pending_requests())
+        })
+    }
+
+    /// An event from the server.
+    fn deliver(self: &Arc<Self>, event: &str, payload: String) {
+        match event {
+            TRAY_MENU_CHANGED => tray::refresh_menu(&self.app),
+            TRAY_PRESENTATION_CHANGED => tray::refresh_icon(&self.app),
+            APPROVAL_REQUESTED => match serde_json::from_str::<ApprovalRequest>(&payload) {
+                Ok(request) => popups::open(&self.app, &request),
+                Err(e) => error!("Unreadable approval request: {e}"),
+            },
+            APPROVAL_CLOSED => match serde_json::from_str::<ApprovalClosed>(&payload) {
+                Ok(closed) => popups::close(&self.app, &closed),
+                Err(e) => error!("Unreadable approval: {e}"),
+            },
+            lr_control::HEARTBEAT_EVENT => {}
+            lr_control::RESYNC_EVENT => self.resync(),
+            _ => {
+                if let Err(e) = self.app.emit_str(event, payload) {
+                    warn!("Failed to emit {event}: {e}");
+                }
+            }
+        }
+    }
+
+    /// Catch up after events were missed.
+    fn resync(self: &Arc<Self>) {
+        for event in RELOAD_EVENTS {
+            self.emit(event, ());
+        }
+        tray::refresh(&self.app);
+        self.show_pending_approvals();
+    }
+
+    fn show_pending_approvals(self: &Arc<Self>) {
+        let backend = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let pending: Result<Vec<ApprovalRequest>, String> =
+                backend.call("list_pending_approvals", Value::Null).await;
+            match pending {
+                Ok(pending) => pending
+                    .iter()
+                    .for_each(|request| popups::open(&backend.app, request)),
+                // Also when the token does not include approvals.
+                Err(e) => info!("Pending approvals are not shown: {e}"),
+            }
+        });
+    }
+
+    /// Stop the built-in server before the app exits. Blocks.
+    pub fn shutdown(&self) {
+        let session = tauri::async_runtime::block_on(async {
+            // Let a start in progress finish, so it can be stopped properly.
+            let patience = Duration::from_secs(10);
+            let _switching = tokio::time::timeout(patience, self.switching.lock()).await;
+            std::mem::replace(&mut *self.session.lock(), Session::None)
+        });
+        if let Session::Builtin { core, _tray } = session {
+            drop(_tray);
+            core.shutdown();
+        }
+    }
+}
+
+async fn stay_connected(
+    backend: Arc<Backend>,
+    entry: ServerEntry,
+    mut entered: Option<(Client, ServerInfo)>,
+    retry: Arc<Notify>,
+) {
+    let mut pause = RETRY.0;
+    loop {
+        let entering = match entered.take() {
+            Some(entered) => Ok(entered),
+            None => enter(&backend.store, &entry).await,
+        };
+        let error = match entering {
+            Ok((client, info)) => {
+                let mut attached = false;
+                let with_tray = tray::tray_present(&backend.app);
+                let error = client
+                    .events(with_tray, |event| {
+                        if !attached {
+                            // From here on nothing is missed.
+                            attached = true;
+                            info!("Connected to {} ({})", entry.name, info.version);
+                            backend.set_route(Route::Remote(client.clone()));
+                            backend.set_status(ConnectionStatus::connected(&entry, &info));
+                            backend.resync();
+                        }
+                        backend.deliver(&event.event, event.payload.get().to_string());
+                    })
+                    .await;
+                if attached {
+                    pause = RETRY.0;
+                }
+                error
+            }
+            Err(error) => error,
+        };
+        backend.lost(&entry, &error);
+        tokio::select! {
+            () = tokio::time::sleep(pause) => pause = (pause * 2).min(RETRY.1),
+            () = retry.notified() => pause = RETRY.0,
+        }
+    }
+}
+
+/// Events of the built-in server.
+struct CoreEvents(Arc<Backend>);
+
+impl EventSink for CoreEvents {
+    fn emit_json(&self, event: &str, payload_json: String) {
+        self.0.deliver(event, payload_json);
+    }
+}
+
+/// The app's own frontend, for browsers.
+struct WindowAssets(AppHandle);
+
+impl lr_core::api::UiAssets for WindowAssets {
+    fn get(&self, path: &str) -> Option<lr_core::api::UiFile> {
+        let asset = self.0.asset_resolver().get(path.to_string())?;
+        Some(lr_core::api::UiFile {
+            bytes: asset.bytes.into(),
+            mime: asset.mime_type,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn remote() -> ServerEntry {
+        ServerEntry {
+            id: "1".into(),
+            name: "Home".into(),
+            kind: ServerKind::Remote,
+            url: Some("https://home".into()),
+            fingerprint: None,
+            active: true,
+        }
+    }
+
+    #[test]
+    fn a_loopback_address_does_not_make_a_server_local() {
+        let mut info = ServerInfo {
+            api_version: 1,
+            version: "1".into(),
+            name: "some-container".into(),
+            os: "linux".into(),
+            grants: vec![Grant::Read],
+        };
+        let status = ConnectionStatus::connected(&remote(), &info);
+        assert!(!status.same_machine);
+        assert_eq!(status.grants, Some(vec![Grant::Read]));
+        info.name = lr_core::host_name();
+        info.os = std::env::consts::OS.into();
+        info.grants = Grant::ALL.to_vec();
+        let status = ConnectionStatus::connected(&remote(), &info);
+        assert!(status.same_machine);
+        assert_eq!(status.grants, None);
+    }
+
+    #[test]
+    fn a_lost_connection_says_what_would_fix_it() {
+        let state = |error| ConnectionStatus::lost(&remote(), &error).state;
+        assert_eq!(
+            state(ClientError::Unauthorized),
+            ConnectionState::Unauthorized
+        );
+        assert_eq!(
+            state(ClientError::Incompatible { server: 9 }),
+            ConnectionState::Incompatible
+        );
+        assert_eq!(
+            state(ClientError::Unreachable("x".into())),
+            ConnectionState::Disconnected
+        );
+    }
+}

@@ -26,6 +26,7 @@ import type { ShowApprovalPopupResult, AutoModelConfig, NamedRouteStatus, NamedR
 import type { CancelElicitationParams, ElicitationDetails, GetElicitationDetailsParams, GetSamplingApprovalDetailsParams, SamplingApprovalDetails, ServerStatus, SubmitElicitationResponseParams, SubmitSamplingApprovalParams } from '@app/types/tauri-commands'
 import { toast } from 'sonner'
 import { mockReplay } from './mockReplay'
+import { mockServers } from './mockServers'
 import { mockData } from './mockData'
 import { clientPush, mockClaudeCodeTransport, mockClientPushSettings, mockPendingPushApprovals, mockPushRelayConfig, mockPushSourcesFor, mockPushStatusFor, mockReceivesPush } from './mockPushRelay'
 import type { ClaudeCodeMcpSetup, ClientPushSettings, McpServerPushStatus, PendingPushApproval, PushChannelPreview, PushRelayConfig, PushSourceInfo, PushTestEventResult } from '@app/types/tauri-commands'
@@ -1576,6 +1577,7 @@ const demoAdminMcpAccess = new Map<string, AdminMcpAccess>()
 
 const mockHandlers: Record<string, (args?: any) => unknown> = {
   ...mockReplay,
+  ...mockServers,
   // ============================================================================
   // Setup & Configuration
   // ============================================================================

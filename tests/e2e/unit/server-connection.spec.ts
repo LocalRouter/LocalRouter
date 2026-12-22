@@ -1,0 +1,220 @@
+import { test, expect } from '@playwright/test'
+import type { ConnectionState, ConnectionStatus, ServerEntry } from '../../../src/types/tauri-commands'
+import {
+  ALL_GRANTS,
+  connectionProblem,
+  grantsLabel,
+  isLoopbackHost,
+  isSameMachine,
+  ServerConnectionStore,
+  statusTone,
+  type ServerBackend,
+} from '../../../src/lib/server-connection'
+import {
+  controlDraft,
+  draftDiffers,
+  encryptionRequired,
+  presetGrants,
+  resolveControlDraft,
+} from '../../../src/lib/control-settings'
+
+const builtin: ServerEntry = { id: 'builtin', name: 'This computer', kind: 'builtin', url: null, fingerprint: null, active: true }
+const home: ServerEntry = { id: 'home', name: 'Home server', kind: 'remote', url: 'https://10.0.0.2:3627', fingerprint: 'AB:CD', active: false }
+
+const status = (patch: Partial<ConnectionStatus> = {}): ConnectionStatus => ({
+  server_id: 'builtin', server_name: 'This computer', kind: 'builtin', state: 'connected', error: null,
+  version: '1.0.0', os: 'macos', same_machine: true, grants: null, ...patch,
+})
+const homeStatus = (patch: Partial<ConnectionStatus> = {}) =>
+  status({ server_id: 'home', server_name: 'Home server', kind: 'remote', same_machine: false, ...patch })
+
+function setup(patch: Partial<ServerBackend> = {}) {
+  const switched: string[] = []
+  const errors: [string, unknown][] = []
+  const store = new ServerConnectionStore(
+    {
+      getStatus: async () => status(),
+      listServers: async () => [builtin, home],
+      detectLocal: async () => null,
+      addLocal: async () => { throw 'no server found' },
+      switchTo: async (id) => { switched.push(id) },
+      ...patch,
+    },
+    { onError: (title, error) => errors.push([title, error]) },
+  )
+  return { store, switched, errors }
+}
+
+function silenceErrors(run: () => Promise<void>) {
+  const original = console.error
+  console.error = () => {}
+  return run().finally(() => { console.error = original })
+}
+
+test('leaving the built-in server asks first, because its gateway stops', async () => {
+  const { store, switched } = setup()
+  await store.ready()
+  await store.requestSwitch(home)
+  expect(store.getSnapshot().confirming?.name).toBe('Home server')
+  expect(switched).toEqual([])
+  store.cancelSwitch()
+  expect(store.getSnapshot().confirming).toBeNull()
+  expect(switched).toEqual([])
+
+  await store.requestSwitch(home)
+  await store.confirmSwitch()
+  expect(store.getSnapshot().confirming).toBeNull()
+  expect(switched).toEqual(['home'])
+})
+
+test('every other switch happens at once', async () => {
+  const fromRemote = setup({ getStatus: async () => homeStatus() })
+  await fromRemote.store.ready()
+  await fromRemote.store.requestSwitch(builtin)
+  expect(fromRemote.switched).toEqual(['builtin'])
+
+  // Reconnecting to the current server is not leaving it.
+  const retry = setup()
+  await retry.store.ready()
+  await retry.store.requestSwitch({ id: 'builtin' })
+  expect(retry.switched).toEqual(['builtin'])
+
+  // A built-in server that never started serves nobody.
+  const failed = setup({ getStatus: async () => status({ state: 'failed', error: 'port in use' }) })
+  await failed.store.ready()
+  await failed.store.requestSwitch(home)
+  expect(failed.switched).toEqual(['home'])
+})
+
+test('a switch reports progress, runs once at a time and surfaces the rejection', async () => {
+  let reject = (_: unknown) => {}
+  let calls = 0
+  const { store, errors } = setup({
+    getStatus: async () => homeStatus(),
+    switchTo: () => { calls++; return new Promise((_, no) => { reject = no }) },
+  })
+  await store.ready()
+  const switching = store.requestSwitch(builtin)
+  expect(store.getSnapshot().switchingTo).toBe('builtin')
+  await store.requestSwitch(home)
+  expect(calls).toBe(1)
+  reject('connection refused')
+  await switching
+  expect(store.getSnapshot().switchingTo).toBeNull()
+  expect(store.getSnapshot().status?.server_id).toBe('home')
+  expect(errors).toEqual([['Could not connect to This computer', 'connection refused']])
+})
+
+test('the detected local server is paired and then switched to', async () => {
+  const local: ServerEntry = { id: 'local', name: 'Service', kind: 'local', url: 'http://127.0.0.1:3627', fingerprint: null, active: false }
+  let servers = [builtin]
+  const { store, switched } = setup({
+    listServers: async () => servers,
+    detectLocal: async () => ({ url: local.url!, version: '1.0.0', pid: 7, added_id: servers.includes(local) ? 'local' : null }),
+    addLocal: async () => { servers = [builtin, local]; return local },
+  })
+  await store.ready()
+  await store.detectLocal()
+  expect(store.getSnapshot().detected?.added_id).toBeNull()
+  await store.connectToDetected()
+  expect(store.getSnapshot().detected?.added_id).toBe('local')
+  expect(store.getSnapshot().confirming?.id).toBe('local')
+  await store.confirmSwitch()
+  expect(switched).toEqual(['local'])
+
+  const failing = setup()
+  await failing.store.ready()
+  await failing.store.connectToDetected()
+  expect(failing.store.getSnapshot().addingLocal).toBe(false)
+  expect(failing.errors).toEqual([['Could not connect to the server on this computer', 'no server found']])
+})
+
+test('failing commands leave usable defaults', () => silenceErrors(async () => {
+  const fail = async () => { throw 'unreachable' }
+  const { store } = setup({ getStatus: fail, listServers: fail, detectLocal: fail })
+  await store.ready()
+  await store.detectLocal()
+  const state = store.getSnapshot()
+  expect(state.status).toBeNull()
+  expect(state.servers).toEqual([])
+  expect(isSameMachine(state.status)).toBe(true)
+  expect(connectionProblem(state.status)).toBeNull()
+  expect(statusTone(state.status)).toBe('unknown')
+}))
+
+test('a pushed status wins over an older answer still in flight', async () => {
+  let answer = (_: ConnectionStatus) => {}
+  const { store } = setup({ getStatus: () => new Promise((resolve) => { answer = resolve }) })
+  const ready = store.ready()
+  store.applyStatus(homeStatus({ state: 'disconnected' }))
+  answer(status())
+  await ready
+  expect(store.getSnapshot().status?.state).toBe('disconnected')
+})
+
+test('views load again only when a server unreachable at startup connects', () => {
+  const late = setup().store
+  late.applyStatus(homeStatus({ state: 'connecting' }))
+  late.applyStatus(homeStatus({ state: 'disconnected' }))
+  expect(late.getSnapshot().epoch).toBe(0)
+  late.applyStatus(homeStatus())
+  expect(late.getSnapshot().epoch).toBe(1)
+  // A later drop must not discard what the user is editing.
+  late.applyStatus(homeStatus({ state: 'disconnected' }))
+  late.applyStatus(homeStatus())
+  expect(late.getSnapshot().epoch).toBe(1)
+
+  const prompt = setup().store
+  prompt.applyStatus(status())
+  prompt.applyStatus(status())
+  expect(prompt.getSnapshot().epoch).toBe(0)
+})
+
+test('every state but connected is explained, with its error', () => {
+  expect(connectionProblem(homeStatus())).toBeNull()
+  const states: ConnectionState[] = ['connecting', 'disconnected', 'unauthorized', 'incompatible', 'failed']
+  for (const state of states) {
+    const problem = connectionProblem(homeStatus({ state, error: 'the reason', version: '9.9.9' }))
+    expect(problem?.title, state).toBeTruthy()
+    expect(problem?.detail, state).toBe('the reason')
+    expect(problem?.tone, state).toBe(state === 'connecting' || state === 'disconnected' ? 'progress' : 'error')
+  }
+  expect(connectionProblem(homeStatus({ state: 'disconnected' }))?.title).toContain('Reconnecting')
+  expect(connectionProblem(homeStatus({ state: 'incompatible', version: '9.9.9' }))?.description).toContain('9.9.9')
+  expect(connectionProblem(homeStatus({ state: 'unauthorized' }))?.canEditToken).toBe(true)
+  // The token of a local server is read from its file, never typed.
+  expect(connectionProblem(homeStatus({ state: 'unauthorized', kind: 'local' }))?.canEditToken).toBe(false)
+})
+
+test('access is summarized', () => {
+  expect(grantsLabel(null)).toBe('Full control')
+  expect(grantsLabel([...ALL_GRANTS].reverse())).toBe('Full control')
+  expect(grantsLabel(['monitor', 'read'])).toBe('Read-only')
+  expect(grantsLabel(['read', 'providers', 'later'])).toBe('Read, Providers, later')
+  expect(grantsLabel([])).toBe('No access')
+  expect(presetGrants('full', [])).toEqual(ALL_GRANTS)
+  expect(presetGrants('read-only', ['secrets'])).toEqual(['read', 'monitor'])
+  expect(presetGrants('custom', ['manage'])).toEqual(['read', 'manage'])
+})
+
+test('remote control is always encrypted off the machine', () => {
+  for (const host of ['127.0.0.1', '127.1.2.3', '::1', '[::1]', 'localhost']) expect(isLoopbackHost(host), host).toBe(true)
+  for (const host of ['0.0.0.0', '::', '192.168.1.2', '127.0.0.1.example.com', '']) expect(isLoopbackHost(host), host).toBe(false)
+
+  const saved = { host: '127.0.0.1', port: 3627, tls: 'off' as const }
+  const settings = { ...saved, enabled: true, required: false, url: null, error: null, fingerprint: null, tokens: [] }
+  const draft = controlDraft(saved)
+  expect(draftDiffers(draft, settings)).toBe(false)
+  expect(resolveControlDraft(draft, true)).toEqual({ params: { enabled: true, ...saved } })
+
+  const open = { ...draft, listen: 'all' as const }
+  expect(encryptionRequired(open)).toBe(true)
+  expect(draftDiffers(open, settings)).toBe(true)
+  expect(resolveControlDraft(open, true)).toEqual({ params: { enabled: true, host: '0.0.0.0', port: 3627, tls: 'self_signed' } })
+
+  expect(controlDraft({ ...saved, host: '10.0.0.5' })).toMatchObject({ listen: 'custom', customHost: '10.0.0.5' })
+  expect(resolveControlDraft({ ...draft, listen: 'custom', customHost: ' ' }, true)).toHaveProperty('error')
+  for (const port of ['', '0', '70000', '3627x', '1e3']) {
+    expect(resolveControlDraft({ ...draft, port }, true), port).toHaveProperty('error')
+  }
+})

@@ -3,6 +3,7 @@ import { listenSafe } from '@/hooks/useTauriListener'
 import { useState, useEffect } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { toast } from "sonner"
+import { ServerHostNotice } from "@/components/servers/ServerHostNotice"
 import { Copy, RotateCcw, Server } from "lucide-react"
 import { Button } from "@/components/ui/Button"
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/Card"
@@ -285,6 +286,14 @@ export function ServerTab({ hideResourceLimits }: ServerTabProps = {}) {
 
   return (
     <div className="space-y-6">
+      <ServerHostNotice>
+        {(server) => (
+          <>
+            These are the addresses and network interfaces of {server}. <code>127.0.0.1</code> and <code>localhost</code>{" "}
+            reach it only from that machine.
+          </>
+        )}
+      </ServerHostNotice>
       {gatewayPortExplanation(config) && <p className="text-sm text-muted-foreground">{gatewayPortExplanation(config)}</p>}
       {/* Server Status */}
       <Card>

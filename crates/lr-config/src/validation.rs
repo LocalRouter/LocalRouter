@@ -37,6 +37,7 @@ pub fn validate_config(config: &AppConfig) -> AppResult<()> {
     }
     // Validate server configuration
     validate_server_config(config)?;
+    config.control.validate()?;
 
     // Validate providers
     validate_providers(&config.providers)?;

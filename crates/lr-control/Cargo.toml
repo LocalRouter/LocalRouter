@@ -1,0 +1,30 @@
+[package]
+name = "lr-control"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Protocol and client of the LocalRouter control API"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
+tokio = { workspace = true }
+tracing = { workspace = true }
+thiserror = { workspace = true }
+futures = { workspace = true }
+parking_lot = { workspace = true }
+hex = { workspace = true }
+sha2 = { workspace = true }
+url = "2"
+# The TLS configuration is built here, to pin self-signed certificates.
+reqwest = { workspace = true, features = ["rustls-tls-manual-roots-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+
+[dev-dependencies]
+tempfile = "3.8"
+
+[lints]
+workspace = true

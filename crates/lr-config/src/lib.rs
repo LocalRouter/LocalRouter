@@ -13,6 +13,8 @@ use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+mod control;
+pub use control::*;
 mod upstream_tools;
 pub use upstream_tools::*;
 mod routing_profiles;

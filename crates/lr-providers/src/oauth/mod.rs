@@ -25,12 +25,12 @@ pub use token_source::{notify_tokens_updated, token_source, OAuthTokenSource};
 
 /// The app's credential store, published so background token refreshes can
 /// keep it in step with the keychain (it is what the settings UI reads).
-static CREDENTIAL_STORE: std::sync::OnceLock<Arc<storage::OAuthStorage>> =
-    std::sync::OnceLock::new();
+/// Holds the store of the latest [`OAuthManager`].
+static CREDENTIAL_STORE: RwLock<Option<Arc<storage::OAuthStorage>>> = RwLock::new(None);
 
 /// The credential store, once an [`OAuthManager`] has been constructed.
 pub(crate) fn credential_store() -> Option<Arc<storage::OAuthStorage>> {
-    CREDENTIAL_STORE.get().cloned()
+    CREDENTIAL_STORE.read().clone()
 }
 
 /// OAuth authentication credentials
@@ -134,7 +134,7 @@ impl OAuthManager {
     pub fn new(storage: Arc<storage::OAuthStorage>) -> Self {
         // Publish the store so token refreshes that happen outside the UI can
         // write the new credentials back to it.
-        let _ = CREDENTIAL_STORE.set(Arc::clone(&storage));
+        *CREDENTIAL_STORE.write() = Some(Arc::clone(&storage));
 
         Self {
             providers: RwLock::new(HashMap::new()),

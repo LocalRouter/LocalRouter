@@ -11,6 +11,8 @@ use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_updater::UpdaterExt;
 use tracing::{debug, error, info, warn};
 
+use crate::backend::Backend;
+
 /// Save the last check timestamp to config
 pub async fn save_last_check_timestamp(config_manager: &ConfigManager) -> Result<(), String> {
     let now = Utc::now();
@@ -88,7 +90,7 @@ pub fn should_check_for_updates(
 /// 3. Only triggers update check if >= check_interval_days have passed since last check
 /// 4. On first run (last_check = None), just sets timestamp without checking
 /// 5. Emits "check-for-updates" event to frontend to trigger actual update check
-pub async fn start_update_timer(app: AppHandle, config_manager: Arc<ConfigManager>) {
+pub async fn start_update_timer(app: AppHandle, backend: Arc<Backend>) {
     let install_source = lr_utils::install_source::current();
 
     // Detected once at startup — the install location cannot change while the
@@ -107,8 +109,14 @@ pub async fn start_update_timer(app: AppHandle, config_manager: Arc<ConfigManage
         // Sleep for 24 hours before next check
         tokio::time::sleep(tokio::time::Duration::from_secs(86400)).await;
 
-        let config = config_manager.get();
-        let update_config = &config.update;
+        let settings = match backend.settings().await {
+            Ok(settings) => settings,
+            Err(e) => {
+                warn!("Skipping the update check: {}", e);
+                continue;
+            }
+        };
+        let update_config = settings.get().update;
         let now = Utc::now();
 
         let decision = should_check_for_updates(
@@ -133,7 +141,7 @@ pub async fn start_update_timer(app: AppHandle, config_manager: Arc<ConfigManage
             }
             UpdateCheckDecision::FirstRun => {
                 info!("First run detected - setting initial timestamp without checking");
-                if let Err(e) = save_last_check_timestamp(&config_manager).await {
+                if let Err(e) = save_last_check_timestamp(&settings).await {
                     error!("Failed to save initial timestamp: {}", e);
                 }
                 continue;
@@ -220,7 +228,7 @@ pub fn auto_install_decision(
 /// [`AUTO_INSTALL_IDLE`], none is in progress and the app window is not
 /// focused, this checks for an update; an available, non-skipped update is
 /// downloaded, installed and the app restarted.
-pub async fn start_auto_install_timer(app: AppHandle, config_manager: Arc<ConfigManager>) {
+pub async fn start_auto_install_timer(app: AppHandle, backend: Arc<Backend>) {
     let install_source = lr_utils::install_source::current();
     if !install_source.is_self_updatable() {
         return;
@@ -231,24 +239,26 @@ pub async fn start_auto_install_timer(app: AppHandle, config_manager: Arc<Config
     loop {
         tokio::time::sleep(AUTO_INSTALL_POLL).await;
 
-        let Some(store) = app
-            .try_state::<Arc<lr_server::ServerManager>>()
-            .and_then(|manager| manager.monitor_store())
-        else {
-            continue;
-        };
+        let (last_request_at, pending_requests) = backend.activity();
         let window_focused = app
             .get_webview_window("main")
             .and_then(|window| window.is_focused().ok())
             .unwrap_or(false);
-        let config = config_manager.get();
+        let settings = match backend.settings().await {
+            Ok(settings) => settings,
+            Err(e) => {
+                warn!("Idle auto-install: {}", e);
+                continue;
+            }
+        };
+        let update_config = settings.get().update;
         let now = Utc::now();
         let decision = auto_install_decision(
-            &config.update,
+            &update_config,
             install_source,
             now,
-            store.last_request_at(),
-            store.pending_requests(),
+            last_request_at,
+            pending_requests,
             window_focused,
             last_attempt,
         );
@@ -260,9 +270,9 @@ pub async fn start_auto_install_timer(app: AppHandle, config_manager: Arc<Config
         last_attempt = Some(now);
         if let Err(e) = install_available_update(
             &app,
-            &config_manager,
-            config.update.skipped_version.as_deref(),
-            &store,
+            &settings,
+            update_config.skipped_version.as_deref(),
+            &backend,
         )
         .await
         {
@@ -277,7 +287,7 @@ async fn install_available_update(
     app: &AppHandle,
     config_manager: &ConfigManager,
     skipped_version: Option<&str>,
-    store: &lr_monitor::MonitorEventStore,
+    backend: &Backend,
 ) -> Result<(), String> {
     let update = app
         .updater()
@@ -312,8 +322,9 @@ async fn install_available_update(
 
     // A request may have arrived during the download; let it finish.
     loop {
-        let quiet = Utc::now() - store.last_request_at();
-        if store.pending_requests() == 0
+        let (last_request_at, pending_requests) = backend.activity();
+        let quiet = Utc::now() - last_request_at;
+        if pending_requests == 0
             && quiet >= chrono::Duration::from_std(RESTART_QUIET).expect("constant fits")
         {
             break;

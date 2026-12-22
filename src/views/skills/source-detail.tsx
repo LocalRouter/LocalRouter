@@ -1,6 +1,8 @@
 import { useState } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { toast } from "sonner"
+import { CopyButton } from "@/components/servers/CopyButton"
+import { useServerConnection } from "@/hooks/useServerConnection"
 import { ExternalLink, FilePlus, Loader2, Store, Trash2, TriangleAlert } from "lucide-react"
 import { Button } from "@/components/ui/Button"
 import { Input } from "@/components/ui/Input"
@@ -84,6 +86,8 @@ export function SourceDetail({
     }
   }
 
+  const { sameMachine } = useServerConnection()
+
   const openPath = async (path: string) => {
     try {
       await invoke("open_path", { path } satisfies OpenPathParams)
@@ -151,7 +155,12 @@ export function SourceDetail({
 
         {/* Actions */}
         <div className="flex flex-wrap items-center gap-2">
-          {source?.exists && (
+          {source && !sameMachine && (
+            <CopyButton variant="outline" value={source.path} label="Copy path">
+              Copy path
+            </CopyButton>
+          )}
+          {source?.exists && sameMachine && (
             <Button variant="outline" size="sm" onClick={() => openPath(source.path)}>
               <ExternalLink className="h-4 w-4 mr-1" />
               Open folder

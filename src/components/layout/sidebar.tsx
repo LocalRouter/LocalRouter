@@ -31,6 +31,7 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover"
+import { ServerSwitcher } from "@/components/servers"
 import type { SetSidebarExpandedParams } from "@/types/tauri-commands"
 
 type AggregateHealthStatus = 'red' | 'yellow' | 'green'
@@ -731,6 +732,11 @@ export function Sidebar({ activeView, activeSubTab, onViewChange, dynamicGroups 
               </div>
             </TooltipContent>
           </Tooltip>
+        </div>
+
+        {/* Which server the app controls */}
+        <div className={cn("border-b p-2", !expanded && "flex justify-center")}>
+          <ServerSwitcher expanded={expanded} onManageServers={() => onViewChange('settings', 'servers')} />
         </div>
 
         {/* Main Navigation */}

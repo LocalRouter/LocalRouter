@@ -45,7 +45,8 @@ export type ProgressCallback = (progress: Progress) => void
 export type TransportType = "sse" | "websocket"
 
 export interface McpClientConfig {
-  serverPort: number
+  /** Base URL of the gateway, without a trailing slash. */
+  gatewayUrl: string
   clientToken: string
   transportType?: TransportType
   mcpAccess?: string // MCP server access: "all", "none", or a specific server ID
@@ -54,6 +55,21 @@ export interface McpClientConfig {
   /** Opt this session into the Push Relay's built-in test source
    *  (`localrouter__test.event`, sent from the Push panel). */
   pushTest?: boolean
+}
+
+/**
+ * The gateway names its message endpoint by absolute path, which does not
+ * include the path under which a relayed gateway is reached.
+ */
+export function gatewayFetch(gatewayUrl: string, send: typeof fetch = (input, init) => fetch(input, init)) {
+  const base = new URL(gatewayUrl)
+  const prefix = base.pathname.replace(/\/$/, "")
+  return (input: string | URL, init?: RequestInit): Promise<Response> => {
+    const url = new URL(input)
+    const inside = url.pathname === prefix || url.pathname.startsWith(`${prefix}/`)
+    if (url.origin === base.origin && !inside) url.pathname = prefix + url.pathname
+    return send(url, init)
+  }
 }
 
 /** Header that opts a session into the Push Relay test source. */
@@ -210,7 +226,7 @@ export class McpClientWrapper {
   }
 
   private getEndpointUrl(): string {
-    return `http://localhost:${this.config.serverPort}/`
+    return `${this.config.gatewayUrl}/`
   }
 
   async connect(): Promise<void> {
@@ -253,6 +269,7 @@ export class McpClientWrapper {
           requestInit: {
             headers,
           },
+          fetch: gatewayFetch(this.config.gatewayUrl),
         })
       }
 

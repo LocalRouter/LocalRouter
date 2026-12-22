@@ -80,7 +80,7 @@ impl Middleware for UsageObserverMiddleware {
         );
         let status = resp.status().as_u16();
         match account.filter(|a| lr_usage::resets::may_be_limit_hit(a, status)) {
-            Some(account) => Ok(answer_limit_hit(tracker, &account, resp).await),
+            Some(account) => Ok(answer_limit_hit(&tracker, &account, resp).await),
             None => Ok(resp),
         }
     }

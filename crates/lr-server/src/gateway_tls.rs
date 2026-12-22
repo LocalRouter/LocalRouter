@@ -150,14 +150,16 @@ pub fn load_gateway_tls(config: &GatewayTlsConfig) -> Result<Option<Arc<rustls::
 const MAX_PENDING_HANDSHAKES: usize = 64;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub(crate) trait GatewayStream: AsyncRead + AsyncWrite + Unpin + Send {}
+pub trait GatewayStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> GatewayStream for T {}
 
 type GatewayIo = Box<dyn GatewayStream>;
 type Accepted = (GatewayIo, GatewayConnection);
 type Handshake = Pin<Box<dyn Future<Output = io::Result<Accepted>> + Send>>;
 
-pub(crate) struct GatewayListener {
+/// Accepts HTTPS, and plain HTTP from this machine, on one socket. Without a
+/// TLS configuration it accepts plain HTTP from everywhere.
+pub struct GatewayListener {
     tcp: TcpListener,
     acceptor: Option<TlsAcceptor>,
     hostname: Option<Arc<str>>,
@@ -166,7 +168,7 @@ pub(crate) struct GatewayListener {
 }
 
 impl GatewayListener {
-    pub(crate) fn new(
+    pub fn new(
         tcp: TcpListener,
         tls: Option<Arc<rustls::ServerConfig>>,
         hostname: Option<Arc<str>>,
@@ -249,10 +251,10 @@ async fn negotiate(
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct GatewayConnection {
-    pub(crate) peer: SocketAddr,
-    pub(crate) local: Option<SocketAddr>,
-    pub(crate) hostname: Option<Arc<str>>,
+pub struct GatewayConnection {
+    pub peer: SocketAddr,
+    pub local: Option<SocketAddr>,
+    pub hostname: Option<Arc<str>>,
 }
 
 impl GatewayConnection {

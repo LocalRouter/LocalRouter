@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { toast } from "sonner"
+import { MachineName } from "@/components/servers/ServerHostNotice"
 import { AlertCircle, Info, Loader2, Pencil, Plus, RefreshCw, Search, Trash2, X } from "lucide-react"
 import {
   AlertDialog,
@@ -291,7 +292,7 @@ export function ProviderModelsTab({
               <Info className="h-4 w-4" />
               <AlertDescription className="text-xs">
                 LocalRouter could not tell which models are installed (no <code>flm</code> command
-                found and no model folder on this machine), so the list below is everything the
+                found and no model folder on <MachineName local="this machine" />), so the list below is everything the
                 server supports. Turn on the models you have installed; requesting one that is not
                 installed starts a download.
               </AlertDescription>

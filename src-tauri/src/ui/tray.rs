@@ -1,62 +1,57 @@
-//! System tray management
+//! The system tray icon and its menu.
 //!
-//! Handles system tray icon and menu.
+//! The server says what the menu contains and draws the icon; this module
+//! shows both and hands clicks back to it (see `lr_core::control::tray`).
+//! Without a server it shows a short menu of its own.
 
-use crate::ui::tray_menu::{
-    build_tray_menu, copy_to_clipboard, handle_add_mcp_to_client, handle_copy_mcp_bearer,
-    handle_copy_mcp_url, handle_copy_proxy_ca_path, handle_copy_proxy_command,
-    handle_copy_proxy_url, handle_create_and_copy_api_key, handle_open_client_settings,
-    handle_prioritized_list, handle_toggle_catalog_compression, handle_toggle_client_enabled,
-    handle_toggle_coding_agent_access, handle_toggle_decision_routing, handle_toggle_free_tier,
-    handle_toggle_mcp_access, handle_toggle_rate_limit, handle_toggle_skill_access,
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use lr_core::control::tray::{
+    TrayActionResult, TrayMenuEntry, TrayMenuIcon, TrayPlatformInfo, TrayPresentationResponse,
+    TrayRenderOptions,
 };
 use lr_utils::test_mode::is_test_mode;
-use parking_lot::RwLock;
-use std::sync::Arc;
-use tauri::{tray::TrayIconBuilder, App, AppHandle, Emitter, Listener, Manager, Runtime};
+use serde_json::json;
+use tauri::menu::{IconMenuItemBuilder, Menu, MenuBuilder, MenuItemBuilder, SubmenuBuilder};
+use tauri::tray::TrayIconBuilder;
+use tauri::{AppHandle, Emitter, Listener, Manager, Runtime};
+use tokio::sync::Notify;
 use tracing::{debug, error, info};
 
-pub use crate::ui::tray_graph_manager::TrayGraphManager;
-use crate::ui::tray_menu_keeper::TrayMenuKeeper;
-
-/// State to track if an update notification should be shown in the tray
-pub struct UpdateNotificationState {
-    pub update_available: Arc<RwLock<bool>>,
-}
-
-impl Default for UpdateNotificationState {
-    fn default() -> Self {
-        Self {
-            update_available: Arc::new(RwLock::new(false)),
-        }
-    }
-}
-
-impl UpdateNotificationState {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn set_update_available(&self, available: bool) {
-        *self.update_available.write() = available;
-    }
-
-    pub fn is_update_available(&self) -> bool {
-        *self.update_available.read()
-    }
-}
+use super::popups;
+use super::tray_menu_keeper::TrayMenuKeeper;
+use crate::backend::{Backend, ConnectionState};
 
 /// Id of the app's tray icon.
 pub const TRAY_ID: &str = "main";
+pub use super::tray_support::MAIN_WINDOW_LABEL as MAIN_WINDOW;
+
+/// The monochrome template icon, shown until the server draws one.
+const PLAIN_ICON: &[u8] = include_bytes!("../../icons/32x32.png");
+/// Changes come in bursts; one update covers them.
+const MENU_DEBOUNCE: Duration = Duration::from_millis(100);
+const ICON_DEBOUNCE: Duration = Duration::from_millis(30);
+
+const SWITCH_PREFIX: &str = "switch_server__";
+/// Asks the main window to switch, where the user can confirm it.
+const SWITCH_REQUESTED: &str = "switch-server-requested";
 
 /// In app state once the tray icon exists, so any thread can ask whether
 /// there is a tray without taking a tray handle (see [`with_tray`]).
-pub struct TrayPresent;
+struct Tray {
+    menu_changed: Arc<Notify>,
+    icon_changed: Arc<Notify>,
+    /// The macOS menu bar is dark (its color follows the wallpaper).
+    menu_bar_dark: AtomicBool,
+    update_available: AtomicBool,
+}
 
 /// Whether the tray icon exists (it does not on Linux without an
 /// AppIndicator library). Safe from any thread.
 pub fn tray_present<R: Runtime, M: Manager<R>>(app: &M) -> bool {
-    app.try_state::<TrayPresent>().is_some()
+    app.try_state::<Tray>().is_some()
 }
 
 /// Run `f` with the tray icon on the main thread, right away when called
@@ -91,604 +86,248 @@ where
     })
 }
 
-/// Setup system tray icon and menu
-pub fn setup_tray<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
-    info!("Setting up system tray");
-
-    // Build the tray menu
-    let menu = build_tray_menu(app)?;
-
-    // Load the tray icon
-    // On macOS, use the 32x32.png template icon specifically designed for the tray
-    // This is a monochrome icon that will render properly with icon_as_template(true)
-    // The icon is embedded at compile time from the icons directory
-    const TRAY_ICON: &[u8] = include_bytes!("../../icons/32x32.png");
-    let icon = tauri::image::Image::from_bytes(TRAY_ICON).map_err(|e| {
-        error!("Failed to load embedded tray icon: {}", e);
-        tauri::Error::Anyhow(anyhow::anyhow!("Failed to load tray icon: {}", e))
-    })?;
-
-    // Create the tray icon
-    // In test mode, add a visual indicator to the tooltip
-    let tooltip = if is_test_mode() {
-        "🧪 LocalRouter [TEST MODE]"
+fn tooltip(text: &str) -> String {
+    if is_test_mode() {
+        format!("🧪 {text} [TEST MODE]")
     } else {
-        "LocalRouter"
-    };
+        text.to_string()
+    }
+}
 
-    let _tray = TrayIconBuilder::with_id(TRAY_ID)
-        .icon(icon)
+/// Create the tray icon and keep it up to date.
+pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+    info!("Setting up system tray");
+    let menu = native_menu(app, &offline_menu(None))?;
+    TrayIconBuilder::with_id(TRAY_ID)
+        .icon(tauri::image::Image::from_bytes(PLAIN_ICON)?)
         .menu(&menu)
-        .tooltip(tooltip)
+        .tooltip(tooltip("LocalRouter"))
         .icon_as_template(true)
         .show_menu_on_left_click(true)
-        .on_menu_event(move |app, event| {
-            let id = event.id().as_ref();
-            info!("Tray menu event: {}", id);
-
-            match id {
-                "open_dashboard" => {
-                    info!("Open dashboard requested from tray");
-                    if let Some(window) = app.get_webview_window("main") {
-                        info!("Found existing main window, showing it");
-                        let _ = window.show();
-                        let _ = window.set_focus();
-                    } else {
-                        info!("Main window not found, creating new window");
-                        // Create the window if it doesn't exist
-                        use tauri::WebviewWindowBuilder;
-                        match WebviewWindowBuilder::new(
-                            app,
-                            "main",
-                            tauri::WebviewUrl::App("index.html".into()),
-                        )
-                        .title("LocalRouter")
-                        .inner_size(1200.0, 1000.0)
-                        .center()
-                        .visible(true)
-                        .build()
-                        {
-                            Ok(window) => {
-                                info!("Created new main window");
-                                let _ = window.set_focus();
-                            }
-                            Err(e) => {
-                                error!("Failed to create main window: {}", e);
-                            }
-                        }
-                    }
-                }
-                "create_and_copy_api_key" => {
-                    info!("Create and copy API key requested from tray");
-                    let app_clone = app.clone();
-                    tauri::async_runtime::spawn(async move {
-                        if let Err(e) = handle_create_and_copy_api_key(&app_clone).await {
-                            error!("Failed to create and copy API key: {}", e);
-                        }
-                    });
-                }
-                // "toggle_tray_graph" removed - dynamic graph is always enabled
-                "open_updates_tab" => {
-                    info!("Open Updates tab requested from tray");
-                    // Show the main window and emit event to navigate to Updates tab
-                    if let Some(window) = app.get_webview_window("main") {
-                        let _ = window.show();
-                        let _ = window.set_focus();
-                    }
-                    // Emit event to frontend to navigate to Preferences → Updates
-                    if let Err(e) = app.emit("open-updates-tab", ()) {
-                        error!("Failed to emit open-updates-tab event: {}", e);
-                    }
-                }
-                "update_and_restart" => {
-                    info!("Update and restart requested from tray");
-                    // Emit event to frontend to trigger immediate update
-                    if let Err(e) = app.emit("update-and-restart", ()) {
-                        error!("Failed to emit update-and-restart event: {}", e);
-                    }
-                }
-                "toggle_server" => {
-                    info!("Toggle server requested from tray");
-                    let app_clone = app.clone();
-                    tauri::async_runtime::spawn(async move {
-                        let running = app_clone
-                            .try_state::<Arc<lr_server::ServerManager>>()
-                            .map(|sm| matches!(sm.get_status(), lr_server::ServerStatus::Running))
-                            .unwrap_or(false);
-
-                        if running {
-                            // Stop: kills in-flight requests via the kill-switch.
-                            if let Some(sm) = app_clone.try_state::<Arc<lr_server::ServerManager>>()
-                            {
-                                sm.stop().await;
-                            }
-                        } else {
-                            // Start: main.rs owns the dependencies needed to build
-                            // the server, so trigger it via the restart event.
-                            let _ = app_clone.emit("server-restart-requested", ());
-                        }
-                    });
-                }
-                "quit" => {
-                    info!("Quit requested from tray");
-                    app.exit(0);
-                }
-                _ => {
-                    // Handle firewall approval: open popup for firewall_open_<request_id>
-                    if let Some(request_id) = id.strip_prefix("firewall_open_") {
-                        info!("Firewall popup requested from tray for {}", request_id);
-                        let app_clone = app.clone();
-                        let request_id = request_id.to_string();
-                        // Try to focus existing popup window, or create a new one
-                        let window_label = format!("firewall-approval-{}", request_id);
-                        if let Some(window) = app_clone.get_webview_window(&window_label) {
-                            let _ = crate::ui::popup_activation::present(window);
-                        } else {
-                            match tauri::WebviewWindowBuilder::new(
-                                &app_clone,
-                                &window_label,
-                                tauri::WebviewUrl::App("index.html".into()),
-                            )
-                            .title("Approval Required")
-                            .inner_size(400.0, 320.0)
-                            .center()
-                            .visible(false)
-                            .focused(false)
-                            .resizable(false)
-                            .decorations(true)
-                            .always_on_top(true)
-                            .build()
-                            {
-                                Ok(_) => {}
-                                Err(e) => {
-                                    error!("Failed to create firewall popup from tray: {}", e);
-                                }
-                            }
-                        }
-                    }
-                    // Handle copy MCP URL: copy_mcp_url_<client_id>_<server_id>
-                    else if let Some(rest) = id.strip_prefix("copy_mcp_url_") {
-                        if let Some((client_id, server_id)) = rest.split_once('_') {
-                            info!(
-                                "Copy MCP URL requested: client={}, server={}",
-                                client_id, server_id
-                            );
-                            let app_clone = app.clone();
-                            let client_id = client_id.to_string();
-                            let server_id = server_id.to_string();
-                            tauri::async_runtime::spawn(async move {
-                                if let Err(e) =
-                                    handle_copy_mcp_url(&app_clone, &client_id, &server_id).await
-                                {
-                                    error!("Failed to copy MCP URL: {}", e);
-                                }
-                            });
-                        }
-                    }
-                    // Handle copy MCP bearer token: copy_mcp_bearer_<client_id>_<server_id>
-                    else if let Some(rest) = id.strip_prefix("copy_mcp_bearer_") {
-                        if let Some((client_id, server_id)) = rest.split_once('_') {
-                            info!(
-                                "Copy MCP bearer token requested: client={}, server={}",
-                                client_id, server_id
-                            );
-                            let app_clone = app.clone();
-                            let client_id = client_id.to_string();
-                            tauri::async_runtime::spawn(async move {
-                                if let Err(e) = handle_copy_mcp_bearer(&app_clone, &client_id).await
-                                {
-                                    error!("Failed to copy MCP bearer token: {}", e);
-                                }
-                            });
-                        }
-                    }
-                    // Handle add MCP: add_mcp_<client_id>_<server_id>
-                    else if let Some(rest) = id.strip_prefix("add_mcp_") {
-                        if let Some((client_id, server_id)) = rest.split_once('_') {
-                            info!(
-                                "Add MCP requested: client={}, server={}",
-                                client_id, server_id
-                            );
-                            let app_clone = app.clone();
-                            let client_id = client_id.to_string();
-                            let server_id = server_id.to_string();
-                            tauri::async_runtime::spawn(async move {
-                                if let Err(e) =
-                                    handle_add_mcp_to_client(&app_clone, &client_id, &server_id)
-                                        .await
-                                {
-                                    error!("Failed to add MCP to client: {}", e);
-                                }
-                            });
-                        }
-                    }
-                    // Handle health issue provider click: health_issue_provider_{provider_name}
-                    else if let Some(provider_name) = id.strip_prefix("health_issue_provider_") {
-                        info!("Health issue clicked for provider: {}", provider_name);
-                        // Show main window and navigate to LLM Resources tab
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.set_focus();
-                        }
-                        // Emit event to navigate to Resources page
-                        if let Err(e) = app.emit("open-resources-tab", ()) {
-                            error!("Failed to emit open-resources-tab event: {}", e);
-                        }
-                    }
-                    // Handle health issue MCP click: health_issue_mcp_{server_id}
-                    else if let Some(server_id) = id.strip_prefix("health_issue_mcp_") {
-                        info!("Health issue clicked for MCP server: {}", server_id);
-                        // Show main window and navigate to MCP Servers tab
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.set_focus();
-                        }
-                        // Emit event to navigate to MCP Servers page with the specific server
-                        if let Err(e) = app.emit("open-mcp-server", server_id) {
-                            error!("Failed to emit open-mcp-server event: {}", e);
-                        }
-                    }
-                    // Usage menu: a window line opens the Dashboard's usage limits.
-                    else if id.starts_with("usage_window_open__") {
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.set_focus();
-                        }
-                        if let Err(e) = app.emit("open-usage-limits", ()) {
-                            error!("Failed to emit open-usage-limits event: {}", e);
-                        }
-                    }
-                    // Usage menu: use one reset of a kind now:
-                    // usage_reset_use__<account>|<offer> (no offer when the
-                    // provider gave a count only).
-                    else if let Some(target) = id.strip_prefix("usage_reset_use__") {
-                        let (account_id, offer_id) = target.split_once('|').unwrap_or((target, ""));
-                        info!(
-                            "Usage reset requested from tray for {} ({})",
-                            account_id, offer_id
-                        );
-                        let app_clone = app.clone();
-                        let account_id = account_id.to_string();
-                        let offer_id = (!offer_id.is_empty()).then(|| offer_id.to_string());
-                        tauri::async_runtime::spawn(async move {
-                            let Some(tracker) =
-                                app_clone.try_state::<Arc<lr_usage::UsageTracker>>()
-                            else {
-                                return;
-                            };
-                            let tracker = tracker.inner().clone();
-                            match tracker.redeem_now(&account_id, offer_id.as_deref()).await {
-                                Ok(event) => {
-                                    info!("Usage reset for {}: {}", account_id, event.outcome)
-                                }
-                                Err(e) => error!("Usage reset for {} failed: {}", account_id, e),
-                            }
-                            let _ = rebuild_tray_menu(&app_clone);
-                        });
-                    }
-                    // Usage menu: toggle automatic resets at the limit.
-                    else if let Some(account_id) = id.strip_prefix("usage_auto_reset__") {
-                        let app_clone = app.clone();
-                        let account_id = account_id.to_string();
-                        tauri::async_runtime::spawn(async move {
-                            let enabled = app_clone
-                                .try_state::<lr_config::ConfigManager>()
-                                .map(|c| {
-                                    !c.get()
-                                        .usage_tracking
-                                        .auto_reset_accounts
-                                        .contains(&account_id)
-                                })
-                                .unwrap_or(false);
-                            if let Err(e) = crate::ui::commands_usage::set_auto_reset(
-                                &app_clone,
-                                &account_id,
-                                enabled,
-                            )
-                            .await
-                            {
-                                error!("Failed to set auto-reset for {}: {}", account_id, e);
-                            }
-                            let _ = rebuild_tray_menu(&app_clone);
-                        });
-                    }
-                    // Handle usage line click: tray_stats_open__<source key>
-                    else if let Some(key) = id.strip_prefix("tray_stats_open__") {
-                        info!("Tray usage line clicked: {}", key);
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.set_focus();
-                        }
-                        match lr_config::TraySource::from_key(key) {
-                            Some(lr_config::TraySource::Client { id }) => {
-                                if let Err(e) = app.emit("open-client-tab", id) {
-                                    error!("Failed to emit open-client-tab event: {}", e);
-                                }
-                            }
-                            // Usage windows are shown on the Dashboard.
-                            Some(lr_config::TraySource::Usage { .. }) => {
-                                if let Err(e) = app.emit("open-usage-limits", ()) {
-                                    error!("Failed to emit open-usage-limits event: {}", e);
-                                }
-                            }
-                            Some(lr_config::TraySource::Provider { .. })
-                            | Some(lr_config::TraySource::Model { .. }) => {
-                                if let Err(e) = app.emit("open-resources-tab", ()) {
-                                    error!("Failed to emit open-resources-tab event: {}", e);
-                                }
-                            }
-                            // "All" (and anything unknown): the main window
-                            // already opens on the dashboard.
-                            _ => {}
-                        }
-                    }
-                    // Handle prioritized list: prioritized_list_<client_id>
-                    else if let Some(client_id) = id.strip_prefix("prioritized_list_") {
-                        info!("Prioritized list requested for client: {}", client_id);
-                        let app_clone = app.clone();
-                        let client_id = client_id.to_string();
-                        tauri::async_runtime::spawn(async move {
-                            if let Err(e) = handle_prioritized_list(&app_clone, &client_id).await {
-                                error!("Failed to open prioritized list: {}", e);
-                            }
-                        });
-                    }
-                    // Handle open client settings: open_client_settings_<client_id>
-                    else if let Some(client_id) = id.strip_prefix("open_client_settings_") {
-                        info!("Open client settings requested: {}", client_id);
-                        if let Err(e) = handle_open_client_settings(app, client_id) {
-                            error!("Failed to open client settings: {}", e);
-                        }
-                    }
-                    // Handle toggle rate limit: toggle_rate_limit_<client_id>__<index>
-                    else if let Some(rest) = id.strip_prefix("toggle_rate_limit_") {
-                        if let Some((client_id, index_str)) = rest.split_once("__") {
-                            if let Ok(index) = index_str.parse::<usize>() {
-                                info!(
-                                    "Toggle rate limit requested: client={}, index={}",
-                                    client_id, index
-                                );
-                                let app_clone = app.clone();
-                                let client_id = client_id.to_string();
-                                tauri::async_runtime::spawn(async move {
-                                    if let Err(e) =
-                                        handle_toggle_rate_limit(&app_clone, &client_id, index)
-                                            .await
-                                    {
-                                        error!("Failed to toggle rate limit: {}", e);
-                                    }
-                                });
-                            }
-                        }
-                    }
-                    // Handle toggle free tier: toggle_free_tier_<client_id>
-                    else if let Some(client_id) = id.strip_prefix("toggle_free_tier_") {
-                        info!("Toggle free tier requested: {}", client_id);
-                        let app_clone = app.clone();
-                        let client_id = client_id.to_string();
-                        tauri::async_runtime::spawn(async move {
-                            if let Err(e) = handle_toggle_free_tier(&app_clone, &client_id).await {
-                                error!("Failed to toggle free tier: {}", e);
-                            }
-                        });
-                    }
-                    // Handle toggle decision routing: toggle_decision_routing_<client_id>
-                    else if let Some(client_id) = id.strip_prefix("toggle_decision_routing_") {
-                        info!("Toggle decision routing requested: {}", client_id);
-                        let app_clone = app.clone();
-                        let client_id = client_id.to_string();
-                        tauri::async_runtime::spawn(async move {
-                            if let Err(e) =
-                                handle_toggle_decision_routing(&app_clone, &client_id).await
-                            {
-                                error!("Failed to toggle decision routing: {}", e);
-                            }
-                        });
-                    }
-                    // Handle toggle MCP: toggle_mcp_<client_id>_<server_id>
-                    else if let Some(rest) = id.strip_prefix("toggle_mcp_") {
-                        if let Some((client_id, server_id)) = rest.split_once('_') {
-                            info!(
-                                "Toggle MCP requested: client={}, server={}",
-                                client_id, server_id
-                            );
-                            let app_clone = app.clone();
-                            let client_id = client_id.to_string();
-                            let server_id = server_id.to_string();
-                            tauri::async_runtime::spawn(async move {
-                                if let Err(e) =
-                                    handle_toggle_mcp_access(&app_clone, &client_id, &server_id)
-                                        .await
-                                {
-                                    error!("Failed to toggle MCP access: {}", e);
-                                }
-                            });
-                        }
-                    }
-                    // Handle toggle skill: toggle_skill_<client_id>_<skill_name>
-                    else if let Some(rest) = id.strip_prefix("toggle_skill_") {
-                        if let Some((client_id, skill_name)) = rest.split_once('_') {
-                            info!(
-                                "Toggle skill requested: client={}, skill={}",
-                                client_id, skill_name
-                            );
-                            let app_clone = app.clone();
-                            let client_id = client_id.to_string();
-                            let skill_name = skill_name.to_string();
-                            tauri::async_runtime::spawn(async move {
-                                if let Err(e) =
-                                    handle_toggle_skill_access(&app_clone, &client_id, &skill_name)
-                                        .await
-                                {
-                                    error!("Failed to toggle skill access: {}", e);
-                                }
-                            });
-                        }
-                    }
-                    // Handle toggle coding agent: toggle_coding_agent_<client_id>
-                    else if let Some(client_id) = id.strip_prefix("toggle_coding_agent_") {
-                        info!("Toggle coding agent requested: client={}", client_id);
-                        let app_clone = app.clone();
-                        let client_id = client_id.to_string();
-                        tauri::async_runtime::spawn(async move {
-                            if let Err(e) =
-                                handle_toggle_coding_agent_access(&app_clone, &client_id).await
-                            {
-                                error!("Failed to toggle coding agent access: {}", e);
-                            }
-                        });
-                    }
-                    // Handle toggle catalog compression: toggle_catalog_compression_<client_id>
-                    else if let Some(client_id) = id.strip_prefix("toggle_catalog_compression_") {
-                        info!("Toggle catalog compression requested: client={}", client_id);
-                        let app_clone = app.clone();
-                        let client_id = client_id.to_string();
-                        tauri::async_runtime::spawn(async move {
-                            if let Err(e) =
-                                handle_toggle_catalog_compression(&app_clone, &client_id).await
-                            {
-                                error!("Failed to toggle catalog compression: {}", e);
-                            }
-                        });
-                    }
-                    // Handle toggle client enabled: toggle_client_enabled_<client_id>
-                    else if let Some(client_id) = id.strip_prefix("toggle_client_enabled_") {
-                        info!("Toggle client enabled requested: {}", client_id);
-                        let app_clone = app.clone();
-                        let client_id = client_id.to_string();
-                        tauri::async_runtime::spawn(async move {
-                            if let Err(e) =
-                                handle_toggle_client_enabled(&app_clone, &client_id).await
-                            {
-                                error!("Failed to toggle client enabled: {}", e);
-                            }
-                        });
-                    }
-                    // Handle copy client ID: copy_client_id_<client_id>
-                    else if let Some(client_id) = id.strip_prefix("copy_client_id_") {
-                        info!("Copy client ID requested: {}", client_id);
-                        if let Err(e) = copy_to_clipboard(client_id) {
-                            error!("Failed to copy client ID to clipboard: {}", e);
-                        }
-                    }
-                    // Handle copy client secret: copy_client_secret_<client_id>
-                    else if let Some(client_id) = id.strip_prefix("copy_client_secret_") {
-                        info!("Copy client secret requested: {}", client_id);
-                        let app_clone = app.clone();
-                        let client_id = client_id.to_string();
-                        tauri::async_runtime::spawn(async move {
-                            if let Err(e) = handle_copy_mcp_bearer(&app_clone, &client_id).await {
-                                error!("Failed to copy client secret: {}", e);
-                            }
-                        });
-                    }
-                    // Handle copy proxy URL: copy_proxy_url_<client_id>
-                    else if let Some(client_id) = id.strip_prefix("copy_proxy_url_") {
-                        info!("Copy proxy URL requested: {}", client_id);
-                        let app_clone = app.clone();
-                        let client_id = client_id.to_string();
-                        tauri::async_runtime::spawn(async move {
-                            if let Err(e) = handle_copy_proxy_url(&app_clone, &client_id).await {
-                                error!("Failed to copy proxy URL: {}", e);
-                            }
-                        });
-                    }
-                    // Handle copy proxy CA cert path: copy_proxy_ca_<client_id>
-                    else if let Some(client_id) = id.strip_prefix("copy_proxy_ca_") {
-                        info!("Copy proxy CA cert path requested: {}", client_id);
-                        let app_clone = app.clone();
-                        let client_id = client_id.to_string();
-                        tauri::async_runtime::spawn(async move {
-                            if let Err(e) = handle_copy_proxy_ca_path(&app_clone, &client_id).await
-                            {
-                                error!("Failed to copy proxy CA cert path: {}", e);
-                            }
-                        });
-                    }
-                    // Handle copy proxy launch command: copy_proxy_cmd_<client_id>
-                    else if let Some(client_id) = id.strip_prefix("copy_proxy_cmd_") {
-                        info!("Copy proxy launch command requested: {}", client_id);
-                        let app_clone = app.clone();
-                        let client_id = client_id.to_string();
-                        tauri::async_runtime::spawn(async move {
-                            if let Err(e) = handle_copy_proxy_command(&app_clone, &client_id).await
-                            {
-                                error!("Failed to copy proxy launch command: {}", e);
-                            }
-                        });
-                    }
-                    // Handle "More…" overflow items that open the dashboard
-                    else if let Some(client_id) = id.strip_prefix("open_client_models_") {
-                        info!("Open client models page for: {}", client_id);
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.set_focus();
-                        }
-                        if let Err(e) = app.emit("open-client-tab", format!("{}|models", client_id))
-                        {
-                            error!("Failed to emit open-client-tab event: {}", e);
-                        }
-                    } else if id == "open_mcp_servers_page" {
-                        info!("Open MCP servers page from tray overflow");
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.set_focus();
-                        }
-                        if let Err(e) = app.emit("open-mcp-servers-page", ()) {
-                            error!("Failed to emit open-mcp-servers-page event: {}", e);
-                        }
-                    } else if id == "open_skills_page" {
-                        info!("Open skills page from tray overflow");
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.set_focus();
-                        }
-                        if let Err(e) = app.emit("open-skills-page", ()) {
-                            error!("Failed to emit open-skills-page event: {}", e);
-                        }
-                    }
-                    // Other events are for model routing configuration
-                    // (force_model_*, toggle_provider_*, toggle_model_*, etc.)
-                    // These will be handled by future implementation
-                }
-            }
-        })
+        .on_menu_event(|app, event| on_menu_event(app, event.id().as_ref()))
         .build(app)?;
     app.manage(TrayMenuKeeper::new(menu));
-    app.manage(TrayPresent);
+    let tray = Tray {
+        menu_changed: Arc::default(),
+        icon_changed: Arc::default(),
+        menu_bar_dark: AtomicBool::new(false),
+        update_available: AtomicBool::new(false),
+    };
+    tauri::async_runtime::spawn(keep_menu_current(app.clone(), tray.menu_changed.clone()));
+    tauri::async_runtime::spawn(keep_icon_current(app.clone(), tray.icon_changed.clone()));
+    app.manage(tray);
 
-    // Subscribe to health status changes to rebuild the tray menu
-    // This ensures health issues appear in the menu when status changes
-    let app_handle = app.handle().clone();
-    app.listen("health-status-changed", move |_event| {
-        debug!("Health status changed, rebuilding tray menu");
-        if let Err(e) = rebuild_tray_menu(&app_handle) {
-            error!("Failed to rebuild tray menu on health change: {}", e);
-        }
-    });
-
+    // The icon is drawn for the current appearance.
+    let handle = app.clone();
+    app.listen_any("tauri://theme-changed", move |_| refresh_icon(&handle));
     info!("System tray initialized successfully");
     Ok(())
 }
 
-/// Rebuild the system tray menu with updated API keys
-pub fn rebuild_tray_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
-    // No tray (Linux without an AppIndicator library): nothing to rebuild.
-    if !tray_present(app) {
-        return Ok(());
+/// Fetch and show the menu again.
+pub fn refresh_menu(app: &AppHandle) {
+    if let Some(tray) = app.try_state::<Tray>() {
+        tray.menu_changed.notify_one();
     }
-    debug!("Rebuilding system tray menu");
+}
 
-    let menu = build_tray_menu(app)?;
+/// Fetch and show the icon again.
+pub fn refresh_icon(app: &AppHandle) {
+    if let Some(tray) = app.try_state::<Tray>() {
+        tray.icon_changed.notify_one();
+    }
+}
+
+pub fn refresh(app: &AppHandle) {
+    refresh_menu(app);
+    refresh_icon(app);
+}
+
+/// Show or hide that an app update is available.
+pub fn set_update_available(app: &AppHandle, available: bool) {
+    if let Some(tray) = app.try_state::<Tray>() {
+        tray.update_available.store(available, Ordering::Relaxed);
+        refresh(app);
+    }
+}
+
+fn update_available(app: &AppHandle) -> bool {
+    app.try_state::<Tray>()
+        .is_some_and(|tray| tray.update_available.load(Ordering::Relaxed))
+}
+
+async fn keep_menu_current(app: AppHandle, changed: Arc<Notify>) {
+    loop {
+        changed.notified().await;
+        tokio::time::sleep(MENU_DEBOUNCE).await;
+        let entries = menu(&app).await;
+        let shown = native_menu(&app, &entries).and_then(|menu| show_menu(&app, menu));
+        if let Err(e) = shown {
+            error!("Failed to update the tray menu: {e}");
+        }
+    }
+}
+
+fn backend(app: &AppHandle) -> Option<Arc<Backend>> {
+    app.try_state::<Arc<Backend>>()
+        .map(|backend| backend.inner().clone())
+}
+
+async fn menu(app: &AppHandle) -> Vec<TrayMenuEntry> {
+    let Some(backend) = backend(app) else {
+        return offline_menu(None);
+    };
+    let mut entries = if backend.is_available() {
+        let args = json!({ "updateAvailable": update_available(app) });
+        match backend.call("get_tray_menu", args).await {
+            Ok(entries) => entries,
+            Err(e) => {
+                debug!("No tray menu from the server: {e}");
+                offline_menu(Some(&backend))
+            }
+        }
+    } else {
+        offline_menu(Some(&backend))
+    };
+    let servers = backend.store.list();
+    // The app only grows this menu once there is something to switch to.
+    if servers.len() > 1 {
+        let active = backend.status().server_id;
+        let items = servers.iter().map(|server| {
+            let mark = if server.id == active {
+                "✓  "
+            } else {
+                "     "
+            };
+            item(
+                &format!("{SWITCH_PREFIX}{}", server.id),
+                &format!("{mark}{}", server.name),
+            )
+        });
+        let submenu = TrayMenuEntry::Submenu {
+            label: format!("Server: {}", backend.status().server_name),
+            items: items.collect(),
+        };
+        insert_before_quit(&mut entries, submenu);
+    }
+    entries
+}
+
+fn insert_before_quit(entries: &mut Vec<TrayMenuEntry>, new: TrayMenuEntry) {
+    let quit = entries
+        .iter()
+        .position(|entry| matches!(entry, TrayMenuEntry::Item { id, .. } if id == "quit"));
+    entries.insert(quit.unwrap_or(entries.len()), new);
+}
+
+fn item(id: &str, label: &str) -> TrayMenuEntry {
+    TrayMenuEntry::Item {
+        id: id.into(),
+        label: label.into(),
+        enabled: true,
+        icon: None,
+    }
+}
+
+/// The menu while no server answers.
+fn offline_menu(backend: Option<&Backend>) -> Vec<TrayMenuEntry> {
+    let status = backend.map(Backend::status);
+    let line = match &status {
+        None => "Starting…".to_string(),
+        Some(status) => match status.state {
+            ConnectionState::Connected | ConnectionState::Connecting => {
+                format!("{}: connecting…", status.server_name)
+            }
+            ConnectionState::Failed => format!("{}: not running", status.server_name),
+            ConnectionState::Unauthorized => {
+                format!("{}: access token rejected", status.server_name)
+            }
+            ConnectionState::Incompatible => {
+                format!("{}: incompatible version", status.server_name)
+            }
+            ConnectionState::Disconnected => format!("{}: not connected", status.server_name),
+        },
+    };
+    vec![
+        TrayMenuEntry::heading("connection_status", line),
+        item("open_dashboard", "Open..."),
+        TrayMenuEntry::Separator,
+        item("quit", "Quit"),
+    ]
+}
+
+/// The menu-bar reset mark as a menu icon: the plain arrow for a reset, with
+/// the dot for automatic resets, so the menu explains the mark. Menu icons
+/// are not template images, so it is drawn in a gray that reads on light
+/// and dark menus.
+fn menu_icon(icon: TrayMenuIcon) -> tauri::image::Image<'static> {
+    const GRAY: image::Rgba<u8> = image::Rgba([142, 142, 147, 255]);
+    let armed = icon == TrayMenuIcon::ResetArmed;
+    // Shown 18 pt tall: 36 px is sharp on Retina displays.
+    let icon = lr_core::control::tray_graph::reset_mark_icon(armed, GRAY, 36);
+    let (width, height) = icon.dimensions();
+    tauri::image::Image::new_owned(icon.into_raw(), width, height)
+}
+
+/// Adds entries to a menu or a submenu, whose builders share no trait.
+macro_rules! add_entries {
+    ($app:expr, $builder:expr, $entries:expr) => {{
+        let mut builder = $builder;
+        for entry in $entries {
+            builder = match entry {
+                TrayMenuEntry::Separator => builder.separator(),
+                TrayMenuEntry::Item {
+                    id,
+                    label,
+                    enabled,
+                    icon: None,
+                } => builder.item(
+                    &MenuItemBuilder::with_id(id, label)
+                        .enabled(*enabled)
+                        .build($app)?,
+                ),
+                TrayMenuEntry::Item {
+                    id,
+                    label,
+                    enabled,
+                    icon: Some(icon),
+                } => builder.item(
+                    &IconMenuItemBuilder::with_id(id, label)
+                        .enabled(*enabled)
+                        .icon(menu_icon(*icon))
+                        .build($app)?,
+                ),
+                TrayMenuEntry::Submenu { label, items } => {
+                    builder.item(&native_submenu($app, label, items)?)
+                }
+            };
+        }
+        builder.build()
+    }};
+}
+
+fn native_submenu(
+    app: &AppHandle,
+    label: &str,
+    entries: &[TrayMenuEntry],
+) -> tauri::Result<tauri::menu::Submenu<tauri::Wry>> {
+    add_entries!(app, SubmenuBuilder::new(app, label), entries)
+}
+
+fn native_menu(app: &AppHandle, entries: &[TrayMenuEntry]) -> tauri::Result<Menu<tauri::Wry>> {
+    add_entries!(app, MenuBuilder::new(app), entries)
+}
+
+fn show_menu(app: &AppHandle, menu: Menu<tauri::Wry>) -> tauri::Result<()> {
     // Swap on the main thread: whether the old menu can still be on screen
     // depends on AppKit's run loop mode there (see ui::tray_menu_keeper).
-    let app_handle = app.clone();
+    let handle = app.clone();
     with_tray(app, move |tray| {
-        let freed = app_handle
-            .try_state::<TrayMenuKeeper<R>>()
+        let freed = handle
+            .try_state::<TrayMenuKeeper<tauri::Wry>>()
             .map(|keeper| keeper.replace(menu.clone()));
         if let Err(e) = tray.set_menu(Some(menu)) {
-            error!("Failed to set tray menu: {}", e);
+            error!("Failed to set tray menu: {e}");
             return;
         }
         drop(freed);
@@ -696,75 +335,275 @@ pub fn rebuild_tray_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     })
 }
 
-/// Update the tray icon based on server status
-///
-/// Note: When the dynamic tray graph is enabled (always now), "running" status
-/// only updates the tooltip - the graph icon is managed by TrayGraphManager.
-pub fn update_tray_icon<R: Runtime>(app: &AppHandle<R>, status: &str) -> tauri::Result<()> {
-    // Embed the tray icons at compile time
-    const TRAY_ICON: &[u8] = include_bytes!("../../icons/32x32.png");
+async fn keep_icon_current(app: AppHandle, changed: Arc<Notify>) {
+    let mut shown: Option<(Vec<u8>, bool, String)> = None;
+    loop {
+        changed.notified().await;
+        tokio::time::sleep(ICON_DEBOUNCE).await;
+        probe_menu_bar(&app).await;
+        let wanted = icon(&app).await;
+        if shown.as_ref() == Some(&wanted) {
+            continue;
+        }
+        let (png, template, text) = wanted.clone();
+        match show_icon(&app, png, template, text) {
+            Ok(()) => shown = Some(wanted),
+            Err(e) => error!("Failed to update the tray icon: {e}"),
+        }
+    }
+}
 
-    let status = status.to_string();
-    with_tray(app, move |tray| {
-        let result = match status.as_str() {
-            "stopped" => {
-                // Stopped: Use static template icon (dynamic graph shows red dot but server stopped)
-                tauri::image::Image::from_bytes(TRAY_ICON)
-                    .map_err(|e| {
-                        tauri::Error::Anyhow(anyhow::anyhow!("Failed to load tray icon: {}", e))
-                    })
-                    .and_then(|icon| tray.set_icon(Some(icon)))
-                    .and_then(|()| tray.set_icon_as_template(true))
-                    .and_then(|()| tray.set_tooltip(Some("LocalRouter - Server Stopped")))
-                    .map(|()| info!("Tray icon updated: stopped (template mode)"))
-            }
-            "running" => {
-                // Running: Only update tooltip, don't change icon (graph manager handles it)
-                // The dynamic graph with health dot is always displayed now
-                tray.set_tooltip(Some("LocalRouter - Server Running"))
-                    .map(|()| {
-                        info!("Tray tooltip updated: running (graph managed by TrayGraphManager)")
-                    })
-            }
-            _ => {
-                // Unknown status - just update tooltip
-                info!(
-                    "Unknown tray icon status: {}, updating tooltip only",
-                    status
-                );
-                tray.set_tooltip(Some(&format!("LocalRouter - {}", status)))
-            }
+/// The image, whether the menu bar recolors it, and the tooltip.
+async fn icon(app: &AppHandle) -> (Vec<u8>, bool, String) {
+    let Some(backend) = backend(app) else {
+        return (PLAIN_ICON.to_vec(), true, tooltip("LocalRouter"));
+    };
+    if backend.is_available() {
+        let options = TrayRenderOptions {
+            platform: TrayPlatformInfo::current(),
+            dark_mode: is_dark(app),
+            menu_bar_dark: menu_bar_dark(app),
+            update_available: update_available(app),
         };
+        let drawn: Result<TrayPresentationResponse, String> = backend
+            .call("get_tray_presentation", json!({ "options": options }))
+            .await;
+        match drawn.and_then(|drawn| {
+            let png = super::commands::base64_decode(&drawn.icon_png_base64)?;
+            Ok((png, drawn.template, tooltip(&drawn.tooltip)))
+        }) {
+            Ok(icon) => return icon,
+            Err(e) => debug!("No tray icon from the server: {e}"),
+        }
+    }
+    let status = backend.status();
+    let text = match status.state {
+        ConnectionState::Connected | ConnectionState::Connecting => "LocalRouter".to_string(),
+        ConnectionState::Failed => "LocalRouter - Not running".to_string(),
+        _ => format!("LocalRouter - Not connected to {}", status.server_name),
+    };
+    (PLAIN_ICON.to_vec(), true, tooltip(&text))
+}
+
+/// The theme the icon must read on. macOS recolors template icons itself.
+fn is_dark(app: &AppHandle) -> bool {
+    if cfg!(target_os = "macos") {
+        return false;
+    }
+    app.get_webview_window(MAIN_WINDOW)
+        .and_then(|window| window.theme().ok())
+        .is_some_and(|theme| theme == tauri::Theme::Dark)
+}
+
+fn menu_bar_dark(app: &AppHandle) -> bool {
+    if cfg!(target_os = "macos") {
+        app.try_state::<Tray>()
+            .is_some_and(|tray| tray.menu_bar_dark.load(Ordering::Relaxed))
+    } else {
+        is_dark(app)
+    }
+}
+
+/// Read the menu bar's appearance, which only the main thread can.
+#[cfg(target_os = "macos")]
+async fn probe_menu_bar(app: &AppHandle) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let handle = app.clone();
+    let asked = with_tray(app, move |tray| {
+        let dark = tray
+            .with_inner_tray_icon(|inner| status_item_is_dark(inner.ns_status_item()))
+            .ok()
+            .flatten();
+        if let (Some(dark), Some(tray)) = (dark, handle.try_state::<Tray>()) {
+            tray.menu_bar_dark.store(dark, Ordering::Relaxed);
+        }
+        let _ = tx.send(());
+    });
+    if asked.is_ok() {
+        let _ = rx.await;
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn probe_menu_bar(_app: &AppHandle) {}
+
+#[cfg(target_os = "macos")]
+fn status_item_is_dark(
+    status_item: Option<objc2::rc::Retained<objc2_app_kit::NSStatusItem>>,
+) -> Option<bool> {
+    use objc2_app_kit::{
+        NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
+    };
+    use objc2_foundation::{MainThreadMarker, NSArray};
+
+    let mtm = MainThreadMarker::new()?;
+    let button = status_item?.button(mtm)?;
+    let appearance = button.effectiveAppearance();
+    // SAFETY: AppKit's appearance-name constants are immutable statics.
+    let (aqua, dark) = unsafe { (NSAppearanceNameAqua, NSAppearanceNameDarkAqua) };
+    let best = appearance.bestMatchFromAppearancesWithNames(&NSArray::from_slice(&[aqua, dark]))?;
+    Some(&*best == dark)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn show_icon(app: &AppHandle, png: Vec<u8>, template: bool, text: String) -> tauri::Result<()> {
+    with_tray(app, move |tray| {
+        let result = tauri::image::Image::from_bytes(&png)
+            .and_then(|icon| tray.set_icon(Some(icon)))
+            .and_then(|()| tray.set_icon_as_template(template))
+            .and_then(|()| tray.set_tooltip(Some(&text)));
         if let Err(e) = result {
-            error!("Failed to update tray icon for status {}: {}", status, e);
+            error!("Failed to update the tray icon: {e}");
         }
     })
 }
 
-// handle_toggle_tray_graph removed - dynamic tray graph is always enabled
+/// macOS variant: talk to the `NSStatusItem` directly instead of going
+/// through `TrayIcon::set_icon`.
+///
+/// `tray-icon` hands the freshly decoded `NSImage` to the status bar
+/// button *before* scaling it down to the menu bar's 18pt height. The icon
+/// is rendered at 2x for crispness, so for one layout pass the menu bar
+/// measures the item against a double-height image, clamps it to the bar
+/// height and lays it out ~20% too wide — the item visibly widens and then
+/// animates back on every icon swap. Sizing the image first and installing
+/// it afterwards means the menu bar only ever measures the final size.
+#[cfg(target_os = "macos")]
+fn show_icon(app: &AppHandle, png: Vec<u8>, template: bool, text: String) -> tauri::Result<()> {
+    /// Height every macOS menu bar icon is scaled to.
+    const MENU_BAR_ICON_HEIGHT: f64 = 18.0;
 
-/// Set update notification state and rebuild tray menu
-pub fn set_update_available<R: Runtime>(app: &AppHandle<R>, available: bool) -> tauri::Result<()> {
-    info!("Setting update notification state: {}", available);
-
-    if let Some(update_state) = app.try_state::<Arc<UpdateNotificationState>>() {
-        update_state.set_update_available(available);
-
-        // Rebuild tray menu to show/hide update notification
-        rebuild_tray_menu(app)?;
-
-        // Notify TrayGraphManager to redraw icon with/without update overlay
-        if let Some(tray_graph_manager) =
-            app.try_state::<Arc<crate::ui::tray_graph_manager::TrayGraphManager>>()
-        {
-            tray_graph_manager.notify_activity();
+    with_tray(app, move |tray| {
+        // Runs inline: `with_tray` calls this on the main thread.
+        let applied = tray.with_inner_tray_icon(move |inner| {
+            if let Err(e) =
+                set_status_item_image(inner.ns_status_item(), &png, MENU_BAR_ICON_HEIGHT, template)
+            {
+                error!("Failed to set tray icon: {e}");
+            }
+            if let Err(e) = inner.set_tooltip(Some(&text)) {
+                error!("Failed to set tray tooltip: {e}");
+            }
+        });
+        if let Err(e) = applied {
+            error!("Failed to update the tray icon: {e}");
         }
+    })
+}
 
-        info!("Tray menu rebuilt with update notification");
-    } else {
-        error!("UpdateNotificationState not found in app state");
+#[cfg(target_os = "macos")]
+fn set_status_item_image(
+    status_item: Option<objc2::rc::Retained<objc2_app_kit::NSStatusItem>>,
+    png: &[u8],
+    height: f64,
+    template: bool,
+) -> anyhow::Result<()> {
+    use objc2::AnyThread;
+    use objc2_app_kit::{NSCellImagePosition, NSImage};
+    use objc2_foundation::{MainThreadMarker, NSData, NSSize};
+
+    let status_item = status_item.ok_or_else(|| anyhow::anyhow!("no status item"))?;
+    let mtm = MainThreadMarker::new().ok_or_else(|| anyhow::anyhow!("not on the main thread"))?;
+    let button = status_item
+        .button(mtm)
+        .ok_or_else(|| anyhow::anyhow!("status item has no button"))?;
+
+    let data = NSData::with_bytes(png);
+    let image = NSImage::initWithData(NSImage::alloc(), &data)
+        .ok_or_else(|| anyhow::anyhow!("failed to decode tray icon"))?;
+
+    // `size()` is the icon's pixel size; keep its aspect ratio at `height`.
+    let natural = image.size();
+    if natural.height <= 0.0 {
+        return Err(anyhow::anyhow!("tray icon has no height"));
     }
+    image.setSize(NSSize::new(natural.width * height / natural.height, height));
+    image.setTemplate(template);
+    button.setImage(Some(&image));
+    button.setImagePosition(NSCellImagePosition::ImageLeft);
+    Ok(())
+}
 
+/// Bring up the main window, creating it if it is gone.
+pub fn show_main_window(app: &AppHandle) {
+    let window = app.get_webview_window(MAIN_WINDOW).map_or_else(
+        || {
+            tauri::WebviewWindowBuilder::new(
+                app,
+                MAIN_WINDOW,
+                tauri::WebviewUrl::App("index.html".into()),
+            )
+            .title("LocalRouter")
+            .inner_size(1200.0, 1000.0)
+            .center()
+            .visible(true)
+            .build()
+        },
+        Ok,
+    );
+    match window {
+        Ok(window) => {
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+        Err(e) => error!("Failed to create main window: {e}"),
+    }
+}
+
+/// Bring up the main window and have it go to a page.
+fn navigate<S: serde::Serialize + Clone>(app: &AppHandle, event: &str, payload: S) {
+    show_main_window(app);
+    if event.is_empty() {
+        return;
+    }
+    if let Err(e) = app.emit(event, payload) {
+        error!("Failed to emit {event}: {e}");
+    }
+}
+
+fn on_menu_event(app: &AppHandle, id: &str) {
+    info!("Tray menu event: {id}");
+    match id {
+        "open_dashboard" => show_main_window(app),
+        "open_updates_tab" => navigate(app, "open-updates-tab", ()),
+        "update_and_restart" => {
+            // The frontend runs the updater.
+            if let Err(e) = app.emit("update-and-restart", ()) {
+                error!("Failed to emit update-and-restart: {e}");
+            }
+        }
+        "quit" => app.exit(0),
+        _ => {
+            if let Some(request_id) = id.strip_prefix("firewall_open_") {
+                popups::present_firewall(app, request_id);
+            } else if let Some(server) = id.strip_prefix(SWITCH_PREFIX) {
+                let active = backend(app).is_some_and(|b| b.status().server_id == server);
+                if !active {
+                    navigate(app, SWITCH_REQUESTED, server);
+                }
+            } else {
+                let (app, id) = (app.clone(), id.to_string());
+                tauri::async_runtime::spawn(async move {
+                    if let Err(e) = run_on_server(&app, &id).await {
+                        error!("Tray menu item {id} failed: {e}");
+                    }
+                });
+            }
+        }
+    }
+}
+
+async fn run_on_server(app: &AppHandle, id: &str) -> Result<(), String> {
+    let backend = backend(app).ok_or("The app is still starting")?;
+    let done: TrayActionResult = backend
+        .call("tray_menu_action", json!({ "id": id }))
+        .await?;
+    if let Some(text) = done.copy_text {
+        super::commands::copy_text(text)?;
+    }
+    if let Some(page) = done.navigate {
+        navigate(app, &page.event, page.payload);
+    }
     Ok(())
 }
 
@@ -773,39 +612,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_update_notification_state_default() {
-        let state = UpdateNotificationState::new();
-        assert!(!state.is_update_available());
-    }
-
-    #[test]
-    fn test_update_notification_state_set_available() {
-        let state = UpdateNotificationState::new();
-        state.set_update_available(true);
-        assert!(state.is_update_available());
-    }
-
-    #[test]
-    fn test_update_notification_state_toggle() {
-        let state = UpdateNotificationState::new();
-        assert!(!state.is_update_available());
-
-        state.set_update_available(true);
-        assert!(state.is_update_available());
-
-        state.set_update_available(false);
-        assert!(!state.is_update_available());
-    }
-
-    #[test]
-    fn test_update_notification_state_shared() {
-        let state = Arc::new(UpdateNotificationState::new());
-        let state_clone = state.clone();
-
-        state.set_update_available(true);
-        assert!(state_clone.is_update_available());
-
-        state_clone.set_update_available(false);
-        assert!(!state.is_update_available());
+    fn the_server_menu_goes_above_quit() {
+        let mut entries = offline_menu(None);
+        insert_before_quit(&mut entries, TrayMenuEntry::Separator);
+        let ids: Vec<&str> = entries
+            .iter()
+            .map(|entry| match entry {
+                TrayMenuEntry::Item { id, .. } => id,
+                _ => "-",
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            ["connection_status", "open_dashboard", "-", "-", "quit"]
+        );
+        let mut empty = Vec::new();
+        insert_before_quit(&mut empty, TrayMenuEntry::Separator);
+        assert_eq!(empty.len(), 1);
     }
 }

@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { toast } from "sonner"
+import { useServerConnection } from "@/hooks/useServerConnection"
 import { FEATURES } from "@/constants/features"
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/Card"
 import { Switch } from "@/components/ui/switch"
@@ -32,6 +33,7 @@ interface ClientMemoryTabProps {
 }
 
 export function ClientMemoryTab({ client, onUpdate }: ClientMemoryTabProps) {
+  const { sameMachine } = useServerConnection()
   const [memoryEnabled, setMemoryEnabled] = useState<boolean | null>(null)
   const [memoryConfig, setMemoryConfig] = useState<MemoryConfig | null>(null)
   const [loading, setLoading] = useState(true)
@@ -127,14 +129,16 @@ export function ClientMemoryTab({ client, onUpdate }: ClientMemoryTabProps) {
         {memoryEnabled && (
           <CardContent className="pt-0">
             <div className="flex gap-2">
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => invoke("open_client_memory_folder", { clientId: client.id }).catch((e: any) => toast.error(`${e}`))}
-              >
-                <FolderOpen className="h-3.5 w-3.5 mr-1.5" />
-                Open Folder
-              </Button>
+              {sameMachine && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => invoke("open_client_memory_folder", { clientId: client.id }).catch((e: any) => toast.error(`${e}`))}
+                >
+                  <FolderOpen className="h-3.5 w-3.5 mr-1.5" />
+                  Open Folder
+                </Button>
+              )}
               <AlertDialog>
                 <AlertDialogTrigger asChild>
                   <Button variant="destructive" size="sm">Clear Memory</Button>

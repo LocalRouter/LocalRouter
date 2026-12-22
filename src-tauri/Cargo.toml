@@ -15,7 +15,12 @@ path = "src/lib.rs"
 tauri-build = { version = "2.2", features = [] }
 
 [dependencies]
-# Internal crates
+# The server
+lr-core = { workspace = true }
+lr-control = { workspace = true }
+lr-events = { workspace = true }
+
+# Re-exported by lib.rs
 lr-replay = { workspace = true }
 lr-types = { workspace = true }
 lr-utils = { workspace = true }
@@ -25,70 +30,40 @@ lr-api-keys = { workspace = true }
 lr-oauth = { workspace = true }
 lr-clients = { workspace = true }
 lr-providers = { workspace = true }
-lr-engines = { workspace = true }
-lr-local-models = { workspace = true }
 lr-monitoring = { workspace = true }
 lr-mcp = { workspace = true }
 lr-skills = { workspace = true }
 lr-router = { workspace = true }
 lr-server = { workspace = true }
 lr-marketplace = { workspace = true }
-lr-guardrails = { workspace = true }
-lr-secret-scanner = { workspace = true }
-lr-monitor = { workspace = true }
-lr-proxy = { workspace = true }
-lr-truststore = { workspace = true }
-lr-usage = { workspace = true }
-lr-coding-agents = { workspace = true }
-lr-compression = { workspace = true }
-lr-embeddings = { workspace = true }
-lr-json-repair = { workspace = true }
-lr-mcp-via-llm = { workspace = true }
-lr-memory = { workspace = true }
-lr-context = { workspace = true }
-lr-events = { workspace = true }
 
-# External dependencies still needed by src-tauri (main.rs, ui/, updater/)
+axum = { workspace = true }
+reqwest = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde_yaml = { workspace = true }
 tauri = { workspace = true }
 tauri-plugin-autostart = "2"
 tauri-plugin-dialog = { workspace = true }
 tauri-plugin-process = "2"
-zeroize = { workspace = true }
 tauri-plugin-shell = { workspace = true }
 tauri-plugin-updater = "2.9"
 clap = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }
 parking_lot = { workspace = true }
-async-trait = { workspace = true }
-
-# These may still be needed by ui/ commands and updater
-reqwest = { workspace = true }
-regex = { workspace = true }
 image = { workspace = true, features = ["ico", "jpeg", "gif", "webp"] }
 arboard = { workspace = true }
 base64 = { workspace = true }
-if-addrs = { workspace = true }
-dirs = { workspace = true }
-which = { workspace = true }
-dashmap = { workspace = true }
-serde_yaml = { workspace = true }
-toml = { workspace = true }
-keyring = { workspace = true }
-tokio-util = { workspace = true }
-futures = { workspace = true }
-tempfile = "3.8"
 # Probing the Linux tray backend library before the tray is built
 # (see ui::tray_support).
 libloading = "0.8"
 
-# Talking to the NSStatusItem directly (see ui::tray_graph_manager) so the
+# Talking to the NSStatusItem directly (see ui::tray) so the
 # menu bar icon can be sized before it is installed, and reading the run loop
 # mode before freeing a replaced tray menu (see ui::tray_menu_keeper).
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -117,26 +92,23 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
 ] }
 
 [dev-dependencies]
-axum = { workspace = true }
-serial_test = { workspace = true }
-wiremock = "0.6"
-regex = "1.10"
-base64 = { workspace = true }
+lr-guardrails = { workspace = true }
+lr-secret-scanner = { workspace = true }
+lr-monitor = { workspace = true }
+lr-coding-agents = { workspace = true }
+lr-memory = { workspace = true }
+async-trait = { workspace = true }
+futures = { workspace = true }
 futures-util = { workspace = true }
-tokio-tungstenite = { workspace = true }
+if-addrs = { workspace = true }
 keyring = { workspace = true }
+regex = "1.10"
+serial_test = { workspace = true }
+tempfile = "3.8"
+tokio-tungstenite = { workspace = true }
 tokio-util = { workspace = true }
-
-# Local TLS provider for full proxy + installed-client lifecycle tests.
-zstd = "0.13"
-hyper = { version = "1", features = ["http1", "server", "client"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
-http-body-util = "0.1"
-bytes = "1"
-rcgen = { version = "0.14", features = ["pem", "x509-parser"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-rustls-pki-types = "1"
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+which = { workspace = true }
+wiremock = "0.6"
 
 [features]
 # This feature is used for production builds or when a dev server is not specified, DO NOT REMOVE!!

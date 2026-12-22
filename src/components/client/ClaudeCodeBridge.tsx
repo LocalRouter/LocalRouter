@@ -9,7 +9,7 @@
  * everything, including pushed events. HTTP stays available, labelled tools
  * only, and an existing HTTP setup is never rewritten without the explicit
  * "Switch to STDIO bridge" action. Mirrors
- * src-tauri/src/launcher/integrations/claude_code.rs.
+ * crates/lr-core/src/launcher/integrations/claude_code.rs.
  */
 import { useCallback, useEffect, useState } from "react"
 import { invoke } from "@tauri-apps/api/core"

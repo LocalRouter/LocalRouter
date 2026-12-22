@@ -19,9 +19,10 @@ pub mod tracker;
 pub mod types;
 pub mod view;
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use http::HeaderMap;
+use parking_lot::RwLock;
 
 pub use classify::{
     account_for_provider_type, classify, usage_endpoint, Classified, UsageEndpoint,
@@ -40,17 +41,17 @@ pub use view::{
     UsageSnapshot, UsageSpendView, UsageWindowView,
 };
 
-static GLOBAL: OnceLock<Arc<UsageTracker>> = OnceLock::new();
+static GLOBAL: RwLock<Option<Arc<UsageTracker>>> = RwLock::new(None);
 
 /// Install the app-wide tracker, read by the provider HTTP clients and the
-/// gateway's request finalization. The first install wins.
+/// gateway's request finalization. Replaces an earlier one.
 pub fn install_global(tracker: Arc<UsageTracker>) {
-    let _ = GLOBAL.set(tracker);
+    *GLOBAL.write() = Some(tracker);
 }
 
 /// The app-wide tracker, once installed.
-pub fn global() -> Option<&'static Arc<UsageTracker>> {
-    GLOBAL.get()
+pub fn global() -> Option<Arc<UsageTracker>> {
+    GLOBAL.read().clone()
 }
 
 impl UsageTracker {

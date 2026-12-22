@@ -2725,6 +2725,144 @@ export interface PendingInstallInfo {
 }
 
 // =============================================================================
+// Servers & Connection Types (answered by the desktop app itself)
+// =============================================================================
+
+/**
+ * Where a server runs: inside this app, as a separate process on this machine
+ * (paired through its local token file), or anywhere else.
+ */
+export type ServerKind = 'builtin' | 'local' | 'remote'
+
+/** A server this app can control. Returned by list_servers, add_server and add_local_server */
+export interface ServerEntry {
+  /** "builtin" or a UUID */
+  id: string
+  name: string
+  kind: ServerKind
+  url: string | null
+  /** SHA-256 of the pinned certificate, "AB:CD:…" */
+  fingerprint: string | null
+  active: boolean
+}
+
+/** "failed" means the built-in server did not start. */
+export type ConnectionState =
+  | 'connected'
+  | 'connecting'
+  | 'disconnected'
+  | 'unauthorized'
+  | 'incompatible'
+  | 'failed'
+
+/** Returned by get_connection_status; payload of `connection-status-changed` */
+export interface ConnectionStatus {
+  server_id: string
+  server_name: string
+  kind: ServerKind
+  state: ConnectionState
+  error: string | null
+  version: string | null
+  os: string | null
+  /** The server runs on the machine this UI runs on */
+  same_machine: boolean
+  /** What this UI may do on the server; null means everything */
+  grants: ControlGrant[] | null
+}
+
+/**
+ * Result of test_server. While the certificate is not trusted, name, version
+ * and grants are empty: the token is never sent to an unverified server.
+ */
+export interface ServerProbe {
+  name: string
+  version: string
+  os: string
+  compatible: boolean
+  grants: ControlGrant[]
+  /** SHA-256 of the certificate the server presented, "AB:CD:…" */
+  fingerprint: string | null
+  /** CA-trusted, or equal to the fingerprint that was passed in */
+  certificate_trusted: boolean
+}
+
+/** A server process found on this machine. Returned by detect_local_server */
+export interface DetectedServer {
+  url: string
+  version: string
+  pid: number
+  /** Id of the server entry when it was already added */
+  added_id: string | null
+}
+
+// =============================================================================
+// Remote Control Types (answered by the active server)
+// =============================================================================
+
+/** What a control token allows. Rust: crates/lr-core/src/dispatch.rs - Grant enum */
+export type ControlGrant =
+  | 'read'
+  | 'monitor'
+  | 'configuration'
+  | 'providers'
+  | 'intercept'
+  | 'manage'
+  | 'secrets'
+
+export type ControlTlsMode = 'off' | 'self_signed'
+
+/** A token another UI uses to control this server */
+export interface ControlTokenInfo {
+  id: string
+  name: string
+  grants: ControlGrant[]
+  created_at: string
+  last_used_at: string | null
+}
+
+/** Returned by get_control_settings and update_control_settings */
+export interface ControlSettings {
+  enabled: boolean
+  /** Headless server: remote control is its only UI and cannot be disabled */
+  required: boolean
+  host: string
+  port: number
+  tls: ControlTlsMode
+  /** Where it currently listens */
+  url: string | null
+  error: string | null
+  fingerprint: string | null
+  tokens: ControlTokenInfo[]
+}
+
+/** Returned by create_control_token. The token is shown only once. */
+export interface CreatedControlToken {
+  id: string
+  token: string
+}
+
+/** One file or folder on the server. */
+export interface DirEntry {
+  name: string
+  path: string
+  is_dir: boolean
+  size: number | null
+}
+
+/** Rust: crates/lr-core/src/control/commands_sign_in.rs - OAuthCallbackAnswer struct */
+export interface OAuthCallbackAnswer {
+  status: number
+  html: string
+}
+
+/** Returned by list_dir */
+export interface DirListing {
+  path: string
+  parent: string | null
+  entries: DirEntry[]
+}
+
+// =============================================================================
 // =============================================================================
 //
 //                        COMMAND REQUEST PARAMETERS
@@ -2832,12 +2970,12 @@ export interface ProxySetupInfo {
 
 /**
  * Trust state of the proxy root CA in the OS trust store.
- * Rust: src-tauri/src/launcher/ca_trust.rs - TrustState enum
+ * Rust: crates/lr-core/src/launcher/ca_trust.rs - TrustState enum
  */
 export type CaTrustState = 'trusted' | 'not_trusted' | 'unknown'
 
 /**
- * Rust: src-tauri/src/launcher/ca_trust.rs - CaTrustStatus struct
+ * Rust: crates/lr-core/src/launcher/ca_trust.rs - CaTrustStatus struct
  */
 export interface CaTrustStatus {
   state: CaTrustState
@@ -2850,7 +2988,7 @@ export interface CaTrustStatus {
 
 /**
  * State of one client's reverse-proxy listener.
- * Rust: src-tauri/src/launcher/reverse_proxy.rs - ReverseListenerState struct
+ * Rust: crates/lr-core/src/launcher/reverse_proxy.rs - ReverseListenerState struct
  */
 export interface ReverseListenerState {
   running: boolean
@@ -3695,6 +3833,84 @@ export interface RenderTrayStatsPreviewParams {
 // Pricing Override Commands
 // Rust: src-tauri/src/ui/commands.rs
 // =============================================================================
+
+// =============================================================================
+// Server & Connection Commands (answered by the desktop app itself)
+// =============================================================================
+
+/** Params for test_server */
+export interface TestServerParams {
+  url: string
+  token: string | null
+  fingerprint: string | null
+  /** When editing: reuse the stored token if `token` is null */
+  id: string | null
+}
+
+/** Params for add_server */
+export interface AddServerParams {
+  name: string
+  url: string
+  token: string
+  fingerprint: string | null
+}
+
+/** Params for update_server. A null token keeps the stored one. */
+export interface UpdateServerParams {
+  id: string
+  name: string
+  url: string
+  token: string | null
+  fingerprint: string | null
+}
+
+/** Params for remove_server */
+export interface RemoveServerParams {
+  id: string
+}
+
+/** Params for switch_server */
+export interface SwitchServerParams {
+  id: string
+}
+
+/** Params for await_oauth_sign_in. Returns false when the user has to paste the address the browser ends at. */
+export interface AwaitOAuthSignInParams {
+  authUrl: string
+}
+
+// =============================================================================
+// Remote Control Commands (answered by the active server)
+// =============================================================================
+
+/** Params for update_control_settings */
+export interface UpdateControlSettingsParams {
+  enabled: boolean
+  host: string
+  port: number
+  tls: ControlTlsMode
+}
+
+/** Params for create_control_token */
+export interface CreateControlTokenParams {
+  name: string
+  grants: ControlGrant[]
+}
+
+/** Params for revoke_control_token */
+export interface RevokeControlTokenParams {
+  id: string
+}
+
+/** Params for oauth_relay_callback: the loopback address a sign-in sent the browser to */
+export interface OAuthRelayCallbackParams {
+  callbackUrl: string
+}
+
+/** Params for list_dir. A null path lists the home folder. */
+export interface ListDirParams {
+  path: string | null
+}
 
 // =============================================================================
 // Utility Commands
