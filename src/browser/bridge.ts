@@ -68,15 +68,18 @@ export function connectionStatus(info: ServerInfo, error: ControlError | null): 
   }
 }
 
-export function createBridge(client: ControlClient, first: ServerInfo): Bridge {
-  const listeners = new Map<string, Set<Callback>>()
-  const frames = new ApprovalFrames()
-  let info = first
-  let status = connectionStatus(info, null)
-  let connectedBefore = false
+/** Delivers events to their listeners. */
+class Events {
+  private listeners = new Map<string, Set<Callback>>()
 
-  const emit = (event: string, payload: unknown) => {
-    for (const callback of [...(listeners.get(event) ?? [])]) {
+  listen(event: string, callback: Callback): () => void {
+    const callbacks = this.listeners.get(event) ?? new Set()
+    this.listeners.set(event, callbacks.add(callback))
+    return () => void callbacks.delete(callback)
+  }
+
+  emit(event: string, payload: unknown) {
+    for (const callback of [...(this.listeners.get(event) ?? [])]) {
       try {
         callback({ event, id: 0, payload })
       } catch (error) {
@@ -84,14 +87,36 @@ export function createBridge(client: ControlClient, first: ServerInfo): Bridge {
       }
     }
   }
+}
+
+export function createBridge(client: ControlClient, first: ServerInfo): Bridge {
+  const events = new Events()
+  const frames = new ApprovalFrames()
+  let info = first
+  let status = connectionStatus(info, null)
+  let connectedBefore = false
+
+  const emit = (event: string, payload: unknown) => events.emit(event, payload)
   const setStatus = (error: ControlError | null) => {
     status = connectionStatus(info, error)
     emit('connection-status-changed', status)
   }
   const showPendingApprovals = () => {
+    // Before asking: one opened meanwhile may be missing from the answer.
+    const shown = frames.shown()
     client
       .invoke('list_pending_approvals', {})
-      .then((pending) => (pending as ApprovalRequest[]).forEach((request) => frames.open(request)))
+      .then((pending) => {
+        const requests = pending as ApprovalRequest[]
+        requests.forEach((request) => frames.open(request))
+        const waiting = new Set(requests.map((request) => approvalLabel(request.kind, request.request_id)))
+        const firewall = approvalLabel('firewall', '')
+        for (const label of shown.filter((label) => !waiting.has(label))) {
+          // Stays, for information, until dismissed.
+          if (label.startsWith(firewall)) emit('firewall-approval-ended', label.slice(firewall.length))
+          else frames.close(label)
+        }
+      })
       // Also when the token does not include approvals.
       .catch((error) => console.info('Pending approvals are not shown:', error))
   }
@@ -184,11 +209,7 @@ export function createBridge(client: ControlClient, first: ServerInfo): Bridge {
   return {
     frames,
     emit,
-    listen(event, callback) {
-      const callbacks = listeners.get(event) ?? new Set()
-      listeners.set(event, callbacks.add(callback))
-      return () => void callbacks.delete(callback)
-    },
+    listen: (event, callback) => events.listen(event, callback),
     async invoke(command, args) {
       const own = host[command]
       if (own) return own(args)
@@ -222,20 +243,29 @@ export function installBridge(bridge: Bridge, label: string) {
     unlisten.delete(id)
     unregisterCallback(id)
   }
+  // Events of this window alone.
+  const windowEvents = new Events()
+  for (const event of ['focus', 'blur']) {
+    window.addEventListener(event, () => windowEvents.emit(`tauri://${event}`, null))
+  }
   // An approval's frame goes away with its listeners still registered.
   window.addEventListener('pagehide', () => [...unlisten.keys()].forEach(stopListening))
 
   const own: Record<string, (args: Args) => unknown> = {
     'plugin:event|listen': ({ event, handler }) => {
       const id = handler as number
-      unlisten.set(id, bridge.listen(event as string, (message) => callbacks.get(id)?.({ ...message, id })))
+      const source = String(event).startsWith('tauri://') ? windowEvents : bridge
+      unlisten.set(id, source.listen(event as string, (message) => callbacks.get(id)?.({ ...message, id })))
       return id
     },
     'plugin:event|unlisten': ({ eventId }) => stopListening(eventId as number),
     'plugin:event|emit': ({ event, payload }) => bridge.emit(event as string, payload),
     'plugin:window|set_size': ({ value }) => bridge.frames.resize(label, value),
     'plugin:window|center': () => null,
+    'plugin:window|is_focused': () => document.hasFocus(),
     'plugin:window|close': () => bridge.frames.close(label),
+    'plugin:window|destroy': () => bridge.frames.close(label),
+    'plugin:webview|webview_close': () => bridge.frames.close(label),
     show_approval_popup: () => bridge.frames.show(label),
   }
 

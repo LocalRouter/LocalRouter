@@ -32,6 +32,7 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover"
 import { ServerSwitcher } from "@/components/servers"
+import { useServerConnection } from "@/hooks/useServerConnection"
 import type { SetSidebarExpandedParams } from "@/types/tauri-commands"
 
 type AggregateHealthStatus = 'red' | 'yellow' | 'green'
@@ -145,7 +146,12 @@ const bottomNavItems: NavItem[] = [
 ]
 
 export function Sidebar({ activeView, activeSubTab, onViewChange, dynamicGroups }: SidebarProps) {
-  const [healthState, setHealthState] = React.useState<HealthCacheState | null>(null)
+  const [knownHealth, setHealthState] = React.useState<HealthCacheState | null>(null)
+  const { status: connection } = useServerConnection()
+  const connected = connection === null || connection.state === 'connected'
+  // What was known before the connection broke may no longer be true.
+  const healthState = connected ? knownHealth : null
+  const unknownHealthText = connected ? 'Checking status…' : 'Not connected'
   const [isRefreshing, setIsRefreshing] = React.useState(false)
   const [serverToggling, setServerToggling] = React.useState(false)
   const [expanded, setExpanded] = React.useState(true) // default expanded, will load from config
@@ -778,7 +784,7 @@ export function Sidebar({ activeView, activeSubTab, onViewChange, dynamicGroups 
                 {expanded && (
                   <span className="truncate text-xs text-muted-foreground">
                     {healthState === null
-                      ? 'Checking status…'
+                      ? unknownHealthText
                       : healthState.server_running
                         ? `Running · :${healthState.server_port}`
                         : healthState.server_error
@@ -795,12 +801,14 @@ export function Sidebar({ activeView, activeSubTab, onViewChange, dynamicGroups 
                 <div className="mt-1 flex items-center gap-2 text-muted-foreground">
                   <div className={cn(
                     "h-1.5 w-1.5 shrink-0 rounded-full",
-                    healthState?.server_running ? "bg-green-500" : "bg-red-500"
+                    healthState === null ? "bg-gray-400" : healthState.server_running ? "bg-green-500" : "bg-red-500"
                   )} />
                   <span className="truncate">
-                    {healthState?.server_running
+                    {healthState === null
+                      ? unknownHealthText
+                      : healthState.server_running
                       ? `Running on ${healthState.server_host ?? '…'}:${healthState.server_port ?? '…'}`
-                      : healthState?.server_error
+                      : healthState.server_error
                         ? 'Gateway failed to start'
                         : 'Stopped — LLM API & MCP gateway are offline'}
                   </span>

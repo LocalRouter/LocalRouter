@@ -16,7 +16,8 @@ use lr_config::ConfigManager;
 use lr_control::{Client, ClientError, EndpointFile, Grant, InvokeError, ServerInfo, Target};
 use lr_core::api::ControlOptions;
 use lr_core::control::approvals::{
-    ApprovalClosed, ApprovalRequest, APPROVAL_CLOSED, APPROVAL_REQUESTED,
+    ApprovalClosed, ApprovalKind, ApprovalRequest, APPROVAL_CLOSED, APPROVAL_REQUESTED,
+    FIREWALL_APPROVAL_ENDED,
 };
 use lr_core::control::tray::{TrayPlatformInfo, TRAY_MENU_CHANGED, TRAY_PRESENTATION_CHANGED};
 use lr_core::host::{AppHandle as CoreHandle, TrayWatch};
@@ -562,12 +563,26 @@ impl Backend {
     fn show_pending_approvals(self: &Arc<Self>) {
         let backend = self.clone();
         tauri::async_runtime::spawn(async move {
+            // Before asking: a popup opened meanwhile may be missing from the
+            // answer although its request is waiting.
+            let shown = popups::shown(&backend.app);
             let pending: Result<Vec<ApprovalRequest>, String> =
                 backend.call("list_pending_approvals", Value::Null).await;
             match pending {
-                Ok(pending) => pending
-                    .iter()
-                    .for_each(|request| popups::open(&backend.app, request)),
+                Ok(pending) => {
+                    for request in &pending {
+                        popups::open(&backend.app, request);
+                    }
+                    for ended in ended(shown, &pending) {
+                        match ended.kind {
+                            // Stays, for information, until dismissed.
+                            ApprovalKind::Firewall => {
+                                backend.emit(FIREWALL_APPROVAL_ENDED, ended.request_id)
+                            }
+                            _ => popups::close(&backend.app, &ended),
+                        }
+                    }
+                }
                 // Also when the token does not include approvals.
                 Err(e) => info!("Pending approvals are not shown: {e}"),
             }
@@ -587,6 +602,16 @@ impl Backend {
             core.shutdown();
         }
     }
+}
+
+/// The requests in `shown` that no longer wait for an answer.
+fn ended(shown: Vec<ApprovalClosed>, pending: &[ApprovalRequest]) -> Vec<ApprovalClosed> {
+    let waits = |shown: &ApprovalClosed| {
+        pending
+            .iter()
+            .any(|p| p.kind == shown.kind && p.request_id == shown.request_id)
+    };
+    shown.into_iter().filter(|shown| !waits(shown)).collect()
 }
 
 async fn stay_connected(
@@ -668,6 +693,26 @@ mod tests {
             fingerprint: None,
             active: true,
         }
+    }
+
+    #[test]
+    fn requests_the_server_no_longer_has_have_ended() {
+        let shown = |kind, id: &str| ApprovalClosed {
+            kind,
+            request_id: id.into(),
+        };
+        let pending = [ApprovalRequest {
+            kind: ApprovalKind::Firewall,
+            request_id: "1".into(),
+            notify_only: false,
+        }];
+        let kept = shown(ApprovalKind::Firewall, "1");
+        let gone = vec![
+            shown(ApprovalKind::Sampling, "1"),
+            shown(ApprovalKind::Firewall, "2"),
+        ];
+        let all = [vec![kept], gone.clone()].concat();
+        assert_eq!(ended(all, &pending), gone);
     }
 
     #[test]

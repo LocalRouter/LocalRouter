@@ -6,13 +6,35 @@ use tracing::{debug, error, info};
 
 use super::popup_activation;
 
+const PREFIXES: [(ApprovalKind, &str); 3] = [
+    (ApprovalKind::Firewall, "firewall-approval-"),
+    (ApprovalKind::Sampling, "sampling-approval-"),
+    (ApprovalKind::Elicitation, "elicitation-form-"),
+];
+
 fn label(kind: ApprovalKind, request_id: &str) -> String {
-    let prefix = match kind {
-        ApprovalKind::Firewall => "firewall-approval",
-        ApprovalKind::Sampling => "sampling-approval",
-        ApprovalKind::Elicitation => "elicitation-form",
-    };
-    format!("{prefix}-{request_id}")
+    let prefix = PREFIXES
+        .iter()
+        .find_map(|(of, prefix)| (*of == kind).then_some(*prefix));
+    format!("{}{request_id}", prefix.unwrap_or_default())
+}
+
+fn request_of(label: &str) -> Option<ApprovalClosed> {
+    PREFIXES.iter().find_map(|(kind, prefix)| {
+        Some(ApprovalClosed {
+            kind: *kind,
+            request_id: label.strip_prefix(prefix)?.to_string(),
+        })
+    })
+}
+
+/// The requests popups are open for.
+pub fn shown(app: &AppHandle) -> Vec<ApprovalClosed> {
+    let windows = app.webview_windows();
+    windows
+        .keys()
+        .filter_map(|label| request_of(label))
+        .collect()
 }
 
 /// Open the popup for `request`, unless it is open. It shows itself once its
@@ -103,7 +125,14 @@ mod tests {
             ApprovalKind::Sampling,
             ApprovalKind::Elicitation,
         ] {
-            assert!(popup_activation::is_approval(&label(kind, "1")));
+            let label = label(kind, "a-1");
+            assert!(popup_activation::is_approval(&label));
+            let request_id = "a-1".to_string();
+            assert_eq!(
+                request_of(&label),
+                Some(ApprovalClosed { kind, request_id })
+            );
         }
+        assert_eq!(request_of("main"), None);
     }
 }

@@ -63,6 +63,11 @@ export class ApprovalFrames {
     this.updateTitle()
   }
 
+  /** Labels of the approvals on display. */
+  shown(): string[] {
+    return [...this.frames.keys()]
+  }
+
   show(label: string) {
     const box = this.frames.get(label)
     if (!box) return
@@ -92,7 +97,7 @@ export class ApprovalFrames {
       this.container = document.createElement('div')
       // Above dialogs. Lets clicks between the frames through.
       this.container.className =
-        'fixed inset-y-0 right-0 z-[200] flex max-w-full flex-col items-end justify-end gap-3 overflow-y-auto p-4 pointer-events-none [&>*]:pointer-events-auto'
+        'fixed inset-y-0 right-0 z-[200] flex max-w-full flex-col items-end gap-3 overflow-y-auto p-4 pointer-events-none [&>*]:pointer-events-auto [&>:first-child]:mt-auto'
       document.body.append(this.container)
     }
     return this.container
