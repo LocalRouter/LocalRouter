@@ -131,8 +131,8 @@ select the gateway's address under **Settings → General → Network Settings**
 
 ## Connect from the desktop app
 
-1. Open **Settings → Servers** and choose **Add server**, or choose **Add
-   server…** in the server switcher in the sidebar.
+1. Open **Settings → Servers** and choose **Add server**, or choose
+   **LocalRouter** at the top of the sidebar, then **Add server…**.
 2. Enter the address, for example `https://192.168.1.20:3627`, and the access
    token. Choose **Test connection**.
 3. The app shows the SHA-256 fingerprint of the server's certificate. Compare
@@ -142,9 +142,9 @@ select the gateway's address under **Settings → General → Network Settings**
    this.
 4. Choose **Add server**, then **Switch**.
 
-The server switcher in the sidebar shows the server that the app controls and
-switches to another one. So does the tray menu once you have added a server. The
-app starts with the server it used last.
+The top of the sidebar shows **LocalRouter** and the server that the app
+controls. Open it to switch to another server. Once you have added a server, you
+can also switch in the tray menu. The app starts with the server it used last.
 
 The app controls one server at a time. While it controls another server, its
 built-in server does not run, and apps that use this machine's gateway cannot
@@ -211,7 +211,7 @@ You can also run `localrouterd` yourself, for example as a
 [service](../packaging/service/README.md) for a user without the desktop app.
 Only one server can use a configuration folder (`~/.localrouter`) at a time, so
 quit the desktop app before you start it. The app then reports that its
-built-in server did not start. In the server switcher, choose **Connect to the
+built-in server did not start. In the menu at the top of the sidebar, choose **Connect to the
 server running on this computer**. This needs no token and no fingerprint
 check: the app reads both from a file that only your user can read.
 

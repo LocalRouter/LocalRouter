@@ -3,6 +3,7 @@ import * as React from "react"
 import { invoke } from '@tauri-apps/api/core'
 import { listenSafe } from '@/hooks/useTauriListener'
 import {
+  LayoutDashboard,
   Users,
   Settings,
   RefreshCw,
@@ -139,6 +140,8 @@ const resourceNavEntries: NavEntry[] = [
     })),
   },
 ]
+
+const dashboardNavItem: NavItem = { id: 'dashboard', icon: LayoutDashboard, label: 'Dashboard', shortcut: '⌘1' }
 
 const bottomNavItems: NavItem[] = [
   ...(import.meta.env.DEV ? [{ id: 'debug' as View, icon: Bug, label: 'Debug' }] : []),
@@ -712,41 +715,15 @@ export function Sidebar({ activeView, activeSubTab, onViewChange, dynamicGroups 
         )}
       >
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-        {/* Logo - Dashboard */}
+        {/* The app and the server it controls; as high as the page header */}
         <div className="flex h-12 items-center border-b px-2">
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <button
-                onClick={() => onViewChange('dashboard')}
-                className={cn(
-                  "flex items-center rounded-md transition-colors h-8 w-full gap-2 px-2 whitespace-nowrap",
-                  activeView === 'dashboard'
-                    ? "bg-accent text-accent-foreground"
-                    : "text-muted-foreground hover:bg-accent hover:text-accent-foreground"
-                )}
-              >
-                <Logo className="h-4 w-4 shrink-0" />
-                <span className="truncate text-sm font-semibold">LocalRouter</span>
-              </button>
-            </TooltipTrigger>
-            <TooltipContent side="right" sideOffset={8}>
-              <div className="flex items-center gap-2">
-                {!expanded && <span className="font-semibold">Dashboard</span>}
-                <kbd className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
-                  ⌘1
-                </kbd>
-              </div>
-            </TooltipContent>
-          </Tooltip>
-        </div>
-
-        {/* Which server the app controls */}
-        <div className={cn("border-b p-2", !expanded && "flex justify-center")}>
           <ServerSwitcher expanded={expanded} onManageServers={() => onViewChange('settings', 'servers')} />
         </div>
 
         {/* Main Navigation */}
         <nav className="flex flex-1 flex-col gap-1 overflow-y-auto min-h-0 p-2">
+          {renderNavItem(dashboardNavItem)}
+
           {/* Dynamic collapsible sections */}
           {renderNavDynamicCollapsible('clients', Users, 'Clients', '⌘2', dynamicGroups?.clients ?? [])}
           {renderNavDynamicCollapsible('resources', ProvidersIcon, 'LLMs', '⌘3', dynamicGroups?.providers ?? [])}

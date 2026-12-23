@@ -48,6 +48,7 @@ async function switchToHomeServer(page: Page) {
 test('the switcher asks before leaving the built-in server', async ({ page }, testInfo) => {
   await page.goto('/demo')
   await expect(switcher(page)).toHaveAccessibleName(/Built-in server.*Connected/)
+  await expect(switcher(page)).toHaveText('LocalRouterBuilt-in server')
   await switcher(page).click()
   await expect(page.getByRole('menuitem', { name: /Built-in server/ }).getByLabel('Current server')).toBeVisible()
   await expect(page.getByRole('menuitem', { name: /Connect to the server running on this computer/ })).toBeVisible()
@@ -80,6 +81,13 @@ test('the collapsed sidebar still switches servers', async ({ page }, testInfo) 
   await expect(switcher(page)).toHaveText('')
   await switchToHomeServer(page)
   await page.screenshot({ path: testInfo.outputPath('collapsed.png') })
+})
+
+test('the dashboard is reached from the navigation', async ({ page }) => {
+  await openServers(page)
+  await expect(page.getByRole('heading', { name: 'Dashboard' })).toHaveCount(0)
+  await page.getByRole('navigation').getByRole('button', { name: 'Dashboard', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Dashboard' })).toBeVisible()
 })
 
 test('the background service takes over from the built-in server and gives back', async ({ page }, testInfo) => {
