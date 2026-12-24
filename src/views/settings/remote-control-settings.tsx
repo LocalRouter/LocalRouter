@@ -1,4 +1,3 @@
-import { thisDevice } from "@/lib/host"
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { toast } from "sonner"
@@ -28,6 +27,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/Input"
+import { NetworkInterfacePicker } from "@/components/shared/NetworkInterfacePicker"
 import { Label } from "@/components/ui/label"
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import {
@@ -48,7 +48,6 @@ import {
   resolveControlDraft,
   type ControlDraft,
   type GrantPreset,
-  type ListenChoice,
 } from "@/lib/control-settings"
 import { CONTROL_GRANTS, grantsLabel } from "@/lib/server-connection"
 import type {
@@ -66,7 +65,7 @@ import { formatRelativeTime } from "@/views/push-relay/format"
 
 /** Lets LocalRouter apps on other machines control the server shown here. */
 export function RemoteControlSettings() {
-  const { kind, serverName, sameMachine } = useServerConnection()
+  const { kind, serverName } = useServerConnection()
   const [settings, setSettings] = useState<ControlSettings | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [draft, setDraft] = useState<ControlDraft | null>(null)
@@ -182,7 +181,7 @@ export function RemoteControlSettings() {
             checked={settings.enabled}
             disabled={saving || settings.required}
             onCheckedChange={(enabled) =>
-              requestApply({ enabled, host: settings.host, port: settings.port, tls: settings.tls }, false)
+              requestApply({ enabled, hosts: settings.hosts, port: settings.port, tls: settings.tls }, false)
             }
           />
         </div>
@@ -194,13 +193,24 @@ export function RemoteControlSettings() {
           </Alert>
         )}
 
-        {settings.enabled && settings.url && (
+        {settings.enabled && settings.waiting.length > 0 && (
+          <Alert>
+            <AlertDescription className="text-xs">
+              {settings.waiting.join(", ")} {settings.waiting.length === 1 ? "is" : "are"} not available at the moment.
+              Remote control uses {settings.waiting.length === 1 ? "it" : "them"} as soon as the network is connected.
+            </AlertDescription>
+          </Alert>
+        )}
+
+        {settings.enabled && settings.urls.length > 0 && (
           <dl className="space-y-2 rounded-md border p-3 text-xs">
-            <div className="flex items-center gap-2">
-              <dt className="w-24 shrink-0 text-muted-foreground">Address</dt>
-              <dd className="min-w-0 flex-1 break-all font-mono">{settings.url}</dd>
-              <CopyButton value={settings.url} label="Copy address" className="h-6 px-1.5" />
-            </div>
+            {settings.urls.map((url) => (
+              <div key={url} className="flex items-center gap-2">
+                <dt className="w-24 shrink-0 text-muted-foreground">Address</dt>
+                <dd className="min-w-0 flex-1 break-all font-mono">{url}</dd>
+                <CopyButton value={url} label={`Copy ${url}`} className="h-6 px-1.5" />
+              </div>
+            ))}
             {settings.fingerprint && (
               <div className="flex items-start gap-2">
                 <dt className="w-24 shrink-0 text-muted-foreground">Fingerprint</dt>
@@ -219,18 +229,12 @@ export function RemoteControlSettings() {
         <form onSubmit={submit} aria-busy={saving}>
           <fieldset disabled={saving} className="space-y-4">
             <div className="grid gap-4 sm:grid-cols-2">
-              <div className="space-y-2">
-                <Label htmlFor="control-listen">Listen on</Label>
-                <Select value={draft.listen} onValueChange={(listen) => edit({ listen: listen as ListenChoice })}>
-                  <SelectTrigger id="control-listen">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="loopback">{sameMachine ? `This ${thisDevice()} only` : `${serverName} only`}</SelectItem>
-                    <SelectItem value="all">All interfaces</SelectItem>
-                    <SelectItem value="custom">Custom IP address</SelectItem>
-                  </SelectContent>
-                </Select>
+              <div className="sm:row-span-2">
+                <NetworkInterfacePicker
+                  hosts={draft.hosts}
+                  onChange={(hosts) => edit({ hosts })}
+                  help="Other machines connect through the ones you select. Tailscale limits it to your own devices, wherever they are."
+                />
               </div>
               <div className="space-y-2">
                 <Label htmlFor="control-port">Port</Label>
@@ -241,20 +245,6 @@ export function RemoteControlSettings() {
                   onChange={(event) => edit({ port: event.target.value })}
                 />
               </div>
-              {draft.listen === "custom" && (
-                <div className="space-y-2">
-                  <Label htmlFor="control-host">IP address</Label>
-                  <Input
-                    id="control-host"
-                    value={draft.customHost}
-                    placeholder="192.168.1.20"
-                    autoCapitalize="none"
-                    autoCorrect="off"
-                    spellCheck={false}
-                    onChange={(event) => edit({ customHost: event.target.value })}
-                  />
-                </div>
-              )}
               <div className="space-y-2">
                 <Label htmlFor="control-tls">Encryption</Label>
                 <Select

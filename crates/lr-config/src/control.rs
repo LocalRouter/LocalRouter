@@ -12,6 +12,9 @@ pub struct ControlConfig {
     /// Accept UIs from outside this process. The headless daemon always does.
     pub enabled: bool,
     pub host: String,
+    /// More addresses to listen on, all with the same port.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub additional_hosts: Vec<String>,
     pub port: u16,
     pub tls: ControlTls,
     pub tokens: Vec<ControlToken>,
@@ -46,6 +49,7 @@ impl Default for ControlConfig {
         Self {
             enabled: false,
             host: "127.0.0.1".to_string(),
+            additional_hosts: Vec::new(),
             // Next to the gateway and proxy ports, debug builds apart.
             port: if cfg!(debug_assertions) { 33627 } else { 3627 },
             tls: ControlTls::default(),
@@ -59,14 +63,18 @@ impl ControlConfig {
         *self == Self::default()
     }
 
+    pub fn listen_hosts(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.host.as_str()).chain(self.additional_hosts.iter().map(String::as_str))
+    }
+
+    /// The addresses to listen on, each once.
+    pub fn listen_ips(&self) -> AppResult<Vec<IpAddr>> {
+        crate::validation::listen_ips(self.listen_hosts())
+    }
+
     pub fn validate(&self) -> AppResult<()> {
-        let ip: IpAddr = self.host.parse().map_err(|_| {
-            AppError::Config(format!(
-                "Control address '{}' must be an IP address",
-                self.host
-            ))
-        })?;
-        if !ip.is_loopback() && self.tls == ControlTls::Off {
+        let ips = self.listen_ips()?;
+        if self.tls == ControlTls::Off && !ips.iter().all(IpAddr::is_loopback) {
             return Err(AppError::Config(
                 "Remote control from other machines needs encryption".into(),
             ));
@@ -92,6 +100,23 @@ mod tests {
         assert!(control.validate().is_ok());
         control.host = "my-host".into();
         assert!(control.validate().is_err());
+    }
+
+    #[test]
+    fn it_listens_on_chosen_addresses() {
+        let mut control = ControlConfig {
+            additional_hosts: vec!["100.64.0.10".into()],
+            ..Default::default()
+        };
+        assert_eq!(control.listen_ips().unwrap().len(), 2);
+        assert!(control.validate().is_ok());
+        control.tls = ControlTls::Off;
+        assert!(control.validate().is_err());
+        control.tls = ControlTls::SelfSigned;
+        for refused in ["127.0.0.1", "::ffff:127.0.0.1", "0.0.0.0", "utun4"] {
+            control.additional_hosts = vec![refused.into()];
+            assert!(control.validate().is_err(), "{refused}");
+        }
     }
 
     #[test]

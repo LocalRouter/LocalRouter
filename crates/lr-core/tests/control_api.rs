@@ -247,7 +247,7 @@ fn a_ui_in_another_process_controls_the_core() {
 
         // What the command line decided cannot be changed from a UI.
         let update = |port: u16, enabled: bool| {
-            json!({ "enabled": enabled, "host": "127.0.0.1", "port": port, "tls": "off" })
+            json!({ "enabled": enabled, "hosts": ["127.0.0.1"], "port": port, "tls": "off" })
         };
         for refused in [update(port + 1, true), update(port, false)] {
             assert!(matches!(
@@ -258,7 +258,7 @@ fn a_ui_in_another_process_controls_the_core() {
         // Restarting the listener answers over the old connection.
         let settings = ok(&local, "update_control_settings", update(port, true)).await;
         assert_eq!(settings["fingerprint"], Value::Null);
-        assert_eq!(settings["url"], format!("http://127.0.0.1:{port}"));
+        assert_eq!(settings["urls"], json!([format!("http://127.0.0.1:{port}")]));
         local.info().await.unwrap();
         // The port was the command line's, not a setting.
         let saved = std::fs::read_to_string(home.dir.join("settings.yaml")).unwrap();
@@ -279,7 +279,7 @@ fn a_ui_in_another_process_controls_the_core() {
     assert_eq!(EndpointFile::read(&home.dir), None);
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let settings = json!({
-        "enabled": true, "host": "127.0.0.1", "tls": "self_signed",
+        "enabled": true, "hosts": ["127.0.0.1"], "tls": "self_signed",
         "port": taken.local_addr().unwrap().port(),
     });
     let app = core.handle();
@@ -292,6 +292,17 @@ fn a_ui_in_another_process_controls_the_core() {
     let settings = call(&core, "get_control_settings", json!({}));
     assert_eq!(settings["enabled"], false, "{settings}");
     assert_eq!(settings["error"], Value::Null, "{settings}");
+
+    // An address of a network that is not connected does not stop the others.
+    let settings = call(
+        &core,
+        "update_control_settings",
+        json!({ "enabled": true, "hosts": ["127.0.0.1", "192.0.2.1"], "tls": "self_signed", "port": free_port() }),
+    );
+    assert_eq!(settings["waiting"], json!(["192.0.2.1"]), "{settings}");
+    assert_eq!(settings["urls"].as_array().unwrap().len(), 1, "{settings}");
+    let endpoint = EndpointFile::read(&home.dir).expect("it listens on the other");
+    assert!(endpoint.url.starts_with("http://127.0.0.1:"));
     let api = Arc::downgrade(&core.handle().state::<Arc<lr_core::api::ControlApi>>());
     core.shutdown();
     assert!(api.upgrade().is_none());

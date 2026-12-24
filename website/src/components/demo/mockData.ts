@@ -1230,7 +1230,7 @@ export const mockData = {
     { name: "All Interfaces", ip: "0.0.0.0", is_loopback: false },
     { name: "Loopback", ip: "127.0.0.1", is_loopback: true },
     { name: "en0", ip: "192.168.1.105", is_loopback: false },
-    { name: "tailscale0", ip: "100.64.0.10", is_loopback: false },
+    { name: "Tailscale", ip: "100.64.0.10", is_loopback: false },
   ],
 
   skills: [

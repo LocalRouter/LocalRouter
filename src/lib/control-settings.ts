@@ -3,53 +3,45 @@
 import type { ControlGrant, ControlSettings, ControlTlsMode, UpdateControlSettingsParams } from '../types/tauri-commands'
 import { ALL_GRANTS, isLoopbackHost, READ_ONLY_GRANTS } from './server-connection'
 
-export type ListenChoice = 'loopback' | 'all' | 'custom'
-
 export interface ControlDraft {
-  listen: ListenChoice
-  customHost: string
+  hosts: string[]
   port: string
   tls: ControlTlsMode
 }
 
-export function controlDraft(settings: Pick<ControlSettings, 'host' | 'port' | 'tls'>): ControlDraft {
-  const listen = settings.host === '127.0.0.1' ? 'loopback' : settings.host === '0.0.0.0' ? 'all' : 'custom'
-  return {
-    listen,
-    customHost: listen === 'custom' ? settings.host : '',
-    port: String(settings.port),
-    tls: settings.tls,
-  }
+export function controlDraft(settings: Pick<ControlSettings, 'hosts' | 'port' | 'tls'>): ControlDraft {
+  return { hosts: settings.hosts, port: String(settings.port), tls: settings.tls }
 }
 
-export function draftHost(draft: ControlDraft): string {
-  if (draft.listen === 'loopback') return '127.0.0.1'
-  if (draft.listen === 'all') return '0.0.0.0'
-  return draft.customHost.trim()
+const isEveryHost = (host: string) => host === '0.0.0.0' || host === '::'
+
+/** Adds or removes an address. "All" excludes the others, and they exclude it. */
+export function selectHost(hosts: readonly string[], host: string, selected: boolean): string[] {
+  const others = hosts.filter((other) => other !== host)
+  if (!selected) return others
+  return isEveryHost(host) ? [host] : [...others.filter((other) => !isEveryHost(other)), host]
 }
 
 /** Only connections that stay on the machine may go unencrypted. */
 export function encryptionRequired(draft: ControlDraft): boolean {
-  return !isLoopbackHost(draftHost(draft))
+  return draft.hosts.some((host) => !isLoopbackHost(host))
 }
 
 export type ControlDraftResult = { params: UpdateControlSettingsParams } | { error: string }
 
 export function resolveControlDraft(draft: ControlDraft, enabled: boolean): ControlDraftResult {
-  const host = draftHost(draft)
-  if (!host) return { error: 'Enter the IP address to listen on.' }
+  if (draft.hosts.length === 0) return { error: 'Select at least one network interface.' }
   const port = Number(draft.port)
   if (!/^\d+$/.test(draft.port.trim()) || port < 1 || port > 65535) {
     return { error: 'The port must be between 1 and 65535.' }
   }
-  return { params: { enabled, host, port, tls: encryptionRequired(draft) ? 'self_signed' : draft.tls } }
+  return { params: { enabled, hosts: draft.hosts, port, tls: encryptionRequired(draft) ? 'self_signed' : draft.tls } }
 }
 
 export function draftDiffers(draft: ControlDraft, settings: ControlSettings): boolean {
-  const saved = controlDraft(settings)
   return (
-    draftHost(draft) !== settings.host ||
-    draft.port.trim() !== saved.port ||
+    [...draft.hosts].sort().join() !== [...settings.hosts].sort().join() ||
+    draft.port.trim() !== String(settings.port) ||
     (encryptionRequired(draft) ? 'self_signed' : draft.tls) !== settings.tls
   )
 }

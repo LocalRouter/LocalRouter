@@ -121,8 +121,14 @@ By default the control address accepts connections from its own machine only.
   `LOCALROUTER_CONTROL_HOST=0.0.0.0` for the service. A specific address of the
   machine, such as `192.168.1.20`, limits it to that network.
 - **Desktop app**: open **Settings → Servers**. Under **Remote control**, turn
-  on the switch, set **Listen on** to **All interfaces**, and choose **Save**.
+  on the switch, select the network interfaces to use, and choose **Save**.
   Then create a token there.
+
+With [Tailscale](https://tailscale.com), use its address only: select
+**Tailscale**, or start `localrouterd` with the address that `tailscale ip -4`
+shows. Then only devices in your tailnet can connect, wherever they are. If
+Tailscale is not connected when the server starts, the address works as soon as
+it is.
 
 Open port 3627 in the machine's firewall if it has one.
 

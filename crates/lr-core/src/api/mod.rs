@@ -48,7 +48,9 @@ pub struct ControlOptions {
 #[derive(Debug, Clone, Default)]
 pub struct Status {
     /// For UIs on other machines, when it listens for them.
-    pub url: Option<String>,
+    pub urls: Vec<String>,
+    /// Chosen addresses this machine does not have yet.
+    pub waiting: Vec<IpAddr>,
     pub fingerprint: Option<String>,
     pub error: Option<String>,
 }
@@ -123,6 +125,7 @@ impl ControlApi {
         config.enabled |= self.options.required;
         if let Some(host) = self.options.host {
             config.host = host.to_string();
+            config.additional_hosts.clear();
         }
         if let Some(port) = self.options.port {
             config.port = port;
@@ -185,6 +188,12 @@ impl ControlApi {
                 Err(error)
             }
         }
+    }
+
+    /// An address became available while listening on others.
+    fn listening(&self, status: Status) {
+        *self.status.write() = status;
+        let _ = self.app.emit(settings::CHANGED, ());
     }
 
     pub(crate) async fn stop(&self) {

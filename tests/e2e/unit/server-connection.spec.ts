@@ -16,6 +16,7 @@ import {
   encryptionRequired,
   presetGrants,
   resolveControlDraft,
+  selectHost,
 } from '../../../src/lib/control-settings'
 
 const builtin: ServerEntry = { id: 'builtin', name: 'Built-in server', kind: 'builtin', url: null, fingerprint: null, active: true }
@@ -240,19 +241,24 @@ test('remote control is always encrypted off the machine', () => {
   for (const host of ['127.0.0.1', '127.1.2.3', '::1', '[::1]', 'localhost']) expect(isLoopbackHost(host), host).toBe(true)
   for (const host of ['0.0.0.0', '::', '192.168.1.2', '127.0.0.1.example.com', '']) expect(isLoopbackHost(host), host).toBe(false)
 
-  const saved = { host: '127.0.0.1', port: 3627, tls: 'off' as const }
-  const settings = { ...saved, enabled: true, required: false, url: null, error: null, fingerprint: null, tokens: [] }
+  const saved = { hosts: ['127.0.0.1'], port: 3627, tls: 'off' as const }
+  const settings = { ...saved, enabled: true, required: false, urls: [], waiting: [], error: null, fingerprint: null, tokens: [] }
   const draft = controlDraft(saved)
   expect(draftDiffers(draft, settings)).toBe(false)
   expect(resolveControlDraft(draft, true)).toEqual({ params: { enabled: true, ...saved } })
 
-  const open = { ...draft, listen: 'all' as const }
+  const tailscale = selectHost(draft.hosts, '100.64.0.10', true)
+  expect(tailscale).toEqual(['127.0.0.1', '100.64.0.10'])
+  expect(selectHost(tailscale, '0.0.0.0', true)).toEqual(['0.0.0.0'])
+  expect(selectHost(['0.0.0.0'], '100.64.0.10', true)).toEqual(['100.64.0.10'])
+  expect(draftDiffers({ ...draft, tls: 'self_signed', hosts: [...tailscale].reverse() }, { ...settings, tls: 'self_signed', hosts: tailscale })).toBe(false)
+
+  const open = { ...draft, hosts: tailscale }
   expect(encryptionRequired(open)).toBe(true)
   expect(draftDiffers(open, settings)).toBe(true)
-  expect(resolveControlDraft(open, true)).toEqual({ params: { enabled: true, host: '0.0.0.0', port: 3627, tls: 'self_signed' } })
+  expect(resolveControlDraft(open, true)).toEqual({ params: { enabled: true, hosts: tailscale, port: 3627, tls: 'self_signed' } })
 
-  expect(controlDraft({ ...saved, host: '10.0.0.5' })).toMatchObject({ listen: 'custom', customHost: '10.0.0.5' })
-  expect(resolveControlDraft({ ...draft, listen: 'custom', customHost: ' ' }, true)).toHaveProperty('error')
+  expect(resolveControlDraft({ ...draft, hosts: [] }, true)).toHaveProperty('error')
   for (const port of ['', '0', '70000', '3627x', '1e3']) {
     expect(resolveControlDraft({ ...draft, port }, true), port).toHaveProperty('error')
   }

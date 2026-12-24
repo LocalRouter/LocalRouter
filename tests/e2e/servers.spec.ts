@@ -151,11 +151,10 @@ test('remote control encrypts outside connections and shows a new token once', a
   await openServers(page)
   await page.getByRole('switch', { name: 'Allow remote control' }).click()
   await expect(page.getByText('http://127.0.0.1:3627', { exact: true }).last()).toBeVisible()
-  await page.getByLabel('Listen on').click()
-  await page.getByRole('option', { name: 'All interfaces' }).click()
+  await page.getByRole('checkbox', { name: /^Tailscale/ }).click()
   await expect(page.getByLabel('Encryption')).toBeDisabled()
   await page.getByRole('button', { name: 'Save', exact: true }).click()
-  await expect(page.getByText('https://192.168.1.105:3627')).toBeVisible()
+  await expect(page.getByText('https://100.64.0.10:3627')).toBeVisible()
   await expect(page.getByText(/^3F:9A/)).toBeVisible()
 
   await page.getByRole('button', { name: 'Create token' }).click()

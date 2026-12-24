@@ -7,13 +7,12 @@ import { ServerHostNotice } from "@/components/servers/ServerHostNotice"
 import { Copy, RotateCcw, Server } from "lucide-react"
 import { Button } from "@/components/ui/Button"
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/Card"
-import { Checkbox } from "@/components/ui/checkbox"
+import { NetworkInterfacePicker } from "@/components/shared/NetworkInterfacePicker"
 import { Input } from "@/components/ui/Input"
 import { Label } from "@/components/ui/label"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { GatewayTlsSettings } from "./gateway-tls-settings"
 import type {
-  NetworkInterface,
   ServerConfigInfo,
   SetMaxCodingSessionsParams,
   UpdateServerConfigParams,
@@ -66,7 +65,6 @@ export function ServerTab({ hideResourceLimits }: ServerTabProps = {}) {
   const [isUpdating, setIsUpdating] = useState(false)
   const [networkSaved, setNetworkSaved] = useState(false)
   const [isRestarting, setIsRestarting] = useState(false)
-  const [networkInterfaces, setNetworkInterfaces] = useState<NetworkInterface[]>([])
   const [executablePath, setExecutablePath] = useState<string>("")
   const [maxCodingSessions, setMaxCodingSessions] = useState<number>(10)
   const [editMaxCodingSessions, setEditMaxCodingSessions] = useState<number>(10)
@@ -78,14 +76,11 @@ export function ServerTab({ hideResourceLimits }: ServerTabProps = {}) {
   })
   useEffect(() => {
     loadConfig()
-    loadNetworkInterfaces()
     loadExecutablePath()
     loadMaxCodingSessions()
     const listeners = ['server-status-changed', 'config-changed'].map(event => listenSafe(event, () => { void invoke<ServerConfig>('get_server_config').then(setConfig).catch(console.error) }))
-    window.addEventListener("focus", loadNetworkInterfaces)
     return () => {
       listeners.forEach(l => l.cleanup())
-      window.removeEventListener("focus", loadNetworkInterfaces)
     }
   }, [])
 
@@ -100,18 +95,6 @@ export function ServerTab({ hideResourceLimits }: ServerTabProps = {}) {
     editConfig.tls.mode === "off" ||
     (hasLocalHttp && Boolean(editConfig.tls.certificate_path.trim() && editConfig.tls.private_key_path.trim()))
   )
-
-  const setInterfaceSelected = (ip: string, checked: boolean) => {
-    setEditConfig(current => {
-      const hosts = current.listen_hosts
-      if (!checked) return { ...current, listen_hosts: hosts.filter(host => host !== ip) }
-      if (ip === "0.0.0.0") return { ...current, listen_hosts: [ip] }
-      return {
-        ...current,
-        listen_hosts: [...hosts.filter(host => host !== "0.0.0.0" && host !== "::"), ip],
-      }
-    })
-  }
 
   const loadConfig = async () => {
     try {
@@ -134,15 +117,6 @@ export function ServerTab({ hideResourceLimits }: ServerTabProps = {}) {
     setConfig(serverConfig)
     setEditBodyLimitMib(Math.round(serverConfig.max_request_body_bytes / MIB))
     setEditLargeBody(largeBodyEdit(serverConfig))
-  }
-
-  const loadNetworkInterfaces = async () => {
-    try {
-      const interfaces = await invoke<NetworkInterface[]>("get_network_interfaces")
-      setNetworkInterfaces(interfaces)
-    } catch (error) {
-      console.error("Failed to load network interfaces:", error)
-    }
   }
 
   const loadExecutablePath = async () => {
@@ -282,7 +256,6 @@ export function ServerTab({ hideResourceLimits }: ServerTabProps = {}) {
         ...(config.tls.hostname ? [config.tls.hostname] : config.listen_hosts.map(host => host === "0.0.0.0" ? "127.0.0.1" : host))
           .map(host => endpointUrl("https", host)),
       ]
-  const unavailableHosts = selectedHosts.filter(host => !networkInterfaces.some(iface => iface.ip === host))
 
   return (
     <div className="space-y-6">
@@ -387,27 +360,11 @@ export function ServerTab({ hideResourceLimits }: ServerTabProps = {}) {
           <form onSubmit={updateConfig} aria-busy={isUpdating}>
             <fieldset disabled={isUpdating} className="space-y-4">
               <div className="grid gap-4 sm:grid-cols-2">
-                <fieldset className="space-y-2" aria-describedby="network-interfaces-help">
-                  <legend className="text-sm font-medium">Network Interfaces</legend>
-                  {networkInterfaces.map(iface => (
-                    <label key={iface.ip} className="flex items-center gap-2 text-sm">
-                      <Checkbox checked={selectedHosts.includes(iface.ip)} onCheckedChange={checked => setInterfaceSelected(iface.ip, checked === true)} />
-                      {iface.name} ({iface.ip})
-                    </label>
-                  ))}
-                  {unavailableHosts.map(ip => (
-                    <label key={ip} className="flex items-center gap-2 text-sm">
-                      <Checkbox checked onCheckedChange={checked => setInterfaceSelected(ip, checked === true)} />
-                      {ip} (not listed)
-                    </label>
-                  ))}
-                  <p id="network-interfaces-help" className="text-xs text-muted-foreground">
-                    Select one or more addresses. For Tailscale, select the address shown by <code>tailscale ip -4</code>. All Interfaces selects every IPv4 interface.
-                  </p>
-                  {selectedHosts.length === 0 && (
-                    <p className="text-xs text-destructive">Select at least one network interface.</p>
-                  )}
-                </fieldset>
+                <NetworkInterfacePicker
+                  hosts={selectedHosts}
+                  onChange={(listen_hosts) => setEditConfig((current) => ({ ...current, listen_hosts }))}
+                  help="Select one or more addresses. All Interfaces selects every IPv4 interface."
+                />
 
                 <div className="space-y-2">
                   <Label htmlFor="port">Port</Label>

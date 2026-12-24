@@ -103,6 +103,31 @@ fn validate_guardrails_config(config: &AppConfig) -> AppResult<()> {
     Ok(())
 }
 
+/// The addresses of a listener: each once, and "all" only on its own.
+pub(crate) fn listen_ips<'a>(
+    hosts: impl Iterator<Item = &'a str>,
+) -> AppResult<Vec<std::net::IpAddr>> {
+    let mut ips = Vec::new();
+    for host in hosts {
+        let ip = host
+            .parse::<std::net::IpAddr>()
+            .map_err(|_| AppError::Config(format!("Invalid server listen address: {host}")))?
+            .to_canonical();
+        if ips.contains(&ip) {
+            return Err(AppError::Config(format!(
+                "Duplicate server listen address: {host}"
+            )));
+        }
+        ips.push(ip);
+    }
+    if ips.len() > 1 && ips.iter().any(|ip| ip.is_unspecified()) {
+        return Err(AppError::Config(
+            "All Interfaces must be selected on its own".to_string(),
+        ));
+    }
+    Ok(ips)
+}
+
 /// Validate server configuration
 fn validate_server_config(config: &AppConfig) -> AppResult<()> {
     let server = &config.server;
@@ -113,23 +138,7 @@ fn validate_server_config(config: &AppConfig) -> AppResult<()> {
     }
 
     if !server.additional_hosts.is_empty() {
-        let mut seen = std::collections::HashSet::new();
-        for host in server.listen_hosts() {
-            let ip = host
-                .parse::<std::net::IpAddr>()
-                .map_err(|_| AppError::Config(format!("Invalid server listen address: {host}")))?;
-            let ip = ip.to_canonical();
-            if ip.is_unspecified() {
-                return Err(AppError::Config(
-                    "All Interfaces must be selected on its own".to_string(),
-                ));
-            }
-            if !seen.insert(ip) {
-                return Err(AppError::Config(format!(
-                    "Duplicate server listen address: {host}"
-                )));
-            }
-        }
+        listen_ips(server.listen_hosts())?;
     }
 
     if let crate::GatewayTlsConfig::Pem {

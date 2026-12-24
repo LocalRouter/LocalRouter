@@ -69,10 +69,11 @@ const serversChanged = () => void emit('servers-changed')
 let control: ControlSettings = {
   enabled: false,
   required: false,
-  host: '127.0.0.1',
+  hosts: ['127.0.0.1'],
   port: 3627,
   tls: 'off',
-  url: null,
+  urls: [],
+  waiting: [],
   error: null,
   fingerprint: null,
   tokens: [
@@ -215,11 +216,13 @@ export const mockServers = {
   'get_control_settings': (): ControlSettings => control,
   'update_control_settings': (args: UpdateControlSettingsParams): ControlSettings => {
     const encrypted = args.tls === 'self_signed'
-    const host = args.host === '0.0.0.0' ? '192.168.1.105' : args.host
+    const all = args.hosts.includes('0.0.0.0') ? ['192.168.1.105', '100.64.0.10'] : args.hosts
+    const outside = all.filter((host) => host !== '127.0.0.1')
+    const hosts = outside.length ? outside : all
     control = {
       ...control,
       ...args,
-      url: args.enabled ? `${encrypted ? 'https' : 'http'}://${host}:${args.port}` : null,
+      urls: args.enabled ? hosts.map((host) => `${encrypted ? 'https' : 'http'}://${host}:${args.port}`) : [],
       fingerprint: encrypted ? DEMO_FINGERPRINT : null,
     }
     controlChanged()

@@ -163,7 +163,7 @@ fn announce(core: &Core) {
         .handle()
         .state::<Arc<lr_core::api::ControlApi>>()
         .status();
-    if let Some(url) = status.url {
+    for url in status.urls {
         info!("Control this server from the LocalRouter app at {url}");
     }
     if let Some(fingerprint) = status.fingerprint {

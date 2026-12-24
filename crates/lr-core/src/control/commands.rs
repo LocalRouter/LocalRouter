@@ -273,6 +273,23 @@ pub struct NetworkInterface {
     pub is_loopback: bool,
 }
 
+/// What the user calls an interface. Tailscale's has a system name such as
+/// `utun4`, and an address from the range it hands out.
+fn interface_name(name: &str, ip: std::net::IpAddr) -> &str {
+    let tunnel = ["utun", "tailscale", "tun"]
+        .iter()
+        .any(|prefix| name.to_lowercase().starts_with(prefix));
+    let std::net::IpAddr::V4(ip) = ip else {
+        return name;
+    };
+    let [a, b, ..] = ip.octets();
+    if tunnel && a == 100 && (64..128).contains(&b) {
+        "Tailscale"
+    } else {
+        name
+    }
+}
+
 /// Get list of network interfaces
 ///
 /// Returns a list of all network interfaces on the system, including loopback.
@@ -303,7 +320,7 @@ pub async fn get_network_interfaces() -> Result<Vec<NetworkInterface>, String> {
             // Only include IPv4 addresses
             if iface.ip().is_ipv4() && seen.insert(iface.ip()) {
                 interfaces.push(NetworkInterface {
-                    name: iface.name.clone(),
+                    name: interface_name(&iface.name, iface.ip()).to_string(),
                     ip: iface.ip().to_string(),
                     is_loopback: false,
                 });
@@ -4846,6 +4863,17 @@ pub async fn read_memory_archive_file(
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn tailscale_is_called_by_its_name() {
+        let name = |name, ip: &str| interface_name(name, ip.parse().unwrap()).to_string();
+        assert_eq!(name("utun4", "100.64.0.2"), "Tailscale");
+        assert_eq!(name("tailscale0", "100.127.255.254"), "Tailscale");
+        // Another VPN, and a phone network that uses the same range.
+        assert_eq!(name("utun5", "10.8.0.2"), "utun5");
+        assert_eq!(name("rmnet0", "100.64.0.2"), "rmnet0");
+        assert_eq!(name("en0", "100.128.0.1"), "en0");
+    }
 
     #[test]
     fn file_preview_is_kept_whole_up_to_the_limit() {

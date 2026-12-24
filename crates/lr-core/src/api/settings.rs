@@ -1,5 +1,6 @@
 //! Commands behind the UI's remote-control settings.
 
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -11,7 +12,7 @@ use serde::Serialize;
 use super::{new_token, token_hash, ControlApi};
 use crate::host::{AppHandle, State};
 
-const CHANGED: &str = "control-settings-changed";
+pub(super) const CHANGED: &str = "control-settings-changed";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ControlTokenInfo {
@@ -28,10 +29,13 @@ pub struct ControlSettings {
     pub enabled: bool,
     /// Nothing but remote control reaches this server, so it stays on.
     pub required: bool,
-    pub host: String,
+    pub hosts: Vec<String>,
     pub port: u16,
     pub tls: ControlTls,
-    pub url: Option<String>,
+    /// Where UIs on other machines reach it.
+    pub urls: Vec<String>,
+    /// Those of `hosts` this machine does not have yet.
+    pub waiting: Vec<IpAddr>,
     pub error: Option<String>,
     pub fingerprint: Option<String>,
     pub tokens: Vec<ControlTokenInfo>,
@@ -50,10 +54,11 @@ fn settings(api: &ControlApi) -> ControlSettings {
     ControlSettings {
         enabled: config.enabled,
         required: api.options.required,
-        host: config.host,
+        hosts: config.listen_hosts().map(Into::into).collect(),
         port: config.port,
         tls: config.tls,
-        url: status.url,
+        urls: status.urls,
+        waiting: status.waiting,
         error: status.error,
         fingerprint: status.fingerprint,
         tokens: config
@@ -89,14 +94,16 @@ pub fn get_control_settings(api: State<'_, Arc<ControlApi>>) -> ControlSettings 
 #[command]
 pub async fn update_control_settings(
     enabled: bool,
-    host: String,
+    hosts: Vec<String>,
     port: u16,
     tls: ControlTls,
     app: AppHandle,
     config: State<'_, ConfigManager>,
     api: State<'_, Arc<ControlApi>>,
 ) -> Result<ControlSettings, String> {
-    let host = host.trim().to_string();
+    let Some((host, additional_hosts)) = hosts.split_first() else {
+        return Err("Select one or more network interfaces".into());
+    };
     if !enabled && api.options.required {
         return Err("Remote control is the only way to reach this server".into());
     }
@@ -109,7 +116,11 @@ pub async fn update_control_settings(
         }
     };
     let options = &api.options;
-    fixed(options.host.is_some(), effective.host != host, "address")?;
+    fixed(
+        options.host.is_some(),
+        !effective.listen_hosts().eq(&hosts),
+        "address",
+    )?;
     fixed(options.port.is_some(), effective.port != port, "port")?;
     fixed(options.tls.is_some(), effective.tls != tls, "encryption")?;
 
@@ -122,7 +133,8 @@ pub async fn update_control_settings(
                 control.enabled = enabled;
             }
             if options.host.is_none() {
-                control.host = host;
+                control.host = host.clone();
+                control.additional_hosts = additional_hosts.to_vec();
             }
             if options.port.is_none() {
                 control.port = port;
@@ -136,6 +148,7 @@ pub async fn update_control_settings(
         let restore = config.update(|config| {
             config.control.enabled = before.enabled;
             config.control.host = before.host;
+            config.control.additional_hosts = before.additional_hosts;
             config.control.port = before.port;
             config.control.tls = before.tls;
         });

@@ -2839,11 +2839,14 @@ export interface ControlSettings {
   enabled: boolean
   /** Headless server: remote control is its only UI and cannot be disabled */
   required: boolean
-  host: string
+  /** Addresses chosen to listen on */
+  hosts: string[]
   port: number
   tls: ControlTlsMode
-  /** Where it currently listens */
-  url: string | null
+  /** Where UIs on other machines reach it, or on this one if no other can */
+  urls: string[]
+  /** Those of `hosts` the machine does not have at the moment */
+  waiting: string[]
   error: string | null
   fingerprint: string | null
   tokens: ControlTokenInfo[]
@@ -3900,7 +3903,7 @@ export interface AwaitOAuthSignInParams {
 /** Params for update_control_settings */
 export interface UpdateControlSettingsParams {
   enabled: boolean
-  host: string
+  hosts: string[]
   port: number
   tls: ControlTlsMode
 }
