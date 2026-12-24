@@ -6,21 +6,21 @@ import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.Plugin
 
-/** Lets the Rust code start and stop [ServerService]; see `src-tauri/src/mobile.rs`. */
+/** Lets the Rust code start [ServerService]; see `src-tauri/src/mobile.rs`. */
 @TauriPlugin
 class ServerPlugin(private val activity: Activity) : Plugin(activity) {
   @Command
   fun start(invoke: Invoke) = answer(invoke) { ServerService.start(activity) }
 
   @Command
-  fun stop(invoke: Invoke) = answer(invoke) { ServerService.stop(activity) }
+  fun resume(invoke: Invoke) = answer(invoke) { ServerService.resume(activity) }
 
   private fun answer(invoke: Invoke, action: () -> Unit) {
     try {
       action()
       invoke.resolve()
     } catch (e: Exception) {
-      invoke.reject("The server on this phone cannot be controlled: ${e.message}")
+      invoke.reject("The server on this phone cannot start: ${e.message}")
     }
   }
 }

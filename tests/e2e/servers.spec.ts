@@ -41,11 +41,10 @@ const openServers = async (page: Page) => {
 async function switchToHomeServer(page: Page) {
   await switcher(page).click()
   await page.getByRole('menuitem', { name: /Home server/ }).click()
-  await page.getByRole('alertdialog').getByRole('button', { name: 'Switch' }).click()
   await expect(switcher(page)).toHaveAccessibleName(/Home server.*Connected/)
 }
 
-test('the switcher asks before leaving the built-in server', async ({ page }, testInfo) => {
+test('the switcher leaves the built-in server and returns to it', async ({ page }, testInfo) => {
   await page.goto('/demo')
   await expect(switcher(page)).toHaveAccessibleName(/Built-in server.*Connected/)
   await expect(switcher(page)).toHaveText('LocalRouterBuilt-in server')
@@ -54,11 +53,7 @@ test('the switcher asks before leaving the built-in server', async ({ page }, te
   await expect(page.getByRole('menuitem', { name: /Connect to the server running on this computer/ })).toBeVisible()
   await page.screenshot({ path: testInfo.outputPath('switcher.png') })
   await page.getByRole('menuitem', { name: /Home server/ }).click()
-  await expect(page.getByRole('alertdialog')).toContainText('Apps that use this computer’s gateway')
-  await page.getByRole('alertdialog').getByRole('button', { name: 'Cancel' }).click()
-  await expect(switcher(page)).toHaveAccessibleName(/Built-in server/)
-  await switchToHomeServer(page)
-  // Going back needs no confirmation.
+  await expect(switcher(page)).toHaveAccessibleName(/Home server.*Connected/)
   await switcher(page).click()
   await page.getByRole('menuitem', { name: /Built-in server/ }).click()
   await expect(switcher(page)).toHaveAccessibleName(/Built-in server.*Connected/)
@@ -69,7 +64,6 @@ test('a failed switch keeps the current server and says why', async ({ page }) =
   await page.goto('/demo')
   await switcher(page).click()
   await page.getByRole('menuitem', { name: /Home server/ }).click()
-  await page.getByRole('alertdialog').getByRole('button', { name: 'Switch' }).click()
   await expect(page.getByText('Could not connect to Home server')).toBeVisible()
   await expect(page.getByText('Connection refused', { exact: true })).toBeVisible()
   await expect(switcher(page)).toHaveAccessibleName(/Built-in server/)
@@ -226,7 +220,6 @@ test('the command palette switches servers', async ({ page }) => {
   await page.keyboard.press('ControlOrMeta+k')
   await page.getByPlaceholder('Type a command or search...').fill('switch to home')
   await page.getByRole('option', { name: /Switch to Home server/ }).click()
-  await page.getByRole('alertdialog').getByRole('button', { name: 'Switch' }).click()
   await expect(switcher(page)).toHaveAccessibleName(/Home server.*Connected/)
 })
 

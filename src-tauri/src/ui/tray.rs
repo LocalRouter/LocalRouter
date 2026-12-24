@@ -606,7 +606,9 @@ fn on_menu_event(app: &AppHandle, id: &str) {
         "quit" => app.exit(0),
         _ => {
             if let Some(request_id) = id.strip_prefix("firewall_open_") {
-                popups::present_firewall(app, request_id);
+                if let Some(backend) = backend(app) {
+                    popups::present_firewall(app, request_id, backend.origin());
+                }
             } else if let Some(server) = id.strip_prefix(SWITCH_PREFIX) {
                 let active = backend(app).is_some_and(|b| b.status().server_id == server);
                 if !active {

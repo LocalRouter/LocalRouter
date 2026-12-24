@@ -146,15 +146,15 @@ select the gateway's address under **Settings → General → Network Settings**
    or under **Settings → Servers → Remote control**. If they are the same,
    choose **They match, continue**. The app does not send the token before
    this.
-4. Choose **Add server**, then **Switch**.
+4. Choose **Add server**, then **Switch to it**.
 
 The top of the sidebar shows **LocalRouter** and the server that the app
 controls. Open it to switch to another server. Once you have added a server, you
 can also switch in the tray menu. The app starts with the server it used last.
 
-The app controls one server at a time. While it controls another server, its
-built-in server does not run, and apps that use this machine's gateway cannot
-reach it. The app asks before it stops the built-in server.
+The app controls one server at a time. Switching does not stop its built-in
+server: apps on this machine keep using its gateway, and its approval requests
+still open on this machine.
 
 If the app later reports a different certificate, the certificate was replaced
 on the server, or something is intercepting the connection. Compare the

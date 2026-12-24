@@ -45,8 +45,6 @@ export interface ServerConnectionState {
   switchingTo: string | null
   /** Pairing with the detected server is in progress. */
   addingLocal: boolean
-  /** Waiting for the user to accept that the built-in gateway stops. */
-  confirming: ServerEntry | null
   /** The add/edit dialog, when open. */
   form: ServerFormTarget | null
   /** Null until the first answer, or where there is none. */
@@ -73,7 +71,6 @@ export class ServerConnectionStore {
     detected: null,
     switchingTo: null,
     addingLocal: false,
-    confirming: null,
     form: null,
     service: null,
     serviceDialog: null,
@@ -163,8 +160,8 @@ export class ServerConnectionStore {
   }
 
   /**
-   * Switches to `target`, asking first when that stops the built-in gateway
-   * or removes the background service, which cannot run next to it.
+   * Switches to `target`, asking first when that removes the background
+   * service, which cannot run next to the built-in server.
    * Requesting the current server reconnects to it.
    */
   async requestSwitch(target: Pick<ServerEntry, 'id'> & Partial<ServerEntry>): Promise<void> {
@@ -173,23 +170,7 @@ export class ServerConnectionStore {
       this.openServiceDialog('remove')
       return
     }
-    if (this.stopsBuiltinGateway(target.id)) {
-      const entry = this.state.servers.find((server) => server.id === target.id) ?? target
-      this.update({ confirming: { name: 'the selected server', kind: 'remote', url: null, fingerprint: null, active: false, ...entry } })
-      return
-    }
     await this.performSwitch(target.id)
-  }
-
-  async confirmSwitch(): Promise<void> {
-    const target = this.state.confirming
-    if (!target) return
-    this.update({ confirming: null })
-    await this.performSwitch(target.id)
-  }
-
-  cancelSwitch() {
-    this.update({ confirming: null })
   }
 
   /** Pairs with the detected server and switches to it. */
@@ -254,18 +235,6 @@ export class ServerConnectionStore {
 
   private isBuiltin(id: string): boolean {
     return this.state.servers.some((server) => server.id === id && server.kind === 'builtin')
-  }
-
-  /**
-   * Leaving the built-in server shuts down its gateway. One that never started
-   * has nothing to lose.
-   */
-  private stopsBuiltinGateway(targetId: string): boolean {
-    const { status, servers } = this.state
-    const current = this.currentId()
-    if (current === null || current === targetId) return false
-    const kind = status?.kind ?? servers.find((server) => server.id === current)?.kind
-    return kind === 'builtin' && status?.state !== 'failed'
   }
 
   private async performSwitch(id: string): Promise<void> {

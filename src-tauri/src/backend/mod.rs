@@ -4,6 +4,9 @@
 //! Everything else in the app talks to the server through [`Backend`]:
 //! commands go to [`Backend::invoke`], and its events arrive in
 //! [`Backend::deliver`]. Neither side can tell the two kinds apart.
+//!
+//! The built-in server serves this machine whichever server is controlled.
+//! It only makes way for another one on the same configuration directory.
 
 #[cfg(target_os = "android")]
 mod phone;
@@ -152,18 +155,26 @@ enum Route {
     Unavailable(String),
 }
 
-/// What must be ended before another server takes over.
-enum Session {
-    None,
-    #[cfg_attr(target_os = "android", allow(dead_code))]
-    Builtin {
-        core: Core,
-        _tray: Option<TrayWatch>,
-    },
-    Remote {
-        connection: tokio::task::JoinHandle<()>,
-        retry: Arc<Notify>,
-    },
+/// The built-in server while it runs in this process.
+struct Builtin {
+    core: Core,
+    /// While the tray shows this server.
+    tray: Option<TrayWatch>,
+}
+
+/// Follows a server outside this process.
+struct Connection {
+    task: tokio::task::JoinHandle<()>,
+    retry: Arc<Notify>,
+}
+
+/// Where an event or an approval request comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// The built-in server in this process, controlled or not.
+    Builtin,
+    /// The server the app is connected to.
+    Connection,
 }
 
 pub struct Backend {
@@ -171,7 +182,8 @@ pub struct Backend {
     pub store: ServerStore,
     route: watch::Sender<Route>,
     status: Mutex<ConnectionStatus>,
-    session: Mutex<Session>,
+    builtin: Mutex<Option<Builtin>>,
+    connection: Mutex<Option<Connection>>,
     /// Held while the server changes.
     switching: tokio::sync::Mutex<()>,
     started_at: DateTime<Utc>,
@@ -232,7 +244,8 @@ impl Backend {
             store,
             route: watch::Sender::new(Route::Starting),
             status: Mutex::new(status),
-            session: Mutex::new(Session::None),
+            builtin: Mutex::new(None),
+            connection: Mutex::new(None),
             switching: tokio::sync::Mutex::new(()),
             started_at: Utc::now(),
             gateway: Default::default(),
@@ -262,7 +275,13 @@ impl Backend {
                 self.failed(&entry, e);
             }
         } else {
+            let elsewhere = entry.kind == ServerKind::Remote && !Self::has_service();
             self.follow(entry, None);
+            if elsewhere {
+                if let Err(e) = self.resume_builtin().await {
+                    warn!("The built-in server did not start: {e}");
+                }
+            }
         }
     }
 
@@ -287,13 +306,12 @@ impl Backend {
         let current = self.status();
         let same = current.server_id == entry.id;
         if entry.kind == ServerKind::Builtin {
-            let runs = matches!(*self.session.lock(), Session::Builtin { .. })
+            let runs = self.builtin.lock().is_some()
                 || BUILTIN_IS_APART && current.state == ConnectionState::Connected;
             if same && runs {
                 return Ok(());
             }
-            // Starts next to the current server, which is only left once
-            // this one runs.
+            // The current server is only left once this one runs.
             if let Err(e) = self.start_builtin(entry).await {
                 if same {
                     self.failed(entry, e.clone());
@@ -302,19 +320,11 @@ impl Backend {
             }
         } else {
             if same {
-                if let Session::Remote { retry, .. } = &*self.session.lock() {
-                    retry.notify_one();
-                }
+                self.retry();
             }
             let entered = enter(&self.store, entry).await.map_err(|e| e.to_string())?;
             if same && current.state == ConnectionState::Connected {
                 return Ok(());
-            }
-            self.set_route(Route::Starting);
-            self.end_session(Session::None).await;
-            #[cfg(target_os = "android")]
-            if current.kind == ServerKind::Builtin {
-                crate::mobile::stop_server(&self.app)?;
             }
             self.follow(entry.clone(), Some(entered));
         }
@@ -327,7 +337,7 @@ impl Backend {
         if let Err(e) = self.store.set_active(&entry.id) {
             warn!("The next start will use the previous server: {e}");
         }
-        popups::close_all(&self.app);
+        popups::close_all(&self.app, Origin::Connection);
         self.emit(SERVERS_CHANGED, ());
         // Everything on screen is about the previous server.
         if let Some(window) = self.app.get_webview_window(tray::MAIN_WINDOW) {
@@ -344,13 +354,35 @@ impl Backend {
         let _switching = self.switching.lock().await;
         let entry = self.store.active();
         if entry.kind != ServerKind::Builtin && entry.id == self.status().server_id {
-            self.end_session(Session::None).await;
             self.follow(entry, None);
         }
     }
 
+    /// Start the built-in server unless it runs, and control it.
     #[cfg(not(target_os = "android"))]
     async fn start_builtin(self: &Arc<Self>, entry: &ServerEntry) -> Result<(), String> {
+        let handle = self.run_builtin().await?;
+        self.disconnect();
+        if let Some(builtin) = &mut *self.builtin.lock() {
+            builtin.tray =
+                tray::tray_present(&self.app).then(|| lr_core::control::tray::watch_tray(&handle));
+        }
+        self.set_route(Route::Builtin(handle));
+        self.set_status(ConnectionStatus {
+            version: Some(lr_core::VERSION.into()),
+            os: Some(std::env::consts::OS.into()),
+            ..ConnectionStatus::new(entry, ConnectionState::Connected)
+        });
+        self.show_pending_approvals();
+        Ok(())
+    }
+
+    /// Start the built-in server unless it runs, whichever is controlled.
+    #[cfg(not(target_os = "android"))]
+    async fn run_builtin(self: &Arc<Self>) -> Result<CoreHandle, String> {
+        if let Some(core) = self.builtin_core() {
+            return Ok(core);
+        }
         let options = ControlOptions {
             ui: Some(Arc::new(WindowAssets(self.app.clone()))),
             ..ControlOptions::default()
@@ -360,19 +392,36 @@ impl Backend {
             .map_err(|e| format!("The built-in server crashed while starting: {e}"))?
             .map_err(|e| e.to_string())?;
         let handle = core.handle().clone();
-        let tray =
-            tray::tray_present(&self.app).then(|| lr_core::control::tray::watch_tray(&handle));
-        let session = Session::Builtin { core, _tray: tray };
-        self.end_session(session).await;
+        *self.builtin.lock() = Some(Builtin { core, tray: None });
         handle.attach_sink(Arc::new(CoreEvents(self.clone())));
-        self.set_route(Route::Builtin(handle));
-        self.set_status(ConnectionStatus {
-            version: Some(lr_core::VERSION.into()),
-            os: Some(std::env::consts::OS.into()),
-            ..ConnectionStatus::new(entry, ConnectionState::Connected)
-        });
-        self.show_pending_approvals();
-        Ok(())
+        Ok(handle)
+    }
+
+    /// Start the built-in server while the app controls another.
+    #[cfg(not(target_os = "android"))]
+    async fn resume_builtin(self: &Arc<Self>) -> Result<(), String> {
+        self.run_builtin().await.map(drop)
+    }
+
+    /// The built-in server, if it runs in this process.
+    fn builtin_core(&self) -> Option<CoreHandle> {
+        let builtin = self.builtin.lock();
+        builtin
+            .as_ref()
+            .map(|builtin| builtin.core.handle().clone())
+    }
+
+    /// Stop the built-in server. Returns whether it ran in this process.
+    async fn stop_builtin(&self) -> bool {
+        let Some(Builtin { core, tray }) = self.builtin.lock().take() else {
+            return false;
+        };
+        drop(tray);
+        popups::close_all(&self.app, Origin::Builtin);
+        if let Err(e) = tokio::task::spawn_blocking(move || core.shutdown()).await {
+            error!("The built-in server crashed while stopping: {e}");
+        }
+        true
     }
 
     fn failed(&self, entry: &ServerEntry, error: String) {
@@ -385,35 +434,40 @@ impl Backend {
         });
     }
 
-    /// Replace the session and end the previous one.
-    async fn end_session(&self, new: Session) {
-        let old = std::mem::replace(&mut *self.session.lock(), new);
-        match old {
-            Session::None => {}
-            Session::Remote { connection, .. } => connection.abort(),
-            Session::Builtin { core, _tray } => {
-                drop(_tray);
-                if let Err(e) = tokio::task::spawn_blocking(move || core.shutdown()).await {
-                    error!("The built-in server crashed while stopping: {e}");
-                }
-            }
+    fn disconnect(&self) {
+        if let Some(connection) = self.connection.lock().take() {
+            connection.task.abort();
         }
     }
 
-    /// Stay connected to a server until the session ends.
+    /// Reconnect now rather than after the pause.
+    fn retry(&self) {
+        if let Some(connection) = &*self.connection.lock() {
+            connection.retry.notify_one();
+        }
+    }
+
+    /// Control a server outside this process and stay connected to it.
     fn follow(self: &Arc<Self>, entry: ServerEntry, entered: Option<(Client, ServerInfo)>) {
+        self.disconnect();
+        if let Some(builtin) = &mut *self.builtin.lock() {
+            builtin.tray = None;
+        }
         match &entered {
             Some((client, info)) => {
                 self.set_route(Route::Remote(client.clone()));
                 self.set_status(ConnectionStatus::connected(&entry, info));
             }
-            None => self.set_status(ConnectionStatus::new(&entry, ConnectionState::Connecting)),
+            None => {
+                self.set_route(Route::Starting);
+                self.set_status(ConnectionStatus::new(&entry, ConnectionState::Connecting));
+            }
         }
         let retry = Arc::new(Notify::new());
-        *self.session.lock() = Session::Remote {
-            connection: tokio::spawn(stay_connected(self.clone(), entry, entered, retry.clone())),
+        *self.connection.lock() = Some(Connection {
+            task: tokio::spawn(stay_connected(self.clone(), entry, entered, retry.clone())),
             retry,
-        };
+        });
     }
 
     fn lost(&self, entry: &ServerEntry, error: &ClientError) {
@@ -466,9 +520,29 @@ impl Backend {
         )
     }
 
+    /// Run a command of the window `label`. The popups of the built-in server
+    /// are answered there, also while the app controls another one.
+    pub async fn invoke_from(
+        &self,
+        label: &str,
+        command: &str,
+        args: Value,
+    ) -> Result<String, Value> {
+        match self.builtin_core() {
+            Some(core) if popups::origin(label) == Origin::Builtin => {
+                Self::run(Route::Builtin(core), command, args).await
+            }
+            _ => self.invoke(command, args).await,
+        }
+    }
+
     /// Run a command on the server. Returns its result as JSON, or the
     /// error to reject the frontend's promise with.
-    pub async fn invoke(&self, command: &str, mut args: Value) -> Result<String, Value> {
+    pub async fn invoke(&self, command: &str, args: Value) -> Result<String, Value> {
+        Self::run(self.route().await, command, args).await
+    }
+
+    async fn run(route: Route, command: &str, mut args: Value) -> Result<String, Value> {
         if ["get_tray_stats_settings", "render_tray_stats_preview"].contains(&command) {
             // The tray is this machine's, wherever the server is.
             if let (Value::Object(args), Ok(platform)) =
@@ -478,7 +552,7 @@ impl Backend {
             }
         }
         let error = |json: String| serde_json::from_str(&json).unwrap_or(Value::String(json));
-        match self.route().await {
+        match route {
             Route::Builtin(core) => lr_core::dispatch::dispatch(&core, command, args)
                 .await
                 .map_err(|e| error(e.into_json())),
@@ -497,11 +571,7 @@ impl Backend {
         command: &str,
         args: Value,
     ) -> Result<T, String> {
-        let result = self.invoke(command, args).await.map_err(|e| match e {
-            Value::String(message) => message,
-            other => other.to_string(),
-        })?;
-        serde_json::from_str(&result).map_err(|e| format!("Unexpected answer to {command}: {e}"))
+        typed(command, self.invoke(command, args).await)
     }
 
     /// Base URL at which this machine reaches the server's gateway, without
@@ -551,11 +621,9 @@ impl Backend {
     /// an app that is not on screen.
     #[cfg(mobile)]
     pub async fn returned(self: &Arc<Self>) {
-        if let Session::Remote { retry, .. } = &*self.session.lock() {
-            retry.notify_one();
-        }
+        self.retry();
         #[cfg(target_os = "ios")]
-        if let Route::Builtin(core) = self.route().await {
+        if let Some(core) = self.builtin_core() {
             ios::revive_gateway(&core).await;
         }
     }
@@ -572,7 +640,7 @@ impl Backend {
     /// the configuration in this machine's config directory, whether the
     /// built-in server is using it or not.
     pub async fn settings(&self) -> Result<ConfigManager, String> {
-        if let Route::Builtin(core) = self.route().await {
+        if let Some(core) = self.builtin_core() {
             if let Some(config) = core.try_state::<ConfigManager>() {
                 return Ok(config.inner().clone());
             }
@@ -590,24 +658,37 @@ impl Backend {
                 (activity.last_request_at, activity.pending_requests)
             });
         }
-        let store = match &*self.route.borrow() {
-            Route::Builtin(core) => core
-                .try_state::<Arc<lr_server::ServerManager>>()
-                .and_then(|server| server.monitor_store()),
-            _ => None,
-        };
+        let store = self.builtin_core().and_then(|core| {
+            let server = core.try_state::<Arc<lr_server::ServerManager>>()?;
+            server.monitor_store()
+        });
         store.map_or((self.started_at, 0), |store| {
             (store.last_request_at(), store.pending_requests())
         })
     }
 
-    /// An event from the server.
-    fn deliver(self: &Arc<Self>, event: &str, payload: String) {
+    /// Where the server the app controls is.
+    pub fn origin(&self) -> Origin {
+        match *self.route.borrow() {
+            Route::Builtin(_) => Origin::Builtin,
+            _ => Origin::Connection,
+        }
+    }
+
+    /// An event from the server, or from the built-in one while the app
+    /// controls another. Of that one only approvals are shown, on computers.
+    fn deliver(self: &Arc<Self>, origin: Origin, event: &str, payload: String) {
+        let controlled = origin == Origin::Connection || self.origin() == Origin::Builtin;
+        if !controlled
+            && (cfg!(mobile) || [TRAY_MENU_CHANGED, TRAY_PRESENTATION_CHANGED].contains(&event))
+        {
+            return;
+        }
         match event {
             TRAY_MENU_CHANGED => tray::refresh_menu(&self.app),
             TRAY_PRESENTATION_CHANGED => tray::refresh_icon(&self.app),
             APPROVAL_REQUESTED => match serde_json::from_str::<ApprovalRequest>(&payload) {
-                Ok(request) => popups::open(&self.app, &request),
+                Ok(request) => popups::open(&self.app, &request, origin),
                 Err(e) => error!("Unreadable approval request: {e}"),
             },
             APPROVAL_CLOSED => match serde_json::from_str::<ApprovalClosed>(&payload) {
@@ -616,6 +697,7 @@ impl Backend {
             },
             lr_control::HEARTBEAT_EVENT => {}
             lr_control::RESYNC_EVENT => self.resync(),
+            _ if !controlled => popups::tell_builtin(&self.app, event, &payload),
             _ => {
                 if let Err(e) = self.app.emit_str(event, payload) {
                     warn!("Failed to emit {event}: {e}");
@@ -636,15 +718,22 @@ impl Backend {
     fn show_pending_approvals(self: &Arc<Self>) {
         let backend = self.clone();
         tauri::async_runtime::spawn(async move {
+            let route = backend.route().await;
+            let origin = match route {
+                Route::Builtin(_) => Origin::Builtin,
+                _ => Origin::Connection,
+            };
             // Before asking: a popup opened meanwhile may be missing from the
             // answer although its request is waiting.
-            let shown = popups::shown(&backend.app);
-            let pending: Result<Vec<ApprovalRequest>, String> =
-                backend.call("list_pending_approvals", Value::Null).await;
+            let shown = popups::shown(&backend.app, origin);
+            let pending: Result<Vec<ApprovalRequest>, String> = typed(
+                "list_pending_approvals",
+                Self::run(route, "list_pending_approvals", Value::Null).await,
+            );
             match pending {
                 Ok(pending) => {
                     for request in &pending {
-                        popups::open(&backend.app, request);
+                        popups::open(&backend.app, request, origin);
                     }
                     for ended in ended(shown, &pending) {
                         match ended.kind {
@@ -664,17 +753,29 @@ impl Backend {
 
     /// Stop the built-in server before the app exits. Blocks.
     pub fn shutdown(&self) {
-        let session = tauri::async_runtime::block_on(async {
+        let builtin = tauri::async_runtime::block_on(async {
             // Let a start in progress finish, so it can be stopped properly.
             let patience = Duration::from_secs(10);
             let _switching = tokio::time::timeout(patience, self.switching.lock()).await;
-            std::mem::replace(&mut *self.session.lock(), Session::None)
+            self.builtin.lock().take()
         });
-        if let Session::Builtin { core, _tray } = session {
-            drop(_tray);
+        if let Some(Builtin { core, tray }) = builtin {
+            drop(tray);
             core.shutdown();
         }
     }
+}
+
+/// The answer to `command` as a typed value.
+fn typed<T: serde::de::DeserializeOwned>(
+    command: &str,
+    answer: Result<String, Value>,
+) -> Result<T, String> {
+    let json = answer.map_err(|e| match e {
+        Value::String(message) => message,
+        other => other.to_string(),
+    })?;
+    serde_json::from_str(&json).map_err(|e| format!("Unexpected answer to {command}: {e}"))
 }
 
 /// The requests in `shown` that no longer wait for an answer.
@@ -713,7 +814,8 @@ async fn stay_connected(
                             backend.set_status(ConnectionStatus::connected(&entry, &info));
                             backend.resync();
                         }
-                        backend.deliver(&event.event, event.payload.get().to_string());
+                        let payload = event.payload.get().to_string();
+                        backend.deliver(Origin::Connection, &event.event, payload);
                     })
                     .await;
                 if attached {
@@ -775,7 +877,7 @@ struct CoreEvents(Arc<Backend>);
 #[cfg(not(target_os = "android"))]
 impl EventSink for CoreEvents {
     fn emit_json(&self, event: &str, payload_json: String) {
-        self.0.deliver(event, payload_json);
+        self.0.deliver(Origin::Builtin, event, payload_json);
     }
 }
 

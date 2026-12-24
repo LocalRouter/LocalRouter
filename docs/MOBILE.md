@@ -32,7 +32,7 @@ keeps the app running.
 | | Android | iOS |
 | --- | --- | --- |
 | Serves other apps | Until you stop it or restart the phone, also while the app is closed | Only while LocalRouter is open |
-| Stop it | **Stop** in its notification, or switch to another server | Close the app |
+| Stop it | **Stop** in its notification | Close the app |
 | Start it | Open the app; **Start** if you stopped it | Open the app |
 | Settings and credentials | In the app's private folder, left out of backups | Settings in the app's folder, credentials in the keychain |
 
@@ -40,6 +40,10 @@ A phone does not let an app start other programs. A server on a phone
 therefore has no STDIO MCP servers, coding agents, local model engines or skill
 scripts, and does not configure other apps. All of these work when the phone
 controls a server on a computer.
+
+The server keeps running while the app controls another one, and starts again
+with the app unless you stopped it. Its approval requests wait until you switch
+back to it.
 
 Android may still end the server to save power. If that happens, allow
 unrestricted battery use for LocalRouter in the system's settings.

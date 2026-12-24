@@ -25,7 +25,7 @@ import { SecretScanningView } from './views/secret-scanning'
 import { MarketplaceView } from './views/marketplace'
 import { OptimizeOverviewView } from './views/optimize-overview'
 import { installUpdate } from './lib/install-update'
-import { BackgroundServiceDialog, PathPickerDialog, ServerFormDialog, SwitchServerDialog } from './components/servers'
+import { BackgroundServiceDialog, PathPickerDialog, ServerFormDialog } from './components/servers'
 import { PhoneApprovals } from './components/approvals/PhoneApprovals'
 import { phoneApp } from './lib/host'
 import { useBack } from './hooks/use-back'
@@ -474,7 +474,6 @@ function App() {
         showWelcome={true}
       />
 
-      <SwitchServerDialog />
       <BackgroundServiceDialog />
       <ServerFormDialog />
       <PathPickerDialog />

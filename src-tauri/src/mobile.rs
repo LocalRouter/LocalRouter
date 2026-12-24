@@ -72,7 +72,7 @@ pub fn run(context: tauri::Context) {
 }
 
 #[cfg(target_os = "android")]
-pub use android::{start_server, stop_server};
+pub use android::{resume_server, start_server};
 
 #[cfg(target_os = "android")]
 mod android {
@@ -106,8 +106,9 @@ mod android {
         call(app, "start")
     }
 
-    pub fn stop_server(app: &AppHandle) -> Result<(), String> {
-        call(app, "stop")
+    /// [`start_server`], unless the user stopped it.
+    pub fn resume_server(app: &AppHandle) -> Result<(), String> {
+        call(app, "resume")
     }
 }
 

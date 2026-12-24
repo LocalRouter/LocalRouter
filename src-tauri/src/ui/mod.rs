@@ -42,10 +42,11 @@ pub fn invoke_handler() -> impl Fn(Invoke) -> bool + Send + Sync + 'static {
             resolver.reject("Command arguments must be JSON");
             return true;
         };
+        let label = message.webview_ref().label().to_string();
         let app = message.webview_ref().app_handle().clone();
         tauri::async_runtime::spawn(async move {
             let backend = app.state::<Arc<Backend>>().inner().clone();
-            match backend.invoke(&command, args).await {
+            match backend.invoke_from(&label, &command, args).await {
                 Ok(json) => resolver.resolve(Response::new(json)),
                 Err(error) => resolver.reject(error),
             }

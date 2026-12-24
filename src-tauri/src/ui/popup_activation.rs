@@ -111,6 +111,9 @@ fn restore_after_close(window: &tauri::Window) {
 }
 
 pub fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
+    if matches!(event, tauri::WindowEvent::Destroyed) {
+        super::popups::forget(window.label());
+    }
     #[cfg(target_os = "macos")]
     {
         if !is_approval(window.label()) {
@@ -129,8 +132,6 @@ pub fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
             _ => {}
         }
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = (window, event);
 }
 
 #[cfg(test)]

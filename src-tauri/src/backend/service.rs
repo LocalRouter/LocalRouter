@@ -20,7 +20,7 @@ use tracing::{error, info, warn};
 
 use super::{
     enter, local_endpoint, target, Backend, ConnectionState, ConnectionStatus, Route, ServerEntry,
-    ServerKind, Session,
+    ServerKind,
 };
 
 pub(super) const NAME: &str = "Background service";
@@ -289,8 +289,8 @@ impl Backend {
         if was_builtin {
             self.set_route(Route::Starting);
             self.set_status(ConnectionStatus::new(&current, ConnectionState::Connecting));
-            self.end_session(Session::None).await;
         }
+        let builtin_ran = self.stop_builtin().await;
         let moved = blocking(|| lr_api_keys::handover::to_file().map_err(|e| e.to_string()));
         let started = match moved.await {
             Ok(()) => renew(self, &service, &entry).await,
@@ -311,12 +311,14 @@ impl Backend {
                         error!("The built-in server did not start again: {e}");
                         self.failed(&current, e);
                     }
+                } else if builtin_ran {
+                    if let Err(e) = self.run_builtin().await {
+                        error!("The built-in server did not start again: {e}");
+                    }
                 }
                 return Err(e);
             }
         };
-        self.set_route(Route::Starting);
-        self.end_session(Session::None).await;
         self.follow(entry.clone(), Some(entered));
         self.switched(&entry);
         Ok(())
@@ -343,7 +345,7 @@ impl Backend {
         let started = self.switch_to(&builtin).await;
         if let Err(e) = &started {
             // The service is gone, so this is what is left to retry.
-            self.end_session(Session::None).await;
+            self.disconnect();
             self.failed(&builtin, e.clone());
             self.switched(&builtin);
         }
@@ -368,9 +370,7 @@ impl Backend {
         }
         let entry = self.store.add_local(NAME)?;
         renew(self, &service, &entry).await?;
-        if let Session::Remote { retry, .. } = &*self.session.lock() {
-            retry.notify_one();
-        }
+        self.retry();
         Ok(())
     }
 

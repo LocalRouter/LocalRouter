@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use lr_service::log;
 
-use super::{service, Backend, Route, ServerEntry, Session};
+use super::{service, Backend, ServerEntry};
 use crate::mobile;
 
 impl Backend {
@@ -17,11 +17,20 @@ impl Backend {
         let dir = lr_utils::paths::config_dir().map_err(|e| e.to_string())?;
         let log_file = service::log_file(&dir);
         let log_start = log::position(&log_file);
-        mobile::start_server(&self.app)?;
+        self.run_builtin().await?;
         let entered = service::answered(self, entry, &log_file, log_start).await?;
-        self.set_route(Route::Starting);
-        self.end_session(Session::None).await;
         self.follow(entry.clone(), Some(entered));
         Ok(())
+    }
+
+    /// Start the server unless it runs.
+    pub(super) async fn run_builtin(&self) -> Result<(), String> {
+        mobile::start_server(&self.app)
+    }
+
+    /// Start the server while the app controls another. It outlives the app,
+    /// but not an update of it or a restart of the phone.
+    pub(super) async fn resume_builtin(&self) -> Result<(), String> {
+        mobile::resume_server(&self.app)
     }
 }

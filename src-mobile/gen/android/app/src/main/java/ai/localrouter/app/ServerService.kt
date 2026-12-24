@@ -13,6 +13,7 @@ import android.os.IBinder
 import android.os.Process
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import java.io.File
 import kotlin.concurrent.thread
 
 /**
@@ -30,10 +31,18 @@ class ServerService : Service() {
     /** Asked to start again before the previous server had stopped. */
     private var again = false
 
-    fun start(context: Context) =
-      context.startForegroundService(Intent(context, ServerService::class.java))
+    /** Exists after the user stopped the server. A file, because two processes use it. */
+    private fun stoppedByUser(context: Context) = File(context.noBackupFilesDir, "server-stopped")
 
-    fun stop(context: Context) = context.stopService(Intent(context, ServerService::class.java))
+    fun start(context: Context) {
+      stoppedByUser(context).delete()
+      context.startForegroundService(Intent(context, ServerService::class.java))
+    }
+
+    /** Starts the server unless the user stopped it. */
+    fun resume(context: Context) {
+      if (!stoppedByUser(context).exists()) start(context)
+    }
 
     /** Runs the server until [requestStop], or returns when it cannot start. */
     @JvmStatic private external fun serve()
@@ -45,6 +54,7 @@ class ServerService : Service() {
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     if (intent?.action == ACTION_STOP) {
+      stoppedByUser(this).createNewFile()
       stopSelf()
       return START_NOT_STICKY
     }

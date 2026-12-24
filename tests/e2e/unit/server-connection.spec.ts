@@ -56,39 +56,22 @@ function silenceErrors(run: () => Promise<void>) {
   return run().finally(() => { console.error = original })
 }
 
-test('leaving the built-in server asks first, because its gateway stops', async () => {
-  const { store, switched } = setup()
-  await store.ready()
-  await store.requestSwitch(home)
-  expect(store.getSnapshot().confirming?.name).toBe('Home server')
-  expect(switched).toEqual([])
-  store.cancelSwitch()
-  expect(store.getSnapshot().confirming).toBeNull()
-  expect(switched).toEqual([])
+test('switching happens at once, because the built-in server keeps running', async () => {
+  const fromBuiltin = setup()
+  await fromBuiltin.store.ready()
+  await fromBuiltin.store.requestSwitch(home)
+  expect(fromBuiltin.switched).toEqual(['home'])
 
-  await store.requestSwitch(home)
-  await store.confirmSwitch()
-  expect(store.getSnapshot().confirming).toBeNull()
-  expect(switched).toEqual(['home'])
-})
-
-test('every other switch happens at once', async () => {
   const fromRemote = setup({ getStatus: async () => homeStatus() })
   await fromRemote.store.ready()
   await fromRemote.store.requestSwitch(builtin)
   expect(fromRemote.switched).toEqual(['builtin'])
 
-  // Reconnecting to the current server is not leaving it.
+  // The current server is reconnected to.
   const retry = setup()
   await retry.store.ready()
   await retry.store.requestSwitch({ id: 'builtin' })
   expect(retry.switched).toEqual(['builtin'])
-
-  // A built-in server that never started serves nobody.
-  const failed = setup({ getStatus: async () => status({ state: 'failed', error: 'port in use' }) })
-  await failed.store.ready()
-  await failed.store.requestSwitch(home)
-  expect(failed.switched).toEqual(['home'])
 })
 
 test('a switch reports progress, runs once at a time and surfaces the rejection', async () => {
@@ -123,8 +106,6 @@ test('the detected local server is paired and then switched to', async () => {
   expect(store.getSnapshot().detected?.added_id).toBeNull()
   await store.connectToDetected()
   expect(store.getSnapshot().detected?.added_id).toBe('local')
-  expect(store.getSnapshot().confirming?.id).toBe('local')
-  await store.confirmSwitch()
   expect(switched).toEqual(['local'])
 
   const failing = setup()

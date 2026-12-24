@@ -1,16 +1,46 @@
 //! Windows that ask the user to approve something.
 
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
 use lr_core::control::approvals::{ApprovalClosed, ApprovalKind, ApprovalRequest};
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+use parking_lot::Mutex;
+use tauri::{AppHandle, Emitter, EventTarget, Manager, WebviewUrl, WebviewWindowBuilder};
 use tracing::{debug, error, info};
 
 use super::popup_activation;
+use crate::backend::{Backend, Origin};
 
 const PREFIXES: [(ApprovalKind, &str); 3] = [
     (ApprovalKind::Firewall, "firewall-approval-"),
     (ApprovalKind::Sampling, "sampling-approval-"),
     (ApprovalKind::Elicitation, "elicitation-form-"),
 ];
+
+/// Labels of the popups for requests of the built-in server.
+static OF_BUILTIN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// Which server the window `label` asks for.
+pub fn origin(label: &str) -> Origin {
+    if OF_BUILTIN.lock().contains(label) {
+        Origin::Builtin
+    } else {
+        Origin::Connection
+    }
+}
+
+fn remember(label: &str, origin: Origin) {
+    let mut labels = OF_BUILTIN.lock();
+    match origin {
+        Origin::Builtin => labels.insert(label.to_string()),
+        Origin::Connection => labels.remove(label),
+    };
+}
+
+/// The window `label` is gone.
+pub fn forget(label: &str) {
+    remember(label, Origin::Connection);
+}
 
 fn label(kind: ApprovalKind, request_id: &str) -> String {
     let prefix = PREFIXES
@@ -28,18 +58,19 @@ fn request_of(label: &str) -> Option<ApprovalClosed> {
     })
 }
 
-/// The requests popups are open for.
-pub fn shown(app: &AppHandle) -> Vec<ApprovalClosed> {
+/// The requests from `of` that popups are open for.
+pub fn shown(app: &AppHandle, of: Origin) -> Vec<ApprovalClosed> {
     let windows = app.webview_windows();
     windows
         .keys()
+        .filter(|label| origin(label) == of)
         .filter_map(|label| request_of(label))
         .collect()
 }
 
 /// Open the popup for `request`, unless it is open. It shows itself once its
 /// details are loaded (see [`popup_activation::show`]).
-pub fn open(app: &AppHandle, request: &ApprovalRequest) {
+pub fn open(app: &AppHandle, request: &ApprovalRequest, origin: Origin) {
     let label = label(request.kind, &request.request_id);
     if app.get_webview_window(&label).is_some() {
         debug!("Popup {label} is already open");
@@ -51,6 +82,13 @@ pub fn open(app: &AppHandle, request: &ApprovalRequest) {
         ApprovalKind::Sampling => ("Sampling Approval", 320.0, false),
         ApprovalKind::Elicitation => ("Input Required", 420.0, true),
     };
+    let controlled = app.state::<Arc<Backend>>().origin() == origin;
+    let title = if controlled {
+        title.to_string()
+    } else {
+        format!("{title} - Built-in server")
+    };
+    remember(&label, origin);
     let app = app.clone();
     // Events arrive on threads that must not wait for a window.
     tauri::async_runtime::spawn(async move {
@@ -67,12 +105,13 @@ pub fn open(app: &AppHandle, request: &ApprovalRequest) {
             .build();
         if let Err(e) = window {
             error!("Failed to open {label}: {e}");
+            forget(&label);
         }
     });
 }
 
 /// Bring a firewall popup back up, or open it again.
-pub fn present_firewall(app: &AppHandle, request_id: &str) {
+pub fn present_firewall(app: &AppHandle, request_id: &str, origin: Origin) {
     match app.get_webview_window(&label(ApprovalKind::Firewall, request_id)) {
         Some(window) => {
             if let Err(e) = popup_activation::present(window) {
@@ -86,6 +125,7 @@ pub fn present_firewall(app: &AppHandle, request_id: &str) {
                 request_id: request_id.to_string(),
                 notify_only: false,
             },
+            origin,
         ),
     }
 }
@@ -95,11 +135,23 @@ pub fn close(app: &AppHandle, closed: &ApprovalClosed) {
     close_window(app, &label(closed.kind, &closed.request_id));
 }
 
-/// Close every popup: they belong to a server the app has left.
-pub fn close_all(app: &AppHandle) {
+/// Close every popup of a server the app has left, or that stops.
+pub fn close_all(app: &AppHandle, of: Origin) {
     for label in app.webview_windows().into_keys() {
-        if popup_activation::is_approval(&label) {
+        if popup_activation::is_approval(&label) && origin(&label) == of {
             close_window(app, &label);
+        }
+    }
+}
+
+/// Pass an event of the built-in server on to its popups alone.
+pub fn tell_builtin(app: &AppHandle, event: &str, payload: &str) {
+    for label in app.webview_windows().into_keys() {
+        if origin(&label) == Origin::Builtin {
+            let target = EventTarget::webview_window(&label);
+            if let Err(e) = app.emit_str_to(target, event, payload.to_string()) {
+                debug!("Failed to emit {event} to {label}: {e}");
+            }
         }
     }
 }
@@ -134,5 +186,17 @@ mod tests {
             );
         }
         assert_eq!(request_of("main"), None);
+    }
+
+    #[test]
+    fn popups_ask_the_server_they_were_opened_for() {
+        let (builtin, other) = ("firewall-approval-b", "firewall-approval-o");
+        remember(builtin, Origin::Builtin);
+        remember(other, Origin::Connection);
+        assert_eq!(origin(builtin), Origin::Builtin);
+        assert_eq!(origin(other), Origin::Connection);
+        assert_eq!(origin("main"), Origin::Connection);
+        forget(builtin);
+        assert_eq!(origin(builtin), Origin::Connection);
     }
 }
