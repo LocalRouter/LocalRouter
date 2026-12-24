@@ -461,6 +461,8 @@ impl Reconciler {
 /// Quiet period after a trigger before acting, so a burst of events (a client
 /// edit emits several) results in one pass.
 const DEBOUNCE: Duration = Duration::from_millis(500);
+/// First and longest pause between attempts to bind the proxy's port.
+const BIND_RETRY: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(30));
 
 #[derive(Default)]
 struct Pending {
@@ -494,10 +496,22 @@ impl ProxyClientSync {
         tokio::spawn(async move {
             let mut reconciler = Reconciler::default();
             let mut first = true;
+            // Pause before the port is tried again, while it is taken: by a
+            // previous version that is still quitting, or another program.
+            let mut retry = (!proxy.is_running()).then_some(BIND_RETRY.0);
             loop {
+                let mut retrying = false;
                 if !first {
-                    task_pending.wake.notified().await;
-                    tokio::time::sleep(DEBOUNCE).await;
+                    let woken = task_pending.wake.notified();
+                    match retry {
+                        Some(pause) => {
+                            retrying = tokio::time::timeout(pause, woken).await.is_err();
+                        }
+                        None => woken.await,
+                    }
+                    if !retrying {
+                        tokio::time::sleep(DEBOUNCE).await;
+                    }
                 }
                 first = false;
 
@@ -513,15 +527,25 @@ impl ProxyClientSync {
                 if restart {
                     // A restart must not leave the old listener behind, and
                     // may land on a different port.
-                    if let Err(e) = proxy.restart(host, port).await {
+                    let restarted = proxy.restart(host, port).await;
+                    if let Err(e) = &restarted {
                         tracing::warn!("Failed to restart the inspection proxy: {e}");
                     }
+                    retry = restarted.is_err().then_some(BIND_RETRY.0);
                     reconcile = true;
-                } else if config_changed {
+                } else if config_changed || retrying {
                     match proxy.ensure(host, port).await {
-                        Ok(rebound) => reconcile |= rebound,
+                        Ok(rebound) => {
+                            retry = None;
+                            reconcile |= rebound;
+                        }
+                        Err(e) if retrying => {
+                            tracing::debug!("The inspection proxy still cannot start: {e}");
+                            retry = retry.map(|pause| (pause * 2).min(BIND_RETRY.1));
+                        }
                         Err(e) => {
                             tracing::warn!("Failed to rebind the inspection proxy: {e}");
+                            retry = Some(BIND_RETRY.0);
                         }
                     }
                 }

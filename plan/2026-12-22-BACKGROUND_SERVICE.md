@@ -61,9 +61,11 @@ and on macOS an app that runs from the disk image or a translocated path.
 
 **Linux credentials.** Release builds keep them in the kernel keyring, which a
 service cannot rely on. Installing copies the server's entries (listed by
-`/proc/keys`) to `secrets.json`. On Linux an existing `secrets.json` is used
-from then on, also by the app, and is no longer moved back into the keyring
-when the configuration loads.
+`/proc/keys`) to `secrets.json` and leaves the marker `secrets-in-file` next to
+it. With the marker the app uses the file too, falls back to the keyring for
+what is missing there, and no longer moves the file into the keyring when the
+configuration loads. A `secrets.json` without the marker, left by an earlier
+version, is treated as before.
 
 **Log**: `logs/server.log` in the configuration folder, rotated at 5 MB.
 

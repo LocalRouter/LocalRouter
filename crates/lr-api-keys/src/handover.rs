@@ -11,22 +11,34 @@ use std::path::Path;
 
 use lr_types::AppResult;
 
-/// Whether credentials belong into `secrets_file` because it exists.
+/// Next to the secrets file once that is where credentials belong. The secrets
+/// file alone does not say so: one can be left from a copied development
+/// folder, older than what is in the keyring.
+const MARKER: &str = "secrets-in-file";
+
+/// Whether credentials belong into `secrets_file` instead of the keyring.
 pub fn uses_file(secrets_file: &Path) -> bool {
-    cfg!(target_os = "linux") && secrets_file.exists()
+    cfg!(target_os = "linux") && is_marked(secrets_file)
+}
+
+fn is_marked(secrets_file: &Path) -> bool {
+    secrets_file.with_file_name(MARKER).exists()
 }
 
 /// Copy the credentials in the kernel's keyring to the secrets file, unless
 /// they are there already. Nothing may use them meanwhile.
 pub fn to_file() -> AppResult<()> {
-    #[cfg(target_os = "linux")]
-    keyring_to_file()?;
+    // Development builds always use the file.
+    #[cfg(all(target_os = "linux", not(debug_assertions)))]
+    if std::env::var_os("LOCALROUTER_KEYCHAIN").is_none() {
+        keyring_to_file()?;
+    }
     Ok(())
 }
 
 /// The credentials of LocalRouter's server among the keys the kernel lists,
 /// as (service, account).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(any(not(target_os = "linux"), debug_assertions), allow(dead_code))]
 fn entries(proc_keys: &str) -> Vec<(String, String)> {
     let entry = |line: &str| {
         // "<id> <flags> <usage> <expiry> <perm> <uid> <gid> user      keyring-rs:<account>@<service>: <size>"
@@ -47,7 +59,7 @@ fn entries(proc_keys: &str) -> Vec<(String, String)> {
     entries
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(debug_assertions)))]
 fn keyring_to_file() -> AppResult<()> {
     use std::collections::HashMap;
 
@@ -55,19 +67,19 @@ fn keyring_to_file() -> AppResult<()> {
         redacted_secret_storage, system_redacted_secret_storage, FileKeychain, KeychainStorage,
         SystemKeychain,
     };
+    use lr_types::AppError;
 
     /// Of the `redacted_secret_storage`.
     const REDACTED: &str = "LocalRouter-Redacted-Secrets-v1";
 
     let file = lr_utils::paths::secrets_file()?;
-    if std::env::var_os("LOCALROUTER_KEYCHAIN").is_some() || file.exists() {
+    if is_marked(&file) {
         return Ok(());
     }
     // Links the user's keys to this process, which only then lists them.
     let _ = SystemKeychain.get("LocalRouter-Clients", "");
-    let listed = std::fs::read_to_string("/proc/keys").map_err(|e| {
-        lr_types::AppError::Internal(format!("Cannot list the stored credentials: {e}"))
-    })?;
+    let listed = std::fs::read_to_string("/proc/keys")
+        .map_err(|e| AppError::Internal(format!("Cannot list the stored credentials: {e}")))?;
     let mut secrets = HashMap::new();
     let mut redacted = Vec::new();
     for (service, account) in entries(&listed) {
@@ -85,8 +97,11 @@ fn keyring_to_file() -> AppResult<()> {
         secrets.len(),
         file.display()
     );
-    // All at once: from now on the file is used instead of the keyring.
-    FileKeychain::new(file)?.store_all(secrets)?;
+    // What is in the keyring is newer than a file left from before.
+    FileKeychain::new(file.clone())?.store_all(secrets)?;
+    // Last, so an interrupted copy starts over: from now on the file is used.
+    std::fs::write(file.with_file_name(MARKER), [])
+        .map_err(|e| AppError::Internal(format!("Cannot keep credentials in a file: {e}")))?;
     for (account, secret) in redacted {
         redacted_secret_storage().store(REDACTED, &account, &secret)?;
     }
@@ -96,6 +111,17 @@ fn keyring_to_file() -> AppResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_secrets_file_left_from_before_is_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("secrets.json");
+        std::fs::write(&file, "{}").unwrap();
+        assert!(!uses_file(&file));
+        std::fs::write(dir.path().join(MARKER), []).unwrap();
+        assert!(is_marked(&file));
+        assert_eq!(uses_file(&file), cfg!(target_os = "linux"));
+    }
 
     #[test]
     fn only_whole_credentials_of_the_server_are_copied() {

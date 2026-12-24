@@ -503,7 +503,7 @@ impl FileKeychain {
     }
 
     /// Store several secrets, by service and account, in one write.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(debug_assertions)))]
     pub(crate) fn store_all(&self, secrets: HashMap<(String, String), String>) -> AppResult<()> {
         self.change(|known| {
             for ((service, account), secret) in secrets {
@@ -699,7 +699,11 @@ impl CachedKeychain {
         #[cfg(not(debug_assertions))]
         {
             if crate::handover::uses_file(&secrets_path) {
-                return Self::file(secrets_path);
+                // Finds what a service could not copy from the keyring.
+                return Ok(Self::new(Arc::new(WithEarlierStorage {
+                    file: Arc::new(FileKeychain::new(secrets_path)?),
+                    earlier: Arc::new(SystemKeychain),
+                })));
             }
             debug!("Using system keyring for secure storage");
             Ok(Self::system())
