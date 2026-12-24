@@ -13,7 +13,8 @@ hand.
 ## Control a computer from the phone
 
 1. On the computer, open **Settings → Servers** and turn on **Remote control**.
-   Make it available on your network, or only on your VPN such as Tailscale.
+   Select the network interface through which the phone reaches it: the one of
+   your home network, or **Tailscale** to connect from anywhere.
 2. Create an access token there.
 3. On the phone, tap the name at the top, then **Add server…**. Enter the
    address (for example `https://192.168.1.20:3627`) and the token.
@@ -61,6 +62,9 @@ OpenSSL.
 
 ```bash
 rustup target add aarch64-linux-android
+# The build of OpenSSL uses these tools of the NDK.
+export PATH="$(ls -d "$NDK_HOME"/toolchains/llvm/prebuilt/*/bin):$PATH"
+export RANLIB_aarch64_linux_android=llvm-ranlib
 npm --prefix src-mobile run android:build
 adb install -r src-mobile/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk
 ```
@@ -76,7 +80,9 @@ keyAlias=…
 keyPassword=…
 ```
 
-Android installs an update only if it has the same key as the installed app.
+Android installs an update only if it has the same key as the installed app and
+its version is not older. The version comes from the root `package.json`, which
+a release updates.
 
 ### iOS
 
