@@ -144,7 +144,7 @@ export function PushRelayView({ activeSubTab, onTabChange }: PushRelayViewProps)
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="pt-0 space-y-3">
-                  <div className="flex items-center justify-between gap-4 border-t pt-3">
+                  <div className="flex items-center justify-between gap-4 border-t pt-3 max-md:flex-wrap">
                     <div>
                       <span className="text-sm font-medium">Default permission</span>
                       <p className="text-xs text-muted-foreground mt-0.5">

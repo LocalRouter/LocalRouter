@@ -988,14 +988,14 @@ export function ThreeZoneModelSelector({
                   placeholder="Search models..."
                   value={disabledSearch}
                   onChange={(e) => setDisabledSearch(e.target.value)}
-                  className="flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground/50"
+                  className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground/50"
                 />
-                <div className="flex items-center gap-1.5 shrink-0 border-l pl-2">
+                <div className="flex items-center gap-1.5 shrink-0 border-l pl-2 max-md:min-w-0 max-md:shrink">
                   <ArrowUpDown className="h-3.5 w-3.5 text-muted-foreground/50" />
                   <select
                     value={disabledSort}
                     onChange={(e) => setDisabledSort(e.target.value as SortOption)}
-                    className="bg-transparent text-xs text-muted-foreground outline-none cursor-pointer"
+                    className="min-w-0 bg-transparent text-xs text-muted-foreground outline-none cursor-pointer"
                   >
                     {SORT_OPTIONS.map((opt) => (
                       <option key={opt.value} value={opt.value}>

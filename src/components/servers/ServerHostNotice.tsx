@@ -1,5 +1,6 @@
 import type { ReactNode } from "react"
 import { Server } from "lucide-react"
+import { phoneApp } from "@/lib/host"
 import { useServerConnection } from "@/hooks/useServerConnection"
 import { cn } from "@/lib/utils"
 
@@ -34,5 +35,6 @@ export function ServerHostNotice({
 /** Names the server's machine inside a sentence: `local` when it is this one. */
 export function MachineName({ local, remote }: { local: string; remote?: (serverName: string) => string }) {
   const { sameMachine, serverName } = useServerConnection()
-  return <>{sameMachine ? local : remote ? remote(serverName) : serverName}</>
+  if (!sameMachine) return <>{remote ? remote(serverName) : serverName}</>
+  return <>{phoneApp() ? local.replace(/machine|computer/, "phone") : local}</>
 }

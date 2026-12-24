@@ -227,7 +227,7 @@ export function EventFilters({ conversationControl, groupingControl, filter, onF
       </Popover>
 
       {groupingControl}
-      <div className="relative flex-1 max-w-[200px] min-w-[80px]">
+      <div className="relative flex-1 max-w-[200px] min-w-[80px] max-md:order-last max-md:max-w-none max-md:basis-full">
         <Search className="absolute left-2 top-1/2 -translate-y-1/2 h-3 w-3 text-muted-foreground" />
         <Input
           placeholder="Search..."
@@ -238,7 +238,7 @@ export function EventFilters({ conversationControl, groupingControl, filter, onF
       </div>
 
       {conversationControl}
-      <div className="flex-1" />
+      <div className="flex-1 max-md:hidden" />
 
       <Popover open={interceptPopoverOpen} onOpenChange={setInterceptPopoverOpen}>
         <PopoverTrigger asChild>

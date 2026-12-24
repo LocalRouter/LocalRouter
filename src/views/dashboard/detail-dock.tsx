@@ -93,7 +93,7 @@ export function DetailDockControls({
   const other: DetailDock = dock === 'bottom' ? 'right' : 'bottom'
   const OtherIcon = other === 'right' ? PanelRight : PanelBottom
   return (
-    <div className="flex items-center gap-0.5">
+    <div className="flex items-center gap-0.5 max-md:hidden">
       <button
         type="button"
         onPointerDown={onDragStart}

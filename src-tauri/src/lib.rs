@@ -6,9 +6,14 @@
 
 pub mod backend;
 pub mod background;
+#[cfg(desktop)]
 pub mod cli;
+#[cfg(desktop)]
 pub mod instance;
+#[cfg(mobile)]
+pub mod mobile;
 pub mod ui;
+#[cfg(desktop)]
 pub mod updater;
 
 pub use lr_core::{control, launcher};
@@ -31,6 +36,17 @@ pub use lr_types as types;
 pub use lr_utils as utils;
 
 pub use lr_replay as replay;
+
+/// Where the log is read while developing.
+pub fn console_log<S>() -> impl tracing_subscriber::Layer<S>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    #[cfg(target_os = "android")]
+    return paranoid_android::layer("LocalRouter").with_ansi(false);
+    #[cfg(not(target_os = "android"))]
+    tracing_subscriber::fmt::layer().with_writer(std::io::stderr)
+}
 
 /// What is logged unless `RUST_LOG` says otherwise.
 pub fn log_filter() -> tracing_subscriber::EnvFilter {

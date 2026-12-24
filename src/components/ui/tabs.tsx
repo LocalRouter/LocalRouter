@@ -13,6 +13,8 @@ const TabsList = React.forwardRef<
     ref={ref}
     className={cn(
       "inline-flex h-9 items-center justify-center rounded-lg bg-muted p-1 text-muted-foreground",
+      // Tabs that do not fit are reached by swiping.
+      "max-md:w-auto max-md:max-w-full max-md:justify-start max-md:overflow-x-auto max-md:[scrollbar-width:none]",
       className
     )}
     {...props}

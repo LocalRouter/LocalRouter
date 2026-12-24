@@ -1,3 +1,5 @@
+import { isDesktopApp } from "@/lib/host"
+import { useServerConnection } from "@/hooks/useServerConnection"
 import { useCallback, useEffect, useRef, useState } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { toast } from "sonner"
@@ -54,6 +56,8 @@ const IDLE_INTERVALS: { value: number; label: string }[] = [
 ]
 
 export function UsageTab() {
+  // Whose command line programs are on a computer.
+  const { serverOnPhone } = useServerConnection()
   const [config, setConfigState] = useState<UsageTrackingConfig | null>(null)
   const [snapshot, setSnapshot] = useState<UsageSnapshot | null>(null)
   const [statuses, setStatuses] = useState<UsagePollStatus[]>([])
@@ -146,7 +150,7 @@ export function UsageTab() {
           </CardTitle>
           <CardDescription>
             Subscription windows and API rate limits, read from the traffic LocalRouter carries.
-            Menu bar items: Appearance → Tray Stats.
+            {isDesktopApp() && "Menu bar items: Appearance → Tray Stats."}
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
@@ -189,7 +193,7 @@ export function UsageTab() {
               })}
             </div>
           )}
-          <SwitchRow
+          {!serverOnPhone && <SwitchRow
             id="usage-cli-logins"
             label="Use Claude Code and Codex logins"
             description="Ask Anthropic and OpenAI for subscription usage with the CLIs' saved logins. Used only for that request; never stored."
@@ -197,7 +201,7 @@ export function UsageTab() {
             disabled={!config.enabled}
             onChange={(read_cli_logins) => update({ read_cli_logins })}
             icon={<KeyRound className="h-3.5 w-3.5 text-muted-foreground" />}
-          />
+          />}
           <div className="flex flex-wrap items-center gap-3">
             <Label className="text-sm">Check every</Label>
             <IntervalSelect

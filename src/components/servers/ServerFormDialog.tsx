@@ -1,3 +1,4 @@
+import { thisDevice } from "@/lib/host"
 import { useEffect, useState, useSyncExternalStore, type FormEvent } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { toast } from "sonner"
@@ -124,7 +125,7 @@ function ServerFormContent({ form }: { form: ServerForm }) {
         <DialogTitle>{editing ? `Edit ${editing.name}` : "Add server"}</DialogTitle>
         <DialogDescription>
           {local
-            ? "This server runs on this computer. The app reads its address and token by itself."
+            ? `This server runs on this ${thisDevice()}. The app reads its address and token by itself.`
             : "Control a LocalRouter server on another machine. Turn on remote control there and create a token first."}
         </DialogDescription>
       </DialogHeader>

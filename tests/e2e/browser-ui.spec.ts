@@ -116,6 +116,15 @@ test('what belongs to the desktop app is not offered', async ({ page }) => {
   await expect(page.getByLabel('Access token')).toBeVisible()
 })
 
+test('on-screen keyboards do not change addresses and names', async ({ page }) => {
+  await signIn(page, 'typist')
+  await page.getByRole('button', { name: 'LLMs', exact: true }).click()
+  const search = page.getByPlaceholder('Search providers...')
+  await search.focus()
+  await expect(search).toHaveAttribute('autocapitalize', 'none')
+  await expect(search).toHaveAttribute('autocorrect', 'off')
+})
+
 test('approvals are answered in the page', async ({ page }) => {
   await signIn(page, 'approver')
   await invoke(page, 'debug_trigger_firewall_popup', { popupType: 'mcp_tool', sendMultiple: false })

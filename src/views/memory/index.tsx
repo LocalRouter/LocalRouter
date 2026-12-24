@@ -133,7 +133,7 @@ export function MemoryView({ activeSubTab, onTabChange }: MemoryViewProps) {
     }
   }, [])
 
-  const { sameMachine } = useServerConnection()
+  const { canOpenFolders } = useServerConnection()
 
   const openMemoryFolder = async () => {
     try {
@@ -198,7 +198,7 @@ export function MemoryView({ activeSubTab, onTabChange }: MemoryViewProps) {
                   <li>All data stays local &mdash; stored in the LocalRouter config directory on <MachineName local="this machine" /></li>
                   <li>Transcripts are plain-text markdown files you can review, edit, or delete at any time</li>
                 </ul>
-                {sameMachine && (
+                {canOpenFolders && (
                   <button
                     onClick={openMemoryFolder}
                     className="text-xs text-orange-600 dark:text-orange-500 hover:underline flex items-center gap-1 mt-1"

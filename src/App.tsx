@@ -26,6 +26,10 @@ import { MarketplaceView } from './views/marketplace'
 import { OptimizeOverviewView } from './views/optimize-overview'
 import { installUpdate } from './lib/install-update'
 import { BackgroundServiceDialog, PathPickerDialog, ServerFormDialog, SwitchServerDialog } from './components/servers'
+import { PhoneApprovals } from './components/approvals/PhoneApprovals'
+import { phoneApp } from './lib/host'
+import { useBack } from './hooks/use-back'
+import { nextHistory } from './lib/back'
 import { serverConnection, useServerConnection } from './hooks/useServerConnection'
 import { ClientCreationWizard } from './components/wizard/ClientCreationWizard'
 
@@ -49,6 +53,11 @@ interface Client {
   marketplace_permission: PermissionState
 }
 
+interface Location {
+  view: View
+  subTab: string | null
+}
+
 /** One toast slot for config-file reload results, so a fix replaces the error. */
 const CONFIG_RELOAD_TOAST_ID = 'config-file-reload'
 const CONFIG_MERGE_TOAST_ID = 'config-file-merge'
@@ -60,10 +69,19 @@ function App() {
   const [appReady, setAppReady] = useState(false)
   const { epoch } = useServerConnection()
 
+  // Where the back button of a phone returns to.
+  const [history, setHistory] = useState<Location[]>([])
   const handleViewChange = (view: View, subTab: string | null = null) => {
+    if (view !== activeView || subTab !== activeSubTab) {
+      setHistory(nextHistory(history, { view: activeView, subTab: activeSubTab }, { view, subTab }))
+    }
     setActiveView(view)
     setActiveSubTab(subTab)
   }
+  useBack(history.length > 0, () => {
+    const previous = history[history.length - 1]
+    if (previous) handleViewChange(previous.view, previous.subTab)
+  })
 
   // Load the remembered UI state (folded sections, dock side) first, so views
   // render in their saved state with no flicker. Never rejects, and gives up
@@ -460,6 +478,7 @@ function App() {
       <BackgroundServiceDialog />
       <ServerFormDialog />
       <PathPickerDialog />
+      {phoneApp() && <PhoneApprovals />}
     </>
   )
 }

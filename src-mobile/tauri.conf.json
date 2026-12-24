@@ -1,0 +1,24 @@
+{
+  "productName": "LocalRouter",
+  "identifier": "ai.localrouter.app",
+  "build": {
+    "beforeDevCommand": { "script": "npm run dev", "cwd": ".." },
+    "beforeBuildCommand": { "script": "npm run build", "cwd": ".." },
+    "devUrl": "http://127.0.0.1:1420",
+    "frontendDist": "../dist"
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": ["../src-tauri/icons/32x32.png", "../src-tauri/icons/128x128.png", "../src-tauri/icons/icon.icns", "../src-tauri/icons/icon.ico"],
+    "android": { "minSdkVersion": 28 },
+    "iOS": { "minimumSystemVersion": "15.0" }
+  },
+  "app": {
+    "windows": [{ "title": "LocalRouter", "label": "main" }],
+    "withGlobalTauri": true,
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; connect-src 'self' ipc: http://ipc.localhost http://localhost:* http://127.0.0.1:* ws://localhost:* ws://127.0.0.1:*; img-src 'self' data: blob:; media-src 'self' blob:; frame-src 'self'; style-src 'self' 'unsafe-inline'"
+    }
+  }
+}

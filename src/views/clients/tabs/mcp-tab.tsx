@@ -1,3 +1,4 @@
+import { useServerConnection } from "@/hooks/useServerConnection"
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/Card"
 import { McpPermissionTree } from "@/components/permissions"
 import { SamplePopupButton } from "@/components/shared/SamplePopupButton"
@@ -24,6 +25,7 @@ interface McpTabProps {
 }
 
 export function ClientMcpTab({ client, onUpdate }: McpTabProps) {
+  const { serverOnPhone } = useServerConnection()
   return (
     <div className="space-y-6">
       {/* MCP Servers */}
@@ -57,7 +59,7 @@ export function ClientMcpTab({ client, onUpdate }: McpTabProps) {
       <ClientSkillsTab client={client} onUpdate={onUpdate} />
 
       {/* Coding Agents */}
-      <ClientCodingAgentsTab client={client} onUpdate={onUpdate} />
+      {!serverOnPhone && <ClientCodingAgentsTab client={client} onUpdate={onUpdate} />}
 
       {/* Marketplace */}
       <ClientMarketplaceTab client={client} onUpdate={onUpdate} />

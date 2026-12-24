@@ -49,6 +49,9 @@ When creating or modifying a Tauri command, update **all locations**:
      `#[tauri::command]`, registered there. Answer it for the browser UI in
      `src/browser/bridge.ts`, or hide what uses it with `isBrowserUi()`.
 
+     The phone app registers the same commands: keep them compiling with
+     `cfg(mobile)`.
+
 2. **TypeScript types** (`src/types/tauri-commands.ts`)
    ```typescript
    // Response type (top of file, with other response types)
@@ -111,7 +114,11 @@ then run `npm run test:unit` and `npm run build`. For changes to the server
 switcher, `src/browser/` or the control API, also run
 `npx playwright test --config=tests/e2e/servers.config.ts` and, after
 `npm run build` and `cargo build -p localrouterd`,
-`npx playwright test --config=tests/e2e/browser-ui.config.ts`. For packaging script changes,
+`npx playwright test --config=tests/e2e/browser-ui.config.ts`. For changes to
+navigation, dialogs, approvals or anything in `src-mobile/`, also run
+`npx playwright test --config=tests/e2e/phone-ui.config.ts`. For changes to
+Rust code behind `cfg(mobile)`, build the app (`docs/MOBILE.md`): the workspace
+checks do not compile it. For packaging script changes,
 run `python3 -B -m unittest discover -s tests/scripts -v`.
 
 For website or shared frontend changes, ensure root and website dependencies
@@ -183,8 +190,19 @@ src-tauri/src/
 ├── background.rs   # Server mode of the app (`--server`)
 ├── ui/             # Commands of this machine, tray, approval windows
 ├── updater/        # App updates
+├── mobile.rs       # The app on phones; ui/phone/ and backend/phone.rs belong to it
 └── cli.rs          # CLI entry
+
+src-mobile/         # Android and iOS: Tauri configuration, native projects (gen/)
 ```
+
+On phones the crate is built with `cfg(mobile)` instead of `cfg(desktop)`; its
+`build.rs` sets both. The phone app is the same frontend: below 768 px it shows
+a bottom bar and one pane at a time (`src/hooks/use-narrow.ts`,
+`ResizablePanelGroup` with `detailOpen`). `src/lib/host.ts` tells the phone app
+from the desktop app. Use `serverOnPhone` from `useServerConnection()` to leave
+out what a server on a phone cannot do: it starts no other programs.
+Build and limits: `docs/MOBILE.md`.
 
 ### Frontend (~28k LOC)
 ```

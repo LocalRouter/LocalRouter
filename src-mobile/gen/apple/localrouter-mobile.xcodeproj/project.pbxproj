@@ -1,0 +1,337 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		02BE81817B62459C11C709C4 /* WebKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 1A76A34C7977CA34DC82E1AD /* WebKit.framework */; };
+		1E4E4A3750E2821849F8D3FB /* CoreGraphics.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 05BC6BCA554139BF658800ED /* CoreGraphics.framework */; };
+		2E199CDE7E4F9F70AA36AE72 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 0CE09B2F6E4A4AB598E376BE /* Assets.xcassets */; };
+		2E2036EEE55905F83D6707DE /* Metal.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 228656D72BF8A6748359F681 /* Metal.framework */; };
+		37EEA51A963A7ED3CF431919 /* UIKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 8A7D11290D3084C922E88500 /* UIKit.framework */; };
+		41025BED0665DCA5ABBD9BA1 /* MetalKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = CB3FEB5A1B20D6831986EE38 /* MetalKit.framework */; };
+		62141802617B2E54F8BA385E /* assets in Resources */ = {isa = PBXBuildFile; fileRef = 61BBA74C98A9BA8C1338D8EA /* assets */; };
+		6845FAB60EF4EF2B003848DA /* main.mm in Sources */ = {isa = PBXBuildFile; fileRef = FD3CDC472329992E62DCF7C0 /* main.mm */; };
+		74BA0CCD240B47F4C3E6B8EA /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = B766C033D78E9ED7BB45F418 /* LaunchScreen.storyboard */; };
+		BBB1ECC136B9DDE2B7D8E2A6 /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 9DCDBD4393C3EB65E85A0E8A /* Security.framework */; };
+		D08CC29349F8B75F424F564F /* libapp.a in Frameworks */ = {isa = PBXBuildFile; fileRef = BEBE156FB9E946375ACB1096 /* libapp.a */; };
+		E8E3BD17849CCBF0341061F3 /* QuartzCore.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 390D40857667B44AF2E2679B /* QuartzCore.framework */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		05BC6BCA554139BF658800ED /* CoreGraphics.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreGraphics.framework; path = System/Library/Frameworks/CoreGraphics.framework; sourceTree = SDKROOT; };
+		0CE09B2F6E4A4AB598E376BE /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		1A76A34C7977CA34DC82E1AD /* WebKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = WebKit.framework; path = System/Library/Frameworks/WebKit.framework; sourceTree = SDKROOT; };
+		228656D72BF8A6748359F681 /* Metal.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Metal.framework; path = System/Library/Frameworks/Metal.framework; sourceTree = SDKROOT; };
+		390D40857667B44AF2E2679B /* QuartzCore.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = QuartzCore.framework; path = System/Library/Frameworks/QuartzCore.framework; sourceTree = SDKROOT; };
+		5F8341BB7C8FF9A1B23823AE /* bindings.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = bindings.h; sourceTree = "<group>"; };
+		61BBA74C98A9BA8C1338D8EA /* assets */ = {isa = PBXFileReference; lastKnownFileType = folder; path = assets; sourceTree = SOURCE_ROOT; };
+		6533A2B6ABF160F8426DE777 /* localrouter-mobile_iOS.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = "localrouter-mobile_iOS.entitlements"; sourceTree = "<group>"; };
+		8A7D11290D3084C922E88500 /* UIKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = UIKit.framework; path = System/Library/Frameworks/UIKit.framework; sourceTree = SDKROOT; };
+		9DCDBD4393C3EB65E85A0E8A /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
+		A4561C61D6C4FA979C574D5A /* localrouter-mobile_iOS.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = "localrouter-mobile_iOS.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		B766C033D78E9ED7BB45F418 /* LaunchScreen.storyboard */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; path = LaunchScreen.storyboard; sourceTree = "<group>"; };
+		BEBE156FB9E946375ACB1096 /* libapp.a */ = {isa = PBXFileReference; lastKnownFileType = archive.ar; path = libapp.a; sourceTree = "<group>"; };
+		C1A7C6318BEA3301839BAEAD /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		C463626C2C461AE38846BEC1 /* lib.rs */ = {isa = PBXFileReference; path = lib.rs; sourceTree = "<group>"; };
+		CB3FEB5A1B20D6831986EE38 /* MetalKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = MetalKit.framework; path = System/Library/Frameworks/MetalKit.framework; sourceTree = SDKROOT; };
+		FD3CDC472329992E62DCF7C0 /* main.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = main.mm; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		223D7C9A16F2C3C93DF99F1B /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D08CC29349F8B75F424F564F /* libapp.a in Frameworks */,
+				1E4E4A3750E2821849F8D3FB /* CoreGraphics.framework in Frameworks */,
+				2E2036EEE55905F83D6707DE /* Metal.framework in Frameworks */,
+				41025BED0665DCA5ABBD9BA1 /* MetalKit.framework in Frameworks */,
+				E8E3BD17849CCBF0341061F3 /* QuartzCore.framework in Frameworks */,
+				BBB1ECC136B9DDE2B7D8E2A6 /* Security.framework in Frameworks */,
+				37EEA51A963A7ED3CF431919 /* UIKit.framework in Frameworks */,
+				02BE81817B62459C11C709C4 /* WebKit.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		04E367886D1347BB89F94DEA /* Externals */ = {
+			isa = PBXGroup;
+			children = (
+			);
+			path = Externals;
+			sourceTree = "<group>";
+		};
+		0FB10649E6DE7F92985FC819 /* localrouter-mobile */ = {
+			isa = PBXGroup;
+			children = (
+				FD3CDC472329992E62DCF7C0 /* main.mm */,
+				8D5CC6F7E8BFD2838658CFD1 /* bindings */,
+			);
+			path = "localrouter-mobile";
+			sourceTree = "<group>";
+		};
+		13BE801B34682D946B701EFB /* localrouter-mobile_iOS */ = {
+			isa = PBXGroup;
+			children = (
+				C1A7C6318BEA3301839BAEAD /* Info.plist */,
+				6533A2B6ABF160F8426DE777 /* localrouter-mobile_iOS.entitlements */,
+			);
+			path = "localrouter-mobile_iOS";
+			sourceTree = "<group>";
+		};
+		386D94F09D0A5AEFBF157F1E /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				05BC6BCA554139BF658800ED /* CoreGraphics.framework */,
+				BEBE156FB9E946375ACB1096 /* libapp.a */,
+				228656D72BF8A6748359F681 /* Metal.framework */,
+				CB3FEB5A1B20D6831986EE38 /* MetalKit.framework */,
+				390D40857667B44AF2E2679B /* QuartzCore.framework */,
+				9DCDBD4393C3EB65E85A0E8A /* Security.framework */,
+				8A7D11290D3084C922E88500 /* UIKit.framework */,
+				1A76A34C7977CA34DC82E1AD /* WebKit.framework */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		59F0E187DDB419F2EB201C68 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				A4561C61D6C4FA979C574D5A /* localrouter-mobile_iOS.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		8D5CC6F7E8BFD2838658CFD1 /* bindings */ = {
+			isa = PBXGroup;
+			children = (
+				5F8341BB7C8FF9A1B23823AE /* bindings.h */,
+			);
+			path = bindings;
+			sourceTree = "<group>";
+		};
+		945287F0FCC3A687B6CCCA54 /* src */ = {
+			isa = PBXGroup;
+			children = (
+				C463626C2C461AE38846BEC1 /* lib.rs */,
+			);
+			name = src;
+			path = ../../src;
+			sourceTree = "<group>";
+		};
+		947A78AB44130CD747DA5243 /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				0FB10649E6DE7F92985FC819 /* localrouter-mobile */,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
+		A2B61DF360F55FA5944EE8F2 = {
+			isa = PBXGroup;
+			children = (
+				61BBA74C98A9BA8C1338D8EA /* assets */,
+				0CE09B2F6E4A4AB598E376BE /* Assets.xcassets */,
+				B766C033D78E9ED7BB45F418 /* LaunchScreen.storyboard */,
+				04E367886D1347BB89F94DEA /* Externals */,
+				13BE801B34682D946B701EFB /* localrouter-mobile_iOS */,
+				947A78AB44130CD747DA5243 /* Sources */,
+				945287F0FCC3A687B6CCCA54 /* src */,
+				386D94F09D0A5AEFBF157F1E /* Frameworks */,
+				59F0E187DDB419F2EB201C68 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		7641DAFAA974B017A6B62CF1 /* localrouter-mobile_iOS */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 91DF37604A28965998D646D2 /* Build configuration list for PBXNativeTarget "localrouter-mobile_iOS" */;
+			buildPhases = (
+				9F56019CDBEB9BD43AF0813D /* Build Rust Code */,
+				5C4DD1ECAF5C3D8F5A00ED86 /* Sources */,
+				90EF5EDD358FDB898D9CFAD2 /* Resources */,
+				223D7C9A16F2C3C93DF99F1B /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = "localrouter-mobile_iOS";
+			packageProductDependencies = (
+			);
+			productName = "localrouter-mobile_iOS";
+			productReference = A4561C61D6C4FA979C574D5A /* localrouter-mobile_iOS.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		002E57B6FCE7EF489E596377 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1430;
+			};
+			buildConfigurationList = CF8A44280CDD5358E3A8E152 /* Build configuration list for PBXProject "localrouter-mobile" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = A2B61DF360F55FA5944EE8F2;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				7641DAFAA974B017A6B62CF1 /* localrouter-mobile_iOS */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		90EF5EDD358FDB898D9CFAD2 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				2E199CDE7E4F9F70AA36AE72 /* Assets.xcassets in Resources */,
+				74BA0CCD240B47F4C3E6B8EA /* LaunchScreen.storyboard in Resources */,
+				62141802617B2E54F8BA385E /* assets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		9F56019CDBEB9BD43AF0813D /* Build Rust Code */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Build Rust Code";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(SRCROOT)/Externals/x86_64/${CONFIGURATION}/libapp.a",
+				"$(SRCROOT)/Externals/arm64/${CONFIGURATION}/libapp.a",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "npm run -- tauri ios xcode-script -v --platform \"${PLATFORM_DISPLAY_NAME:?}\" --sdk-root \"${SDKROOT:?}\" --framework-search-paths \"${FRAMEWORK_SEARCH_PATHS:?}\" --header-search-paths \"${HEADER_SEARCH_PATHS:?}\" --gcc-preprocessor-definitions \"${GCC_PREPROCESSOR_DEFINITIONS:-}\" --configuration \"${CONFIGURATION:?}\" ${ARCHS:?}\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		5C4DD1ECAF5C3D8F5A00ED86 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				6845FAB60EF4EF2B003848DA /* main.mm in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		1B5417D70F7119CF5B9C4756 /* release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES = YES;
+				ARCHS = (
+					arm64,
+				);
+				CODE_SIGN_ENTITLEMENTS = "localrouter-mobile_iOS/localrouter-mobile_iOS.entitlements";
+				ENABLE_BITCODE = NO;
+				"EXCLUDED_ARCHS[sdk=iphoneos*]" = x86_64;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\".\"",
+				);
+				INFOPLIST_FILE = "localrouter-mobile_iOS/Info.plist";
+				"LIBRARY_SEARCH_PATHS[arch=arm64]" = "$(inherited) $(PROJECT_DIR)/Externals/arm64/$(CONFIGURATION) $(SDKROOT)/usr/lib/swift $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/$(PLATFORM_NAME) $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.0/$(PLATFORM_NAME)";
+				"LIBRARY_SEARCH_PATHS[arch=x86_64]" = "$(inherited) $(PROJECT_DIR)/Externals/x86_64/$(CONFIGURATION) $(SDKROOT)/usr/lib/swift $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/$(PLATFORM_NAME) $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.0/$(PLATFORM_NAME)";
+				PRODUCT_BUNDLE_IDENTIFIER = ai.localrouter.app;
+				PRODUCT_NAME = "LocalRouter";
+				VALID_ARCHS = arm64;
+			};
+			name = release;
+		};
+		31E84273932458F8D1CF3717 /* release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				SDKROOT = iphoneos;
+			};
+			name = release;
+		};
+		3991E2721521F7C10C971D58 /* debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES = YES;
+				ARCHS = (
+					arm64,
+				);
+				CODE_SIGN_ENTITLEMENTS = "localrouter-mobile_iOS/localrouter-mobile_iOS.entitlements";
+				ENABLE_BITCODE = NO;
+				"EXCLUDED_ARCHS[sdk=iphoneos*]" = x86_64;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\".\"",
+				);
+				INFOPLIST_FILE = "localrouter-mobile_iOS/Info.plist";
+				"LIBRARY_SEARCH_PATHS[arch=arm64]" = "$(inherited) $(PROJECT_DIR)/Externals/arm64/$(CONFIGURATION) $(SDKROOT)/usr/lib/swift $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/$(PLATFORM_NAME) $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.0/$(PLATFORM_NAME)";
+				"LIBRARY_SEARCH_PATHS[arch=x86_64]" = "$(inherited) $(PROJECT_DIR)/Externals/x86_64/$(CONFIGURATION) $(SDKROOT)/usr/lib/swift $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/$(PLATFORM_NAME) $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.0/$(PLATFORM_NAME)";
+				PRODUCT_BUNDLE_IDENTIFIER = ai.localrouter.app;
+				PRODUCT_NAME = "LocalRouter";
+				VALID_ARCHS = arm64;
+			};
+			name = debug;
+		};
+		FEE3BC4CBC5FF87CF686A63F /* debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				SDKROOT = iphoneos;
+			};
+			name = debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		91DF37604A28965998D646D2 /* Build configuration list for PBXNativeTarget "localrouter-mobile_iOS" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				3991E2721521F7C10C971D58 /* debug */,
+				1B5417D70F7119CF5B9C4756 /* release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = debug;
+		};
+		CF8A44280CDD5358E3A8E152 /* Build configuration list for PBXProject "localrouter-mobile" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				FEE3BC4CBC5FF87CF686A63F /* debug */,
+				31E84273932458F8D1CF3717 /* release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 002E57B6FCE7EF489E596377 /* Project object */;
+}

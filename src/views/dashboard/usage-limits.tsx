@@ -1,3 +1,5 @@
+import { isDesktopApp } from "@/lib/host"
+import { useServerConnection } from "@/hooks/useServerConnection"
 import { useEffect, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { toast } from 'sonner'
@@ -223,13 +225,14 @@ function DisabledState({ onEnabled }: { onEnabled: () => void }) {
 
 /** Offered while no subscription is known and CLI logins are not in use. */
 function CliLoginsButton({ onEnabled }: { onEnabled: () => void }) {
+  const { serverOnPhone } = useServerConnection()
   const [cliLogins, setCliLogins] = useState<boolean | null>(null)
   useEffect(() => {
     invoke<UsageTrackingConfig>('get_usage_tracking_config')
       .then((c) => setCliLogins(c.read_cli_logins))
       .catch(() => setCliLogins(null))
   }, [])
-  if (cliLogins !== false) return null
+  if (cliLogins !== false || serverOnPhone) return null
   return (
     <Tooltip>
       <TooltipTrigger asChild>
@@ -671,7 +674,7 @@ function ResetsRow({ account: a, title }: { account: UsageAccountView; title: st
             When a request hits a usage limit that one of these resets clears, LocalRouter uses one and
             answers requests that hit the limit for the next minute with a retryable error, so clients
             retry once the reset takes effect. Another reset is used only after usage was seen below the
-            limit again. The menu bar marks a bar with this icon while it is on.
+            limit again.{isDesktopApp() && " The menu bar marks a bar with this icon while it is on."}
           </TooltipContent>
         </Tooltip>
         {status && <span className="ml-auto truncate text-muted-foreground">{status}</span>}

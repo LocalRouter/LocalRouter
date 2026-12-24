@@ -4,6 +4,7 @@ import './index.css'
 import App from './App'
 import { FirewallApproval } from './views/firewall-approval'
 import { SamplingApproval } from './views/sampling-approval'
+import { keepTypedText, markPhoneApp } from './lib/host'
 import { ElicitationForm } from './views/elicitation-form'
 
 /** Shows the view that belongs to this window. */
@@ -16,9 +17,12 @@ function RootView() {
 }
 
 async function main() {
+  keepTypedText()
   const root = createRoot(document.getElementById('root')!)
-  if (!('__TAURI_INTERNALS__' in window)) {
-    // A browser, not the desktop app.
+  if ('__TAURI_INTERNALS__' in window) {
+    markPhoneApp()
+  } else {
+    // A browser, not the app.
     const { startBrowserUi } = await import('./browser/start')
     await startBrowserUi(root)
   }

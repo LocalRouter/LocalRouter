@@ -699,7 +699,8 @@ impl CachedKeychain {
         #[cfg(not(debug_assertions))]
         {
             if crate::handover::uses_file(&secrets_path) {
-                // Finds what a service could not copy from the keyring.
+                // Finds what a service could not copy from the keyring. On Android
+                // there is nothing to find.
                 return Ok(Self::new(Arc::new(WithEarlierStorage {
                     file: Arc::new(FileKeychain::new(secrets_path)?),
                     earlier: Arc::new(SystemKeychain),

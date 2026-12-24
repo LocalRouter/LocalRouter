@@ -1,3 +1,4 @@
+import { useServerConnection } from "@/hooks/useServerConnection"
 import { Logo } from "@/components/Logo"
 import { LOCALROUTER_MCP_ID, LOCALROUTER_MCP_NAME } from "@/constants/localrouter-mcp"
 import { discoverResourceIcon, forgetResourceIcon } from '@/utils/resource-icons'
@@ -151,7 +152,10 @@ export function McpServersPanel({
 
   // Form state
   const [serverName, setServerName] = useState("")
-  const [transportType, setTransportType] = useState<"Stdio" | "Sse">("Stdio")
+  // Local MCP servers are programs, which a phone does not start.
+  const { serverOnPhone } = useServerConnection()
+  const defaultTransport = serverOnPhone ? "Sse" : "Stdio"
+  const [transportType, setTransportType] = useState<"Stdio" | "Sse">(defaultTransport)
   const [command, setCommand] = useState("")
   const [envVars, setEnvVars] = useState<Record<string, string>>({})
   const [cwd, setCwd] = useState("")
@@ -391,7 +395,7 @@ export function McpServersPanel({
   const resetForm = () => {
     setCreateError(null)
     setServerName("")
-    setTransportType("Stdio")
+    setTransportType(defaultTransport)
     setCommand("")
     setEnvVars({})
     setCwd("")
@@ -438,7 +442,7 @@ export function McpServersPanel({
     setServerName(listing.name)
 
     // Pre-populate form based on listing
-    if (listing.available_transports.includes("stdio")) {
+    if (listing.available_transports.includes("stdio") && !(serverOnPhone && listing.remotes.length > 0)) {
       setTransportType("Stdio")
       if (listing.packages.length > 0) {
         const pkg = listing.packages[0]
@@ -734,7 +738,7 @@ export function McpServersPanel({
     <>
     {selectedServer ? (
           <ScrollArea className="h-full">
-            <div className="p-6 space-y-6">
+            <div className="p-3 md:p-6 space-y-6">
               <div className="flex items-start justify-between">
                 <div>
                   <h2 className="text-xl font-bold">{selectedServer.name}</h2>
@@ -973,7 +977,7 @@ export function McpServersPanel({
                           <div>
                             <label className="block text-sm font-medium mb-2">Transport Type</label>
                             <LegacySelect value={transportType} onChange={(e) => setTransportType(e.target.value as "Stdio" | "Sse")}>
-                              <option value="Stdio">STDIO (Subprocess)</option>
+                              {(!serverOnPhone || transportType === "Stdio") && <option value="Stdio">STDIO (Subprocess)</option>}
                               <option value="Sse">HTTP (Streamable HTTP / SSE)</option>
                             </LegacySelect>
                           </div>
@@ -1100,7 +1104,7 @@ export function McpServersPanel({
               onChange={(e) => setSearch(e.target.value)}
               className="flex-1"
             />
-            <Button size="icon" onClick={() => setShowCreateModal(true)} title="Add MCP">
+            <Button size="icon" onClick={() => { resetForm(); setShowCreateModal(true) }} title="Add MCP">
               <Plus className="h-4 w-4" />
             </Button>
           </div>
@@ -1115,7 +1119,8 @@ export function McpServersPanel({
                 { id: 'marketplace' as const, name: 'Marketplace', icon: StoreIcon, view: 'marketplace' },
                 { id: LOCALROUTER_MCP_ID, name: LOCALROUTER_MCP_NAME, icon: Logo, view: 'mcp-servers' },
               ].filter(item =>
-                !search || item.name.toLowerCase().includes(search.toLowerCase())
+                (item.id !== 'coding-agents' || !serverOnPhone) &&
+                (!search || item.name.toLowerCase().includes(search.toLowerCase()))
               )
               return builtInItems.map((item) => {
                 const Icon = item.icon
@@ -1257,7 +1262,12 @@ export function McpServersPanel({
 
             {/* Templates Tab */}
             <TabsContent value="templates" className="mt-4 flex-1 overflow-y-auto">
-              <McpServerTemplates onSelectTemplate={handleSelectTemplate} />
+              {serverOnPhone && (
+                <p className="mb-4 text-xs text-muted-foreground">
+                  Only MCP servers reached over the network: a phone does not run others as programs.
+                </p>
+              )}
+              <McpServerTemplates remoteOnly={serverOnPhone} onSelectTemplate={handleSelectTemplate} />
             </TabsContent>
 
             {/* Marketplace Tab */}
@@ -1293,7 +1303,7 @@ export function McpServersPanel({
                 <div>
                   <label className="block text-sm font-medium mb-2">Transport Type</label>
                   <LegacySelect value={transportType} onChange={(e) => setTransportType(e.target.value as "Stdio" | "Sse")}>
-                    <option value="Stdio">STDIO (Subprocess)</option>
+                    {(!serverOnPhone || transportType === "Stdio") && <option value="Stdio">STDIO (Subprocess)</option>}
                     <option value="Sse">HTTP (Streamable HTTP / SSE)</option>
                   </LegacySelect>
                 </div>
@@ -1492,7 +1502,7 @@ export function McpServersPanel({
               <div>
                 <label className="block text-sm font-medium mb-2">Transport Type</label>
                 <LegacySelect value={transportType} onChange={(e) => setTransportType(e.target.value as "Stdio" | "Sse")}>
-                  <option value="Stdio">STDIO (Subprocess)</option>
+                  {(!serverOnPhone || transportType === "Stdio") && <option value="Stdio">STDIO (Subprocess)</option>}
                   <option value="Sse">HTTP (Streamable HTTP / SSE)</option>
                 </LegacySelect>
               </div>

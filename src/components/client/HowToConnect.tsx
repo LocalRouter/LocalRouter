@@ -1,3 +1,4 @@
+import { useServerConnection } from "@/hooks/useServerConnection"
 import { GatewayConnectionSummary } from './GatewayConnectionSummary'
 import { gatewayBaseUrl } from '@/utils/gateway-connection'
 /**
@@ -1317,7 +1318,9 @@ export function HowToConnect({
 
   const isLlmProxy = llmMode === "proxy"
   const isLlmReverseProxy = llmMode === "reverse_proxy"
-  const hasQuickSetup = template && template.setupType !== "generic"
+  // A server on a phone neither finds nor configures other programs.
+  const { serverOnPhone } = useServerConnection()
+  const hasQuickSetup = !serverOnPhone && template && template.setupType !== "generic"
   // Native LLM connect info is shown only for the gateway; proxy clients get the
   // ProxyLlmSetup block instead.
   const showModelsTab = llmMode === "gateway"

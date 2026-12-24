@@ -189,7 +189,12 @@ export function ModelsPanel({
   const selectedFreeTier = selectedModel ? freeTierStatuses[selectedModel.provider_instance] : null
 
   return (
-    <ResizablePanelGroup direction="horizontal" className="h-full rounded-lg border">
+    <ResizablePanelGroup
+      direction="horizontal"
+      className="h-full rounded-lg border"
+      detailOpen={!!selectedModel}
+      onCloseDetail={() => onSelect(null)}
+    >
       {/* List Panel */}
       <ResizablePanel defaultSize={21} minSize={15}>
         <div className="flex flex-col h-full">
@@ -296,7 +301,7 @@ export function ModelsPanel({
       <ResizablePanel defaultSize={79}>
         {selectedModel ? (
           <ScrollArea className="h-full">
-            <div className="p-6 space-y-6">
+            <div className="p-3 md:p-6 space-y-6">
               <div className="flex items-start justify-between">
                 <div>
                   <h2 className="text-xl font-bold">{selectedModel.model_id}</h2>

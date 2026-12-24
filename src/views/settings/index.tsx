@@ -1,5 +1,5 @@
 import { Settings as SettingsIcon } from "lucide-react"
-import { isBrowserUi } from "@/browser/environment"
+import { isDesktopApp } from "@/lib/host"
 import { TAB_ICONS, TAB_ICON_CLASS } from "@/constants/tab-icons"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 // LoggingTab removed — logs feature is deprecated (replaced by Monitor view)
@@ -40,11 +40,11 @@ export function SettingsView({ activeSubTab, onTabChange }: SettingsViewProps) {
         <TabsList>
           <TabsTrigger value="general"><TAB_ICONS.settings className={TAB_ICON_CLASS} />General</TabsTrigger>
           <TabsTrigger value="servers"><TAB_ICONS.servers className={TAB_ICON_CLASS} />Servers</TabsTrigger>
-          {/* The tray icon and updates are the app's. */}
-          {!isBrowserUi() && <TabsTrigger value="appearance"><TAB_ICONS.appearance className={TAB_ICON_CLASS} />Appearance</TabsTrigger>}
+          {/* Only the app on a computer has a tray icon and updates itself. */}
+          {isDesktopApp() && <TabsTrigger value="appearance"><TAB_ICONS.appearance className={TAB_ICON_CLASS} />Appearance</TabsTrigger>}
           <TabsTrigger value="usage"><TAB_ICONS.usage className={TAB_ICON_CLASS} />Usage</TabsTrigger>
           <TabsTrigger value="health-checks"><TAB_ICONS.healthChecks className={TAB_ICON_CLASS} />Health Checks</TabsTrigger>
-          {!isBrowserUi() && <TabsTrigger value="updates"><TAB_ICONS.updates className={TAB_ICON_CLASS} />Updates</TabsTrigger>}
+          {isDesktopApp() && <TabsTrigger value="updates"><TAB_ICONS.updates className={TAB_ICON_CLASS} />Updates</TabsTrigger>}
           <TabsTrigger value="licenses"><TAB_ICONS.licenses className={TAB_ICON_CLASS} />Licenses</TabsTrigger>
         </TabsList>
 

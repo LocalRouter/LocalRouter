@@ -51,6 +51,10 @@ use systemd::Systemd as System;
 use windows::RunKey as System;
 
 /// What each system implements.
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
 trait Manager {
     /// The registration on this machine, if there is one.
     fn registered(service: &Service) -> Option<String>;

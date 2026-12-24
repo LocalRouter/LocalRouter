@@ -2,13 +2,14 @@ import { SectionedText } from "@/components/shared/SectionedText"
 import { PagedItems } from "@/components/shared/PagedItems"
 import { useState, useEffect } from "react"
 import { invoke } from "@tauri-apps/api/core"
-import type { GetSamplingApprovalDetailsParams, SamplingApprovalDetails, ShowApprovalPopupParams, ShowApprovalPopupResult, SubmitSamplingApprovalParams } from "@/types/tauri-commands"
-import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow"
+import type { GetSamplingApprovalDetailsParams, SamplingApprovalDetails, SubmitSamplingApprovalParams } from "@/types/tauri-commands"
+import { useApprovalWindow } from "@/lib/approval-window"
 import { LogicalSize } from "@tauri-apps/api/dpi"
 import { Button } from "@/components/ui/Button"
 import { ProvidersIcon } from "@/components/icons/category-icons"
 
 export function SamplingApproval() {
+  const approvalWindow = useApprovalWindow()
   const [details, setDetails] = useState<SamplingApprovalDetails | null>(null)
   const [loading, setLoading] = useState(true)
   const [submitting, setSubmitting] = useState(false)
@@ -18,8 +19,7 @@ export function SamplingApproval() {
   useEffect(() => {
     const loadDetails = async () => {
       try {
-        const window = getCurrentWebviewWindow()
-        const label = window.label
+        const label = approvalWindow.label
         const requestId = label.replace("sampling-approval-", "")
 
         const result = await invoke<SamplingApprovalDetails>("get_sampling_approval_details", {
@@ -28,10 +28,9 @@ export function SamplingApproval() {
         setDetails(result)
 
         // Resize and show window
-        const win = getCurrentWebviewWindow()
-        await win.setSize(new LogicalSize(400, 320))
-        await win.center()
-        await invoke<ShowApprovalPopupResult>("show_approval_popup", {} satisfies ShowApprovalPopupParams)
+        await approvalWindow.setSize(new LogicalSize(400, 320))
+        await approvalWindow.center()
+        await approvalWindow.present()
       } catch (err) {
         console.error("Failed to load sampling approval details:", err)
         setError(typeof err === "string" ? err : "Failed to load approval details")
@@ -52,13 +51,11 @@ export function SamplingApproval() {
       if (timer) clearTimeout(timer)
       timer = setTimeout(() => setButtonsReady(true), 500)
     }
-
-    const win = getCurrentWebviewWindow()
-    win.isFocused().then((focused) => {
+    approvalWindow.isFocused().then((focused) => {
       if (focused) startTimer()
     })
 
-    const unlistenPromise = win.onFocusChanged(({ payload: focused }) => {
+    const unlistenPromise = approvalWindow.onFocusChanged(({ payload: focused }) => {
       if (focused) startTimer()
     })
 
@@ -76,7 +73,7 @@ export function SamplingApproval() {
         requestId: details.request_id,
         action,
       } satisfies SubmitSamplingApprovalParams)
-      await getCurrentWebviewWindow().close()
+      await approvalWindow.close()
     } catch (err) {
       console.error("Failed to submit sampling approval:", err)
       setError(typeof err === "string" ? err : "Failed to submit response")
@@ -86,7 +83,7 @@ export function SamplingApproval() {
 
   if (loading) {
     return (
-      <div className="flex items-center justify-center h-screen bg-background p-4">
+      <div className="flex items-center justify-center h-full bg-background p-4">
         <div className="text-muted-foreground text-sm">Loading...</div>
       </div>
     )
@@ -94,7 +91,7 @@ export function SamplingApproval() {
 
   if (error || !details) {
     return (
-      <div className="flex flex-col h-screen bg-background p-4">
+      <div className="flex flex-col h-full bg-background p-4">
         <p className="text-sm text-destructive text-center">{error || "Request not found"}</p>
       </div>
     )
@@ -103,7 +100,7 @@ export function SamplingApproval() {
   const disabled = !buttonsReady || submitting
 
   return (
-    <div className="flex flex-col h-screen bg-background overflow-hidden">
+    <div className="flex flex-col h-full bg-background overflow-hidden">
       <div className="flex flex-col flex-1 p-4 overflow-hidden">
         {/* Header */}
         <div className="mb-3 flex-shrink-0">

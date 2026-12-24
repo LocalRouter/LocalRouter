@@ -1,12 +1,14 @@
 import { open } from '@tauri-apps/plugin-dialog'
 import { serverConnection } from '@/hooks/useServerConnection'
+import { phoneApp } from '@/lib/host'
 import { PathPicker, type PickPathOptions } from '@/lib/path-picker'
 import { isSameMachine } from '@/lib/server-connection'
 
 export const pathPicker = new PathPicker({
   isSameMachine: async () => {
     await serverConnection.ready()
-    return isSameMachine(serverConnection.getSnapshot().status)
+    // A phone's own picker gives no paths.
+    return phoneApp() === null && isSameMachine(serverConnection.getSnapshot().status)
   },
   openNative: (options) => open(options),
 })

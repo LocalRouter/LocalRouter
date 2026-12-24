@@ -108,6 +108,10 @@ async fn ping() -> Json<Ping> {
 }
 
 pub fn host_name() -> String {
+    // Phones call themselves "localhost"; the app knows better.
+    if let Ok(name) = std::env::var("LOCALROUTER_DEVICE_NAME") {
+        return name;
+    }
     let name = gethostname::gethostname().to_string_lossy().into_owned();
     match name.trim_end_matches(".local") {
         "" => "LocalRouter".into(),

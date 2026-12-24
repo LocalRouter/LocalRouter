@@ -66,6 +66,8 @@ interface SidebarProps {
   activeView: View
   activeSubTab: string | null
   onViewChange: (view: View, subTab?: string | null) => void
+  /** Fills the drawer of a narrow screen, whose header shows the server. */
+  inDrawer?: boolean
   dynamicGroups?: {
     clients?: NavDynamicChild[]
     providers?: NavDynamicChild[]
@@ -148,16 +150,17 @@ const bottomNavItems: NavItem[] = [
   { id: 'settings', icon: Settings, label: 'Settings', shortcut: '⌘6' },
 ]
 
-export function Sidebar({ activeView, activeSubTab, onViewChange, dynamicGroups }: SidebarProps) {
+export function Sidebar({ activeView, activeSubTab, onViewChange, inDrawer = false, dynamicGroups }: SidebarProps) {
   const [knownHealth, setHealthState] = React.useState<HealthCacheState | null>(null)
-  const { status: connection } = useServerConnection()
+  const { status: connection, serverOnPhone } = useServerConnection()
   const connected = connection === null || connection.state === 'connected'
   // What was known before the connection broke may no longer be true.
   const healthState = connected ? knownHealth : null
   const unknownHealthText = connected ? 'Checking status…' : 'Not connected'
   const [isRefreshing, setIsRefreshing] = React.useState(false)
   const [serverToggling, setServerToggling] = React.useState(false)
-  const [expanded, setExpanded] = React.useState(true) // default expanded, will load from config
+  const [savedExpanded, setExpanded] = React.useState(true) // default expanded, will load from config
+  const expanded = savedExpanded || inDrawer
   const [collapsibleOpen, setCollapsibleOpen] = React.useState<Record<string, boolean>>({})
 
   // Auto-expand collapsible when a child view is active
@@ -711,23 +714,25 @@ export function Sidebar({ activeView, activeSubTab, onViewChange, dynamicGroups 
       <aside
         className={cn(
           "group/sidebar relative flex h-full flex-col border-r bg-background transition-[width] duration-200 ease-in-out",
-          expanded ? "w-48" : "w-12"
+          inDrawer ? "w-full" : expanded ? "w-48" : "w-12"
         )}
       >
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
         {/* The app and the server it controls; as high as the page header */}
-        <div className="flex h-12 items-center border-b px-2">
-          <ServerSwitcher expanded={expanded} onManageServers={() => onViewChange('settings', 'servers')} />
-        </div>
+        {!inDrawer && (
+          <div className="flex h-12 items-center border-b px-2">
+            <ServerSwitcher expanded={expanded} onManageServers={() => onViewChange('settings', 'servers')} />
+          </div>
+        )}
 
         {/* Main Navigation */}
-        <nav className="flex flex-1 flex-col gap-1 overflow-y-auto min-h-0 p-2">
+        <nav aria-label="Main" className="flex flex-1 flex-col gap-1 overflow-y-auto min-h-0 p-2">
           {renderNavItem(dashboardNavItem)}
 
           {/* Dynamic collapsible sections */}
           {renderNavDynamicCollapsible('clients', Users, 'Clients', '⌘2', dynamicGroups?.clients ?? [])}
           {renderNavDynamicCollapsible('resources', ProvidersIcon, 'LLMs', '⌘3', dynamicGroups?.providers ?? [])}
-          {renderNavDynamicCollapsible('mcp-servers', McpIcon, 'MCPs', '⌘4', dynamicGroups?.mcpServers ?? [], mcpStaticChildren)}
+          {renderNavDynamicCollapsible('mcp-servers', McpIcon, 'MCPs', '⌘4', dynamicGroups?.mcpServers ?? [], mcpStaticChildren.filter((item) => item.view !== 'coding-agents' || !serverOnPhone))}
 
           {/* Static resource items */}
           {resourceNavEntries.map(renderNavEntry)}
@@ -771,7 +776,7 @@ export function Sidebar({ activeView, activeSubTab, onViewChange, dynamicGroups 
                 )}
               </button>
             </PopoverTrigger>
-            <PopoverContent side="right" align="end" sideOffset={8} className="w-80 p-0 text-xs">
+            <PopoverContent side={inDrawer ? "top" : "right"} align="end" sideOffset={8} className="w-80 max-w-[calc(100vw-1rem)] p-0 text-xs">
               {/* Server status header */}
               <div className="p-3 pb-2">
                 <div className="text-sm font-medium">LocalRouter Server</div>
@@ -896,7 +901,7 @@ export function Sidebar({ activeView, activeSubTab, onViewChange, dynamicGroups 
         </div>
 
         {/* Expand/collapse toggle - centered, visible on sidebar hover */}
-        <button
+        {!inDrawer && <button
           onClick={toggleExpanded}
           className="absolute right-0 top-1/2 z-10 -translate-y-1/2 translate-x-1/2 flex h-6 w-6 items-center justify-center rounded-full border bg-background text-muted-foreground shadow-sm opacity-0 group-hover/sidebar:opacity-100 transition-opacity hover:bg-accent hover:text-accent-foreground"
         >
@@ -905,7 +910,7 @@ export function Sidebar({ activeView, activeSubTab, onViewChange, dynamicGroups 
           ) : (
             <ChevronsRight className="h-3 w-3" />
           )}
-        </button>
+        </button>}
       </aside>
     </TooltipProvider>
   )

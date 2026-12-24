@@ -1,3 +1,4 @@
+import type { ApprovalRequest } from '@app/browser/approvals'
 import type { AdminMcpAccess } from "@/types/tauri-commands"
 /**
  * Tauri Mock Setup for Website Demo
@@ -5721,6 +5722,7 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
   // ============================================================================
   // Firewall
   // ============================================================================
+  'list_pending_approvals': (): ApprovalRequest[] => [],
   'get_firewall_approval_details': () => null,
   'get_firewall_full_arguments': () => JSON.stringify({
     model: 'gpt-4',

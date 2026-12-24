@@ -1,3 +1,4 @@
+import { thisDevice } from "@/lib/host"
 import { useEffect, useState } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { toast } from "sonner"
@@ -167,7 +168,7 @@ function AppServers() {
             <div className="mt-3 flex items-center gap-3 rounded-md border border-dashed p-3">
               <MonitorCheck className="h-4 w-4 shrink-0 text-muted-foreground" />
               <div className="min-w-0 flex-1">
-                <p className="text-sm">A LocalRouter server is running on this computer</p>
+                <p className="text-sm">A LocalRouter server is running on this {thisDevice()}</p>
                 <p className="truncate text-xs text-muted-foreground">
                   {detected.url} · LocalRouter {detected.version} · process {detected.pid}
                 </p>

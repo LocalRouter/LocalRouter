@@ -239,7 +239,7 @@ export function SkillsView({ activeSubTab, onTabChange }: SkillsViewProps) {
 
     return (
       <ScrollArea className="h-full">
-        <div className="p-6 space-y-6">
+        <div className="p-3 md:p-6 space-y-6">
           <div className="grid grid-cols-3 gap-3">
             {[
               { label: "Skills", value: skills.length },
@@ -372,7 +372,12 @@ export function SkillsView({ activeSubTab, onTabChange }: SkillsViewProps) {
       </div>
 
       <div className="flex-1 min-h-0 mt-4">
-        <ResizablePanelGroup direction="horizontal" className="flex-1 min-h-0 rounded-lg border">
+        <ResizablePanelGroup
+          direction="horizontal"
+          className="flex-1 min-h-0 rounded-lg border"
+          detailOpen={selection !== null}
+          onCloseDetail={() => select(null)}
+        >
           {/* List Panel */}
           <ResizablePanel defaultSize={28} minSize={18}>
             <div className="flex flex-col h-full">

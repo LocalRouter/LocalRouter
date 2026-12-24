@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LocalRouter</string>
+    <string name="main_activity_title">LocalRouter</string>
+    <string name="server_channel">Server on this phone</string>
+    <string name="server_running">LocalRouter is running</string>
+    <string name="server_running_detail">Apps on this phone can use it.</string>
+    <string name="server_stop">Stop</string>
+</resources>

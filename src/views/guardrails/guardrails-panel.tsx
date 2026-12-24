@@ -79,7 +79,12 @@ export function GuardrailsPanel({
   }
 
   return (
-    <ResizablePanelGroup direction="horizontal" className="flex-1 min-h-0 rounded-lg border">
+    <ResizablePanelGroup
+      direction="horizontal"
+      className="flex-1 min-h-0 rounded-lg border"
+      detailOpen={selectedModelId !== null}
+      onCloseDetail={() => setSelectedModelId(null)}
+    >
       {/* List Panel */}
       <ResizablePanel defaultSize={21} minSize={15}>
         <div className="flex flex-col h-full">
@@ -160,7 +165,7 @@ export function GuardrailsPanel({
       <ResizablePanel defaultSize={79}>
         {selectedModel ? (
           <ScrollArea className="h-full">
-            <div className="p-6 space-y-6">
+            <div className="p-3 md:p-6 space-y-6">
               <div>
                 <h2 className="text-xl font-bold">{selectedModel.label}</h2>
                 <p className="text-sm text-muted-foreground">

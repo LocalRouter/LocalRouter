@@ -6,6 +6,7 @@
  * `useServerConnection` wires it to the desktop app.
  */
 
+import { phoneApp, thisDevice } from './host'
 import type { BackgroundService, ConnectionStatus, ControlGrant, DetectedServer, ServerEntry } from '../types/tauri-commands'
 
 export interface ServerBackend {
@@ -199,7 +200,7 @@ export class ServerConnectionStore {
     try {
       entry = await this.backend.addLocal()
     } catch (error) {
-      this.callbacks.onError('Could not connect to the server on this computer', error)
+      this.callbacks.onError(`Could not connect to the server on this ${thisDevice()}`, error)
       return
     } finally {
       this.update({ addingLocal: false })
@@ -355,6 +356,16 @@ export function connectionProblem(status: ConnectionStatus | null): ConnectionPr
   if (!status || status.state === 'connected') return null
   const name = status.server_name
   const base = { detail: status.error, canEditToken: false }
+  if (status.kind === 'builtin' && status.state === 'disconnected') {
+    // It runs in a process of its own on Android, which can end without the app.
+    return {
+      ...base,
+      detail: null,
+      tone: 'error',
+      title: 'The server on this phone is stopped',
+      description: 'Apps that use this phone’s gateway cannot reach it. Its settings are kept.',
+    }
+  }
   switch (status.state) {
     case 'connecting':
       return {
@@ -393,7 +404,7 @@ export function connectionProblem(status: ConnectionStatus | null): ConnectionPr
         ...base,
         tone: 'error',
         title: 'The built-in server did not start',
-        description: 'Apps that use this computer’s gateway cannot reach it.',
+        description: `Apps that use this ${thisDevice()}’s gateway cannot reach it.`,
       }
   }
 }
@@ -410,6 +421,18 @@ export const CONTROL_GRANTS: { id: ControlGrant; label: string; description: str
 
 export const ALL_GRANTS: ControlGrant[] = CONTROL_GRANTS.map((grant) => grant.id)
 export const READ_ONLY_GRANTS: ControlGrant[] = ['read', 'monitor']
+
+/** Where the server built into this app runs, and for how long. */
+export function builtinSubtitle(): string {
+  switch (phoneApp()) {
+    case 'android':
+      return 'Runs on this phone, also while the app is closed'
+    case 'ios':
+      return 'Runs on this phone while the app is open'
+    case null:
+      return 'Runs inside this app'
+  }
+}
 
 /** Short summary of a token's access. Null means everything. */
 export function grantsLabel(grants: readonly string[] | null): string {

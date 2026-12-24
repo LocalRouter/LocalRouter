@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "src-tauri",
+    "src-mobile",
     "crates/lr-types",
     "crates/lr-utils",
     "crates/lr-catalog",

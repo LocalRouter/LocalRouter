@@ -529,6 +529,8 @@ export const CUSTOM_MCP_TEMPLATE: McpServerTemplate = {
 
 interface McpServerTemplatesProps {
   onSelectTemplate: (template: McpServerTemplate) => void
+  /** Without the ones that run as a program next to the server. */
+  remoteOnly?: boolean
 }
 
 // Category metadata for display
@@ -571,9 +573,9 @@ const RUNTIME_LABELS: Record<keyof AvailableRuntimes, { name: string; install: s
   docker: { name: 'Docker', install: 'Install Docker from https://docker.com' },
 }
 
-export const McpServerTemplates: React.FC<McpServerTemplatesProps> = ({ onSelectTemplate }) => {
+export const McpServerTemplates: React.FC<McpServerTemplatesProps> = ({ onSelectTemplate, remoteOnly = false }) => {
   const isDev = import.meta.env.DEV
-  const visibleTemplates = MCP_SERVER_TEMPLATES.filter(t => !t.devOnly || isDev)
+  const visibleTemplates = MCP_SERVER_TEMPLATES.filter(t => (!t.devOnly || isDev) && (!remoteOnly || t.transport === 'Sse'))
   const [homeDir, setHomeDir] = useState<string | null>(null)
   const [runtimes, setRuntimes] = useState<AvailableRuntimes | null>(null)
 

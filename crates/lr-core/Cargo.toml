@@ -79,6 +79,10 @@ gethostname = "1.1"
 rcgen = { version = "0.14", features = ["pem", "x509-parser"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 
+# Android has no OpenSSL of its own that apps may use.
+[target.'cfg(target_os = "android")'.dependencies]
+openssl = { version = "0.10", features = ["vendored"] }
+
 [dev-dependencies]
 serial_test = { workspace = true }
 wiremock = "0.6"
