@@ -180,10 +180,21 @@ async fn renew(
         })
         .await?
     };
+    answered(backend, entry, &log_file, log_start).await
+}
+
+/// Wait until a server that was just started answers, or says in its log,
+/// from `log_start` on, why it does not.
+pub(super) async fn answered(
+    backend: &Backend,
+    entry: &ServerEntry,
+    log_file: &Path,
+    log_start: u64,
+) -> Result<(Client, ServerInfo), String> {
     let failed = async {
         loop {
             tokio::time::sleep(Duration::from_millis(500)).await;
-            let error = log::last_error_since(&log_file, log_start).unwrap_or_default();
+            let error = log::last_error_since(log_file, log_start).unwrap_or_default();
             if let Some(reason) = error.strip_prefix(START_FAILED) {
                 return reason.to_string();
             }
@@ -191,7 +202,7 @@ async fn renew(
     };
     tokio::select! {
         answer = wait_for_answer(backend, entry, START_WAIT) => answer.map_err(|e| {
-            log::last_error_since(&log_file, log_start).unwrap_or(e)
+            log::last_error_since(log_file, log_start).unwrap_or(e)
         }),
         reason = failed => Err(reason),
     }

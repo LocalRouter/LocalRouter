@@ -237,6 +237,8 @@ export const RequestMonitor = memo(function RequestMonitor({ className }: Reques
         key={dock}
         direction={dock === 'bottom' ? 'vertical' : 'horizontal'}
         onLayoutChanged={saveLayout}
+        detailOpen={selectedId !== null}
+        onCloseDetail={() => selectEvent(null)}
       >
         <ResizablePanel id="list" minSize="15%">
           <div className="h-full" data-testid="monitor-event-list">{list}</div>
@@ -268,7 +270,12 @@ export const RequestMonitor = memo(function RequestMonitor({ className }: Reques
       className={cn('flex flex-col overflow-hidden rounded-xl border bg-card', className)}
     >
       {tryItOutOpen ? (
-        <ResizablePanelGroup direction="horizontal" className="flex-1 min-h-0">
+        <ResizablePanelGroup
+          direction="horizontal"
+          className="flex-1 min-h-0"
+          detailOpen
+          onCloseDetail={() => { setTryItOutOpen(false); setReplayDraft(null) }}
+        >
           <ResizablePanel defaultSize="60%" minSize="30%">
             {monitor}
           </ResizablePanel>

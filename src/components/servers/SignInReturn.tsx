@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core"
 import { Button } from "@/components/ui/Button"
 import { Input } from "@/components/ui/Input"
 import { useServerConnection } from "@/hooks/useServerConnection"
+import { phoneApp } from "@/lib/host"
 import { signInReturnPort } from "@/lib/sign-in"
 import type { AwaitOAuthSignInParams, OAuthCallbackAnswer, OAuthRelayCallbackParams } from "@/types/tauri-commands"
 import { errorMessage } from "@/utils/errors"
@@ -18,7 +19,9 @@ import { errorMessage } from "@/utils/errors"
  */
 export function SignInReturn({ authUrl }: { authUrl: string | null | undefined }) {
   const { sameMachine, serverName } = useServerConnection()
-  const needed = !sameMachine && !!authUrl && signInReturnPort(authUrl) !== null
+  // iOS stops this app, and with it its server, while the browser is open.
+  const mayMissReturn = !sameMachine || phoneApp() === "ios"
+  const needed = mayMissReturn && !!authUrl && signInReturnPort(authUrl) !== null
   const [listening, setListening] = useState<boolean | null>(null)
   const [address, setAddress] = useState("")
   const [sending, setSending] = useState(false)
@@ -33,6 +36,8 @@ export function SignInReturn({ authUrl }: { authUrl: string | null | undefined }
     setSent(false)
     setError(null)
     setAddress("")
+    // The server on this phone already listens there.
+    if (sameMachine) return
     invoke<boolean>("await_oauth_sign_in", { authUrl } satisfies AwaitOAuthSignInParams)
       .catch((e) => {
         console.error("Failed to prepare for the browser's return:", e)
@@ -44,7 +49,7 @@ export function SignInReturn({ authUrl }: { authUrl: string | null | undefined }
     return () => {
       live = false
     }
-  }, [needed, authUrl])
+  }, [needed, authUrl, sameMachine])
 
   if (!needed) return null
 
@@ -67,7 +72,9 @@ export function SignInReturn({ authUrl }: { authUrl: string | null | undefined }
   return (
     <div className="space-y-2 rounded border bg-background p-3 text-left text-xs">
       <label htmlFor={inputId} className="block text-muted-foreground">
-        {listening === false
+        {sameMachine
+          ? "If your browser shows an error page after signing in, copy the address of that page and paste it here. iOS may have paused LocalRouter meanwhile:"
+          : listening === false
           ? `LocalRouter runs on ${serverName}, so your browser cannot return to it by itself. After signing in it shows an error page. Paste the address of that page here:`
           : `If your browser shows an error page after signing in, paste the address of that page here to pass it on to ${serverName}:`}
       </label>

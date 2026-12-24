@@ -18,7 +18,7 @@ fn settings_path() -> PathBuf {
             .unwrap_or_default()
             .join("Library/Application Support/Cursor/User/settings.json")
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         dirs::config_dir()
             .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".config"))

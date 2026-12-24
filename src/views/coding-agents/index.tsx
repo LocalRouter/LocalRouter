@@ -340,7 +340,7 @@ export function CodingAgentsView({ activeSubTab, onTabChange }: CodingAgentsView
     setTimeout(() => setCopiedId(false), 2000)
   }
 
-  const { sameMachine } = useServerConnection()
+  const { canOpenFolders } = useServerConnection()
 
   const handleOpenPath = async (path: string) => {
     try {
@@ -535,7 +535,12 @@ export function CodingAgentsView({ activeSubTab, onTabChange }: CodingAgentsView
 
         {/* Agents Tab */}
         <TabsContent value="agents" className="flex-1 min-h-0 mt-4">
-          <ResizablePanelGroup direction="horizontal" className="flex-1 min-h-0 rounded-lg border">
+          <ResizablePanelGroup
+      direction="horizontal"
+      className="flex-1 min-h-0 rounded-lg border"
+      detailOpen={!!selected}
+      onCloseDetail={() => setSelectedAgent(null)}
+    >
             {/* List Panel */}
             <ResizablePanel defaultSize={21} minSize={15}>
               <div className="flex flex-col h-full">
@@ -602,7 +607,7 @@ export function CodingAgentsView({ activeSubTab, onTabChange }: CodingAgentsView
             <ResizablePanel defaultSize={79}>
               {selected ? (
                 <ScrollArea className="h-full">
-                  <div className="p-6 space-y-6">
+                  <div className="p-3 md:p-6 space-y-6">
                     <div className="flex items-start justify-between">
                       <div>
                         <div className="flex items-center gap-2">
@@ -842,7 +847,12 @@ export function CodingAgentsView({ activeSubTab, onTabChange }: CodingAgentsView
               </div>
             </div>
           ) : (
-            <ResizablePanelGroup direction="horizontal" className="flex-1 min-h-0 rounded-lg border">
+            <ResizablePanelGroup
+      direction="horizontal"
+      className="flex-1 min-h-0 rounded-lg border"
+      detailOpen={selectedSessionId !== null}
+      onCloseDetail={() => setSelectedSessionId(null)}
+    >
               {/* Session List Panel */}
               <ResizablePanel defaultSize={21} minSize={15}>
                 <div className="flex flex-col h-full">
@@ -918,7 +928,7 @@ export function CodingAgentsView({ activeSubTab, onTabChange }: CodingAgentsView
               <ResizablePanel defaultSize={79}>
                 {selectedSessionId && sessionDetail ? (
                   <ScrollArea className="h-full">
-                    <div className="p-6 space-y-4">
+                    <div className="p-3 md:p-6 space-y-4">
                       {/* Header */}
                       <div className="flex items-start justify-between">
                         <div>
@@ -932,7 +942,7 @@ export function CodingAgentsView({ activeSubTab, onTabChange }: CodingAgentsView
                             <p className="text-sm text-muted-foreground">
                               {sessionDetail.workingDirectory}
                             </p>
-                            {sameMachine ? (
+                            {canOpenFolders ? (
                               <Button
                                 variant="ghost"
                                 size="sm"

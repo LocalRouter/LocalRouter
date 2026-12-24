@@ -346,7 +346,12 @@ export function CatalogCompressionView({ activeSubTab, onTabChange }: CatalogCom
               </div>
             </div>
           ) : (
-            <ResizablePanelGroup direction="horizontal" className="flex-1 min-h-0 rounded-lg border">
+            <ResizablePanelGroup
+      direction="horizontal"
+      className="flex-1 min-h-0 rounded-lg border"
+      detailOpen={!!selectedSession}
+      onCloseDetail={() => setSelectedSessionId(null)}
+    >
               {/* Session List */}
               <ResizablePanel defaultSize={21} minSize={15}>
                 <div className="flex flex-col h-full">

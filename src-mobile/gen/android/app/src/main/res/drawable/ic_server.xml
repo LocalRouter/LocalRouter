@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The logo of src/components/Logo.tsx -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="100" android:viewportHeight="100">
+    <path android:strokeColor="#FFFFFFFF" android:strokeWidth="10"
+        android:pathData="M 8 20 a 12 12 0 1 0 24 0 a 12 12 0 1 0 -24 0" />
+    <path android:strokeColor="#FFFFFFFF" android:strokeWidth="10"
+        android:pathData="M 68 80 a 12 12 0 1 0 24 0 a 12 12 0 1 0 -24 0" />
+    <path android:strokeColor="#FFFFFFFF" android:strokeWidth="10" android:strokeLineCap="round"
+        android:pathData="M 32 22 C 75 15, 90 40, 50 50 C 10 60, 25 85, 68 78" />
+</vector>

@@ -1,0 +1,15 @@
+{
+  "name": "localrouter-mobile",
+  "private": true,
+  "description": "Builds LocalRouter for Android and iOS. The frontend is the one of the repository's root.",
+  "scripts": {
+    "tauri": "tauri",
+    "android:build": "tauri android build --apk --target aarch64",
+    "android:dev": "tauri android dev",
+    "ios:build": "tauri ios build",
+    "ios:dev": "tauri ios dev"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.1"
+  }
+}

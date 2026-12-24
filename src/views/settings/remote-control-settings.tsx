@@ -1,3 +1,4 @@
+import { thisDevice } from "@/lib/host"
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { toast } from "sonner"
@@ -225,7 +226,7 @@ export function RemoteControlSettings() {
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="loopback">{sameMachine ? "This computer only" : `${serverName} only`}</SelectItem>
+                    <SelectItem value="loopback">{sameMachine ? `This ${thisDevice()} only` : `${serverName} only`}</SelectItem>
                     <SelectItem value="all">All interfaces</SelectItem>
                     <SelectItem value="custom">Custom IP address</SelectItem>
                   </SelectContent>

@@ -1,6 +1,7 @@
-import { Monitor, Server } from "lucide-react"
+import { Monitor, Server, Smartphone } from "lucide-react"
 import { cn } from "@/lib/utils"
-import { statusTone, type StatusTone } from "@/lib/server-connection"
+import { phoneApp, thisDevice } from "@/lib/host"
+import { builtinSubtitle, statusTone, type StatusTone } from "@/lib/server-connection"
 import type { ConnectionStatus, ServerKind } from "@/types/tauri-commands"
 
 const TONE_CLASS: Record<StatusTone, string> = {
@@ -14,15 +15,15 @@ export function ConnectionDot({ status, className }: { status: ConnectionStatus 
   return <span aria-hidden className={cn("h-2 w-2 shrink-0 rounded-full", TONE_CLASS[statusTone(status)], className)} />
 }
 
-/** The computer in front of the user for the built-in server, a server otherwise. */
+/** The device in front of the user for the built-in server, a server otherwise. */
 export function ServerKindIcon({ kind, className }: { kind: ServerKind; className?: string }) {
-  const Icon = kind === "builtin" ? Monitor : Server
+  const Icon = kind !== "builtin" ? Server : phoneApp() ? Smartphone : Monitor
   return <Icon className={className} />
 }
 
 /** One line telling a server apart from others: its address, or where it runs. */
 export function serverSubtitle(server: { kind: ServerKind; url: string | null }): string {
-  if (server.kind === "builtin") return "Runs inside this app"
-  if (server.kind === "local") return server.url ? `On this computer · ${server.url}` : "On this computer"
+  if (server.kind === "builtin") return builtinSubtitle()
+  if (server.kind === "local") return `On this ${thisDevice()}${server.url ? ` · ${server.url}` : ""}`
   return server.url ?? ""
 }

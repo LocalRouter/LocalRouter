@@ -1,14 +1,17 @@
 import * as React from "react"
-import { useState, useEffect } from "react"
+import { useCallback, useState, useEffect } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { listenSafe } from "@/hooks/useTauriListener"
 import { Sidebar, type View } from "./sidebar"
 import { Header } from "./header"
+import { BottomBar } from "./bottom-bar"
+import { Drawer } from "./drawer"
 import { CommandPalette } from "./command-palette"
 import { Toaster } from "@/components/ui/sonner"
 import { ConnectionBanner } from "@/components/servers"
 import { ViewErrorBoundary } from "./view-error-boundary"
 import { useIncrementalModels } from "@/hooks/useIncrementalModels"
+import { useNarrow } from "@/hooks/use-narrow"
 
 interface Client {
   id: string
@@ -60,6 +63,9 @@ export function AppShell({
   onViewChange,
 }: AppShellProps) {
   const [commandOpen, setCommandOpen] = useState(false)
+  const narrow = useNarrow()
+  const [menuOpen, setMenuOpen] = useState(false)
+  const closeMenu = useCallback(() => setMenuOpen(false), [])
   const [clients, setClients] = useState<Client[]>([])
   const [providers, setProviders] = useState<ProviderInstance[]>([])
   const [providerTypes, setProviderTypes] = useState<ProviderType[]>([])
@@ -145,6 +151,7 @@ export function AppShell({
   // }
 
   const handleViewChange = (view: View, subTab?: string | null) => {
+    setMenuOpen(false)
     onViewChange(view, subTab)
   }
 
@@ -163,10 +170,9 @@ export function AppShell({
     onViewChange('clients', `add/${templateId}`)
   }
 
-  return (
-    <div className="flex h-full w-full bg-background overflow-hidden">
-      {/* Sidebar */}
+  const sidebar = (
       <Sidebar
+        inDrawer={narrow}
         activeView={activeView}
         activeSubTab={activeSubTab}
         onViewChange={handleViewChange}
@@ -176,19 +182,35 @@ export function AppShell({
           mcpServers: mcpServers.map(s => ({ subTab: s.id, label: s.name, iconService: s.name, resourceKey: `mcp:${s.id}` })),
         }}
       />
+  )
+
+  return (
+    <div className="relative flex h-full w-full bg-background overflow-hidden">
+      {!narrow && sidebar}
 
       {/* Main content area */}
-      <div className="flex flex-1 flex-col min-h-0 overflow-hidden">
+      <div className="flex flex-1 flex-col min-h-0 min-w-0 overflow-hidden">
         {/* Header */}
-        <Header onOpenCommandPalette={() => setCommandOpen(true)} />
+        <Header
+          onOpenCommandPalette={() => setCommandOpen(true)}
+          onManageServers={() => handleViewChange('settings', 'servers')}
+        />
 
         <ConnectionBanner onManageServers={() => handleViewChange('settings', 'servers')} />
 
         {/* Content */}
-        <main className="flex-1 min-h-0 overflow-auto p-4">
+        <main className="flex-1 min-h-0 overflow-auto p-3 md:p-4">
           <ViewErrorBoundary key={activeView}>{children}</ViewErrorBoundary>
         </main>
+
+        {narrow && <BottomBar activeView={activeView} onViewChange={handleViewChange} onOpenMenu={() => setMenuOpen(true)} />}
       </div>
+
+      {narrow && (
+        <Drawer open={menuOpen} onClose={closeMenu} label="Menu">
+          {sidebar}
+        </Drawer>
+      )}
 
       {/* Command Palette */}
       <CommandPalette

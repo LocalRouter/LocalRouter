@@ -40,8 +40,8 @@ function FlowLine({ direction, children }: { direction: "right" | "left", childr
 
 export function OptimizeDiagram() {
   return (
-    <div className="border rounded-lg bg-card overflow-hidden">
-      <div className="grid grid-cols-[auto_auto_1fr_auto_auto] items-stretch">
+    <div className="border rounded-lg bg-card overflow-x-auto">
+      <div className="grid min-w-[640px] grid-cols-[auto_auto_1fr_auto_auto] items-stretch">
         {/* ── Column 1: Client ── */}
         <div className="row-span-2 flex flex-col items-center justify-center px-4 py-4 border-r bg-muted/30">
           <Monitor className="h-5 w-5 mb-1.5 text-muted-foreground" />

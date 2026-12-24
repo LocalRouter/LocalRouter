@@ -2,6 +2,7 @@ import { useMemo, useSyncExternalStore } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { toast } from 'sonner'
 import { listenSafe } from '@/hooks/useTauriListener'
+import { isPhoneSystem, phoneApp } from '@/lib/host'
 import { isSameMachine, ServerConnectionStore } from '@/lib/server-connection'
 import type { BackgroundService, ConnectionStatus, DetectedServer, ServerEntry, SwitchServerParams } from '@/types/tauri-commands'
 import { errorMessage } from '@/utils/errors'
@@ -70,6 +71,10 @@ export function useServerConnection() {
       serverName: status?.server_name || current?.name || 'Built-in server',
       /** The server runs on the machine this window is on. */
       sameMachine: isSameMachine(status),
+      /** Folders of the server can be shown on this screen. */
+      canOpenFolders: isSameMachine(status) && phoneApp() === null,
+      /** The server runs on a phone, which lets it start no other programs. */
+      serverOnPhone: isPhoneSystem(status?.os),
     }
   }, [state])
 }

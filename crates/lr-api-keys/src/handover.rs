@@ -17,8 +17,9 @@ use lr_types::AppResult;
 const MARKER: &str = "secrets-in-file";
 
 /// Whether credentials belong into `secrets_file` instead of the keyring.
+/// Android has none, and keeps the files of an app from all others.
 pub fn uses_file(secrets_file: &Path) -> bool {
-    cfg!(target_os = "linux") && is_marked(secrets_file)
+    cfg!(target_os = "android") || cfg!(target_os = "linux") && is_marked(secrets_file)
 }
 
 fn is_marked(secrets_file: &Path) -> bool {

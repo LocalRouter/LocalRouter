@@ -2,8 +2,8 @@ import { SectionedText } from "@/components/shared/SectionedText"
 import { PagedItems } from "@/components/shared/PagedItems"
 import { useState, useEffect } from "react"
 import { invoke } from "@tauri-apps/api/core"
-import type { CancelElicitationParams, ElicitationDetails, GetElicitationDetailsParams, ShowApprovalPopupParams, ShowApprovalPopupResult, SubmitElicitationResponseParams } from "@/types/tauri-commands"
-import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow"
+import type { CancelElicitationParams, ElicitationDetails, GetElicitationDetailsParams, SubmitElicitationResponseParams } from "@/types/tauri-commands"
+import { useApprovalWindow } from "@/lib/approval-window"
 import { LogicalSize } from "@tauri-apps/api/dpi"
 import { Button } from "@/components/ui/Button"
 import { Input } from "@/components/ui/Input"
@@ -86,6 +86,7 @@ function SchemaField({ name, schema, value, onChange }: {
 }
 
 export function ElicitationForm() {
+  const approvalWindow = useApprovalWindow()
   const [details, setDetails] = useState<ElicitationDetails | null>(null)
   const [loading, setLoading] = useState(true)
   const [submitting, setSubmitting] = useState(false)
@@ -96,8 +97,7 @@ export function ElicitationForm() {
   useEffect(() => {
     const loadDetails = async () => {
       try {
-        const window = getCurrentWebviewWindow()
-        const label = window.label
+        const label = approvalWindow.label
         const requestId = label.replace("elicitation-form-", "")
 
         const result = await invoke<ElicitationDetails>("get_elicitation_details", { requestId } satisfies GetElicitationDetailsParams)
@@ -119,10 +119,9 @@ export function ElicitationForm() {
         const height = Math.min(500, 220 + fieldCount * 40)
 
         // Resize and show window
-        const win = getCurrentWebviewWindow()
-        await win.setSize(new LogicalSize(400, height))
-        await win.center()
-        await invoke<ShowApprovalPopupResult>("show_approval_popup", {} satisfies ShowApprovalPopupParams)
+        await approvalWindow.setSize(new LogicalSize(400, height))
+        await approvalWindow.center()
+        await approvalWindow.present()
       } catch (err) {
         console.error("Failed to load elicitation details:", err)
         setError(typeof err === "string" ? err : "Failed to load elicitation details")
@@ -143,13 +142,11 @@ export function ElicitationForm() {
       if (timer) clearTimeout(timer)
       timer = setTimeout(() => setButtonsReady(true), 500)
     }
-
-    const win = getCurrentWebviewWindow()
-    win.isFocused().then((focused) => {
+    approvalWindow.isFocused().then((focused) => {
       if (focused) startTimer()
     })
 
-    const unlistenPromise = win.onFocusChanged(({ payload: focused }) => {
+    const unlistenPromise = approvalWindow.onFocusChanged(({ payload: focused }) => {
       if (focused) startTimer()
     })
 
@@ -167,7 +164,7 @@ export function ElicitationForm() {
         requestId: details.request_id,
         data: formData,
       } satisfies SubmitElicitationResponseParams)
-      await getCurrentWebviewWindow().close()
+      await approvalWindow.close()
     } catch (err) {
       console.error("Failed to submit elicitation:", err)
       setError(typeof err === "string" ? err : "Failed to submit response")
@@ -180,7 +177,7 @@ export function ElicitationForm() {
     setSubmitting(true)
     try {
       await invoke("cancel_elicitation", { requestId: details.request_id } satisfies CancelElicitationParams)
-      await getCurrentWebviewWindow().close()
+      await approvalWindow.close()
     } catch (err) {
       console.error("Failed to cancel elicitation:", err)
       setError(typeof err === "string" ? err : "Failed to cancel")
@@ -190,7 +187,7 @@ export function ElicitationForm() {
 
   if (loading) {
     return (
-      <div className="flex items-center justify-center h-screen bg-background p-4">
+      <div className="flex items-center justify-center h-full bg-background p-4">
         <div className="text-muted-foreground text-sm">Loading...</div>
       </div>
     )
@@ -198,7 +195,7 @@ export function ElicitationForm() {
 
   if (error || !details) {
     return (
-      <div className="flex flex-col h-screen bg-background p-4">
+      <div className="flex flex-col h-full bg-background p-4">
         <p className="text-sm text-destructive text-center">{error || "Request not found"}</p>
       </div>
     )
@@ -209,7 +206,7 @@ export function ElicitationForm() {
   const disabled = !buttonsReady || submitting
 
   return (
-    <div className="flex flex-col h-screen bg-background overflow-hidden">
+    <div className="flex flex-col h-full bg-background overflow-hidden">
       <div className="flex flex-col flex-1 p-4 overflow-hidden">
         {/* Header */}
         <div className="mb-3 flex-shrink-0">

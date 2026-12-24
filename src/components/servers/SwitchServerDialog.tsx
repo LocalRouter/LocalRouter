@@ -9,6 +9,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog"
+import { thisDevice } from "@/lib/host"
 import { serverConnection, useServerConnection } from "@/hooks/useServerConnection"
 
 /** Confirms leaving the built-in server, which stops its gateway. */
@@ -27,7 +28,7 @@ export function SwitchServerDialog() {
         <AlertDialogHeader>
           <AlertDialogTitle>Switch to {name}?</AlertDialogTitle>
           <AlertDialogDescription>
-            This stops the server built into this app. Apps that use this computer’s gateway lose the LLM API and MCP
+            This stops the server built into this app. Apps that use this {thisDevice()}’s gateway lose the LLM API and MCP
             until you switch back. Its settings are kept.
           </AlertDialogDescription>
         </AlertDialogHeader>

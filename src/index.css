@@ -84,6 +84,22 @@
   }
 }
 
+/* Actions that a mouse reveals are always shown where there is none. */
+@media (hover: none) {
+  .group .opacity-0[class*="group-hover:opacity-"] {
+    opacity: 0.7;
+  }
+}
+
+/* iPhones zoom the page into a field whose text is smaller than this. */
+@supports (-webkit-touch-callout: none) {
+  input,
+  textarea,
+  select {
+    font-size: 16px !important;
+  }
+}
+
 #root {
   position: fixed;
   top: 0;

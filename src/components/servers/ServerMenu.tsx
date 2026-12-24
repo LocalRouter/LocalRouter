@@ -9,6 +9,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import { browserSession, isBrowserUi } from "@/browser/environment"
+import { thisDevice } from "@/lib/host"
 import { serverConnection, useServerConnection } from "@/hooks/useServerConnection"
 import { grantsLabel, statusLabel } from "@/lib/server-connection"
 import { ServerKindIcon, serverSubtitle } from "./server-status"
@@ -68,7 +69,7 @@ export function ServerMenu({ children, onManageServers, side = "bottom", align =
           >
             <MonitorCheck className="mr-2 h-4 w-4 shrink-0 text-muted-foreground" />
             <div className="min-w-0 flex-1">
-              <div>Connect to the server running on this computer</div>
+              <div>Connect to the server running on this {thisDevice()}</div>
               <div className="truncate text-xs text-muted-foreground">
                 {detected.url} · LocalRouter {detected.version}
               </div>

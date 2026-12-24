@@ -48,22 +48,31 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 tauri = { workspace = true }
-tauri-plugin-autostart = "2"
 tauri-plugin-dialog = { workspace = true }
 tauri-plugin-process = "2"
 tauri-plugin-shell = { workspace = true }
-tauri-plugin-updater = "2.9"
 clap = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }
 parking_lot = { workspace = true }
 notify = { workspace = true }
 image = { workspace = true, features = ["ico", "jpeg", "gif", "webp"] }
-arboard = { workspace = true }
 base64 = { workspace = true }
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-autostart = "2"
+tauri-plugin-updater = "2.9"
+arboard = { workspace = true }
 # Probing the Linux tray backend library before the tray is built
 # (see ui::tray_support).
 libloading = "0.8"
+
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+tauri-plugin-clipboard-manager = "2"
+tauri-plugin-notification = "2"
+
+[target.'cfg(target_os = "android")'.dependencies]
+paranoid-android = "0.2"
 
 # Talking to the NSStatusItem directly (see ui::tray) so the
 # menu bar icon can be sized before it is installed, and reading the run loop

@@ -86,6 +86,9 @@ background service**. A server can also run on another machine (`localrouterd`),
 controlled from the desktop app or a browser. See
 [Running LocalRouter as a separate server](docs/REMOTE_SERVER.md).
 
+LocalRouter also runs on Android and iOS, both as a server on the phone and to
+control one on a computer. See [LocalRouter on a phone](docs/MOBILE.md).
+
 ---
 
 ## Development

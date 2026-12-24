@@ -33,7 +33,7 @@ interface ClientMemoryTabProps {
 }
 
 export function ClientMemoryTab({ client, onUpdate }: ClientMemoryTabProps) {
-  const { sameMachine } = useServerConnection()
+  const { canOpenFolders } = useServerConnection()
   const [memoryEnabled, setMemoryEnabled] = useState<boolean | null>(null)
   const [memoryConfig, setMemoryConfig] = useState<MemoryConfig | null>(null)
   const [loading, setLoading] = useState(true)
@@ -129,7 +129,7 @@ export function ClientMemoryTab({ client, onUpdate }: ClientMemoryTabProps) {
         {memoryEnabled && (
           <CardContent className="pt-0">
             <div className="flex gap-2">
-              {sameMachine && (
+              {canOpenFolders && (
                 <Button
                   variant="outline"
                   size="sm"

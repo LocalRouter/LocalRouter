@@ -1,0 +1,14 @@
+{
+  "$schema": "../gen/schemas/mobile-schema.json",
+  "identifier": "main",
+  "description": "What the app's page may do",
+  "windows": ["main"],
+  "platforms": ["android", "iOS"],
+  "permissions": [
+    "core:default",
+    "process:default",
+    "dialog:allow-open",
+    "shell:allow-open",
+    "notification:default"
+  ]
+}

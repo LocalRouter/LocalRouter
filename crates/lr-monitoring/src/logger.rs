@@ -211,7 +211,7 @@ impl AccessLogger {
     ///
     /// This is the canonical implementation - use this everywhere to avoid inconsistencies.
     pub fn get_log_directory() -> AppResult<PathBuf> {
-        #[cfg(target_os = "linux")]
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             // Use user's home directory for logs (consistent with config location)
             // Follows XDG conventions: ~/.local/share/localrouter/logs
@@ -245,13 +245,6 @@ impl AccessLogger {
             Ok(PathBuf::from(local_app_data)
                 .join("LocalRouter")
                 .join("logs"))
-        }
-
-        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-        {
-            Err(AppError::Internal(
-                "Unsupported operating system".to_string(),
-            ))
         }
     }
 

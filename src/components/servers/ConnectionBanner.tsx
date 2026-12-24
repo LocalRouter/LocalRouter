@@ -62,7 +62,7 @@ export function ConnectionBanner({ onManageServers }: { onManageServers: () => v
           onClick={() => void serverConnection.requestSwitch({ id: status.server_id })}
         >
           <RefreshCw className={cn("mr-1.5 h-3 w-3", switchingTo === status.server_id && "animate-spin")} />
-          Retry
+          {status.kind === "builtin" ? "Start" : "Retry"}
         </Button>
         {!isBrowserUi() && <ServerMenu onManageServers={onManageServers} align="end">
           <Button variant="outline" disabled={switchingTo !== null}>

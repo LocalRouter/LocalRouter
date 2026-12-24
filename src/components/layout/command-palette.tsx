@@ -28,7 +28,7 @@ import {
   CommandShortcut,
 } from "@/components/ui/command"
 import { serverConnection, useServerConnection } from "@/hooks/useServerConnection"
-import { isBrowserUi } from "@/browser/environment"
+import { isDesktopApp } from "@/lib/host"
 import { ServerKindIcon, serverSubtitle } from "@/components/servers/server-status"
 import type { View } from "./sidebar"
 import { MCP_SERVER_TEMPLATES } from "@/components/mcp/McpServerTemplates"
@@ -71,7 +71,7 @@ export function CommandPalette({
   mcpServers = [],
   strategies: _strategies = [], // DEPRECATED: Strategy UI hidden
 }: CommandPaletteProps) {
-  const { servers, currentId } = useServerConnection()
+  const { servers, currentId, serverOnPhone } = useServerConnection()
   const otherServers = servers.filter((server) => server.id !== currentId)
 
   const runCommand = React.useCallback(
@@ -138,13 +138,13 @@ export function CommandPalette({
             <span>Skills</span>
             <CommandShortcut>⌘5</CommandShortcut>
           </CommandItem>
-          <CommandItem
+          {!serverOnPhone && <CommandItem
             onSelect={() => runCommand(() => onViewChange('coding-agents'))}
           >
             <CodingAgentsIcon className="mr-2 h-4 w-4" />
             <span>Coding Agents</span>
             <CommandShortcut>⌘6</CommandShortcut>
-          </CommandItem>
+          </CommandItem>}
           <CommandItem
             onSelect={() => runCommand(() => onViewChange('guardrails'))}
           >
@@ -171,7 +171,7 @@ export function CommandPalette({
 
         {/* Settings shortcuts */}
         <CommandGroup heading="Settings">
-          {!isBrowserUi() && <CommandItem
+          {isDesktopApp() && <CommandItem
             onSelect={() => runCommand(() => onViewChange('settings', 'updates'))}
           >
             <RefreshCw className="mr-2 h-4 w-4" />

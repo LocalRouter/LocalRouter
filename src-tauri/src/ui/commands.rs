@@ -9,7 +9,9 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, State};
 
-use super::{popup_activation, tray};
+#[cfg(desktop)]
+use super::popup_activation;
+use super::tray;
 use crate::backend::service::{running_local_server, BackgroundService};
 use crate::backend::{Backend, ConnectionStatus, ServerEntry, ServerKind, SERVERS_CHANGED};
 
@@ -251,6 +253,10 @@ pub async fn remove_server(
 pub async fn detect_local_server(
     backend: State<'_, Arc<Backend>>,
 ) -> Result<Option<DetectedServer>, String> {
+    // On a phone only the built-in server can be found, which is in the list.
+    if cfg!(mobile) {
+        return Ok(None);
+    }
     let Some(endpoint) = running_local_server().await else {
         return Ok(None);
     };
@@ -281,8 +287,12 @@ pub async fn switch_server(id: String, backend: State<'_, Arc<Backend>>) -> Resu
 #[tauri::command]
 pub async fn get_background_service(
     backend: State<'_, Arc<Backend>>,
-) -> Result<BackgroundService, String> {
-    backend.background_service().await
+) -> Result<Option<BackgroundService>, String> {
+    // A phone has none.
+    if cfg!(mobile) {
+        return Ok(None);
+    }
+    backend.background_service().await.map(Some)
 }
 
 /// Move the server of this computer into the background service.
@@ -334,6 +344,9 @@ pub async fn resume_after_failed_update(backend: State<'_, Arc<Backend>>) -> Res
 // This app and machine
 // ---------------------------------------------------------------------------
 
+#[cfg(mobile)]
+const NOT_ON_A_PHONE: &str = "This is not possible on a phone";
+
 /// Enable or disable launching LocalRouter at login.
 ///
 /// Updates the OS launch mechanism (macOS LaunchAgent, Windows registry,
@@ -344,6 +357,17 @@ pub async fn set_start_on_boot(
     backend: State<'_, Arc<Backend>>,
     app: AppHandle,
 ) -> Result<(), String> {
+    #[cfg(mobile)]
+    {
+        let _ = (enabled, backend, app);
+        Err(NOT_ON_A_PHONE.into())
+    }
+    #[cfg(desktop)]
+    set_autolaunch(enabled, &backend, &app).await
+}
+
+#[cfg(desktop)]
+async fn set_autolaunch(enabled: bool, backend: &Backend, app: &AppHandle) -> Result<(), String> {
     use tauri_plugin_autostart::ManagerExt;
 
     let autolaunch = app.autolaunch();
@@ -494,6 +518,17 @@ pub async fn reveal_path(path: String, backend: State<'_, Arc<Backend>>) -> Resu
 /// Copy a base64-encoded PNG image to the system clipboard
 #[tauri::command]
 pub async fn copy_image_to_clipboard(image_base64: String) -> Result<(), String> {
+    #[cfg(mobile)]
+    {
+        let _ = image_base64;
+        Err(NOT_ON_A_PHONE.into())
+    }
+    #[cfg(desktop)]
+    copy_image(image_base64)
+}
+
+#[cfg(desktop)]
+fn copy_image(image_base64: String) -> Result<(), String> {
     use arboard::Clipboard;
     use image::ImageReader;
     use std::io::Cursor;
@@ -523,6 +558,7 @@ pub async fn copy_image_to_clipboard(image_base64: String) -> Result<(), String>
     Ok(())
 }
 
+#[cfg(desktop)]
 pub fn copy_text(text: String) -> Result<(), String> {
     arboard::Clipboard::new()
         .and_then(|mut clipboard| clipboard.set_text(text))
@@ -531,8 +567,17 @@ pub fn copy_text(text: String) -> Result<(), String> {
 
 /// Copy text to the system clipboard
 #[tauri::command]
-pub async fn copy_text_to_clipboard(text: String) -> Result<(), String> {
-    copy_text(text)
+pub async fn copy_text_to_clipboard(text: String, app: AppHandle) -> Result<(), String> {
+    #[cfg(mobile)]
+    {
+        use tauri_plugin_clipboard_manager::ClipboardExt;
+        app.clipboard().write_text(text).map_err(|e| e.to_string())
+    }
+    #[cfg(desktop)]
+    {
+        let _ = app;
+        copy_text(text)
+    }
 }
 
 /// Get update configuration
@@ -595,6 +640,12 @@ pub async fn get_install_source() -> Result<InstallSourceInfo, String> {
 /// This is called by the frontend after it performs an update check
 #[tauri::command]
 pub async fn mark_update_check_performed(backend: State<'_, Arc<Backend>>) -> Result<(), String> {
+    #[cfg(mobile)]
+    {
+        let _ = backend;
+        Ok(())
+    }
+    #[cfg(desktop)]
     crate::updater::save_last_check_timestamp(&backend.settings().await?).await
 }
 
@@ -631,6 +682,13 @@ pub fn set_update_notification(app: AppHandle, available: bool) {
 /// Present the invoking approval window with its native activation lifecycle.
 #[tauri::command]
 pub async fn show_approval_popup(window: tauri::WebviewWindow) -> Result<(), String> {
+    // On a phone the page shows its approvals itself.
+    #[cfg(mobile)]
+    {
+        let _ = window;
+        Ok(())
+    }
+    #[cfg(desktop)]
     popup_activation::show(window).await
 }
 

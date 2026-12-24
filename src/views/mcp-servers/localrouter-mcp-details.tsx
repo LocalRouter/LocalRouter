@@ -39,7 +39,7 @@ export function LocalRouterMcpDetails({ onClients }: { onClients: () => void }) 
 
   return (
     <ScrollArea className="h-full">
-      <div className="p-6 space-y-6">
+      <div className="p-3 md:p-6 space-y-6">
         <header className="flex items-start justify-between gap-4">
           <div className="flex items-center gap-3">
             <Logo className="h-8 w-8 shrink-0" />

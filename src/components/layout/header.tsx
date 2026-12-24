@@ -1,4 +1,4 @@
-import { Search, HelpCircle, Sun, Moon, Monitor, Github } from "lucide-react"
+import { EllipsisVertical, Search, HelpCircle, Sun, Moon, Monitor, Github } from "lucide-react"
 import { Button } from "@/components/ui/Button"
 import {
   DropdownMenu,
@@ -9,23 +9,36 @@ import {
 import { useTheme } from "@/hooks/use-theme"
 import { open } from "@tauri-apps/plugin-shell"
 import { BugReportDialog } from "@/components/layout/BugReportDialog"
+import { ServerSwitcher } from "@/components/servers"
+import { useNarrow } from "@/hooks/use-narrow"
 
 interface HeaderProps {
   onOpenCommandPalette: () => void
+  onManageServers: () => void
 }
 
-export function Header({ onOpenCommandPalette }: HeaderProps) {
+const REPOSITORY = "https://github.com/LocalRouter/LocalRouter"
+const HELP = "https://localrouter.ai/docs"
+
+export function Header({ onOpenCommandPalette, onManageServers }: HeaderProps) {
   const { theme, effectiveTheme, setTheme } = useTheme()
+  const narrow = useNarrow()
 
   return (
-    <header className="flex h-12 items-center justify-between border-b px-4">
+    <header className="flex h-12 shrink-0 items-center justify-between border-b px-2 md:px-4">
       {/* Left side - Title (could show breadcrumbs/view name) */}
-      <div className="flex items-center gap-2">
-        <h1 className="text-sm font-semibold">LocalRouter</h1>
-      </div>
+      {narrow ? (
+        <div className="min-w-0 max-w-64 flex-1">
+          <ServerSwitcher expanded onManageServers={onManageServers} />
+        </div>
+      ) : (
+        <div className="flex items-center gap-2">
+          <h1 className="text-sm font-semibold">LocalRouter</h1>
+        </div>
+      )}
 
       {/* Right side - Search and actions */}
-      <div className="flex items-center gap-2">
+      <div className="flex shrink-0 items-center md:gap-2">
         {/* Search button */}
         <Button
           variant="outline"
@@ -85,17 +98,40 @@ export function Header({ onOpenCommandPalette }: HeaderProps) {
         {/* Bug Report */}
         <BugReportDialog />
 
-        {/* GitHub */}
-        <Button variant="ghost" size="icon" onClick={() => open("https://github.com/LocalRouter/LocalRouter")}>
-          <Github className="h-4 w-4" />
-          <span className="sr-only">GitHub repository</span>
-        </Button>
+        {narrow ? (
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button variant="ghost" size="icon">
+                <EllipsisVertical className="h-4 w-4" />
+                <span className="sr-only">Links</span>
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuItem onClick={() => open(REPOSITORY)}>
+                <Github className="mr-2 h-4 w-4" />
+                GitHub repository
+              </DropdownMenuItem>
+              <DropdownMenuItem onClick={() => open(HELP)}>
+                <HelpCircle className="mr-2 h-4 w-4" />
+                Help
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        ) : (
+          <>
+            {/* GitHub */}
+            <Button variant="ghost" size="icon" onClick={() => open(REPOSITORY)}>
+              <Github className="h-4 w-4" />
+              <span className="sr-only">GitHub repository</span>
+            </Button>
 
-        {/* Help */}
-        <Button variant="ghost" size="icon" onClick={() => open("https://localrouter.ai/docs")}>
-          <HelpCircle className="h-4 w-4" />
-          <span className="sr-only">Help</span>
-        </Button>
+            {/* Help */}
+            <Button variant="ghost" size="icon" onClick={() => open(HELP)}>
+              <HelpCircle className="h-4 w-4" />
+              <span className="sr-only">Help</span>
+            </Button>
+          </>
+        )}
       </div>
     </header>
   )

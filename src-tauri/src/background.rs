@@ -27,7 +27,7 @@ pub fn run(context: tauri::Context) -> anyhow::Result<()> {
         ..ControlOptions::default()
     };
     // Elsewhere the system sends a signal.
-    let stop_file = cfg!(windows).then(|| stop_file(&dir));
+    let stop_file = cfg!(any(windows, target_os = "android")).then(|| stop_file(&dir));
     lr_core::service::run(options, stop_file, |_| info!("The background service runs"))
         .inspect_err(|e| error!("{START_FAILED}{e}"))
 }
@@ -48,7 +48,7 @@ fn init_logging(path: &std::path::Path) {
     tracing_subscriber::registry()
         .with(filter)
         .with(file)
-        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+        .with(crate::console_log())
         .init();
     if let Some(e) = failed {
         error!("Cannot write {}: {e}", path.display());
@@ -71,4 +71,10 @@ impl UiAssets for EmbeddedUi {
             bytes: bytes.into(),
         })
     }
+}
+
+/// Ask the server that runs in this mode to stop, where there are no signals.
+pub fn request_stop() -> Result<(), String> {
+    let dir = lr_utils::paths::config_dir().map_err(|e| e.to_string())?;
+    lr_service::stop::request(&stop_file(&dir))
 }

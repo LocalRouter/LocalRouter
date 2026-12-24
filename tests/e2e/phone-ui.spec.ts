@@ -1,0 +1,176 @@
+import { expect, test, type Page } from '@playwright/test'
+
+/** Makes the demo behave like the phone app, whose server runs on the phone. */
+async function asPhoneApp(page: Page, answers: Record<string, unknown> = {}) {
+  await page.addInitScript((answers) => {
+    const mark = () => document.documentElement?.setAttribute('data-phone-app', 'android')
+    mark()
+    new MutationObserver(mark).observe(document, { childList: true })
+    let handler: ((cmd: string, args: unknown) => unknown) | undefined
+    Object.defineProperty(Window.prototype, '__TAURI_IPC_HANDLER__', {
+      get: () => handler,
+      set: (original: typeof handler) => {
+        handler = (cmd, args) => (cmd in answers ? answers[cmd] : original!(cmd, args))
+      },
+    })
+  }, {
+    get_background_service: null,
+    detect_local_server: null,
+    get_connection_status: {
+      server_id: 'builtin', server_name: 'Built-in server', kind: 'builtin', state: 'connected', error: null,
+      version: '1.0.0', os: 'android', same_machine: true, grants: null,
+    },
+    ...answers,
+  })
+}
+
+const bar = (page: Page) => page.getByRole('navigation', { name: 'Views' })
+const goBack = (page: Page) => page.evaluate(() => window.__LOCALROUTER_BACK__!())
+const openMenu = async (page: Page) => {
+  await bar(page).getByRole('button', { name: 'More' }).click()
+  return page.getByRole('region', { name: 'Menu' })
+}
+/** Nothing of the page is wider than the screen. */
+const expectFits = async (page: Page) =>
+  expect(await page.locator('main').evaluate((main) => main.scrollWidth - main.clientWidth)).toBe(0)
+
+test('the main views are in reach and fit the screen', async ({ page }) => {
+  await page.goto('/demo')
+  for (const [button, heading] of [['Clients', 'Clients'], ['LLMs', 'LLM Providers'], ['MCPs', 'MCP'], ['Dashboard', 'Dashboard']]) {
+    await bar(page).getByRole('button', { name: button }).click()
+    await expect(page.locator('main').getByRole('heading', { name: heading, exact: true }).first()).toBeVisible()
+    await expect(bar(page).getByRole('button', { name: button })).toHaveAttribute('aria-current', 'page')
+    await expectFits(page)
+  }
+})
+
+test('the menu leads to the other views and closes', async ({ page }) => {
+  await page.goto('/demo')
+  const menu = await openMenu(page)
+  await menu.getByRole('button', { name: 'Settings' }).click()
+  await expect(page.getByRole('heading', { name: 'Settings', exact: true })).toBeVisible()
+  await expect(menu).toHaveAttribute('inert', '')
+  await openMenu(page)
+  expect(await goBack(page)).toBe(true)
+  await expect(menu).toHaveAttribute('inert', '')
+  await expect(page.getByRole('heading', { name: 'Settings', exact: true })).toBeVisible()
+  // To the dashboard, where nothing is left to go back to.
+  expect(await goBack(page)).toBe(true)
+  await expect(page.getByRole('heading', { name: 'Dashboard', exact: true })).toBeVisible()
+  expect(await goBack(page)).toBe(false)
+})
+
+test('a list gives way to the selected item', async ({ page }) => {
+  await page.goto('/demo')
+  await bar(page).getByRole('button', { name: 'LLMs' }).click()
+  await page.getByRole('tab', { name: 'All Models' }).click()
+  const search = page.getByPlaceholder('Search models...')
+  await page.getByText('gpt-4o-mini', { exact: true }).first().click()
+  await expect(search).toBeHidden()
+  await expect(page.getByRole('heading', { name: 'gpt-4o-mini' })).toBeVisible()
+  await page.getByRole('button', { name: 'Back', exact: true }).click()
+  await expect(search).toBeVisible()
+})
+
+test('going back closes a dialog first', async ({ page }) => {
+  await page.goto('/demo')
+  await bar(page).getByRole('button', { name: 'MCPs' }).click()
+  await page.getByTitle('Add MCP').click()
+  await expect(page.getByRole('dialog')).toBeVisible()
+  expect(await goBack(page)).toBe(true)
+  await expect(page.getByRole('dialog')).toBeHidden()
+  await expect(page.getByRole('heading', { name: 'MCP', exact: true })).toBeVisible()
+})
+
+test('the phone app leaves out what only a computer has', async ({ page }) => {
+  await asPhoneApp(page)
+  await page.goto('/demo')
+  const switcher = page.getByRole('button', { name: /^Server: / })
+  await switcher.click()
+  await expect(page.getByRole('menuitem', { name: /Built-in server/ })).toContainText('Runs on this phone, also while the app is closed')
+  await page.keyboard.press('Escape')
+
+  const menu = await openMenu(page)
+  await menu.getByRole('button', { name: 'Settings' }).click()
+  await expect(page.getByRole('tab', { name: 'Health Checks' })).toBeVisible()
+  await expect(page.getByRole('tab', { name: 'Updates' })).toHaveCount(0)
+  await expect(page.getByRole('tab', { name: 'Appearance' })).toHaveCount(0)
+  await expect(page.getByText('Start LocalRouter at login')).toHaveCount(0)
+  await page.getByRole('tab', { name: 'Servers' }).click()
+  await expect(page.getByText('Background service')).toHaveCount(0)
+})
+
+test('a server on a phone is not offered programs to run', async ({ page }) => {
+  await asPhoneApp(page)
+  await page.goto('/demo')
+  await bar(page).getByRole('button', { name: 'MCPs' }).click()
+  await expect(page.getByText('Marketplace', { exact: true }).first()).toBeVisible()
+  await expect(page.locator('main').getByText('Coding Agents')).toHaveCount(0)
+  await page.getByTitle('Add MCP').click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog.getByText('Only MCP servers reached over the network')).toBeVisible()
+  await expect(dialog.getByText('Everything Demo')).toHaveCount(0)
+  await dialog.getByRole('tab', { name: 'Custom' }).click()
+  await expect(dialog.getByRole('option', { name: /STDIO/ })).toHaveCount(0)
+  await goBack(page)
+  await bar(page).getByRole('button', { name: 'LLMs' }).click()
+  await page.locator('main button:has(svg.lucide-plus)').first().click()
+  await expect(dialog.getByText('Local Providers', { exact: true })).toBeVisible()
+  await expect(dialog.getByText('Local Embedded Providers')).toHaveCount(0)
+})
+
+test('a phone controlling a computer has the computer’s features', async ({ page }) => {
+  await asPhoneApp(page, {
+    get_connection_status: {
+      server_id: 'home', server_name: 'Home server', kind: 'remote', state: 'connected', error: null,
+      version: '1.0.0', os: 'macos', same_machine: false, grants: null,
+    },
+  })
+  await page.goto('/demo')
+  await bar(page).getByRole('button', { name: 'MCPs' }).click()
+  await expect(page.locator('main').getByText('Coding Agents')).toBeVisible()
+})
+
+test('a stopped server is explained and can be started', async ({ page }) => {
+  await asPhoneApp(page, {
+    get_connection_status: {
+      server_id: 'builtin', server_name: 'Built-in server', kind: 'builtin', state: 'disconnected', error: 'refused',
+      version: '1.0.0', os: 'android', same_machine: true, grants: null,
+    },
+  })
+  await page.goto('/demo')
+  const alert = page.getByRole('alert').filter({ hasText: 'The server on this phone is stopped' })
+  await expect(alert.getByRole('button', { name: 'Start' })).toBeVisible()
+})
+
+const approval = (id: string) => ({
+  request_id: id, client_id: 'c', client_name: 'Notes app', tool_name: 'send_mail', server_name: 'mail',
+  arguments_preview: '{"to":"someone"}', timeout_seconds: 60, created_at_secs_ago: 0,
+})
+
+test('approvals are answered on the page, one after the other', async ({ page }, testInfo) => {
+  await asPhoneApp(page, {
+    list_pending_approvals: ['one', 'two'].map((request_id) => ({ kind: 'firewall', request_id, notify_only: false })),
+    get_firewall_approval_details: approval('one'),
+  })
+  await page.goto('/demo')
+  const card = page.getByRole('alertdialog', { name: 'Approval required' })
+  await expect(card).toContainText('Notes app')
+  await expect(page.getByText('1 more waiting')).toBeVisible()
+  const box = (await card.boundingBox())!
+  expect(box.x).toBeGreaterThanOrEqual(0)
+  expect(box.x + box.width).toBeLessThanOrEqual(412)
+  await page.screenshot({ path: testInfo.outputPath('approval.png') })
+  // Neither answers it nor moves the page behind it.
+  expect(await goBack(page)).toBe(true)
+  await expect(card).toBeVisible()
+  // Its menu opens above it.
+  await card.getByRole('button', { name: /Allow/ }).locator('xpath=following-sibling::button').click()
+  await page.getByRole('menuitem').first().click({ trial: true })
+  await page.keyboard.press('Escape')
+  await card.getByRole('button', { name: 'Deny' }).first().click()
+  await expect(page.getByText('1 more waiting')).toBeHidden()
+  await expect(card).toBeVisible()
+  await card.getByRole('button', { name: 'Deny' }).first().click()
+  await expect(card).toBeHidden()
+})

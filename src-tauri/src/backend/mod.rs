@@ -5,6 +5,8 @@
 //! commands go to [`Backend::invoke`], and its events arrive in
 //! [`Backend::deliver`]. Neither side can tell the two kinds apart.
 
+#[cfg(target_os = "android")]
+mod phone;
 mod relay;
 pub mod service;
 mod store;
@@ -15,6 +17,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use lr_config::ConfigManager;
 use lr_control::{Client, ClientError, EndpointFile, Grant, InvokeError, ServerInfo, Target};
+#[cfg(not(target_os = "android"))]
 use lr_core::api::ControlOptions;
 use lr_core::control::approvals::{
     ApprovalClosed, ApprovalKind, ApprovalRequest, APPROVAL_CLOSED, APPROVAL_REQUESTED,
@@ -23,6 +26,7 @@ use lr_core::control::approvals::{
 use lr_core::control::tray::{TrayPlatformInfo, TRAY_MENU_CHANGED, TRAY_PRESENTATION_CHANGED};
 use lr_core::host::{AppHandle as CoreHandle, TrayWatch};
 use lr_core::Core;
+#[cfg(not(target_os = "android"))]
 use lr_events::EventSink;
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -39,6 +43,12 @@ pub const SERVERS_CHANGED: &str = "servers-changed";
 
 /// Pause before reconnecting, doubled up to the second value.
 const RETRY: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(30));
+
+/// What the user calls the device this app runs on.
+pub const DEVICE: &str = if cfg!(mobile) { "phone" } else { "computer" };
+
+/// Whether the built-in server runs in a process of its own; see `phone`.
+const BUILTIN_IS_APART: bool = cfg!(target_os = "android");
 
 /// Events that make every view load its data again.
 const RELOAD_EVENTS: [&str; 15] = [
@@ -109,7 +119,7 @@ impl ConnectionStatus {
             os: Some(info.os.clone()),
             // A loopback address may be a tunnel, and a container may have
             // been given this machine's identity.
-            same_machine: entry.kind == ServerKind::Local
+            same_machine: entry.kind != ServerKind::Remote
                 || (info.name == lr_core::host_name()
                     && info.machine.is_some()
                     && info.machine == lr_utils::machine::id()),
@@ -136,6 +146,7 @@ impl ConnectionStatus {
 enum Route {
     /// The server is starting; commands wait.
     Starting,
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     Builtin(CoreHandle),
     Remote(Client),
     Unavailable(String),
@@ -144,6 +155,7 @@ enum Route {
 /// What must be ended before another server takes over.
 enum Session {
     None,
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     Builtin {
         core: Core,
         _tray: Option<TrayWatch>,
@@ -173,10 +185,13 @@ pub struct Backend {
 fn target(store: &ServerStore, entry: &ServerEntry) -> Result<Target, ClientError> {
     let unreachable = |message: String| ClientError::Unreachable(message);
     match entry.kind {
-        ServerKind::Builtin => Err(unreachable("the built-in server has no address".into())),
-        ServerKind::Local => {
-            let endpoint = local_endpoint()
-                .ok_or_else(|| unreachable("no LocalRouter server runs on this computer".into()))?;
+        ServerKind::Builtin if !BUILTIN_IS_APART => {
+            Err(unreachable("the built-in server has no address".into()))
+        }
+        ServerKind::Builtin | ServerKind::Local => {
+            let endpoint = local_endpoint().ok_or_else(|| {
+                unreachable(format!("no LocalRouter server runs on this {DEVICE}"))
+            })?;
             Ok(Target {
                 url: endpoint.url,
                 token: endpoint.token,
@@ -272,7 +287,9 @@ impl Backend {
         let current = self.status();
         let same = current.server_id == entry.id;
         if entry.kind == ServerKind::Builtin {
-            if same && matches!(*self.session.lock(), Session::Builtin { .. }) {
+            let runs = matches!(*self.session.lock(), Session::Builtin { .. })
+                || BUILTIN_IS_APART && current.state == ConnectionState::Connected;
+            if same && runs {
                 return Ok(());
             }
             // Starts next to the current server, which is only left once
@@ -295,6 +312,10 @@ impl Backend {
             }
             self.set_route(Route::Starting);
             self.end_session(Session::None).await;
+            #[cfg(target_os = "android")]
+            if current.kind == ServerKind::Builtin {
+                crate::mobile::stop_server(&self.app)?;
+            }
             self.follow(entry.clone(), Some(entered));
         }
         self.switched(entry);
@@ -328,6 +349,7 @@ impl Backend {
         }
     }
 
+    #[cfg(not(target_os = "android"))]
     async fn start_builtin(self: &Arc<Self>, entry: &ServerEntry) -> Result<(), String> {
         let options = ControlOptions {
             ui: Some(Arc::new(WindowAssets(self.app.clone()))),
@@ -525,6 +547,19 @@ impl Backend {
         matches!(*self.route.borrow(), Route::Builtin(_) | Route::Remote(_))
     }
 
+    /// The user came back to the app on a phone, which cuts the connections of
+    /// an app that is not on screen.
+    #[cfg(mobile)]
+    pub async fn returned(self: &Arc<Self>) {
+        if let Session::Remote { retry, .. } = &*self.session.lock() {
+            retry.notify_one();
+        }
+        #[cfg(target_os = "ios")]
+        if let Route::Builtin(core) = self.route().await {
+            ios::revive_gateway(&core).await;
+        }
+    }
+
     /// The client of a server outside this app.
     pub async fn remote(&self) -> Option<Client> {
         match self.route().await {
@@ -696,9 +731,48 @@ async fn stay_connected(
     }
 }
 
+#[cfg(target_os = "ios")]
+mod ios {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use lr_core::host::AppHandle as CoreHandle;
+    use serde_json::{json, Value};
+    use tracing::{info, warn};
+
+    /// iOS takes the ports of an app it suspends. Open the gateway's again.
+    pub async fn revive_gateway(core: &CoreHandle) {
+        let Some(server) = core.try_state::<Arc<lr_server::ServerManager>>() else {
+            return;
+        };
+        if server.get_status() != lr_server::ServerStatus::Running {
+            // The user stopped it.
+            return;
+        }
+        let Some(port) = server.get_actual_port() else {
+            return;
+        };
+        let health = format!("http://127.0.0.1:{port}/health");
+        let answer = reqwest::Client::new()
+            .get(health)
+            .timeout(Duration::from_secs(2))
+            .send();
+        if answer.await.is_ok() {
+            return;
+        }
+        info!("The gateway lost its port while the app was away and restarts");
+        if let Err(e) = lr_core::dispatch::dispatch(core, "restart_server", json!({})).await {
+            let e: Value = serde_json::from_str(&e.into_json()).unwrap_or_default();
+            warn!("The gateway did not restart: {e}");
+        }
+    }
+}
+
 /// Events of the built-in server.
+#[cfg(not(target_os = "android"))]
 struct CoreEvents(Arc<Backend>);
 
+#[cfg(not(target_os = "android"))]
 impl EventSink for CoreEvents {
     fn emit_json(&self, event: &str, payload_json: String) {
         self.0.deliver(event, payload_json);
@@ -706,8 +780,10 @@ impl EventSink for CoreEvents {
 }
 
 /// The app's own frontend, for browsers.
+#[cfg(not(target_os = "android"))]
 struct WindowAssets(AppHandle);
 
+#[cfg(not(target_os = "android"))]
 impl lr_core::api::UiAssets for WindowAssets {
     fn get(&self, path: &str) -> Option<lr_core::api::UiFile> {
         let asset = self.0.asset_resolver().get(path.to_string())?;

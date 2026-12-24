@@ -7,7 +7,6 @@ use localrouter::backend::{Backend, ServerStore};
 use localrouter::instance::{self, Claim};
 use localrouter::{background, cli, ui, updater, utils};
 use parking_lot::Mutex;
-use tauri::ipc::{Invoke, InvokeBody, Response};
 use tauri::Manager;
 use tracing::{error, info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -114,7 +113,7 @@ fn run_gui_mode() -> anyhow::Result<()> {
             });
             Ok(())
         })
-        .invoke_handler(invoke_handler())
+        .invoke_handler(ui::invoke_handler())
         .on_window_event(|window, event| {
             ui::popup_activation::on_window_event(window, event);
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -158,34 +157,6 @@ fn run_gui_mode() -> anyhow::Result<()> {
         });
 
     Ok(())
-}
-
-/// Answers the frontend: commands about this app here, all others on the
-/// server it controls.
-fn invoke_handler() -> impl Fn(Invoke) -> bool + Send + Sync + 'static {
-    let host = ui::commands::handler();
-    move |invoke| {
-        if ui::commands::NAMES.contains(&invoke.message.command()) {
-            return host(invoke);
-        }
-        let Invoke {
-            message, resolver, ..
-        } = invoke;
-        let command = message.command().to_string();
-        let InvokeBody::Json(args) = message.payload().clone() else {
-            resolver.reject("Command arguments must be JSON");
-            return true;
-        };
-        let app = message.webview_ref().app_handle().clone();
-        tauri::async_runtime::spawn(async move {
-            let backend = app.state::<Arc<Backend>>().inner().clone();
-            match backend.invoke(&command, args).await {
-                Ok(json) => resolver.resolve(Response::new(json)),
-                Err(error) => resolver.reject(error),
-            }
-        });
-        true
-    }
 }
 
 /// Set up the system tray. On Linux the tray backend panics (aborting the

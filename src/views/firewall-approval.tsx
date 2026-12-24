@@ -3,8 +3,7 @@ import { SectionedText } from "@/components/shared/SectionedText"
 import { PagedItems } from "@/components/shared/PagedItems"
 import { useState, useEffect, useRef } from "react"
 import { invoke } from "@tauri-apps/api/core"
-import type { ShowApprovalPopupParams, ShowApprovalPopupResult } from "@/types/tauri-commands"
-import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow"
+import { useApprovalWindow } from "@/lib/approval-window"
 import { LogicalSize } from "@tauri-apps/api/dpi"
 import { Button } from "@/components/ui/Button"
 import {
@@ -106,6 +105,7 @@ const MODEL_PARAM_FIELDS: ModelParamField[] = [
 type EditorTab = "params" | "messages" | "raw"
 
 export function FirewallApproval() {
+  const approvalWindow = useApprovalWindow()
   const [details, setDetails] = useState<ApprovalDetails | null>(null)
   const [loading, setLoading] = useState(true)
   const [submitting, setSubmitting] = useState(false)
@@ -152,13 +152,12 @@ export function FirewallApproval() {
     let unlisten: (() => void) | undefined
     const loadDetails = async () => {
       try {
-        const window = getCurrentWebviewWindow()
-        const label = window.label
+        const label = approvalWindow.label
         const requestId = label.replace("firewall-approval-", "")
 
         // Subscribe before loading to cover a session ending during the load.
         // Every window hears about every request; null means it is ours.
-        const stop = await window.listen<string | null>("firewall-approval-ended", (event) => {
+        const stop = await approvalWindow.listen<string | null>("firewall-approval-ended", (event) => {
           if (event.payload != null && event.payload !== requestId) return
           if (!submittingRef.current) markInactive()
         })
@@ -171,7 +170,7 @@ export function FirewallApproval() {
         setDetails(result)
         if (!result) {
           markInactive()
-          await invoke<ShowApprovalPopupResult>("show_approval_popup", {} satisfies ShowApprovalPopupParams)
+          await approvalWindow.present()
           return
         }
 
@@ -234,33 +233,32 @@ export function FirewallApproval() {
         }
 
         // Resize window based on content type, then show
-        const win = getCurrentWebviewWindow()
         if (push) {
-          await win.setSize(pushPopupSize(push))
-          await win.center()
+          await approvalWindow.setSize(pushPopupSize(push))
+          await approvalWindow.center()
         } else if (toolLower.includes("marketplace") && toolLower.includes("install")) {
-          await win.setSize(new LogicalSize(440, 380))
-          await win.center()
+          await approvalWindow.setSize(new LogicalSize(440, 380))
+          await approvalWindow.center()
         } else if (result.is_free_tier_fallback) {
-          await win.setSize(new LogicalSize(400, 280))
-          await win.center()
+          await approvalWindow.setSize(new LogicalSize(400, 280))
+          await approvalWindow.center()
         } else if (result.is_guardrail_request) {
           const verdictCount = result.guardrail_details?.verdicts?.length || 0
           const hasFlaggedText = !!result.guardrail_details?.flagged_text
           const height = Math.min(580, 320 + verdictCount * 60 + (hasFlaggedText ? 80 : 0))
-          await win.setSize(new LogicalSize(440, height))
-          await win.center()
+          await approvalWindow.setSize(new LogicalSize(440, height))
+          await approvalWindow.center()
         } else if (result.is_secret_scan_request) {
           const height = 560
-          await win.setSize(new LogicalSize(440, height))
-          await win.center()
+          await approvalWindow.setSize(new LogicalSize(440, height))
+          await approvalWindow.center()
         }
-        await invoke<ShowApprovalPopupResult>("show_approval_popup", {} satisfies ShowApprovalPopupParams)
+        await approvalWindow.present()
       } catch (err) {
         console.error("Failed to load approval details:", err)
         setError(typeof err === "string" ? err : "Failed to load approval details")
         // Loading errors must remain visible rather than silently losing an alert.
-        await invoke<ShowApprovalPopupResult>("show_approval_popup", {} satisfies ShowApprovalPopupParams).catch(() => {})
+        await approvalWindow.present().catch(() => {})
       } finally {
         if (!disposed) setLoading(false)
       }
@@ -277,8 +275,7 @@ export function FirewallApproval() {
   // dropped mid-teardown), then destroy — which skips this handler.
   useEffect(() => {
     if (!(details?.is_notify_only || details?.is_secret_scan_request) || inactive) return
-    const win = getCurrentWebviewWindow()
-    const unlistenPromise = win.onCloseRequested(async (event) => {
+    const unlistenPromise = approvalWindow.onCloseRequested(async (event) => {
       if (submittingRef.current) return // Dismiss button already cleaned up
       event.preventDefault()
       submittingRef.current = true
@@ -288,9 +285,9 @@ export function FirewallApproval() {
         // session already gone — nothing to clean up
       }
       try {
-        await win.destroy()
+        await approvalWindow.destroy()
       } catch {
-        win.close().catch(() => {}) // re-entry guarded by submittingRef
+        approvalWindow.close().catch(() => {}) // re-entry guarded by submittingRef
       }
     })
     return () => {
@@ -311,13 +308,12 @@ export function FirewallApproval() {
     }
 
     // Check if already focused (window spawned with focus)
-    const win = getCurrentWebviewWindow()
-    win.isFocused().then((focused) => {
+    approvalWindow.isFocused().then((focused) => {
       if (focused) startTimer()
     })
 
     // Also listen for future focus changes
-    const unlistenPromise = win.onFocusChanged(({ payload: focused }) => {
+    const unlistenPromise = approvalWindow.onFocusChanged(({ payload: focused }) => {
       if (focused) startTimer()
     })
 
@@ -329,14 +325,13 @@ export function FirewallApproval() {
 
   /** Resize the window based on the active editor tab */
   const resizeForTab = async (tab: EditorTab) => {
-    const win = getCurrentWebviewWindow()
     if (tab === "params") {
-      await win.setSize(new LogicalSize(500, 520))
+      await approvalWindow.setSize(new LogicalSize(500, 520))
     } else {
       // Messages and Raw JSON need more space
-      await win.setSize(new LogicalSize(560, 600))
+      await approvalWindow.setSize(new LogicalSize(560, 600))
     }
-    await win.center()
+    await approvalWindow.center()
   }
 
   /** Extract the request object from full arguments (handles auto-router nesting) */
@@ -465,11 +460,9 @@ export function FirewallApproval() {
     setCandidateModels([])
     setEditedMessages([])
     setEditorTab("params")
-
-    const win = getCurrentWebviewWindow()
     const push = details?.is_push_event_request ? details.push_event_details : null
-    await win.setSize(push ? pushPopupSize(push) : new LogicalSize(400, 320))
-    await win.center()
+    await approvalWindow.setSize(push ? pushPopupSize(push) : new LogicalSize(400, 320))
+    await approvalWindow.center()
   }
 
   // Sync kv pairs to JSON string
@@ -556,9 +549,8 @@ export function FirewallApproval() {
       console.error("Failed to dismiss notification:", err)
     }
     try {
-      const win = getCurrentWebviewWindow()
-      await win.close()
-      await win.destroy()
+      await approvalWindow.close()
+      await approvalWindow.destroy()
     } catch {
       // Keep Dismiss usable if the window manager rejects closure again.
       submittingRef.current = false
@@ -668,9 +660,8 @@ export function FirewallApproval() {
     // Submission has consumed the session. A window teardown failure must
     // never re-enable actions against that already-resolved request.
     try {
-      const win = getCurrentWebviewWindow()
-      await win.close()
-      await win.destroy()
+      await approvalWindow.close()
+      await approvalWindow.destroy()
     } catch {
       // If teardown failed, retain an informational alert that can be dismissed.
       submittingRef.current = false
@@ -708,9 +699,8 @@ export function FirewallApproval() {
       return
     }
     try {
-      const win = getCurrentWebviewWindow()
-      await win.close()
-      await win.destroy()
+      await approvalWindow.close()
+      await approvalWindow.destroy()
     } catch {
       submittingRef.current = false
       markInactive()
@@ -719,7 +709,7 @@ export function FirewallApproval() {
 
   if (loading) {
     return (
-      <div className="flex items-center justify-center h-screen bg-background p-4">
+      <div className="flex items-center justify-center h-full bg-background p-4">
         <div className="text-muted-foreground text-sm">Loading...</div>
       </div>
     )
@@ -727,7 +717,7 @@ export function FirewallApproval() {
 
   if (!details) {
     return (
-      <div className="flex flex-col h-screen bg-background p-4">
+      <div className="flex flex-col h-full bg-background p-4">
         <p role="status" className="text-sm text-muted-foreground">{inactive
           ? "This approval is no longer active. This window can no longer block or change the request. The request's final outcome is unknown here."
           : error || "Approval details unavailable"}</p>
@@ -1049,7 +1039,7 @@ export function FirewallApproval() {
 
   if (!editMode) {
     return (
-      <div className="flex flex-col h-screen bg-background overflow-hidden">
+      <div className="flex flex-col h-full bg-background overflow-hidden">
         {submissionError}
         <FirewallApprovalCard
           className="flex flex-col flex-1 p-4 overflow-hidden"
@@ -1096,7 +1086,7 @@ export function FirewallApproval() {
 
   // Edit mode: custom layout with editors
   return (
-    <div className="flex flex-col h-screen bg-background overflow-hidden">
+    <div className="flex flex-col h-full bg-background overflow-hidden">
       {submissionError}
       <div className="flex flex-col flex-1 p-4 overflow-hidden">
         {/* Header */}

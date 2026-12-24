@@ -204,7 +204,7 @@ export function MemorySessionsTab({}: MemorySessionsTabProps) {
     }
   }, [])
 
-  const { sameMachine } = useServerConnection()
+  const { canOpenFolders } = useServerConnection()
 
   const handleOpenFolder = async () => {
     if (!selectedClientId) return
@@ -312,7 +312,12 @@ export function MemorySessionsTab({}: MemorySessionsTabProps) {
   }
 
   return (
-    <ResizablePanelGroup direction="horizontal" className="flex-1 min-h-0 rounded-lg border">
+    <ResizablePanelGroup
+      direction="horizontal"
+      className="flex-1 min-h-0 rounded-lg border"
+      detailOpen={selectedClientId !== null}
+      onCloseDetail={() => setSelectedClientId(null)}
+    >
       {/* Left sidebar: client list */}
       <ResizablePanel defaultSize={25} minSize={18}>
         <div className="flex flex-col h-full">
@@ -364,7 +369,7 @@ export function MemorySessionsTab({}: MemorySessionsTabProps) {
       <ResizablePanel defaultSize={75}>
         {selectedClient ? (
           <ScrollArea className="h-full">
-            <div className="p-6 space-y-6">
+            <div className="p-3 md:p-6 space-y-6">
               {/* Card 1: Client Info */}
               <Card>
                 <CardHeader className="pb-3">
@@ -375,7 +380,7 @@ export function MemorySessionsTab({}: MemorySessionsTabProps) {
                 </CardHeader>
                 <CardContent>
                   <div className="flex items-center gap-2">
-                    {sameMachine && (
+                    {canOpenFolders && (
                       <Button variant="outline" size="sm" onClick={handleOpenFolder}>
                         <FolderOpen className="h-3.5 w-3.5 mr-1" />
                         Open Folder

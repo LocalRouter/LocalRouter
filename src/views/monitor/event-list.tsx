@@ -194,7 +194,7 @@ export function EventList({ grouping = 'events', events, showType, selectedId, o
             {grouping === 'events' && <th className="w-[24px]"><span className="sr-only">Related events</span></th>}
             <th className="px-2 py-1.5 w-[24px]"></th>
             <th className="px-2 py-1.5 w-[105px]">Time</th>
-            {showType && <th className="px-2 py-1.5 w-[140px]">Type</th>}
+            {showType && <th className="px-2 py-1.5 w-[28px] [@container(min-width:420px)]:w-[140px]"><span className="sr-only [@container(min-width:420px)]:not-sr-only">Type</span></th>}
             <th className={'px-2 py-1.5 w-[100px] hidden [@container(min-width:480px)]:table-cell'}>Client</th>
             <th className="px-2 py-1.5">Question</th>
             <th className={'px-2 py-1.5 hidden [@container(min-width:760px)]:table-cell'}>Answer</th>
@@ -262,7 +262,7 @@ export function EventList({ grouping = 'events', events, showType, selectedId, o
                 {showType && <td className="px-2 py-1">
                   <div className="flex items-center gap-1">
                     <Icon className={cn('h-3 w-3 shrink-0', config.color)} />
-                    <span className="truncate">{getTypeLabel(event.event_type, event.secret_action)}</span>
+                    <span className="truncate sr-only [@container(min-width:420px)]:not-sr-only">{getTypeLabel(event.event_type, event.secret_action)}</span>
                   </div>
                 </td>}
                 <td className={'px-2 py-1 truncate text-muted-foreground hidden [@container(min-width:480px)]:table-cell'}>

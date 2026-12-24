@@ -104,7 +104,7 @@ export function SkillDetail({
     })
   }
 
-  const { sameMachine } = useServerConnection()
+  const { canOpenFolders } = useServerConnection()
 
   const handleOpenPath = async (path: string) => {
     try {
@@ -156,7 +156,7 @@ export function SkillDetail({
 
   return (
     <ScrollArea className="h-full">
-      <div className="p-6 space-y-6">
+      <div className="p-3 md:p-6 space-y-6">
         {/* Header */}
         <div className="space-y-2">
           <button
@@ -271,7 +271,7 @@ export function SkillDetail({
                         {skill.skill_dir}
                       </p>
                     </div>
-                    {sameMachine ? (
+                    {canOpenFolders ? (
                       <Button
                         variant="outline"
                         size="sm"
@@ -293,7 +293,7 @@ export function SkillDetail({
                         files={skillFiles}
                         expanded={expandedFiles}
                         onToggle={toggleFileExpanded}
-                        onReveal={sameMachine ? handleRevealPath : undefined}
+                        onReveal={canOpenFolders ? handleRevealPath : undefined}
                       />
                     </div>
                   </CardContent>

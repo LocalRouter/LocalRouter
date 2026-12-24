@@ -89,7 +89,7 @@ export function ClientCompressionTab({ client, onUpdate, onViewChange }: Compres
     <div className="space-y-4">
       <Card>
         <CardHeader>
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <FEATURES.compression.icon className={`h-5 w-5 ${FEATURES.compression.color}`} />
               <CardTitle>Prompt Compression</CardTitle>

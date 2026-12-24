@@ -86,7 +86,7 @@ export function SourceDetail({
     }
   }
 
-  const { sameMachine } = useServerConnection()
+  const { canOpenFolders } = useServerConnection()
 
   const openPath = async (path: string) => {
     try {
@@ -114,7 +114,7 @@ export function SourceDetail({
 
   return (
     <ScrollArea className="h-full">
-      <div className="p-6 space-y-6">
+      <div className="p-3 md:p-6 space-y-6">
         {/* Header */}
         <div className="flex items-start gap-4">
           <div className="h-11 w-11 rounded-lg bg-muted flex items-center justify-center shrink-0">
@@ -155,12 +155,12 @@ export function SourceDetail({
 
         {/* Actions */}
         <div className="flex flex-wrap items-center gap-2">
-          {source && !sameMachine && (
+          {source && !canOpenFolders && (
             <CopyButton variant="outline" value={source.path} label="Copy path">
               Copy path
             </CopyButton>
           )}
-          {source?.exists && sameMachine && (
+          {source?.exists && canOpenFolders && (
             <Button variant="outline" size="sm" onClick={() => openPath(source.path)}>
               <ExternalLink className="h-4 w-4 mr-1" />
               Open folder

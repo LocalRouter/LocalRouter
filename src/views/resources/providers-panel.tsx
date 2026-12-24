@@ -1,3 +1,4 @@
+import { useServerConnection } from "@/hooks/useServerConnection"
 import { discoverResourceIcon, forgetResourceIcon, renameResourceIcon } from '@/utils/resource-icons'
 import { ProviderPrivacySettings, PRIVACY_ATTESTATION_KEY } from "@/components/providers/privacy-attestation-settings"
 import { useState, useEffect, useCallback, useRef } from "react"
@@ -120,6 +121,8 @@ export function ProvidersPanel({
   initialModelSearch,
   onViewChange: _onViewChange,
 }: ProvidersPanelProps) {
+  // A phone runs no engines.
+  const { serverOnPhone } = useServerConnection()
   const [providers, setProviders] = useState<Provider[]>([])
   const [providerTypes, setProviderTypes] = useState<ProviderType[]>([])
   const [loading, setLoading] = useState(true)
@@ -149,6 +152,11 @@ export function ProvidersPanel({
 
   // Create form state
   const [dialogPage, setDialogPage] = useState<"select" | "configure">("select")
+  // The form starts at its top, however far down its provider was in the list.
+  const createDialog = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (createDialog.current) createDialog.current.scrollTop = 0
+  }, [dialogPage])
   const [createTab, setCreateTab] = useState<"templates" | "custom">("templates")
   const [customTypeId, setCustomTypeId] = useState<string>("openai_compatible")
   const [selectedProviderType, setSelectedProviderType] = useState<string>("")
@@ -499,7 +507,7 @@ export function ProvidersPanel({
     <>
       {selectedProvider ? (
             <ScrollArea className="h-full">
-              <div className="p-6 space-y-6">
+              <div className="p-3 md:p-6 space-y-6">
                 <div className="flex items-start justify-between">
                   <div>
                     <h2 className="text-xl font-bold">{selectedProvider.instance_name}</h2>
@@ -1246,7 +1254,7 @@ export function ProvidersPanel({
           setCreateTab("templates")
         }
       }}>
-        <DialogContent className="max-w-2xl max-h-[90vh] overflow-y-auto">
+        <DialogContent ref={createDialog} className="max-w-2xl max-h-[90vh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>Add Provider</DialogTitle>
           </DialogHeader>
@@ -1272,7 +1280,7 @@ export function ProvidersPanel({
                   // Unlisted types (retired, e.g. the legacy llama.cpp server wrapper) are
                   // hidden; their existing instances keep working.
                   const listedTypes = providerTypes.filter(t => t.listed !== false)
-                  const embeddedProviders = listedTypes.filter(t => t.category === 'embedded')
+                  const embeddedProviders = serverOnPhone ? [] : listedTypes.filter(t => t.category === 'embedded')
                   const localProviders = listedTypes.filter(t => t.category === 'local')
                   const subscriptionProviders = listedTypes.filter(t => t.category === 'subscription')
                   const firstPartyProviders = listedTypes.filter(t => t.category === 'first_party')
@@ -1351,7 +1359,7 @@ export function ProvidersPanel({
                       />
                       <ProviderSection
                         title="Local Providers"
-                        description={<>Connect to models running on <MachineName local="your machine" /></>}
+                        description={<>Connect to models running on <MachineName local="your machine" />{serverOnPhone && ", or on a computer by its address"}</>}
                         providers={localProviders}
                       />
                       <ProviderSection
