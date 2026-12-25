@@ -32,7 +32,7 @@ interfaces of its own instead. Ships after 0.0.209.
 - [x] `localrouterd`, Docker image, docs
 - [x] Tests: Rust, unit, servers and browser UI end to end
 - [x] Plan review, test coverage review, bug hunt
-- [ ] Release 0.0.210
+- [x] Release 0.0.210
 
 ## Validation
 
