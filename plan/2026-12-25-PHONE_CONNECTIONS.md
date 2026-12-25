@@ -38,7 +38,8 @@ phone and after an update of the app; so does the built-in server when it is on.
 servers ignore them, which works too.
 
 **Notifications.** Status: channel of low importance, action "Turn off"; swiped
-away it stays away until the server is turned off and on or the phone restarts. A request that is swiped away is not
+away it returns when the app is opened or switches servers, and when the server
+goes down or comes back. A request that is swiped away is not
 answered and gets no other notification; it expires on its own. Approval: channel of high importance, details hidden on
 the lock screen, "Allow" needs the phone unlocked. All types of approvals have
 one, notices included. Tapping opens the app on that server with the existing
@@ -67,3 +68,9 @@ actions of each type. The dialogs and the notifications both read it.
 - [x] Try it on the phone (notifications, icons, swipes, taps that open the dialog; the buttons
   were not pressed there)
 - [x] Commit and push
+
+**Catching up.** Android freezes the app soon after it leaves the screen, and its
+connection dies unnoticed. When the app returns to the screen, or the phone
+changes its network, `Backend::renew` replaces the connection without showing it
+as lost. The first event of the new one makes every view load its data again
+(`RELOAD_EVENTS`; `events-missed` is for lists built from single events).

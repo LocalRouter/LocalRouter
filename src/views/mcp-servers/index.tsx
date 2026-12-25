@@ -7,6 +7,7 @@
 import { useState, useEffect, useCallback } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { listenSafe } from "@/hooks/useTauriListener"
+import { listenHealth } from "@/hooks/listenHealth"
 import { ArrowLeft } from "lucide-react"
 import { Button } from "@/components/ui/Button"
 import { McpIcon } from "@/components/icons/category-icons"
@@ -91,8 +92,7 @@ export function McpServersView({ activeSubTab, onTabChange }: McpServersViewProp
     interface HealthCacheState {
       mcp_servers: Record<string, ItemHealth>
     }
-    const lCacheChanged = listenSafe<HealthCacheState>("health-status-changed", (event) => {
-      const { mcp_servers } = event.payload
+    const lCacheChanged = listenHealth<HealthCacheState>(({ mcp_servers }) => {
       if (!mcp_servers) return
       setHealthStatus((prev) => {
         const updated = { ...prev }

@@ -43,7 +43,6 @@ export function CompatibilityPanel() {
 
   const loadData = async () => {
     try {
-      setLoading(true)
       const data = await invoke<ProviderFeatureSupport[]>("get_all_provider_feature_support")
       setAllSupport(data)
     } catch (err) {

@@ -14,6 +14,9 @@ type Callback = (event: { event: string; id: number; payload: unknown }) => void
 
 /** Events that make every view load its data again. Same as in src-tauri/src/backend/mod.rs. */
 const RELOAD_EVENTS = [
+  // For what is built from single events, such as the list of requests.
+  'events-missed',
+  'config-changed',
   'clients-changed',
   'strategies-changed',
   'providers-changed',

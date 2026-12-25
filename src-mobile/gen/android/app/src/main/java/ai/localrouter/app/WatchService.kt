@@ -15,8 +15,6 @@ import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
-import android.net.ConnectivityManager
-import android.net.Network
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -48,7 +46,7 @@ class WatchService : Service() {
     private const val ACTION_SWIPED = "ai.localrouter.app.SWIPED"
 
     private const val STATUS_CHANNEL = "status"
-    private const val APPROVAL_CHANNEL = "approvals"
+    private const val APPROVAL_CHANNEL = "approval-requests"
     /** Until the state of a server is known. */
     private const val STARTING = 2
     private const val APPROVAL = 3
@@ -103,9 +101,10 @@ class WatchService : Service() {
   }
   /** The state of each server, by its id. The first one belongs to the service. */
   private val states = LinkedHashMap<String, Notification>()
+  private val down = HashSet<String>()
   /**
-   * Servers whose notification the user swiped away. It returns when the server
-   * is turned off and on, or this process starts anew.
+   * Servers whose notification the user swiped away. It returns when the user
+   * opens the app, and when the server goes down or comes back.
    */
   private val hidden = HashSet<String>()
   /**
@@ -122,17 +121,7 @@ class WatchService : Service() {
   /** How often the list of servers was asked for and has not come yet. */
   private var reloads = 0
 
-  private val network =
-    object : ConnectivityManager.NetworkCallback() {
-      private var current: Network? = null
-
-      override fun onAvailable(network: Network) {
-        val changed = current != null && current != network
-        current = network
-        // Connections through the previous one are dead, although nothing says so.
-        retry(changed)
-      }
-    }
+  private val network = DefaultNetwork { changed -> retry(changed) }
 
   private val screenOn =
     object : BroadcastReceiver() {
@@ -158,7 +147,7 @@ class WatchService : Service() {
       watch()
     }
     reloadServers()
-    getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(network)
+    network.follow(this)
     registerReceiver(screenOn, IntentFilter(Intent.ACTION_SCREEN_ON))
   }
 
@@ -198,13 +187,19 @@ class WatchService : Service() {
         val tag = intent.getStringExtra(EXTRA_TAG)
         if (tag != null) rememberSwiped { add(tag) } else if (server != null) hidden += server
       }
-      else -> reloadServers()
+      else -> {
+        for (id in hidden.toList()) {
+          hidden -= id
+          if (id in states) showState(id)
+        }
+        reloadServers()
+      }
     }
     return START_STICKY
   }
 
   override fun onDestroy() {
-    getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(network)
+    network.leave(this)
     unregisterReceiver(screenOn)
     updates.clear()
     cancelAll()
@@ -245,6 +240,7 @@ class WatchService : Service() {
     for (id in states.keys - ids.toSet()) {
       states.remove(id)
       hidden.remove(id)
+      down.remove(id)
       updates.drop(id)
       if (idOf(id) != own) notifications.cancel(idOf(id))
     }
@@ -261,6 +257,13 @@ class WatchService : Service() {
   private fun showServer(card: JSONObject) {
     val id = card.getString("id")
     states[id] = state(card)
+    val turned =
+      when (card.getString("tone")) {
+        "down" -> down.add(id)
+        "pending" -> false
+        else -> down.remove(id)
+      }
+    if (turned) hidden -= id
     adopt()
     showState(id)
   }
@@ -300,11 +303,14 @@ class WatchService : Service() {
 
   private fun createChannels() {
     createStatusChannel(this)
-    // Of versions up to 0.0.210.
-    runCatching { notifications.deleteNotificationChannel("server") }
+    // Of earlier versions. The second did not vibrate, which cannot be changed later.
+    for (old in listOf("server", "approvals")) {
+      runCatching { notifications.deleteNotificationChannel(old) }
+    }
     val approvals =
       NotificationChannel(
         APPROVAL_CHANNEL, getString(R.string.approval_channel), NotificationManager.IMPORTANCE_HIGH)
+    approvals.enableVibration(true)
     notifications.createNotificationChannel(approvals)
   }
 

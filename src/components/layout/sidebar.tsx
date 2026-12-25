@@ -2,6 +2,7 @@ import { LOCALROUTER_MCP_ID, LOCALROUTER_MCP_NAME } from "@/constants/localroute
 import * as React from "react"
 import { invoke } from '@tauri-apps/api/core'
 import { listenSafe } from '@/hooks/useTauriListener'
+import { listenHealth } from '@/hooks/listenHealth'
 import {
   LayoutDashboard,
   Users,
@@ -218,9 +219,7 @@ export function Sidebar({ activeView, activeSubTab, onViewChange, inDrawer = fal
 
     // Listen for health status changes
     const listeners = [
-      listenSafe<HealthCacheState>('health-status-changed', (event) => {
-        setHealthState(event.payload)
-      }),
+      listenHealth<HealthCacheState>(setHealthState),
       listenSafe<string>('server-status-changed', () => {
         loadHealthState()
       }),

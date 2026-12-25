@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { expect, test, type Page } from '@playwright/test'
 
 /** Makes the demo behave like the phone app, whose server runs on the phone. */
@@ -243,4 +244,44 @@ test('a tapped notification opens its approval first', async ({ page }) => {
   }, '/src/stubs/tauri-api-event.ts')
   await expect(card.getByRole('heading', { name: 'Tool Approval' })).toBeVisible()
   await expect(card.getByRole('button', { name: 'Modify' })).toBeVisible()
+})
+
+test('after events were missed the page catches up and keeps what was typed', async ({ page }) => {
+  await asPhoneApp(page)
+  await page.goto('/demo')
+  await expect(page.locator('main').getByRole('heading', { name: 'Dashboard' })).toBeVisible()
+  const errors: string[] = []
+  page.on('pageerror', (error) => errors.push(error.message))
+  /** What the app does once it is connected anew. */
+  const [, list] = readFileSync('src/browser/bridge.ts', 'utf8').match(/RELOAD_EVENTS = \[([^\]]+)\]/)!
+  const catchUp = () => page.evaluate(async ([events, ...names]) => {
+    const { emit } = await import(/* @vite-ignore */ events)
+    for (const name of names) await emit(name, null)
+  }, ['/src/stubs/tauri-api-event.ts', ...list.match(/(?<=')[a-z-]+(?=')/g)!])
+
+  // Asked for again, although no single event tells of a change.
+  await page.evaluate(() => {
+    const w = window as unknown as { __TAURI_IPC_HANDLER__: (cmd: string, args: unknown) => unknown; asked: string[] }
+    const handler = w.__TAURI_IPC_HANDLER__
+    w.asked = []
+    Object.defineProperty(window, '__TAURI_IPC_HANDLER__', {
+      value: (cmd: string, args: unknown) => {
+        w.asked.push(cmd)
+        return handler(cmd, args)
+      },
+    })
+  })
+  await catchUp()
+  const asked = () => page.evaluate(() => (window as unknown as { asked: string[] }).asked)
+  for (const command of ['get_monitor_events', 'get_traffic_timeline', 'get_usage_limits', 'get_health_cache']) {
+    await expect.poll(asked).toContain(command)
+  }
+
+  await bar(page).getByRole('button', { name: 'LLMs' }).click()
+  const search = page.locator('main').getByRole('textbox').first()
+  await search.fill('open')
+  await catchUp()
+  await page.waitForTimeout(500)
+  await expect(search).toHaveValue('open')
+  expect(errors).toEqual([])
 })

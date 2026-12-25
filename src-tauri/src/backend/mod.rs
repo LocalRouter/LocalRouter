@@ -56,7 +56,10 @@ pub const DEVICE: &str = if cfg!(mobile) { "phone" } else { "computer" };
 const BUILTIN_IS_APART: bool = cfg!(target_os = "android");
 
 /// Events that make every view load its data again.
-const RELOAD_EVENTS: [&str; 15] = [
+const RELOAD_EVENTS: [&str; 17] = [
+    // For what is built from single events, such as the list of requests.
+    "events-missed",
+    "config-changed",
     "clients-changed",
     "strategies-changed",
     "providers-changed",
@@ -169,7 +172,11 @@ struct Builtin {
 /// Follows a server outside this process.
 struct Connection {
     task: tokio::task::JoinHandle<()>,
+    /// Ends the pause before the next attempt.
     retry: Arc<Notify>,
+    /// Replaces a connection that seems fine.
+    #[cfg_attr(desktop, expect(dead_code))]
+    renew: Arc<Notify>,
 }
 
 /// Where an event or an approval request comes from.
@@ -472,6 +479,16 @@ impl Backend {
         }
     }
 
+    /// Connect anew and catch up. The connection may be dead although nothing
+    /// says so: the phone was asleep, or changed its network.
+    #[cfg(mobile)]
+    pub fn renew(&self) {
+        if let Some(connection) = &*self.connection.lock() {
+            connection.renew.notify_waiters();
+            connection.retry.notify_one();
+        }
+    }
+
     /// Control a server outside this process and stay connected to it.
     fn follow(self: &Arc<Self>, entry: ServerEntry, entered: Option<(Client, ServerInfo)>) {
         self.disconnect();
@@ -488,10 +505,12 @@ impl Backend {
                 self.set_status(ConnectionStatus::new(&entry, ConnectionState::Connecting));
             }
         }
-        let retry = Arc::new(Notify::new());
+        let (retry, renew) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let task = stay_connected(self.clone(), entry, entered, retry.clone(), renew.clone());
         *self.connection.lock() = Some(Connection {
-            task: tokio::spawn(stay_connected(self.clone(), entry, entered, retry.clone())),
+            task: tokio::spawn(task),
             retry,
+            renew,
         });
     }
 
@@ -646,9 +665,12 @@ impl Backend {
     /// an app that is not on screen.
     #[cfg(mobile)]
     pub async fn returned(self: &Arc<Self>) {
-        self.retry();
+        self.renew();
         #[cfg(target_os = "android")]
-        self.servers_changed_outside().await;
+        {
+            self.servers_changed_outside().await;
+            crate::mobile::watch_servers(&self.app);
+        }
         #[cfg(target_os = "ios")]
         if let Some(core) = self.builtin_core() {
             ios::revive_gateway(&core).await;
@@ -820,6 +842,7 @@ async fn stay_connected(
     entry: ServerEntry,
     mut entered: Option<(Client, ServerInfo)>,
     retry: Arc<Notify>,
+    renew: Arc<Notify>,
 ) {
     let mut pause = RETRY.0;
     loop {
@@ -834,20 +857,23 @@ async fn stay_connected(
                     tray: tray::tray_present(&backend.app),
                     ..Default::default()
                 };
-                let error = client
-                    .events(options, |event| {
-                        if !attached {
-                            // From here on nothing is missed.
-                            attached = true;
-                            info!("Connected to {} ({})", entry.name, info.version);
-                            backend.set_route(Route::Remote(client.clone()));
-                            backend.set_status(ConnectionStatus::connected(&entry, &info));
-                            backend.resync();
-                        }
-                        let payload = event.payload.get().to_string();
-                        backend.deliver(Origin::Connection, &event.event, payload);
-                    })
-                    .await;
+                let events = client.events(options, |event| {
+                    if !attached {
+                        // From here on nothing is missed.
+                        attached = true;
+                        info!("Connected to {} ({})", entry.name, info.version);
+                        backend.set_route(Route::Remote(client.clone()));
+                        backend.set_status(ConnectionStatus::connected(&entry, &info));
+                        backend.resync();
+                    }
+                    let payload = event.payload.get().to_string();
+                    backend.deliver(Origin::Connection, &event.event, payload);
+                });
+                let error = tokio::select! {
+                    error = events => error,
+                    // Not shown as lost unless the next connection fails.
+                    () = renew.notified() => continue,
+                };
                 if attached {
                     pause = RETRY.0;
                 }

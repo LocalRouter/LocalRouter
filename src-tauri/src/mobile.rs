@@ -143,6 +143,8 @@ mod android {
         approval: Option<ApprovalClosed>,
         /// A server was turned off in a notification.
         changed: bool,
+        /// The phone uses another network.
+        network: bool,
     }
 
     #[derive(Serialize)]
@@ -161,6 +163,9 @@ mod android {
             let outside: Outside = serde_json::from_str(&json)?;
             let backend = listener.clone();
             tauri::async_runtime::spawn(async move {
+                if outside.network {
+                    backend.renew();
+                }
                 if outside.changed {
                     backend.servers_changed_outside().await;
                 }

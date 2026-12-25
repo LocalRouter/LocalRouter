@@ -127,6 +127,11 @@ export function useMonitorEvents(filter?: MonitorEventFilter | null) {
     if (selectedIdRef.current) loadDetail(selectedIdRef.current)
   }, [loadDetail])
 
+  useTauriListener('events-missed', () => {
+    reload()
+    retryDetail()
+  }, [reload, retryDetail])
+
   return {
     events,
     isDetailLoading,

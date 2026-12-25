@@ -6,6 +6,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { ProvidersIcon } from "@/components/icons/category-icons"
 import { TAB_ICONS, TAB_ICON_CLASS } from "@/constants/tab-icons"
 import { useTauriListener } from "@/hooks/useTauriListener"
+import { listenHealth } from "@/hooks/listenHealth"
 import { ProvidersPanel, HealthStatus, HealthCheckEvent } from "./providers-panel"
 import { ModelsPanel } from "./models-panel"
 import { CompatibilityPanel } from "./compatibility-panel"
@@ -72,14 +73,16 @@ export function ResourcesView({ activeSubTab, onTabChange }: LlmProvidersViewPro
   })
 
   // Listen for global health cache updates (e.g. from sidebar refresh button, periodic checks)
-  useTauriListener<HealthCacheState>("health-status-changed", (event) => {
-    const { providers } = event.payload
-    if (!providers) return
-    setHealthStatus((prev) => ({
-      ...prev,
-      ...mapCacheToHealthStatus(providers),
-    }))
-  })
+  useEffect(() => {
+    const listener = listenHealth<HealthCacheState>(({ providers }) => {
+      if (!providers) return
+      setHealthStatus((prev) => ({
+        ...prev,
+        ...mapCacheToHealthStatus(providers),
+      }))
+    })
+    return () => listener.cleanup()
+  }, [])
 
   // Parse subTab to determine which resource type and item is selected
   // Format: "providers" or "models"

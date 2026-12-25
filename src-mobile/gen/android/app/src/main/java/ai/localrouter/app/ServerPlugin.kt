@@ -33,13 +33,19 @@ class ServerPlugin(private val activity: Activity) : Plugin(activity) {
       }
     }
 
+  private val network = DefaultNetwork { changed ->
+    if (changed) channel?.send(JSObject().put("network", true))
+  }
+
   override fun load(webView: WebView) {
+    network.follow(activity)
     ContextCompat.registerReceiver(
       activity, changed, IntentFilter(Servers.ACTION_CHANGED), ContextCompat.RECEIVER_NOT_EXPORTED)
   }
 
   override fun onDestroy(activity: AppCompatActivity) {
     runCatching { activity.unregisterReceiver(changed) }
+    runCatching { network.leave(activity) }
   }
 
   @Command

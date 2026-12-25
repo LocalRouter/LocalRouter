@@ -45,8 +45,8 @@ closed and after a restart of the phone.
   lock screen does not show what the request is about.
 
 Swiping a notification away answers nothing. A request then waits in the app until
-it is answered or expires. The status of a server returns when you turn it off
-and on, or restart the phone.
+it is answered or expires. The status of a server returns when you open the app
+or switch servers, and when the server goes down or comes back.
 
 The access token needs **Intercept** for approvals. Without it you only get the
 status.

@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { test, expect } from '@playwright/test'
 import { ControlClient, ControlError, encodeArguments, follow, readLines, type ServerEvent } from '../../../src/browser/control-client'
 
@@ -79,4 +80,14 @@ test('retry ends the pause', async () => {
   await expect.poll(() => attempts).toBe(2)
   connection.stop()
   connection.retry()
+})
+
+test('the app and the browser reload the same after events were missed', () => {
+  const names = (file: string) => {
+    const [, list] = readFileSync(file, 'utf8').match(/RELOAD_EVENTS[^=]*= \[([^\]]+)\]/)!
+    return list.match(/(?<=["'])[a-z-]+(?=["'])/g)
+  }
+  const inBrowser = names('src/browser/bridge.ts')
+  expect(inBrowser).toContain('events-missed')
+  expect(names('src-tauri/src/backend/mod.rs')).toEqual(inBrowser)
 })

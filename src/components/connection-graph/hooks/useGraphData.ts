@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { listenSafe } from '@/hooks/useTauriListener'
+import { listenHealth } from '@/hooks/listenHealth'
 import type { Client, Provider, McpServer, Skill, CodingAgent, GraphStrategy, HealthCacheState, UseGraphDataResult } from '../types'
 
 // How long to show a client as "connected" after last activity (ms)
@@ -111,9 +112,7 @@ export function useGraphData(): UseGraphDataResult {
   // Subscribe to events
   useEffect(() => {
     const listeners = [
-      listenSafe<HealthCacheState>('health-status-changed', (event) => {
-        setHealthState(event.payload)
-      }),
+      listenHealth<HealthCacheState>(setHealthState),
       listenSafe<string>('sse-connection-opened', (event) => {
         sseConnectionsRef.current.add(event.payload)
         computeActiveConnections()

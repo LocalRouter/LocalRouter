@@ -92,5 +92,11 @@ export function useInFlightRequests(onSettled: () => void) {
   useTauriListener<string>('monitor-event-created', (event) => handle(event.payload), [handle])
   useTauriListener<string>('monitor-event-updated', (event) => handle(event.payload), [handle])
 
+  useTauriListener('events-missed', () => {
+    sync()
+    // Requests may have finished meanwhile.
+    onSettledRef.current()
+  }, [sync])
+
   return inFlight
 }
