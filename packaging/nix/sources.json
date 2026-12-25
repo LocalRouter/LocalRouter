@@ -1,7 +1,11 @@
 {
-  "version": "0.0.208",
+  "version": "0.0.209",
   "sha256": {
-    "x86_64-linux": "0cab520206e011093bc288afe81dc605fc98f0641e9bb1ed7e16019b3d1cebb9",
-    "aarch64-linux": "7ddd4c58e33ab39af9c236773aae874b40f56330845a7bbf28c9f26b3ac24dcc"
+    "x86_64-linux": "b4ca09b540710655d0a05784c3c811c79fe13e1795e3b6db93274054e851a0f1",
+    "aarch64-linux": "6758e1ffbc0c8f6b7e4ec7f326edf87b49e2d8c0cd25bb4303e5fc1123b93906"
+  },
+  "localrouterdSha256": {
+    "x86_64-linux": "c2f3e7d28bf937fa171f98c82d0c6a6281f736071afcc24bfb49828975ec5fbb",
+    "aarch64-linux": "edfc8358f82952e85e83c7a537db99c17eb5233a68ea1509ded16156e8e5e06e"
   }
 }
