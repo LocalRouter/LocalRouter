@@ -5340,6 +5340,7 @@ version = "0.0.209"
 dependencies = [
  "jni",
  "localrouter",
+ "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-clipboard-manager",
@@ -5347,6 +5348,8 @@ dependencies = [
  "tauri-plugin-notification",
  "tauri-plugin-process",
  "tauri-plugin-shell",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

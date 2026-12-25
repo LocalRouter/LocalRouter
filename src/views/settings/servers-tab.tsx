@@ -1,4 +1,4 @@
-import { thisDevice } from "@/lib/host"
+import { phoneApp, thisDevice } from "@/lib/host"
 import { useEffect, useState } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { toast } from "sonner"
@@ -15,6 +15,7 @@ import {
 } from "@/components/ui/alert-dialog"
 import { Badge } from "@/components/ui/Badge"
 import { Button } from "@/components/ui/Button"
+import { Switch } from "@/components/ui/Toggle"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/Card"
 import { ConnectionDot, ServerKindIcon, serverSubtitle } from "@/components/servers/server-status"
 import { browserSession, isBrowserUi } from "@/browser/environment"
@@ -64,8 +65,10 @@ function BrowserSession({ onOpenNetworkSettings }: ServersTabProps) {
 }
 
 function AppServers({ onOpenNetworkSettings }: ServersTabProps) {
-  const { status, servers, currentId, detected, switchingTo, addingLocal, service, serviceTask } = useServerConnection()
-  const busy = switchingTo !== null || serviceTask !== null
+  const { status, servers, currentId, detected, switchingTo, turning, addingLocal, service, serviceTask } = useServerConnection()
+  const busy = switchingTo !== null || turning !== null || serviceTask !== null
+  // There the app stays connected to all of them, for their notifications.
+  const canTurnOff = phoneApp() === "android"
   const [removing, setRemoving] = useState<ServerEntry | null>(null)
 
   useEffect(() => {
@@ -96,6 +99,8 @@ function AppServers({ onOpenNetworkSettings }: ServersTabProps) {
               </CardTitle>
               <CardDescription>
                 This app controls one LocalRouter server at a time: the one built into it, or one running elsewhere.
+                {canTurnOff &&
+                  " It stays connected to every server that is on, to notify you of its status and of requests that need your approval. A server that is off is left alone."}
               </CardDescription>
             </div>
             <Button variant="outline" onClick={() => serverConnection.openForm({ mode: "add" })}>
@@ -129,6 +134,15 @@ function AppServers({ onOpenNetworkSettings }: ServersTabProps) {
                     </p>
                   </div>
                   <div className="flex shrink-0 items-center gap-1">
+                    {canTurnOff && (
+                      <Switch
+                        className="mr-1"
+                        checked={server.enabled}
+                        disabled={busy}
+                        aria-label={`${server.name} is on`}
+                        onCheckedChange={(enabled) => void serverConnection.setEnabled(server, enabled)}
+                      />
+                    )}
                     {!isCurrent && (
                       <Button
                         variant="outline"

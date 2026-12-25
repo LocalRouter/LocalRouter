@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react"
-import { AlertTriangle, ChevronDown, Loader2, RefreshCw } from "lucide-react"
+import { AlertTriangle, ChevronDown, Loader2, Power, RefreshCw } from "lucide-react"
 import { Button } from "@/components/ui/Button"
 import { isBrowserUi } from "@/browser/environment"
 import { serverConnection, useServerConnection } from "@/hooks/useServerConnection"
@@ -15,7 +15,7 @@ const SHOW_CONNECTING_AFTER_MS = 800
  * itself, so it shows even when every command to the server fails.
  */
 export function ConnectionBanner({ onManageServers }: { onManageServers: () => void }) {
-  const { status, current, switchingTo } = useServerConnection()
+  const { status, current, switchingTo, turning } = useServerConnection()
   const problem = connectionProblem(status)
   const connecting = status?.state === "connecting"
   const [waited, setWaited] = useState(false)
@@ -37,11 +37,15 @@ export function ConnectionBanner({ onManageServers }: { onManageServers: () => v
         "flex shrink-0 flex-wrap items-start gap-x-4 gap-y-2 border-b px-4 py-2.5 text-sm",
         isError
           ? "border-destructive/50 bg-destructive/10 text-destructive"
+          : problem.tone === "off"
+          ? "bg-muted text-foreground"
           : "border-yellow-600/50 bg-yellow-500/10 text-yellow-900 dark:text-yellow-500",
       )}
     >
       {isError ? (
         <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+      ) : problem.tone === "off" ? (
+        <Power className="mt-0.5 h-4 w-4 shrink-0" />
       ) : (
         <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin" />
       )}
@@ -58,11 +62,17 @@ export function ConnectionBanner({ onManageServers }: { onManageServers: () => v
         )}
         <Button
           variant="outline"
-          disabled={switchingTo !== null}
-          onClick={() => void serverConnection.requestSwitch({ id: status.server_id })}
+          disabled={switchingTo !== null || turning !== null}
+          onClick={() =>
+            void (problem.tone === "off"
+              ? serverConnection.setEnabled({ id: status.server_id, name: status.server_name }, true)
+              : serverConnection.requestSwitch({ id: status.server_id }))
+          }
         >
-          <RefreshCw className={cn("mr-1.5 h-3 w-3", switchingTo === status.server_id && "animate-spin")} />
-          {status.kind === "builtin" ? "Start" : "Retry"}
+          {problem.tone !== "off" && (
+            <RefreshCw className={cn("mr-1.5 h-3 w-3", switchingTo === status.server_id && "animate-spin")} />
+          )}
+          {problem.retryLabel}
         </Button>
         {!isBrowserUi() && <ServerMenu onManageServers={onManageServers} align="end">
           <Button variant="outline" disabled={switchingTo !== null}>

@@ -6,6 +6,7 @@ import type { CancelElicitationParams, ElicitationDetails, GetElicitationDetails
 import { useApprovalWindow } from "@/lib/approval-window"
 import { LogicalSize } from "@tauri-apps/api/dpi"
 import { Button } from "@/components/ui/Button"
+import { APPROVAL_TYPES } from "@/constants/approval-types"
 import { Input } from "@/components/ui/Input"
 import { Switch } from "@/components/ui/Toggle"
 import { MessageSquare } from "lucide-react"
@@ -212,7 +213,7 @@ export function ElicitationForm() {
         <div className="mb-3 flex-shrink-0">
           <div className="flex items-center gap-2 mb-0.5">
             <MessageSquare className="h-5 w-5 text-purple-500" />
-            <h1 className="text-sm font-bold">Input Required</h1>
+            <h1 className="text-sm font-bold">{APPROVAL_TYPES.elicitation.title}</h1>
           </div>
           <p className="text-xs text-muted-foreground">
             Server <span className="font-medium text-foreground">{details.server_id}</span> is requesting user input
@@ -255,14 +256,14 @@ export function ElicitationForm() {
             onClick={handleCancel}
             disabled={disabled}
           >
-            Cancel
+            {APPROVAL_TYPES.elicitation.actions.cancel}
           </Button>
           <Button
             className="flex-1 h-10 bg-emerald-600 hover:bg-emerald-700 text-white font-bold"
             onClick={handleSubmit}
             disabled={disabled}
           >
-            Submit
+            {APPROVAL_TYPES.elicitation.actions.submit}
           </Button>
         </div>
       </div>

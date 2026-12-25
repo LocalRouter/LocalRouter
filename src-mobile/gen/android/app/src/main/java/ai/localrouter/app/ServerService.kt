@@ -1,8 +1,6 @@
 package ai.localrouter.app
 
 import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
@@ -13,7 +11,6 @@ import android.os.IBinder
 import android.os.Process
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
-import java.io.File
 import kotlin.concurrent.thread
 
 /**
@@ -23,25 +20,20 @@ import kotlin.concurrent.thread
 class ServerService : Service() {
   companion object {
     private const val ACTION_STOP = "ai.localrouter.app.STOP_SERVER"
-    private const val CHANNEL = "server"
-    private const val NOTIFICATION = 1
+    /** [WatchService] replaces the notification with one that says more. */
+    const val NOTIFICATION = 1
 
     private var worker: Thread? = null
     private var stopping = false
     /** Asked to start again before the previous server had stopped. */
     private var again = false
 
-    /** Exists after the user stopped the server. A file, because two processes use it. */
-    private fun stoppedByUser(context: Context) = File(context.noBackupFilesDir, "server-stopped")
-
     fun start(context: Context) {
-      stoppedByUser(context).delete()
       context.startForegroundService(Intent(context, ServerService::class.java))
     }
 
-    /** Starts the server unless the user stopped it. */
-    fun resume(context: Context) {
-      if (!stoppedByUser(context).exists()) start(context)
+    fun stop(context: Context) {
+      context.stopService(Intent(context, ServerService::class.java))
     }
 
     /** Runs the server until [requestStop], or returns when it cannot start. */
@@ -54,8 +46,9 @@ class ServerService : Service() {
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     if (intent?.action == ACTION_STOP) {
-      stoppedByUser(this).createNewFile()
+      Servers.turnOff(this, Servers.BUILTIN)
       stopSelf()
+      WatchService.refresh(this)
       return START_NOT_STICKY
     }
     val type =
@@ -90,10 +83,6 @@ class ServerService : Service() {
   }
 
   private fun notification(): Notification {
-    val channel =
-      NotificationChannel(CHANNEL, getString(R.string.server_channel), NotificationManager.IMPORTANCE_LOW)
-    channel.setShowBadge(false)
-    getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
     val open =
       PendingIntent.getActivity(
         this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
@@ -101,7 +90,7 @@ class ServerService : Service() {
       PendingIntent.getService(
         this, 0, Intent(this, ServerService::class.java).setAction(ACTION_STOP),
         PendingIntent.FLAG_IMMUTABLE)
-    return NotificationCompat.Builder(this, CHANNEL)
+    return NotificationCompat.Builder(this, WatchService.createStatusChannel(this))
       .setSmallIcon(R.drawable.ic_server)
       .setContentTitle(getString(R.string.server_running))
       .setContentText(getString(R.string.server_running_detail))

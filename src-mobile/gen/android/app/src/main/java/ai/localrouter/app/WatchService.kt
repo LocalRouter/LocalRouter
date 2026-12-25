@@ -1,0 +1,512 @@
+package ai.localrouter.app
+
+import android.app.ActivityManager
+import android.app.ActivityManager.RunningAppProcessInfo
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
+import androidx.annotation.Keep
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * Shows what `src-tauri/src/watch.rs` says about the servers that are on: a
+ * lasting notification with the state of each, and one for each request that
+ * waits for an approval. In a process of its own (`:watch`), which stays when
+ * the app is closed.
+ */
+class WatchService : Service() {
+  companion object {
+    /** The server a notification is about, for [MainActivity]. */
+    const val EXTRA_SERVER = "ai.localrouter.app.SERVER"
+    const val EXTRA_KIND = "kind"
+    const val EXTRA_REQUEST = "request"
+    private const val EXTRA_ANSWER = "answer"
+    private const val EXTRA_TAG = "tag"
+    private const val ACTION_ANSWER = "ai.localrouter.app.ANSWER"
+    private const val ACTION_TURN_OFF = "ai.localrouter.app.TURN_OFF"
+    private const val ACTION_SWIPED = "ai.localrouter.app.SWIPED"
+
+    private const val STATUS_CHANNEL = "status"
+    private const val APPROVAL_CHANNEL = "approvals"
+    /** Until the state of a server is known. */
+    private const val STARTING = 2
+    private const val APPROVAL = 3
+    /** More swiped requests than this never wait at once. */
+    private const val MAX_SWIPED = 100
+    /** Long enough to ask the server for details and show them. */
+    private const val AWAKE_MS = 20_000L
+
+    /** Watches the servers as they are saved now. The service ends if none is on. */
+    fun refresh(context: Context) {
+      context.startForegroundService(Intent(context, WatchService::class.java))
+    }
+
+    /** Prepares the other calls; watches nothing yet. */
+    @JvmStatic private external fun watch()
+
+    @JvmStatic private external fun reload()
+
+    @JvmStatic private external fun retry(anew: Boolean)
+
+    @JvmStatic private external fun answer(server: String, kind: String, request: String, action: String)
+
+    private val main = Handler(Looper.getMainLooper())
+    private var service: WatchService? = null
+    private var loaded = false
+
+    /** Called by the Rust code, on any thread, with a `Message` of `watch/cards.rs`. */
+    @JvmStatic
+    @Keep
+    fun show(json: String) {
+      val message = JSONObject(json)
+      if (message.getString("type") == "busy") service?.stayAwake()
+      else main.post { service?.receive(message) }
+    }
+
+    /** Also for the notification of [ServerService]. */
+    fun createStatusChannel(context: Context): String {
+      val channel =
+        NotificationChannel(
+          STATUS_CHANNEL, context.getString(R.string.status_channel), NotificationManager.IMPORTANCE_LOW)
+      channel.setShowBadge(false)
+      context.getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+      return STATUS_CHANNEL
+    }
+  }
+
+  private val notifications by lazy { getSystemService(NotificationManager::class.java) }
+  private val awake by lazy {
+    getSystemService(PowerManager::class.java)
+      .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LocalRouter:watch")
+      .apply { setReferenceCounted(false) }
+  }
+  /** The state of each server, by its id. The first one belongs to the service. */
+  private val states = LinkedHashMap<String, Notification>()
+  /** Servers whose notification the user swiped away. It returns when the app starts. */
+  private val hidden = HashSet<String>()
+  /**
+   * Tags of the requests the user swiped away. They wait on without a
+   * notification, also after a restart of this process.
+   */
+  private val swiped by lazy {
+    LinkedHashSet(JSONArray(settings.getString("swiped", "[]")).strings())
+  }
+  private val settings by lazy { getSharedPreferences("watch", MODE_PRIVATE) }
+  /** Id of the notification that belongs to the service, or 0. */
+  private var own = 0
+  private val updates = Updates(main)
+  /** How often the list of servers was asked for and has not come yet. */
+  private var reloads = 0
+
+  private val network =
+    object : ConnectivityManager.NetworkCallback() {
+      private var current: Network? = null
+
+      override fun onAvailable(network: Network) {
+        val changed = current != null && current != network
+        current = network
+        // Connections through the previous one are dead, although nothing says so.
+        retry(changed)
+      }
+    }
+
+  private val screenOn =
+    object : BroadcastReceiver() {
+      override fun onReceive(context: Context, intent: Intent) {
+        retry(false)
+      }
+    }
+
+  override fun onBind(intent: Intent?): IBinder? = null
+
+  override fun onCreate() {
+    super.onCreate()
+    service = this
+    createChannels()
+    // Left by a process that was killed. What still applies comes back.
+    cancelAll()
+    // The system expects this soon.
+    belong(STARTING, starting())
+    if (!loaded) {
+      loaded = true
+      Environment.prepare(this)
+      System.loadLibrary("localrouter_mobile_lib")
+      watch()
+    }
+    reloadServers()
+    getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(network)
+    registerReceiver(screenOn, IntentFilter(Intent.ACTION_SCREEN_ON))
+  }
+
+  private fun cancelAll() {
+    for (shown in notifications.activeNotifications) {
+      if (shown.id != ServerService.NOTIFICATION) notifications.cancel(shown.tag, shown.id)
+    }
+  }
+
+  private fun reloadServers() {
+    reloads++
+    reload()
+  }
+
+  override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    // The system expects it of a start. Later it would only bring back a
+    // notification the user swiped away.
+    if (own == 0) belong(STARTING, starting())
+    val server = intent?.getStringExtra(EXTRA_SERVER)
+    when (intent?.action) {
+      ACTION_TURN_OFF ->
+        if (server != null) {
+          Servers.turnOff(this, server)
+          if (server == Servers.BUILTIN) ServerService.stop(this)
+          reloadServers()
+        }
+      ACTION_ANSWER ->
+        if (server != null) {
+          stayAwake()
+          answer(
+            server,
+            intent.getStringExtra(EXTRA_KIND).orEmpty(),
+            intent.getStringExtra(EXTRA_REQUEST).orEmpty(),
+            intent.getStringExtra(EXTRA_ANSWER).orEmpty())
+        }
+      ACTION_SWIPED -> {
+        val tag = intent.getStringExtra(EXTRA_TAG)
+        if (tag != null) rememberSwiped { add(tag) } else if (server != null) hidden += server
+      }
+      else -> {
+        for (id in hidden.toList()) {
+          hidden -= id
+          if (id in states) showState(id)
+        }
+        reloadServers()
+      }
+    }
+    return START_STICKY
+  }
+
+  override fun onDestroy() {
+    getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(network)
+    unregisterReceiver(screenOn)
+    updates.clear()
+    cancelAll()
+    service = null
+    super.onDestroy()
+  }
+
+  private fun receive(message: JSONObject) {
+    when (message.getString("type")) {
+      "servers" -> keepOnly(message.getJSONArray("ids").strings())
+      "server" -> showServer(message)
+      "approval" -> showApproval(message)
+      "approval_gone" -> {
+        val tag = tagOf(message)
+        updates.drop(tag)
+        notifications.cancel(tag, APPROVAL)
+        if (tag in swiped) rememberSwiped { remove(tag) }
+      }
+    }
+  }
+
+  private fun showApproval(card: JSONObject) {
+    val tag = tagOf(card)
+    val show = { notifications.notify(tag, APPROVAL, approval(card)) }
+    // Only one that is shown already gets a note, about the user's answer.
+    if (!card.isNull("note")) updates.post(tag, show) else if (tag !in swiped) show()
+  }
+
+  private fun rememberSwiped(change: LinkedHashSet<String>.() -> Unit) {
+    swiped.change()
+    while (swiped.size > MAX_SWIPED) swiped.remove(swiped.first())
+    settings.edit().putString("swiped", JSONArray(swiped).toString()).apply()
+  }
+
+  private fun stayAwake() = awake.acquire(AWAKE_MS)
+
+  private fun keepOnly(ids: List<String>) {
+    for (id in states.keys - ids.toSet()) {
+      states.remove(id)
+      hidden.remove(id)
+      updates.drop(id)
+      if (idOf(id) != own) notifications.cancel(idOf(id))
+    }
+    adopt()
+    reloads--
+    // Another list is on its way if the servers changed again.
+    if (ids.isEmpty() && reloads == 0) {
+      ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+      own = 0
+      stopSelf()
+    }
+  }
+
+  private fun showServer(card: JSONObject) {
+    val id = card.getString("id")
+    states[id] = state(card)
+    adopt()
+    showState(id)
+  }
+
+  private fun showState(id: String) {
+    if (id in hidden) return
+    updates.post(id) {
+      val state = states.getValue(id)
+      if (id in hidden) return@post
+      if (idOf(id) == own) belong(own, state) else notifications.notify(idOf(id), state)
+    }
+  }
+
+  /** Makes the first notification the service's own, if its own one is gone. */
+  private fun adopt() {
+    if (states.keys.any { idOf(it) == own }) return
+    val first = states.entries.firstOrNull()
+    if (first != null) belong(idOf(first.key), first.value)
+    else if (own != STARTING) belong(STARTING, starting())
+  }
+
+  private fun belong(id: Int, notification: Notification) {
+    val type =
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+      else 0
+    ServiceCompat.startForeground(this, id, notification, type)
+    own = id
+  }
+
+  private fun idOf(server: String): Int =
+    if (server == Servers.BUILTIN) ServerService.NOTIFICATION
+    else 1000 + (server.hashCode() and 0x3fffffff)
+
+  private fun tagOf(message: JSONObject) =
+    listOf("server", "kind", "request_id").joinToString("/") { message.getString(it) }
+
+  private fun createChannels() {
+    createStatusChannel(this)
+    // Of versions up to 0.0.210.
+    runCatching { notifications.deleteNotificationChannel("server") }
+    val approvals =
+      NotificationChannel(
+        APPROVAL_CHANNEL, getString(R.string.approval_channel), NotificationManager.IMPORTANCE_HIGH)
+    notifications.createNotificationChannel(approvals)
+  }
+
+  private fun starting(): Notification =
+    NotificationCompat.Builder(this, STATUS_CHANNEL)
+      .setSmallIcon(R.drawable.ic_server)
+      .setContentTitle(getString(R.string.app_name))
+      .setContentText(getString(R.string.status_connecting))
+      .setOngoing(true)
+      .build()
+
+  private fun state(card: JSONObject): Notification {
+    val server = card.getString("id")
+    val text = card.getString("text")
+    val lines = card.getJSONArray("lines").strings()
+    val since = card.optLong("since")
+    val look =
+      when (card.getString("tone")) {
+        "ok" -> Look(R.drawable.ic_server, 0xFF22C55E)
+        "problem" -> Look(R.drawable.ic_problem, 0xFFF59E0B)
+        "down" -> Look(R.drawable.ic_down, 0xFFEF4444)
+        else -> Look(R.drawable.ic_server, 0xFF6B7280)
+      }
+    val builder =
+      NotificationCompat.Builder(this, STATUS_CHANNEL)
+        .setSmallIcon(look.icon)
+        .setContentTitle(card.getString("name"))
+        .setContentText(text)
+        .setStyle(NotificationCompat.BigTextStyle().bigText((listOf(text) + lines).joinToString("\n")))
+        .setColor(look.color.toInt())
+        .setContentIntent(open(server))
+        .setDeleteIntent(send(ACTION_SWIPED, server))
+        .addAction(0, getString(R.string.status_turn_off), send(ACTION_TURN_OFF, server))
+        .setShowWhen(since > 0)
+        .setOngoing(true)
+        .setOnlyAlertOnce(true)
+        .setCategory(NotificationCompat.CATEGORY_STATUS)
+        .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+        // Each on its own instead of folded into one.
+        .setGroup(server)
+    if (since > 0) builder.setWhen(since)
+    if (look.icon != R.drawable.ic_server) builder.setLargeIcon(picture(look))
+    return builder.build()
+  }
+
+  private fun approval(card: JSONObject): Notification {
+    val server = card.getString("server")
+    val request = tagOf(card)
+    val text = card.getString("text")
+    val note = if (card.isNull("note")) null else card.getString("note")
+    val details = card.getString("details")
+    val more = listOf(note, text, details).filter { !it.isNullOrBlank() }.joinToString("\n")
+    val look = lookOf(if (card.isNull("topic")) null else card.getString("topic"))
+    val builder =
+      NotificationCompat.Builder(this, APPROVAL_CHANNEL)
+        .setSmallIcon(look.icon)
+        .setLargeIcon(picture(look))
+        .setColor(look.color.toInt())
+        .setContentTitle(card.getString("title"))
+        .setContentText(note ?: text)
+        .setSubText(card.getString("server_name"))
+        .setStyle(NotificationCompat.BigTextStyle().bigText(more))
+        .setContentIntent(
+          open(server, request) {
+            putExtra(EXTRA_KIND, card.getString("kind"))
+            putExtra(EXTRA_REQUEST, card.getString("request_id"))
+          })
+        .setDeleteIntent(send(ACTION_SWIPED, server, request) { putExtra(EXTRA_TAG, request) })
+        .setOnlyAlertOnce(true)
+        .setPriority(NotificationCompat.PRIORITY_HIGH)
+        .setGroup(request)
+        // What it is about does not concern whoever finds the phone.
+        .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+        .setPublicVersion(
+          NotificationCompat.Builder(this, APPROVAL_CHANNEL)
+            .setSmallIcon(R.drawable.ic_server)
+            .setContentTitle(card.getString("server_name"))
+            .setContentText(getString(R.string.approval_hidden))
+            .build())
+        // The app asks as well.
+        .setSilent(card.getBoolean("active") && isAppOnScreen())
+    if (!card.isNull("seconds_left")) builder.setTimeoutAfter(card.getLong("seconds_left") * 1000)
+    val actions = card.getJSONArray("actions")
+    for (i in 0 until actions.length()) {
+      val action = actions.getJSONObject(i)
+      val answer = action.getString("id")
+      val intent =
+        send(ACTION_ANSWER, server, "$request/$answer") {
+          putExtra(EXTRA_KIND, card.getString("kind"))
+          putExtra(EXTRA_REQUEST, card.getString("request_id"))
+          putExtra(EXTRA_ANSWER, answer)
+        }
+      builder.addAction(
+        NotificationCompat.Action.Builder(0, action.getString("label"), intent)
+          .setAuthenticationRequired(action.getBoolean("unlock"))
+          .build())
+    }
+    return builder.build()
+  }
+
+  /**
+   * The icon on a disc of its color. Phones may show the app's icon instead of
+   * the small one, which then tells nothing apart.
+   */
+  private fun picture(look: Look): Bitmap {
+    val size = resources.getDimensionPixelSize(android.R.dimen.notification_large_icon_width)
+    val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bitmap)
+    val disc = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = look.color.toInt() }
+    canvas.drawCircle(size / 2f, size / 2f, size / 2f, disc)
+    getDrawable(look.icon)?.run {
+      val edge = size / 4
+      setBounds(edge, edge, size - edge, size - edge)
+      draw(canvas)
+    }
+    return bitmap
+  }
+
+  private fun isAppOnScreen(): Boolean =
+    getSystemService(ActivityManager::class.java).runningAppProcesses.orEmpty().any {
+      it.processName == packageName && it.importance == RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+    }
+
+  /** Opens the app on this server. */
+  private fun open(
+    server: String, about: String = server, extras: Intent.() -> Unit = {}
+  ): PendingIntent {
+    val intent =
+      Intent(this, MainActivity::class.java)
+        .setData(Uri.fromParts("localrouter", about, null))
+        .putExtra(EXTRA_SERVER, server)
+        .apply(extras)
+    return PendingIntent.getActivity(this, 0, intent, FLAGS)
+  }
+
+  /** `about` tells apart what differs only in its extras. */
+  private fun send(
+    action: String, server: String, about: String = server, extras: Intent.() -> Unit = {}
+  ): PendingIntent {
+    val intent =
+      Intent(this, WatchService::class.java)
+        .setAction(action)
+        .setData(Uri.fromParts("localrouter", about, null))
+        .putExtra(EXTRA_SERVER, server)
+        .apply(extras)
+    return PendingIntent.getForegroundService(this, 0, intent, FLAGS)
+  }
+
+  private fun JSONArray.strings(): List<String> = List(length()) { getString(it) }
+}
+
+private class Look(val icon: Int, val color: Long)
+
+/** As the dialogs of the app look: `FirewallApprovalCard.tsx` and the views of the last two. */
+private fun lookOf(topic: String?): Look =
+  when (topic) {
+    "tool" -> Look(R.drawable.ic_mcp, 0xFF3B82F6)
+    "marketplace" -> Look(R.drawable.ic_store, 0xFFEC4899)
+    "skill" -> Look(R.drawable.ic_skills, 0xFFA855F7)
+    "model" -> Look(R.drawable.ic_providers, 0xFFF59E0B)
+    "auto_router" -> Look(R.drawable.ic_bot, 0xFF10B981)
+    "free_tier_fallback" -> Look(R.drawable.ic_coins, 0xFFF59E0B)
+    "guardrail" -> Look(R.drawable.ic_shield, 0xFFEF4444)
+    "secret_scan",
+    "secret_notice" -> Look(R.drawable.ic_key, 0xFFF97316)
+    "push_event",
+    "webhook_url" -> Look(R.drawable.ic_push, 0xFF0EA5E9)
+    "sampling" -> Look(R.drawable.ic_providers, 0xFF3B82F6)
+    "elicitation" -> Look(R.drawable.ic_message, 0xFFA855F7)
+    else -> Look(R.drawable.ic_server, 0xFF6B7280)
+  }
+
+/**
+ * Changes notifications that are shown already. The system drops changes that
+ * come faster than about five in a second, the last one too, so they take
+ * turns, and only the newest of each notification counts.
+ */
+private class Updates(private val handler: Handler) {
+  private val waiting = LinkedHashMap<String, () -> Unit>()
+  private var pausing = false
+
+  fun post(key: String, update: () -> Unit) {
+    waiting[key] = update
+    if (!pausing) next()
+  }
+
+  fun drop(key: String) {
+    waiting.remove(key)
+  }
+
+  fun clear() = waiting.clear()
+
+  private fun next() {
+    val key = waiting.keys.firstOrNull()
+    pausing = key != null
+    if (key == null) return
+    waiting.remove(key)?.invoke()
+    handler.postDelayed(::next, 250)
+  }
+}
+
+private const val FLAGS = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT

@@ -4,7 +4,7 @@ import { toast } from 'sonner'
 import { listenSafe } from '@/hooks/useTauriListener'
 import { isPhoneSystem, phoneApp } from '@/lib/host'
 import { isSameMachine, ServerConnectionStore } from '@/lib/server-connection'
-import type { BackgroundService, ConnectionStatus, DetectedServer, ServerEntry, SwitchServerParams } from '@/types/tauri-commands'
+import type { BackgroundService, ConnectionStatus, DetectedServer, ServerEntry, SetServerEnabledParams, SwitchServerParams } from '@/types/tauri-commands'
 import { errorMessage } from '@/utils/errors'
 
 /** The app's one view of the servers it can control and the one it does. */
@@ -15,6 +15,7 @@ export const serverConnection = new ServerConnectionStore(
     detectLocal: () => invoke<DetectedServer | null>('detect_local_server'),
     addLocal: () => invoke<ServerEntry>('add_local_server'),
     switchTo: (id) => invoke<void>('switch_server', { id } satisfies SwitchServerParams),
+    setEnabled: (id, enabled) => invoke<void>('set_server_enabled', { id, enabled } satisfies SetServerEnabledParams),
     getService: () => invoke<BackgroundService | null>('get_background_service'),
     installService: () => invoke<void>('install_background_service'),
     removeService: () => invoke<void>('remove_background_service'),

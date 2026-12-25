@@ -9,17 +9,19 @@
 //! It only makes way for another one on the same configuration directory.
 
 #[cfg(target_os = "android")]
-mod phone;
+pub mod phone;
 mod relay;
 pub mod service;
-mod store;
+pub mod store;
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use lr_config::ConfigManager;
-use lr_control::{Client, ClientError, EndpointFile, Grant, InvokeError, ServerInfo, Target};
+use lr_control::{
+    Client, ClientError, EndpointFile, EventOptions, Grant, InvokeError, ServerInfo, Target,
+};
 #[cfg(not(target_os = "android"))]
 use lr_core::api::ControlOptions;
 use lr_core::control::approvals::{
@@ -83,6 +85,8 @@ pub enum ConnectionState {
     Incompatible,
     /// The built-in server did not start.
     Failed,
+    /// The user turned the server off.
+    Off,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -131,7 +135,7 @@ impl ConnectionStatus {
         }
     }
 
-    fn lost(entry: &ServerEntry, error: &ClientError) -> Self {
+    pub fn lost(entry: &ServerEntry, error: &ClientError) -> Self {
         let state = match error {
             ClientError::Unauthorized => ConnectionState::Unauthorized,
             ClientError::Incompatible { .. } => ConnectionState::Incompatible,
@@ -194,22 +198,13 @@ pub struct Backend {
 }
 
 /// How to enter a server, as saved.
-fn target(store: &ServerStore, entry: &ServerEntry) -> Result<Target, ClientError> {
+pub fn target(store: &ServerStore, entry: &ServerEntry) -> Result<Target, ClientError> {
     let unreachable = |message: String| ClientError::Unreachable(message);
     match entry.kind {
         ServerKind::Builtin if !BUILTIN_IS_APART => {
             Err(unreachable("the built-in server has no address".into()))
         }
-        ServerKind::Builtin | ServerKind::Local => {
-            let endpoint = local_endpoint().ok_or_else(|| {
-                unreachable(format!("no LocalRouter server runs on this {DEVICE}"))
-            })?;
-            Ok(Target {
-                url: endpoint.url,
-                token: endpoint.token,
-                fingerprint: endpoint.fingerprint,
-            })
-        }
+        ServerKind::Builtin | ServerKind::Local => local_target(),
         ServerKind::Remote => Ok(Target {
             url: entry.url.clone().unwrap_or_default(),
             token: store
@@ -219,6 +214,18 @@ fn target(store: &ServerStore, entry: &ServerEntry) -> Result<Target, ClientErro
             fingerprint: entry.fingerprint.clone(),
         }),
     }
+}
+
+/// How to enter the server that runs on this machine in another process.
+pub fn local_target() -> Result<Target, ClientError> {
+    let endpoint = local_endpoint().ok_or_else(|| {
+        ClientError::Unreachable(format!("no LocalRouter server runs on this {DEVICE}"))
+    })?;
+    Ok(Target {
+        url: endpoint.url,
+        token: endpoint.token,
+        fingerprint: endpoint.fingerprint,
+    })
 }
 
 /// The endpoint of another LocalRouter process of this user.
@@ -269,18 +276,20 @@ impl Backend {
                 Err(e) => warn!("The background service is not in the list of servers: {e}"),
             }
         }
-        if entry.kind == ServerKind::Builtin {
+        if !entry.enabled {
+            self.turned_off(&entry);
+        } else if entry.kind == ServerKind::Builtin {
             if let Err(e) = self.start_builtin(&entry).await {
                 error!("The built-in server did not start: {e}");
                 self.failed(&entry, e);
             }
         } else {
-            let elsewhere = entry.kind == ServerKind::Remote && !Self::has_service();
-            self.follow(entry, None);
-            if elsewhere {
-                if let Err(e) = self.resume_builtin().await {
-                    warn!("The built-in server did not start: {e}");
-                }
+            self.follow(entry.clone(), None);
+        }
+        let elsewhere = entry.kind == ServerKind::Remote && !Self::has_service();
+        if elsewhere && self.store.builtin().enabled {
+            if let Err(e) = self.resume_builtin().await {
+                warn!("The built-in server did not start: {e}");
             }
         }
     }
@@ -326,6 +335,9 @@ impl Backend {
             if same && current.state == ConnectionState::Connected {
                 return Ok(());
             }
+            if !entry.enabled {
+                self.store.set_enabled(&entry.id, true)?;
+            }
             self.follow(entry.clone(), Some(entered));
         }
         self.switched(entry);
@@ -339,6 +351,8 @@ impl Backend {
         }
         popups::close_all(&self.app, Origin::Connection);
         self.emit(SERVERS_CHANGED, ());
+        #[cfg(target_os = "android")]
+        crate::mobile::watch_servers(&self.app);
         // Everything on screen is about the previous server.
         if let Some(window) = self.app.get_webview_window(tray::MAIN_WINDOW) {
             if let Err(e) = window.reload() {
@@ -353,7 +367,8 @@ impl Backend {
     pub async fn reconnect(self: &Arc<Self>) {
         let _switching = self.switching.lock().await;
         let entry = self.store.active();
-        if entry.kind != ServerKind::Builtin && entry.id == self.status().server_id {
+        if entry.enabled && entry.kind != ServerKind::Builtin && entry.id == self.status().server_id
+        {
             self.follow(entry, None);
         }
     }
@@ -437,6 +452,16 @@ impl Backend {
     fn disconnect(&self) {
         if let Some(connection) = self.connection.lock().take() {
             connection.task.abort();
+        }
+    }
+
+    /// The server the app controls is off, and stays so.
+    fn turned_off(&self, entry: &ServerEntry) {
+        self.disconnect();
+        self.set_route(Route::Unavailable(format!("{} is turned off", entry.name)));
+        self.set_status(ConnectionStatus::new(entry, ConnectionState::Off));
+        for request in popups::shown(&self.app, Origin::Connection) {
+            popups::close(&self.app, &request);
         }
     }
 
@@ -622,6 +647,8 @@ impl Backend {
     #[cfg(mobile)]
     pub async fn returned(self: &Arc<Self>) {
         self.retry();
+        #[cfg(target_os = "android")]
+        self.servers_changed_outside().await;
         #[cfg(target_os = "ios")]
         if let Some(core) = self.builtin_core() {
             ios::revive_gateway(&core).await;
@@ -803,9 +830,12 @@ async fn stay_connected(
         let error = match entering {
             Ok((client, info)) => {
                 let mut attached = false;
-                let with_tray = tray::tray_present(&backend.app);
+                let options = EventOptions {
+                    tray: tray::tray_present(&backend.app),
+                    ..Default::default()
+                };
                 let error = client
-                    .events(with_tray, |event| {
+                    .events(options, |event| {
                         if !attached {
                             // From here on nothing is missed.
                             attached = true;
@@ -908,6 +938,7 @@ mod tests {
             url: Some("https://home".into()),
             fingerprint: None,
             active: true,
+            enabled: true,
         }
     }
 

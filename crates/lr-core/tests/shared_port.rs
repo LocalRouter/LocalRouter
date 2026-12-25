@@ -5,7 +5,9 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::{call, free_port, new_home};
-use lr_control::{Client, ClientError, EndpointFile, Target, HEARTBEAT_EVENT, TOKEN_HEADER};
+use lr_control::{
+    Client, ClientError, EndpointFile, EventOptions, Target, HEARTBEAT_EVENT, TOKEN_HEADER,
+};
 use lr_core::api::{ControlOptions, UiAssets, UiFile};
 use lr_core::Core;
 use serde_json::{json, Value};
@@ -156,7 +158,7 @@ fn it_shares_the_gateways_port_and_outlasts_the_gateway() {
             let on_event = move |event: lr_control::ServerEvent| {
                 let _ = seen.send((event.event, event.payload.get().to_string()));
             };
-            follower.events(true, on_event).await
+            follower.events(EventOptions::default(), on_event).await
         });
         let mut next = async |wanted: (&str, &str)| {
             let find = async {

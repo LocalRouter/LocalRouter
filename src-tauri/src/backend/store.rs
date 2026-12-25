@@ -2,6 +2,10 @@
 //!
 //! They belong to this app and machine, not to any server's configuration, so
 //! they live in a file of their own. Access tokens are in the keychain.
+//!
+//! On Android a server can be turned off: it is then neither run nor connected
+//! to. Three processes read and change that, so each server that is off has a
+//! file of its own (see `Servers.kt`).
 
 use std::path::{Path, PathBuf};
 
@@ -12,6 +16,9 @@ use serde::{Deserialize, Serialize};
 const FILE_NAME: &str = "ui-connection.yaml";
 const KEYCHAIN_SERVICE: &str = "LocalRouter-Servers";
 pub const BUILTIN: &str = "builtin";
+/// In the home folder: a file for each server that is off, named after it.
+#[cfg(target_os = "android")]
+const OFF_DIR: &str = "servers-off";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -33,6 +40,8 @@ pub struct ServerEntry {
     pub url: Option<String>,
     pub fingerprint: Option<String>,
     pub active: bool,
+    /// Whether it may run and be connected to. Always, except on Android.
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +76,18 @@ pub struct ServerStore {
     path: PathBuf,
     connections: Mutex<Connections>,
     keychain: Result<CachedKeychain, String>,
+    /// Where servers are marked as off. `None` where they cannot be.
+    off: Option<PathBuf>,
+}
+
+#[cfg(target_os = "android")]
+fn off_dir() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("HOME")?).join(OFF_DIR))
+}
+
+#[cfg(not(target_os = "android"))]
+fn off_dir() -> Option<PathBuf> {
+    None
 }
 
 fn builtin() -> Saved {
@@ -104,6 +125,7 @@ impl ServerStore {
             path,
             connections: Mutex::new(connections),
             keychain: keychain.map_err(|e| e.to_string()),
+            off: off_dir(),
         }
     }
 
@@ -134,7 +156,7 @@ impl ServerStore {
         let connections = self.connections.lock();
         std::iter::once(&builtin())
             .chain(&connections.servers)
-            .map(|saved| entry(saved, &connections))
+            .map(|saved| self.entry(saved, &connections))
             .collect()
     }
 
@@ -154,6 +176,27 @@ impl ServerStore {
             active: true,
             ..active.unwrap_or(&list[0]).clone()
         }
+    }
+
+    fn is_enabled(&self, id: &str) -> bool {
+        !self.off.as_ref().is_some_and(|off| off.join(id).exists())
+    }
+
+    /// Turn a server on or off. It is up to the caller to start or stop it.
+    pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<(), String> {
+        let off = self.off.as_ref();
+        let off = off.ok_or("Servers cannot be turned off here")?;
+        self.find(id).ok_or("There is no such server")?;
+        let mark = off.join(id);
+        let result = if enabled {
+            match std::fs::remove_file(&mark) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                result => result,
+            }
+        } else {
+            std::fs::create_dir_all(off).and_then(|()| std::fs::write(&mark, ""))
+        };
+        result.map_err(|e| format!("Cannot save {}: {e}", mark.display()))
     }
 
     pub fn set_active(&self, id: &str) -> Result<(), String> {
@@ -192,7 +235,7 @@ impl ServerStore {
         self.store_token(&saved.id, token)?;
         self.edit(|connections| {
             connections.servers.push(saved.clone());
-            Ok(entry(&saved, connections))
+            Ok(self.entry(&saved, connections))
         })
         .inspect_err(|_| self.delete_token(&saved.id))
     }
@@ -211,7 +254,7 @@ impl ServerStore {
         };
         self.edit(|connections| {
             connections.servers.push(saved.clone());
-            Ok(entry(&saved, connections))
+            Ok(self.entry(&saved, connections))
         })
     }
 
@@ -245,7 +288,7 @@ impl ServerStore {
                 saved.fingerprint = fingerprint;
             }
             let saved = saved.clone();
-            Ok(entry(&saved, connections))
+            Ok(self.entry(&saved, connections))
         })
     }
 
@@ -262,6 +305,9 @@ impl ServerStore {
             Ok(())
         })?;
         self.delete_token(id);
+        if let Some(off) = &self.off {
+            let _ = std::fs::remove_file(off.join(id));
+        }
         Ok(())
     }
 
@@ -271,28 +317,62 @@ impl ServerStore {
             let _ = keychain.delete(KEYCHAIN_SERVICE, id);
         }
     }
+
+    fn entry(&self, saved: &Saved, connections: &Connections) -> ServerEntry {
+        ServerEntry {
+            id: saved.id.clone(),
+            name: saved.name.clone(),
+            kind: saved.kind,
+            url: saved.url.clone(),
+            fingerprint: saved.fingerprint.clone(),
+            active: connections.active == saved.id,
+            enabled: self.is_enabled(&saved.id),
+        }
+    }
 }
 
-fn entry(saved: &Saved, connections: &Connections) -> ServerEntry {
-    ServerEntry {
-        id: saved.id.clone(),
-        name: saved.name.clone(),
-        kind: saved.kind,
-        url: saved.url.clone(),
-        fingerprint: saved.fingerprint.clone(),
-        active: connections.active == saved.id,
+/// A store whose credentials are in a file and whose servers can be off.
+#[cfg(test)]
+pub(crate) fn test_store(dir: &Path) -> ServerStore {
+    ServerStore {
+        keychain: CachedKeychain::file(dir.join("secrets.json")).map_err(|e| e.to_string()),
+        off: Some(dir.join("servers-off")),
+        ..ServerStore::open(dir)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::test_store as store;
     use super::*;
 
-    fn store(dir: &Path) -> ServerStore {
-        ServerStore {
-            keychain: CachedKeychain::file(dir.join("secrets.json")).map_err(|e| e.to_string()),
-            ..ServerStore::open(dir)
+    #[test]
+    fn a_server_stays_off_until_it_is_turned_on_or_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let servers = store(dir.path());
+        let home = servers.add_remote("Home", "https://home", "token", None);
+        let home = home.unwrap();
+        assert!(home.enabled && servers.builtin().enabled);
+        for id in [BUILTIN, &home.id] {
+            servers.set_enabled(id, false).unwrap();
+            servers.set_enabled(id, false).unwrap();
         }
+        // Another process sees it, and one that is on again.
+        let other = store(dir.path());
+        assert!(other.list().iter().all(|entry| !entry.enabled));
+        assert!(!other.active().enabled);
+        other.set_enabled(BUILTIN, true).unwrap();
+        other.set_enabled(BUILTIN, true).unwrap();
+        assert!(servers.builtin().enabled);
+
+        servers.remove(&home.id).unwrap();
+        assert!(!dir.path().join("servers-off").join(&home.id).exists());
+        assert!(servers.set_enabled(&home.id, false).is_err());
+        let elsewhere = ServerStore {
+            off: None,
+            ..store(dir.path())
+        };
+        assert!(elsewhere.set_enabled(BUILTIN, false).is_err());
     }
 
     #[test]

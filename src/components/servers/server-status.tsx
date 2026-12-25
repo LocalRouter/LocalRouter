@@ -22,7 +22,8 @@ export function ServerKindIcon({ kind, className }: { kind: ServerKind; classNam
 }
 
 /** One line telling a server apart from others: its address, or where it runs. */
-export function serverSubtitle(server: { kind: ServerKind; url: string | null }): string {
+export function serverSubtitle(server: { kind: ServerKind; url: string | null; enabled: boolean }): string {
+  if (!server.enabled) return "Turned off"
   if (server.kind === "builtin") return builtinSubtitle()
   if (server.kind === "local") return `On this ${thisDevice()}${server.url ? ` · ${server.url}` : ""}`
   return server.url ?? ""

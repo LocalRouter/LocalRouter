@@ -23,17 +23,49 @@ hand.
 [Running LocalRouter as a separate server](REMOTE_SERVER.md) explains
 addresses, tokens and certificates.
 
-Approval requests of the server you control appear in the app. While the app is
-in the background, a notification tells you about them, as long as the system
-keeps the app running.
+Approval requests of the server you control appear in the app. On iOS a
+notification tells you about them while the app is in the background, as long as
+the system keeps the app running. Android does better:
+
+## Notifications (Android)
+
+The phone stays connected to every server that is on, also while the app is
+closed and after a restart of the phone.
+
+- **Status**: each server has a lasting notification. It says whether the server
+  can be reached, whether its gateway runs, and which providers and MCP servers
+  have problems. Expand it for the reasons. Its icon changes when something has a
+  problem or the server is down.
+- **Approvals**: each request is a notification of its own, with the main buttons
+  of its dialog, such as **Deny Once** and **Allow Once**, and the icon and color
+  of its type. So are notices, such as
+  secrets found in a request that was already sent. Tap a notification to open the
+  dialog, with everything else it offers: change the request, allow it always,
+  look at a secret, fill in a form. Allowing needs the phone unlocked, and the
+  lock screen does not show what the request is about.
+
+Swiping a notification away answers nothing. A request then waits in the app until
+it is answered or expires. The status of a server returns when you next start the
+app.
+
+The access token needs **Intercept** for approvals. Without it you only get the
+status.
+
+Turn a server off with **Turn off** in its notification, or in the app under
+**Settings → Servers**. The phone then no longer connects to it. For the built-in
+server it means that it does not run.
+
+The connection sends something at least once a minute while nothing happens. If
+notifications come late, allow unrestricted battery use for LocalRouter in the
+system's settings.
 
 ## The server on the phone
 
 | | Android | iOS |
 | --- | --- | --- |
-| Serves other apps | Until you stop it or restart the phone, also while the app is closed | Only while LocalRouter is open |
-| Stop it | **Stop** in its notification | Close the app |
-| Start it | Open the app; **Start** if you stopped it | Open the app |
+| Serves other apps | While it is on, also while the app is closed | Only while LocalRouter is open |
+| Stop it | **Turn off** in its notification, or its switch in **Settings → Servers** | Close the app |
+| Start it | The same switch, or switch to it | Open the app |
 | Settings and credentials | In the app's private folder, left out of backups | Settings in the app's folder, credentials in the keychain |
 
 A phone does not let an app start other programs. A server on a phone
@@ -41,9 +73,8 @@ therefore has no STDIO MCP servers, coding agents, local model engines or skill
 scripts, and does not configure other apps. All of these work when the phone
 controls a server on a computer.
 
-The server keeps running while the app controls another one, and starts again
-with the app unless you stopped it. Its approval requests wait until you switch
-back to it.
+The server keeps running while the app controls another one. On iOS its approval
+requests wait until you switch back to it.
 
 Android may still end the server to save power. If that happens, allow
 unrestricted battery use for LocalRouter in the system's settings.
@@ -52,6 +83,10 @@ unrestricted battery use for LocalRouter in the system's settings.
 
 The native projects are in `src-mobile/gen`. The app itself is
 `src-tauri/src/mobile.rs`, and the frontend is the one in `src/`.
+
+On Android it has three processes: the app, the built-in server
+(`ServerService.kt`), and the one behind the notifications (`WatchService.kt`,
+`src-tauri/src/watch.rs`).
 
 ```bash
 npm ci

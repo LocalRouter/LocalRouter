@@ -15,7 +15,7 @@ mod endpoint;
 mod protocol;
 mod tls;
 
-pub use client::{Client, ClientError, InvokeError, Target};
+pub use client::{Client, ClientError, EventOptions, InvokeError, Target};
 pub use endpoint::EndpointFile;
 pub use protocol::*;
 pub use tls::{certificate_fingerprint, normalize_fingerprint, probe_certificate, Presented};

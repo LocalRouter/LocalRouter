@@ -1,0 +1,67 @@
+{
+  "tool": {
+    "title": "Tool Approval",
+    "description": "A tool is requesting permission to execute",
+    "actions": { "deny": "Deny Once", "allow_once": "Allow Once" }
+  },
+  "marketplace": {
+    "title": "Marketplace Installation",
+    "description": "Review this package before installing",
+    "actions": { "deny": "Deny Once", "allow_once": "Allow Once" }
+  },
+  "skill": {
+    "title": "Skill Execution",
+    "description": "A skill is requesting permission to run",
+    "actions": { "deny": "Deny Once", "allow_once": "Allow Once" }
+  },
+  "model": {
+    "title": "Model Access",
+    "description": "Access to an AI model is being requested",
+    "actions": { "deny": "Deny Once", "allow_once": "Allow Once" }
+  },
+  "auto_router": {
+    "title": "Auto Router",
+    "description": "Auto-routing will select a model for this request",
+    "actions": { "deny": "Deny Once", "allow_once": "Allow Once" }
+  },
+  "free_tier_fallback": {
+    "title": "Free Tier Exhausted",
+    "description": "All free-tier models are at capacity. Proceed with paid models?",
+    "actions": { "deny": "Deny Once", "allow_once": "Allow Once" }
+  },
+  "guardrail": {
+    "title": "GuardRail Alert",
+    "description": "Content flagged by guardrail rules",
+    "actions": { "deny": "Deny Once", "allow_once": "Allow Once" }
+  },
+  "secret_scan": {
+    "title": "Secrets Detected",
+    "description": "Potential secrets found in outbound request",
+    "actions": { "deny": "Block", "redact_once": "Redact once", "allow_once": "Allow" }
+  },
+  "secret_notice": {
+    "title": "Secrets Detected",
+    "description": "Sent to the provider · Notify mode",
+    "actions": { "dismiss": "Dismiss", "allow_1_hour": "Dismiss for 1 Hour" }
+  },
+  "push_event": {
+    "title": "Push Event Approval",
+    "description": "An MCP server pushed an event; it is held until you decide",
+    "actions": { "deny": "Deny", "allow_once": "Allow" }
+  },
+  "webhook_url": {
+    "title": "New Webhook URL",
+    "description": "A client asked for events to be delivered to a callback URL it has not used before",
+    "actions": { "deny": "Deny", "allow_once": "Allow" }
+  },
+  "sampling": {
+    "title": "Sampling Request",
+    "description": "A backend MCP server is requesting an LLM completion",
+    "actions": { "deny": "Deny", "allow": "Allow" }
+  },
+  "elicitation": {
+    "title": "Input Required",
+    "description": "An MCP server is requesting user input",
+    "actions": { "cancel": "Cancel", "submit": "Submit" }
+  }
+}

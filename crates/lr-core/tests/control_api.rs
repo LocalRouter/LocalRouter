@@ -7,13 +7,20 @@ use std::time::Duration;
 
 use common::{call, free_port, new_home};
 use lr_control::{
-    probe_certificate, Client, ClientError, EndpointFile, Grant, InvokeError, Target,
+    probe_certificate, Client, ClientError, EndpointFile, EventOptions, Grant, InvokeError, Target,
     HEARTBEAT_EVENT,
 };
 use lr_core::api::ControlOptions;
 use lr_core::Core;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
+
+/// As the desktop app does.
+const TRAY: EventOptions = EventOptions {
+    tray: true,
+    only: &[],
+    heartbeat_secs: lr_control::HEARTBEAT_SECS,
+};
 
 fn client(url: &str, token: &str, fingerprint: Option<&str>) -> Client {
     Client::new(&Target {
@@ -36,7 +43,7 @@ fn follow(client: &Client) -> mpsc::UnboundedReceiver<Result<(String, String), C
     tokio::spawn(async move {
         let events = tx.clone();
         let end = client
-            .events(true, move |event| {
+            .events(TRAY, move |event| {
                 let _ = events.send(Ok((event.event, event.payload.get().to_string())));
             })
             .await;

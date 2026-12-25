@@ -26,8 +26,10 @@ pub const TOKEN_HEADER: &str = "x-localrouter-control-token";
 pub const HEARTBEAT_EVENT: &str = "control:heartbeat";
 /// Events were lost: whatever is on screen may be out of date.
 pub const RESYNC_EVENT: &str = "control:resync";
-/// Seconds between heartbeats.
+/// Seconds between heartbeats, unless the UI asks for fewer of them.
 pub const HEARTBEAT_SECS: u64 = 15;
+/// The longest time between heartbeats a UI can ask for.
+pub const MAX_HEARTBEAT_SECS: u64 = 300;
 
 /// What a token allows.
 ///

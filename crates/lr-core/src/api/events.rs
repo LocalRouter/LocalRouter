@@ -9,7 +9,9 @@ use axum::extract::{ConnectInfo, Query, State};
 use axum::http::{header, HeaderMap};
 use axum::response::{IntoResponse, Response};
 use axum::Extension;
-use lr_control::{Grant, ServerEvent, HEARTBEAT_EVENT, HEARTBEAT_SECS, RESYNC_EVENT};
+use lr_control::{
+    Grant, ServerEvent, HEARTBEAT_EVENT, HEARTBEAT_SECS, MAX_HEARTBEAT_SECS, RESYNC_EVENT,
+};
 use lr_events::EventSink;
 use lr_server::GatewayConnection;
 use parking_lot::Mutex;
@@ -35,14 +37,17 @@ struct Pending {
 /// Events on their way to one UI.
 struct Queue {
     grants: Mutex<Vec<Grant>>,
+    /// The only events it wants, unless empty.
+    only: Vec<String>,
     pending: Mutex<Pending>,
     ready: Notify,
 }
 
 impl Queue {
-    fn new(grants: Vec<Grant>) -> Self {
+    fn new(grants: Vec<Grant>, only: Vec<String>) -> Self {
         Self {
             grants: Mutex::new(grants),
+            only,
             pending: Mutex::default(),
             ready: Notify::new(),
         }
@@ -55,6 +60,9 @@ impl Queue {
 
 impl EventSink for Queue {
     fn emit_json(&self, event: &str, payload_json: String) {
+        if !self.only.is_empty() && !self.only.iter().any(|name| name == event) {
+            return;
+        }
         let Some(payload) = visible(event, payload_json, &self.grants.lock()) else {
             return;
         };
@@ -142,6 +150,23 @@ impl Drop for Attached {
 pub(super) struct Options {
     #[serde(default)]
     tray: bool,
+    /// Names of the events to send, separated by commas. Without it: all.
+    #[serde(default)]
+    only: String,
+    /// Seconds between heartbeats.
+    heartbeat: Option<u64>,
+}
+
+impl Options {
+    fn only(&self) -> Vec<String> {
+        let names = self.only.split(',').filter(|name| !name.is_empty());
+        names.map(str::to_string).collect()
+    }
+
+    fn heartbeat(&self) -> Duration {
+        let secs = self.heartbeat.unwrap_or(HEARTBEAT_SECS);
+        Duration::from_secs(secs.clamp(HEARTBEAT_SECS, MAX_HEARTBEAT_SECS))
+    }
 }
 
 fn line(event: &str, payload: String, into: &mut Vec<u8>) {
@@ -164,7 +189,7 @@ pub(super) async fn stream(
     let peer = connection.peer.ip();
     tracing::info!(%peer, "{} connected a UI", caller.name);
 
-    let queue = Arc::new(Queue::new(caller.grants));
+    let queue = Arc::new(Queue::new(caller.grants, options.only()));
     let mut tokens_changed = api.tokens_changed.subscribe();
     // The token may have changed since it was checked.
     tokens_changed.mark_changed();
@@ -178,7 +203,7 @@ pub(super) async fn stream(
 
     let events = async_stream::stream! {
         let _held = (attached, watch);
-        let mut heartbeat = tokio::time::interval(Duration::from_secs(HEARTBEAT_SECS));
+        let mut heartbeat = tokio::time::interval(options.heartbeat());
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             let mut chunk = Vec::new();
@@ -227,7 +252,7 @@ mod tests {
 
     #[test]
     fn repeated_changes_are_told_once() {
-        let queue = Queue::new(Grant::ALL.to_vec());
+        let queue = Queue::new(Grant::ALL.to_vec(), vec![]);
         queue.emit_json("clients-changed", "null".into());
         queue.emit_json("models-changed", "null".into());
         queue.emit_json("clients-changed", "null".into());
@@ -243,7 +268,7 @@ mod tests {
 
     #[test]
     fn a_ui_that_falls_behind_is_told_so() {
-        let queue = Queue::new(Grant::ALL.to_vec());
+        let queue = Queue::new(Grant::ALL.to_vec(), vec![]);
         for i in 0..=MAX_PENDING {
             queue.emit_json("metrics-updated", i.to_string());
         }
@@ -252,6 +277,31 @@ mod tests {
         assert!(pending.lost);
         assert_eq!(names(&pending), ["models-changed"]);
         assert!(!queue.take().lost);
+    }
+
+    #[test]
+    fn a_follower_may_ask_for_less() {
+        let options = |query: &str| -> Options {
+            let uri = format!("/?{query}").parse().unwrap();
+            Query::try_from_uri(&uri).unwrap().0
+        };
+        let all = options("tray=true");
+        assert!(all.only().is_empty());
+        assert_eq!(all.heartbeat(), Duration::from_secs(HEARTBEAT_SECS));
+        let some = options("only=approval-requested,approval-closed&heartbeat=60");
+        assert_eq!(some.heartbeat(), Duration::from_secs(60));
+        // Neither a flood nor a connection nobody notices is gone.
+        assert_eq!(options("heartbeat=0").heartbeat().as_secs(), 15);
+        assert_eq!(options("heartbeat=99999").heartbeat().as_secs(), 300);
+
+        let queue = Queue::new(Grant::ALL.to_vec(), some.only());
+        queue.emit_json("metrics-updated", "null".into());
+        queue.emit_json("approval-closed", "1".into());
+        assert_eq!(names(&queue.take()), ["approval-closed"]);
+        // It gets no more than its token allows.
+        let queue = Queue::new(vec![Grant::Read], some.only());
+        queue.emit_json("approval-closed", "1".into());
+        assert!(queue.take().events.is_empty());
     }
 
     #[test]

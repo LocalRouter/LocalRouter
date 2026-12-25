@@ -2,8 +2,12 @@
 <resources>
     <string name="app_name">LocalRouter</string>
     <string name="main_activity_title">LocalRouter</string>
-    <string name="server_channel">Server on this phone</string>
     <string name="server_running">LocalRouter is running</string>
     <string name="server_running_detail">Apps on this phone can use it.</string>
-    <string name="server_stop">Stop</string>
+    <string name="server_stop">Turn off</string>
+    <string name="status_channel">Status of servers</string>
+    <string name="status_connecting">Connecting to your servers…</string>
+    <string name="status_turn_off">Turn off</string>
+    <string name="approval_channel">Approvals</string>
+    <string name="approval_hidden">A request waits for your approval</string>
 </resources>

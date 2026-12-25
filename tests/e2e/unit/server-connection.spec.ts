@@ -19,8 +19,8 @@ import {
   selectHost,
 } from '../../../src/lib/control-settings'
 
-const builtin: ServerEntry = { id: 'builtin', name: 'Built-in server', kind: 'builtin', url: null, fingerprint: null, active: true }
-const home: ServerEntry = { id: 'home', name: 'Home server', kind: 'remote', url: 'https://10.0.0.2:3627', fingerprint: 'AB:CD', active: false }
+const builtin: ServerEntry = { id: 'builtin', name: 'Built-in server', kind: 'builtin', url: null, fingerprint: null, active: true, enabled: true }
+const home: ServerEntry = { id: 'home', name: 'Home server', kind: 'remote', url: 'https://10.0.0.2:3627', fingerprint: 'AB:CD', active: false, enabled: true }
 
 const status = (patch: Partial<ConnectionStatus> = {}): ConnectionStatus => ({
   server_id: 'builtin', server_name: 'Built-in server', kind: 'builtin', state: 'connected', error: null,
@@ -39,6 +39,7 @@ function setup(patch: Partial<ServerBackend> = {}) {
       detectLocal: async () => null,
       addLocal: async () => { throw 'no server found' },
       switchTo: async (id) => { switched.push(id) },
+      setEnabled: async () => {},
       getService: async () => null,
       installService: async () => {},
       removeService: async () => {},
@@ -93,8 +94,33 @@ test('a switch reports progress, runs once at a time and surfaces the rejection'
   expect(errors).toEqual([['Could not connect to Built-in server', 'connection refused']])
 })
 
+test('a server is turned off and on once at a time', async () => {
+  const asked: [string, boolean][] = []
+  let finish = () => {}
+  const { store, switched, errors } = setup({
+    setEnabled: (id, enabled) => {
+      asked.push([id, enabled])
+      return new Promise((resolve, reject) => { finish = enabled ? () => reject('no reason') : resolve })
+    },
+  })
+  await store.ready()
+  const turning = store.setEnabled(home, false)
+  expect(store.getSnapshot().turning).toBe('home')
+  await store.setEnabled(builtin, false)
+  finish()
+  await turning
+  expect([store.getSnapshot().turning, errors, switched]).toEqual([null, [], []])
+
+  const failing = store.setEnabled(home, true)
+  finish()
+  await failing
+  expect(store.getSnapshot().turning).toBeNull()
+  expect(errors).toEqual([['Home server was not turned on', 'no reason']])
+  expect(asked).toEqual([['home', false], ['home', true]])
+})
+
 test('the detected local server is paired and then switched to', async () => {
-  const local: ServerEntry = { id: 'local', name: 'Service', kind: 'local', url: 'http://127.0.0.1:3627', fingerprint: null, active: false }
+  const local: ServerEntry = { id: 'local', name: 'Service', kind: 'local', url: 'http://127.0.0.1:3627', fingerprint: null, active: false, enabled: true }
   let servers = [builtin]
   const { store, switched } = setup({
     listServers: async () => servers,
@@ -203,6 +229,9 @@ test('every state but connected is explained, with its error', () => {
   expect(connectionProblem(homeStatus({ state: 'disconnected' }))?.title).toContain('Reconnecting')
   expect(connectionProblem(homeStatus({ state: 'incompatible', version: '9.9.9' }))?.description).toContain('9.9.9')
   expect(connectionProblem(homeStatus({ state: 'unauthorized' }))?.canEditToken).toBe(true)
+  const off = connectionProblem(homeStatus({ state: 'off' }))
+  expect([off?.tone, off?.title, off?.retryLabel]).toEqual(['off', 'Home server is turned off', 'Turn on'])
+  expect(connectionProblem(status({ state: 'off' }))?.description).toContain('Apps on this phone cannot use it')
   // The token of a local server is read from its file, never typed.
   expect(connectionProblem(homeStatus({ state: 'unauthorized', kind: 'local' }))?.canEditToken).toBe(false)
 })

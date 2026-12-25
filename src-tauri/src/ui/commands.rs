@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use lr_control::{Client, ClientError, Grant, Target};
+use lr_core::control::approvals::ApprovalClosed;
 use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, State};
@@ -36,6 +37,7 @@ host_commands![
     detect_local_server,
     add_local_server,
     switch_server,
+    set_server_enabled,
     get_background_service,
     install_background_service,
     remove_background_service,
@@ -60,6 +62,7 @@ host_commands![
     skip_update_version,
     set_update_notification,
     show_approval_popup,
+    take_tapped_approval,
 ];
 
 // ---------------------------------------------------------------------------
@@ -153,6 +156,8 @@ fn servers_changed(app: &AppHandle) {
         tracing::warn!("Failed to emit {SERVERS_CHANGED}: {e}");
     }
     tray::refresh_menu(app);
+    #[cfg(target_os = "android")]
+    crate::mobile::watch_servers(app);
 }
 
 /// The address and fingerprint as they are used, or why they cannot be.
@@ -281,6 +286,23 @@ pub async fn add_local_server(
 #[tauri::command]
 pub async fn switch_server(id: String, backend: State<'_, Arc<Backend>>) -> Result<(), String> {
     backend.switch(&id).await
+}
+
+/// Turn a server on or off, on Android: the built-in one runs or not, and the
+/// phone stays connected to another one or not.
+#[tauri::command]
+pub async fn set_server_enabled(
+    id: String,
+    enabled: bool,
+    app: AppHandle,
+    backend: State<'_, Arc<Backend>>,
+) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    let result = backend.set_enabled(&id, enabled).await;
+    #[cfg(not(target_os = "android"))]
+    let result = backend.store.set_enabled(&id, enabled);
+    servers_changed(&app);
+    result
 }
 
 /// The service that keeps the gateway running without this app.
@@ -690,6 +712,16 @@ pub async fn show_approval_popup(window: tauri::WebviewWindow) -> Result<(), Str
     }
     #[cfg(desktop)]
     popup_activation::show(window).await
+}
+
+/// The approval whose notification the user tapped, once. Only Android has
+/// notifications for each.
+#[tauri::command]
+pub fn take_tapped_approval() -> Option<ApprovalClosed> {
+    #[cfg(mobile)]
+    return super::popups::take_tapped();
+    #[cfg(desktop)]
+    None
 }
 
 /// How this copy of LocalRouter was installed, and who owns its updates.

@@ -1,0 +1,602 @@
+//! The watcher against a control API that does what the test says.
+
+use std::path::Path as FilePath;
+
+use axum::body::Body;
+use axum::extract::{Path, State as AppState};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use tokio::sync::broadcast;
+
+use super::cards::{connected, State, Tone};
+use super::*;
+use crate::backend::store::{test_store, BUILTIN};
+
+struct Screen(mpsc::UnboundedSender<Message>);
+
+impl Board for Screen {
+    fn show(&self, message: Message) {
+        let _ = self.0.send(message);
+    }
+}
+
+/// A server elsewhere.
+struct Fake {
+    events: broadcast::Sender<Option<String>>,
+    /// The answers to commands: a result, or an error.
+    answers: Mutex<HashMap<String, Result<Value, Value>>>,
+    asked: Mutex<Vec<(String, Value)>>,
+}
+
+impl Fake {
+    async fn start() -> (Arc<Self>, String) {
+        let fake = Arc::new(Self {
+            events: broadcast::channel(16).0,
+            answers: Mutex::default(),
+            asked: Mutex::default(),
+        });
+        fake.set("get_health_cache", Ok(json!({ "server_running": true })));
+        fake.set("list_pending_approvals", Ok(json!([])));
+        let ping = json!({ "service": "localrouter-control", "api_version": 1 });
+        let info = json!({
+            "api_version": 1, "version": "1", "name": "home", "os": "linux", "grants": ["read"],
+        });
+        let router = Router::new()
+            .route("/control/v1/ping", get(|| async { Json(ping) }))
+            .route("/control/v1/info", get(|| async { Json(info) }))
+            .route("/control/v1/events", get(Self::stream))
+            .route("/control/v1/invoke/{command}", post(Self::invoke))
+            .with_state(fake.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        (fake, url)
+    }
+
+    async fn stream(AppState(fake): AppState<Arc<Self>>) -> Response {
+        let events = fake.events.subscribe();
+        let first = event(HEARTBEAT_EVENT, Value::Null);
+        // `None` ends the stream.
+        let lines = futures::stream::unfold((events, Some(first)), |(mut events, first)| async {
+            let line = match first {
+                Some(first) => first,
+                None => events.recv().await.ok()??,
+            };
+            Some((Ok::<_, std::io::Error>(line), (events, None)))
+        });
+        Body::from_stream(lines).into_response()
+    }
+
+    async fn invoke(
+        AppState(fake): AppState<Arc<Self>>,
+        Path(command): Path<String>,
+        Json(args): Json<Value>,
+    ) -> Response {
+        fake.asked.lock().push((command.clone(), args));
+        match fake.answers.lock().get(&command).cloned() {
+            Some(Ok(result)) => Json(result).into_response(),
+            Some(Err(error)) => (StatusCode::UNPROCESSABLE_ENTITY, Json(error)).into_response(),
+            None => (StatusCode::NOT_FOUND, Json(json!({ "error": command }))).into_response(),
+        }
+    }
+
+    fn set(&self, command: &str, answer: Result<Value, Value>) {
+        self.answers.lock().insert(command.into(), answer);
+    }
+
+    fn emit(&self, name: &str, payload: Value) {
+        self.events.send(Some(event(name, payload))).unwrap();
+    }
+
+    fn asked(&self, command: &str) -> Vec<Value> {
+        let asked = self.asked.lock();
+        let of = asked.iter().filter(|(name, _)| name == command);
+        of.map(|(_, args)| args.clone()).collect()
+    }
+}
+
+fn event(name: &str, payload: Value) -> String {
+    format!("{}\n", json!({ "event": name, "payload": payload }))
+}
+
+struct Phone {
+    dir: tempfile::TempDir,
+    watcher: Arc<Watcher>,
+    messages: mpsc::UnboundedReceiver<Message>,
+}
+
+impl Phone {
+    /// With the built-in server off.
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        test_store(dir.path()).set_enabled(BUILTIN, false).unwrap();
+        let (tx, messages) = mpsc::unbounded_channel();
+        let path = dir.path().to_path_buf();
+        let open: Open = Box::new(move || test_store(&path));
+        Self {
+            watcher: Watcher::new(Handle::current(), Box::new(Screen(tx)), open, || {
+                Err(ClientError::Unreachable("it is starting".into()))
+            }),
+            messages,
+            dir,
+        }
+    }
+
+    fn store(&self) -> ServerStore {
+        test_store(FilePath::new(self.dir.path()))
+    }
+
+    fn add(&self, name: &str, url: &str) -> String {
+        let entry = self.store().add_remote(name, url, "token", None).unwrap();
+        self.watcher.refresh();
+        entry.id
+    }
+
+    /// The next message `find` accepts.
+    async fn next<T>(&mut self, what: &str, find: impl Fn(&Message) -> Option<T>) -> T {
+        let next = async {
+            loop {
+                let message = self.messages.recv().await.unwrap();
+                if let Some(found) = find(&message) {
+                    return found;
+                }
+            }
+        };
+        let found = tokio::time::timeout(Duration::from_secs(20), next).await;
+        found.unwrap_or_else(|_| panic!("nothing shown: {what}"))
+    }
+
+    async fn state(&mut self, text: &str) -> ServerCard {
+        self.next(text, |message| match message {
+            Message::Server(card) if card.text == text => Some(card.clone()),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn approval(&mut self) -> ApprovalCard {
+        self.next("an approval", |message| match message {
+            Message::Approval(card) => Some(card.clone()),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn gone(&mut self) -> String {
+        self.next("an approval that ended", |message| match message {
+            Message::ApprovalGone { request_id, .. } => Some(request_id.clone()),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn servers(&mut self) -> Vec<String> {
+        self.next("the servers", |message| match message {
+            Message::Servers { ids } => Some(ids.clone()),
+            _ => None,
+        })
+        .await
+    }
+}
+
+fn tool_request(id: &str) -> Value {
+    json!({
+        "request_id": id, "client_name": "Claude Code", "tool_name": "create_issue",
+        "server_name": "gh", "arguments_preview": "{\"title\":\"Hi\",\"labels\":[1]}",
+        "timeout_seconds": 120, "created_at_secs_ago": 20,
+    })
+}
+
+fn asks(id: &str) -> Value {
+    json!({ "kind": "firewall", "request_id": id, "notify_only": false })
+}
+
+fn health(error: Option<&str>) -> Value {
+    let status = if error.is_some() {
+        "unhealthy"
+    } else {
+        "healthy"
+    };
+    json!({
+        "server_running": true,
+        "providers": { "OpenAI": { "name": "OpenAI", "status": "healthy" } },
+        "mcp_servers": { "gh": { "name": "GitHub", "status": status, "error": error } },
+        "something_new": 1,
+    })
+}
+
+const FINE: &str = "Everything works · 1 provider · 1 MCP server";
+
+#[tokio::test]
+async fn the_state_of_a_server_is_followed() {
+    let (fake, url) = Fake::start().await;
+    fake.set("get_health_cache", Ok(health(None)));
+    let mut phone = Phone::new();
+    let id = phone.add("Home", &url);
+    assert_eq!(phone.servers().await, std::slice::from_ref(&id));
+    assert_eq!(phone.state("Connecting…").await.name, "Home");
+    assert_eq!(phone.state(FINE).await.tone, Tone::Ok);
+
+    // Shown once, however often it is said.
+    fake.emit(HEALTH_CHANGED, health(None));
+    fake.emit(HEALTH_CHANGED, health(Some("timeout\nmore")));
+    let next = phone.next("a state", |message| match message {
+        Message::Server(card) => Some(card.clone()),
+        _ => None,
+    });
+    let problem = next.await;
+    assert_eq!(problem.text, "1 problem: GitHub");
+    assert_eq!(problem.tone, Tone::Problem);
+    assert_eq!(problem.lines, ["GitHub: down – timeout"]);
+
+    // What was missed is asked for.
+    fake.emit(RESYNC_EVENT, Value::Null);
+    phone.state(FINE).await;
+
+    // A connection that breaks and comes back says nothing.
+    fake.events.send(None).unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    while let Ok(message) = phone.messages.try_recv() {
+        assert_eq!(message, Message::Busy);
+    }
+
+    // Another token is another connection, turning it off none.
+    let store = phone.store();
+    store.update(&id, "Work", &url, Some("new"), None).unwrap();
+    phone.watcher.refresh();
+    assert_eq!(phone.state(FINE).await.name, "Work");
+    store.set_active(&id).unwrap();
+    phone.watcher.refresh();
+    phone.servers().await;
+    store.set_enabled(&id, false).unwrap();
+    phone.watcher.refresh();
+    assert!(phone.servers().await.is_empty());
+    assert!(phone.watcher.servers.lock().is_empty());
+    assert!(phone.messages.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_server_that_is_down_is_tried_again() {
+    let mut phone = Phone::new();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", port.local_addr().unwrap());
+    drop(port);
+    phone.add("Home", &url);
+    let down = phone.state("Not reachable").await;
+    assert_eq!(down.tone, Tone::Down);
+    assert!(down.since.is_some());
+    assert!(down.lines[0].contains("Cannot reach"), "{:?}", down.lines);
+
+    let entry = phone.store().list().remove(1);
+    phone
+        .store()
+        .update(&entry.id, "Home", "http://127.0.0.1:1", None, None)
+        .unwrap();
+    // The built-in server gets time to start.
+    phone.store().set_enabled(BUILTIN, true).unwrap();
+    phone.watcher.refresh();
+    let starting = phone.state("Starting…").await;
+    assert_eq!((&*starting.id, &*starting.name), (BUILTIN, "This phone"));
+    assert_eq!(starting.tone, Tone::Pending);
+}
+
+#[tokio::test]
+async fn approvals_are_asked_for_and_answered() {
+    let (fake, url) = Fake::start().await;
+    fake.set("get_health_cache", Ok(health(None)));
+    fake.set("list_pending_approvals", Ok(json!([asks("1")])));
+    fake.set("get_firewall_approval_details", Ok(tool_request("1")));
+    let mut phone = Phone::new();
+    let id = phone.add("Home", &url);
+    let card = phone.approval().await;
+    assert_eq!(card.title, "Tool Approval: create_issue");
+    assert_eq!(card.text, "Claude Code · GitHub");
+    assert_eq!(card.details, "title: Hi\nlabels: [1]");
+    assert_eq!((card.active, card.seconds_left), (false, Some(100)));
+    let actions: Vec<_> = card.actions.iter().map(|a| (&*a.id, a.unlock)).collect();
+    assert_eq!(actions, [("deny", false), ("allow_once", true)]);
+    phone.state(&format!("1 approval waiting · {FINE}")).await;
+
+    // A failure leaves it to be answered again.
+    let (watcher, server) = (phone.watcher.clone(), id.clone());
+    let answer = move |action: &'static str| {
+        let (watcher, id) = (watcher.clone(), server.clone());
+        async move {
+            watcher
+                .answer(&id, ApprovalKind::Firewall, "1", action)
+                .await
+        }
+    };
+    fake.set("submit_firewall_approval", Err(json!("No disk space")));
+    answer("deny").await;
+    let sending = phone.approval().await;
+    assert!(sending.actions.is_empty());
+    let failed = phone.approval().await;
+    assert_eq!(failed.note.unwrap(), "Not answered: No disk space");
+    assert_eq!(failed.actions.len(), 2);
+    fake.set("submit_firewall_approval", Ok(Value::Null));
+    answer("allow_once").await;
+    assert_eq!(phone.gone().await, "1");
+    let sent = fake.asked("submit_firewall_approval");
+    assert_eq!(sent[1], json!({ "requestId": "1", "action": "allow_once" }));
+    // A second tap does nothing.
+    answer("deny").await;
+    assert_eq!(phone.gone().await, "1");
+    assert_eq!(fake.asked("submit_firewall_approval").len(), 2);
+
+    // New ones, one answered elsewhere and one that ended while asking.
+    fake.emit(
+        APPROVAL_CLOSED,
+        json!({ "kind": "firewall", "request_id": "1" }),
+    );
+    phone.state(FINE).await;
+    fake.set("get_firewall_approval_details", Ok(tool_request("2")));
+    phone.store().set_active(&id).unwrap();
+    phone.watcher.refresh();
+    fake.emit(APPROVAL_REQUESTED, asks("2"));
+    fake.emit(APPROVAL_REQUESTED, asks("2"));
+    assert!(phone.approval().await.active);
+    fake.emit(FIREWALL_APPROVAL_ENDED, json!("2"));
+    assert_eq!(phone.gone().await, "2");
+    fake.set("get_firewall_approval_details", Ok(Value::Null));
+    fake.emit(APPROVAL_REQUESTED, asks("3"));
+    let asked = json!({ "requestId": "3" });
+    while !fake.asked("get_firewall_approval_details").contains(&asked) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Too late counts as answered.
+    let mut short = tool_request("4");
+    short["timeout_seconds"] = json!(21);
+    fake.set("get_firewall_approval_details", Ok(short));
+    fake.emit(APPROVAL_REQUESTED, asks("4"));
+    assert_eq!(phone.approval().await.request_id, "4");
+    assert_eq!(phone.gone().await, "4");
+    phone.state(FINE).await;
+
+    // Turning the server off takes its requests away.
+    fake.set("get_firewall_approval_details", Ok(tool_request("5")));
+    fake.emit(APPROVAL_REQUESTED, asks("5"));
+    phone.approval().await;
+    phone.store().set_enabled(&id, false).unwrap();
+    phone.watcher.refresh();
+    assert_eq!(phone.gone().await, "5");
+}
+
+#[tokio::test]
+async fn an_answer_to_a_request_that_ended_succeeds() {
+    let (fake, url) = Fake::start().await;
+    fake.set(
+        "list_pending_approvals",
+        Ok(json!([{
+            "kind": "sampling", "request_id": "s", "notify_only": false,
+        }])),
+    );
+    fake.set(
+        "get_sampling_approval_details",
+        Ok(json!({
+            "server_id": "gh", "timeout_seconds": 60, "created_at_secs_ago": 0,
+            "messages_preview": [{ "role": "user", "content": "Hello" }],
+        })),
+    );
+    fake.set("submit_sampling_approval", Err(json!("gone")));
+    let mut phone = Phone::new();
+    let id = phone.add("Home", &url);
+    let card = phone.approval().await;
+    assert_eq!(card.details, "user: Hello");
+    assert_eq!(card.actions[1].id, "allow");
+    fake.set("get_sampling_approval_details", Err(json!("not found")));
+    phone
+        .watcher
+        .answer(&id, ApprovalKind::Sampling, "s", "allow")
+        .await;
+    assert_eq!(phone.gone().await, "s");
+}
+
+#[tokio::test]
+async fn a_notice_is_dismissed_and_a_question_cancelled() {
+    let (fake, url) = Fake::start().await;
+    let mut notice = tool_request("n");
+    notice["is_secret_scan_request"] = json!(true);
+    fake.set(
+        "list_pending_approvals",
+        Ok(json!([
+            { "kind": "firewall", "request_id": "n", "notify_only": true },
+            { "kind": "elicitation", "request_id": "q", "notify_only": false },
+        ])),
+    );
+    fake.set("get_firewall_approval_details", Ok(notice));
+    let question = json!({ "server_id": "gh", "message": "?", "timeout_seconds": 60 });
+    fake.set("get_elicitation_details", Ok(question));
+    fake.set("dismiss_firewall_notification", Ok(Value::Null));
+    fake.set("cancel_elicitation", Ok(Value::Null));
+    let mut phone = Phone::new();
+    let id = phone.add("Home", &url);
+    assert_eq!(phone.approval().await.actions[0].id, "dismiss");
+    assert_eq!(phone.approval().await.actions[0].id, "cancel");
+    // A notice waits for nothing.
+    phone.state("1 approval waiting · Everything works").await;
+    phone
+        .watcher
+        .answer(&id, ApprovalKind::Firewall, "n", "dismiss")
+        .await;
+    assert_eq!(phone.gone().await, "n");
+    phone
+        .watcher
+        .answer(&id, ApprovalKind::Elicitation, "q", "cancel")
+        .await;
+    assert_eq!(phone.gone().await, "q");
+    assert_eq!(
+        fake.asked("dismiss_firewall_notification"),
+        [json!({ "requestId": "n" })]
+    );
+    assert_eq!(
+        fake.asked("cancel_elicitation"),
+        [json!({ "requestId": "q" })]
+    );
+}
+
+#[test]
+fn every_kind_of_request_says_what_it_is_about() {
+    let dir = tempfile::tempdir().unwrap();
+    let entry = test_store(dir.path()).builtin();
+    let state = State {
+        health: serde_json::from_value(health(None)).unwrap(),
+    };
+    let request = |kind, notify_only| ApprovalRequest {
+        kind,
+        request_id: "1".into(),
+        notify_only,
+    };
+    let card = |kind, notify_only, details: Value| {
+        cards::approval(&entry, true, &request(kind, notify_only), &details, &state)
+    };
+    let firewall = |more: Value| {
+        let mut details = tool_request("1");
+        let more = more.as_object().unwrap().clone();
+        details.as_object_mut().unwrap().extend(more);
+        card(ApprovalKind::Firewall, false, details)
+    };
+    let labels = |card: &ApprovalCard| -> Vec<String> {
+        card.actions.iter().map(|a| a.label.clone()).collect()
+    };
+
+    let push = firewall(json!({
+        "is_push_event_request": true,
+        "push_event_details": {
+            "kind": "event", "server_name": "Mail", "event_name": "received",
+            "rendered_content": "From Ann",
+        },
+    }));
+    assert_eq!(push.title, "Push Event Approval: received");
+    assert_eq!(
+        (&*push.text, &*push.details),
+        ("Claude Code · Mail", "From Ann")
+    );
+    assert_eq!(labels(&push), ["Deny", "Allow"]);
+    assert_eq!(push.seconds_left, None);
+    let hook = firewall(json!({
+        "is_push_event_request": true,
+        "push_event_details": { "kind": "webhook_url", "webhook_url": "https://x" },
+    }));
+    assert_eq!(
+        (&*hook.title, &*hook.details),
+        ("New Webhook URL", "https://x")
+    );
+
+    let secret = json!({
+        "is_secret_scan_request": true, "tool_name": "gpt",
+        "secret_scan_details": { "findings": [
+            { "rule_description": "AWS key", "matched_text": "AKIA…" },
+            { "rule_description": "AWS key", "matched_text": "AKIB…" },
+        ] },
+    });
+    let blocking = firewall(secret.clone());
+    assert_eq!(labels(&blocking), ["Block", "Redact once", "Allow"]);
+    assert_eq!(
+        (&*blocking.text, &*blocking.details),
+        ("Claude Code · gpt", "AWS key")
+    );
+    let mut sent = secret;
+    sent["is_notify_only"] = json!(true);
+    let sent = firewall(sent);
+    assert_eq!(labels(&sent), ["Dismiss", "Dismiss for 1 Hour"]);
+    assert_eq!(
+        (sent.actions[0].unlock, sent.actions[1].unlock),
+        (false, true)
+    );
+
+    for (details, title) in [
+        (json!({ "is_auto_router_request": true }), "Auto Router"),
+        (
+            json!({ "is_free_tier_fallback": true }),
+            "Free Tier Exhausted",
+        ),
+        (json!({ "is_guardrail_request": true }), "GuardRail Alert"),
+        (
+            json!({ "is_model_request": true, "tool_name": "gpt" }),
+            "Model Access: gpt",
+        ),
+        (
+            json!({ "tool_name": "SkillRun" }),
+            "Skill Execution: SkillRun",
+        ),
+        (
+            json!({ "server_name": "My skills" }),
+            "Skill Execution: create_issue",
+        ),
+        (
+            json!({ "tool_name": "MarketplaceInstall" }),
+            "Marketplace Installation: MarketplaceInstall",
+        ),
+    ] {
+        let card = firewall(details);
+        assert_eq!(card.title, title);
+        assert_eq!(labels(&card), ["Deny Once", "Allow Once"]);
+    }
+    let flagged =
+        json!({ "is_guardrail_request": true, "guardrail_details": { "flagged_text": "x" } });
+    assert_eq!(firewall(flagged).details, "x");
+
+    let question = json!({ "server_id": "gh", "message": "Which one?", "timeout_seconds": 9 });
+    let question = card(ApprovalKind::Elicitation, false, question);
+    assert_eq!(
+        (&*question.title, &*question.text),
+        ("Input Required", "GitHub")
+    );
+    assert_eq!(question.details, "Which one?");
+    assert_eq!(labels(&question), ["Cancel"]);
+    assert_eq!(question.topic, Some("elicitation"));
+    let unknown = card(ApprovalKind::Firewall, false, Value::Null);
+    assert_eq!(unknown.topic, None);
+    assert_eq!(unknown.title, "Approval needed");
+    assert_eq!((unknown.actions.len(), unknown.seconds_left), (0, None));
+    let long = firewall(json!({ "arguments_preview": "é".repeat(5000) }));
+    assert_eq!(long.details.chars().count(), 601);
+}
+
+#[test]
+fn every_kind_of_request_has_an_icon() {
+    let types = include_str!("../../../src/constants/approval-types.json");
+    let types: serde_json::Map<String, Value> = serde_json::from_str(types).unwrap();
+    let kotlin = include_str!(
+        "../../../src-mobile/gen/android/app/src/main/java/ai/localrouter/app/WatchService.kt"
+    );
+    let icons = kotlin.split("private fun lookOf").nth(1).unwrap();
+    for name in types.keys() {
+        assert!(icons.contains(&format!("\"{name}\"")), "{name} has no icon");
+    }
+}
+
+#[test]
+fn a_state_names_what_is_down_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let entry = test_store(dir.path()).builtin();
+    let state = |health: Value| State {
+        health: serde_json::from_value(health).unwrap(),
+    };
+    let item = |name: &str, status: &str| json!({ "name": name, "status": status });
+    let mut providers = json!({
+        "a": item("A", "degraded"), "c": item("C", "unhealthy"), "b": item("B", "unhealthy"),
+        "off": item("Off", "disabled"), "new": item("New", "pending"),
+    });
+    let mixed = json!({ "server_running": true, "providers": providers });
+    let card = connected(&entry, &state(mixed), 2);
+    assert_eq!(card.text, "2 approvals waiting · 3 problems: B, C, A");
+    assert_eq!(card.lines, ["B: down", "C: down", "A: limited"]);
+
+    for i in 0..5 {
+        providers[format!("x{i}")] = item(&format!("X{i}"), "unhealthy");
+    }
+    let many = json!({ "server_running": true, "providers": providers });
+    let card = connected(&entry, &state(many), 0);
+    assert_eq!((card.lines.len(), &*card.lines[6]), (7, "and 2 more"));
+
+    let stopped = json!({ "server_running": false, "server_error": "port in use" });
+    let card = connected(&entry, &state(stopped), 0);
+    assert_eq!((&*card.text, card.tone), ("Gateway stopped", Tone::Problem));
+    assert_eq!(card.lines, ["port in use"]);
+    assert_eq!(connected(&entry, &State::default(), 0).text, "Connected");
+}

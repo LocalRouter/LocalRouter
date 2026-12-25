@@ -7,7 +7,7 @@ import { PagedItems } from "./PagedItems"
  *
  * Keep this component free of Tauri-specific imports so the website can use it.
  */
-import { useRef, useState } from "react"
+import { useRef, useState, type ReactNode } from "react"
 import { ChevronDown, Pencil, Eye, EyeOff } from "lucide-react"
 import { SecretFindingDetails } from "./SecretFindingDetails"
 import { Button } from "@/components/ui/Button"
@@ -19,6 +19,7 @@ import {
 } from "@/components/ui/dropdown-menu"
 import { ProvidersIcon, McpIcon, SkillsIcon, StoreIcon } from "@/components/icons/category-icons"
 import { Coins, Bot } from "lucide-react"
+import { APPROVAL_TYPES } from "@/constants/approval-types"
 import { FEATURES } from "@/constants/features"
 import { isValidHttpUrl } from "@/utils/url"
 import { categoryActionLabel } from "@/components/permissions/CategoryActionButton"
@@ -88,71 +89,23 @@ export function parseArguments(jsonStr: string): { key: string; value: string }[
   }
 }
 
+const TYPE_ICONS: Record<RequestType, ReactNode> = {
+  marketplace: <StoreIcon className="h-5 w-5 text-pink-500" />,
+  skill: <SkillsIcon className="h-5 w-5 text-purple-500" />,
+  model: <ProvidersIcon className="h-5 w-5 text-amber-500" />,
+  free_tier_fallback: <Coins className="h-5 w-5 text-amber-500" />,
+  guardrail: <FEATURES.guardrails.icon className={`h-5 w-5 ${FEATURES.guardrails.color}`} />,
+  auto_router: <Bot className="h-5 w-5 text-emerald-500" />,
+  secret_scan: <FEATURES.secretScanning.icon className={`h-5 w-5 ${FEATURES.secretScanning.color}`} />,
+  push_event: <FEATURES.pushRelay.icon className={`h-5 w-5 ${FEATURES.pushRelay.color}`} />,
+  tool: <McpIcon className="h-5 w-5 text-blue-500" />,
+}
+
 /** Get header icon, title, and description for a request type */
 export function getHeaderContent(requestType: RequestType, notifyOnly?: boolean) {
-  if (requestType === "secret_scan" && notifyOnly) {
-    return {
-      icon: <FEATURES.secretScanning.icon className={`h-5 w-5 ${FEATURES.secretScanning.color}`} />,
-      title: "Secrets Detected",
-      description: "Sent to the provider · Notify mode",
-    }
-  }
-  switch (requestType) {
-    case "marketplace":
-      return {
-        icon: <StoreIcon className="h-5 w-5 text-pink-500" />,
-        title: "Marketplace Installation",
-        description: "Review this package before installing",
-      }
-    case "skill":
-      return {
-        icon: <SkillsIcon className="h-5 w-5 text-purple-500" />,
-        title: "Skill Execution",
-        description: "A skill is requesting permission to run",
-      }
-    case "model":
-      return {
-        icon: <ProvidersIcon className="h-5 w-5 text-amber-500" />,
-        title: "Model Access",
-        description: "Access to an AI model is being requested",
-      }
-    case "free_tier_fallback":
-      return {
-        icon: <Coins className="h-5 w-5 text-amber-500" />,
-        title: "Free Tier Exhausted",
-        description: "All free-tier models are at capacity. Proceed with paid models?",
-      }
-    case "guardrail":
-      return {
-        icon: <FEATURES.guardrails.icon className={`h-5 w-5 ${FEATURES.guardrails.color}`} />,
-        title: "GuardRail Alert",
-        description: "Content flagged by guardrail rules",
-      }
-    case "auto_router":
-      return {
-        icon: <Bot className="h-5 w-5 text-emerald-500" />,
-        title: "Auto Router",
-        description: "Auto-routing will select a model for this request",
-      }
-    case "secret_scan":
-      return {
-        icon: <FEATURES.secretScanning.icon className={`h-5 w-5 ${FEATURES.secretScanning.color}`} />,
-        title: "Secrets Detected",
-        description: "Potential secrets found in outbound request",
-      }
-    case "push_event":
-      return {
-        icon: <FEATURES.pushRelay.icon className={`h-5 w-5 ${FEATURES.pushRelay.color}`} />,
-        title: "Push Event Approval",
-        description: "An MCP server pushed an event; it is held until you decide",
-      }
-    default:
-      return {
-        icon: <McpIcon className="h-5 w-5 text-blue-500" />,
-        title: "Tool Approval",
-        description: "A tool is requesting permission to execute",
-      }
-  }
+  const type = requestType === "secret_scan" && notifyOnly ? "secret_notice" : requestType
+  const { title, description } = APPROVAL_TYPES[type]
+  return { icon: TYPE_ICONS[requestType], title, description }
 }
 
 /** Header section - exported for reuse in edit mode */
@@ -399,20 +352,16 @@ export function PushEventApprovalCard({
   // pending_of_type includes this event
   const othersOfType = Math.max(0, details.pending_of_type - 1)
   const othersForClient = Math.max(0, details.pending_for_client - 1)
-  const header = getHeaderContent("push_event")
-  if (isWebhookUrl) {
-    header.title = "New Webhook URL"
-    header.description = "A client asked for events to be delivered to a callback URL it has not used before"
-  }
+  const { title, description, actions } = APPROVAL_TYPES[isWebhookUrl ? "webhook_url" : "push_event"]
 
   return (
     <div className={className}>
       <div className="mb-3 flex-shrink-0">
         <div className="flex items-center gap-2 mb-0.5">
-          {header.icon}
-          <h1 className="text-sm font-bold">{header.title}</h1>
+          {TYPE_ICONS.push_event}
+          <h1 className="text-sm font-bold">{title}</h1>
         </div>
-        <p className="text-xs text-muted-foreground">{header.description}</p>
+        <p className="text-xs text-muted-foreground">{description}</p>
       </div>
 
       <div className="flex-1 overflow-auto flex flex-col min-h-0">
@@ -476,7 +425,7 @@ export function PushEventApprovalCard({
             onClick={() => act("deny")}
             disabled={disabled}
           >
-            Deny
+            {actions.deny}
           </Button>
           {!isWebhookUrl && (
             <DropdownMenu>
@@ -519,7 +468,7 @@ export function PushEventApprovalCard({
             onClick={() => act("allow_once")}
             disabled={disabled}
           >
-            Allow
+            {actions.allow_once}
           </Button>
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
@@ -897,7 +846,7 @@ function StandardApprovalCard({
               onClick={() => { if (isInactive || (!savingPolicyRef.current && !submitting)) onDismiss?.() }}
               disabled={!onDismiss || (!isInactive && (submitting || savingPolicy))}
             >
-              Dismiss
+              {APPROVAL_TYPES.secret_notice.actions.dismiss}
             </Button>
             {!isInactive && <DropdownMenu>
               <DropdownMenuTrigger asChild>
@@ -917,7 +866,7 @@ function StandardApprovalCard({
                   </DropdownMenuItem>
                 ))}
                 <DropdownMenuItem disabled={!onAction} onClick={() => act("allow_1_hour")}>
-                  Dismiss for 1 Hour
+                  {APPROVAL_TYPES.secret_notice.actions.allow_1_hour}
                 </DropdownMenuItem>
                 <DropdownMenuItem disabled={!onAction} onClick={() => act("deny_always")}>
                   Ignore Secrets for Client
@@ -936,7 +885,7 @@ function StandardApprovalCard({
             onClick={() => act("deny")}
             disabled={disabled}
           >
-            {requestType === "secret_scan" ? "Block" : "Deny Once"}
+            {APPROVAL_TYPES[requestType].actions.deny}
           </Button>
           {!oneShotOnly && (
             <DropdownMenu>
@@ -997,7 +946,7 @@ function StandardApprovalCard({
               onClick={() => act("redact_once")}
               disabled={disabled}
             >
-              Redact once
+              {APPROVAL_TYPES.secret_scan.actions.redact_once}
             </Button>
             {(
               <DropdownMenu>
@@ -1041,7 +990,7 @@ function StandardApprovalCard({
             onClick={() => act("allow_once")}
             disabled={disabled}
           >
-            {requestType === "secret_scan" ? "Allow" : "Allow Once"}
+            {APPROVAL_TYPES[requestType].actions.allow_once}
           </Button>
           {!oneShotOnly && (
             <DropdownMenu>

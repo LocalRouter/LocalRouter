@@ -8,9 +8,10 @@ import android.util.Base64
 import java.io.File
 import java.security.KeyStore
 
-/** What the Rust code of both processes expects of a system. Set before it is loaded. */
+/** What the Rust code of all processes expects of a system. Set before it is loaded. */
 object Environment {
   fun prepare(context: Context) {
+    Servers.migrate(context)
     // Its settings are in a folder of the user's home.
     Os.setenv("HOME", context.filesDir.path, true)
     Os.setenv("TMPDIR", context.cacheDir.path, true)
@@ -33,7 +34,7 @@ object Environment {
         .append("-----END CERTIFICATE-----\n")
     }
     val file = File(context.cacheDir, "roots.pem")
-    // Both processes may do this at once, and read it meanwhile.
+    // Several processes may do this at once, and read it meanwhile.
     val part = File.createTempFile("roots", null, context.cacheDir)
     part.writeText(pem.toString())
     if (part.renameTo(file)) file else part

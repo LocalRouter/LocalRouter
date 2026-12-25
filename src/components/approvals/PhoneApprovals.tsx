@@ -7,6 +7,7 @@ import { useBack } from "@/hooks/use-back"
 import { listenSafe } from "@/hooks/useTauriListener"
 import { ApprovalWindowContext, type ApprovalWindow } from "@/lib/approval-window"
 import { ElicitationForm } from "@/views/elicitation-form"
+import type { TakeTappedApprovalParams, TakeTappedApprovalResult } from "@/types/tauri-commands"
 import { FirewallApproval } from "@/views/firewall-approval"
 import { SamplingApproval } from "@/views/sampling-approval"
 
@@ -32,6 +33,21 @@ export function PhoneApprovals() {
       listenSafe<ApprovalRequest>("approval-requested", (event) => add(event.payload)),
       listenSafe<ApprovalClosed>("approval-closed", (event) => remove(labelOf(event.payload))),
     ]
+    // The one whose notification was tapped comes first, also if it has ended:
+    // its card then says so.
+    const showTapped = () =>
+      void invoke<TakeTappedApprovalResult>("take_tapped_approval", {} satisfies TakeTappedApprovalParams)
+        .then((tapped) => {
+          if (!tapped) return
+          setRequests((known) => {
+            const other = (request: ApprovalClosed) => labelOf(request) !== labelOf(tapped)
+            const request = known.find((request) => !other(request)) ?? { ...tapped, notify_only: false }
+            return [request, ...known.filter(other)]
+          })
+        })
+        .catch((error) => console.error("The tapped approval is not shown:", error))
+    listeners.push(listenSafe("approval-tapped", showTapped))
+    showTapped()
     // Those from before this page. Answered once the server is connected.
     invoke<ApprovalRequest[]>("list_pending_approvals")
       .then((pending) => pending.forEach(add))

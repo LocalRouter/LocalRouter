@@ -6,6 +6,7 @@ import type { GetSamplingApprovalDetailsParams, SamplingApprovalDetails, SubmitS
 import { useApprovalWindow } from "@/lib/approval-window"
 import { LogicalSize } from "@tauri-apps/api/dpi"
 import { Button } from "@/components/ui/Button"
+import { APPROVAL_TYPES } from "@/constants/approval-types"
 import { ProvidersIcon } from "@/components/icons/category-icons"
 
 export function SamplingApproval() {
@@ -106,10 +107,10 @@ export function SamplingApproval() {
         <div className="mb-3 flex-shrink-0">
           <div className="flex items-center gap-2 mb-0.5">
             <ProvidersIcon className="h-5 w-5 text-blue-500" />
-            <h1 className="text-sm font-bold">Sampling Request</h1>
+            <h1 className="text-sm font-bold">{APPROVAL_TYPES.sampling.title}</h1>
           </div>
           <p className="text-xs text-muted-foreground">
-            A backend MCP server is requesting an LLM completion
+            {APPROVAL_TYPES.sampling.description}
           </p>
         </div>
 
@@ -164,14 +165,14 @@ export function SamplingApproval() {
             onClick={() => handleAction("deny")}
             disabled={disabled}
           >
-            Deny
+            {APPROVAL_TYPES.sampling.actions.deny}
           </Button>
           <Button
             className="flex-1 h-10 bg-emerald-600 hover:bg-emerald-700 text-white font-bold"
             onClick={() => handleAction("allow")}
             disabled={disabled}
           >
-            Allow
+            {APPROVAL_TYPES.sampling.actions.allow}
           </Button>
         </div>
       </div>

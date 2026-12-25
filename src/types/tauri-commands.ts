@@ -22,11 +22,16 @@
  * See AGENTS.md "Adding/Modifying Tauri Commands" for full checklist.
  */
 
+import type { ApprovalClosed } from '../browser/approvals'
+
 /** Rust: crates/lr-core/src/control/commands_clients.rs - DecodedSecretJwt */
 export interface DecodedSecretJwt { header: Record<string, unknown>; payload: Record<string, unknown> }
 
 /** Rust: crates/lr-core/src/control/commands_icons.rs - PNG data URL or no discovered icon. */
 export type DiscoveredResourceIcon = string | null
+
+/** Rust: src-tauri/src/ui/commands.rs - take_tapped_approval returns Option<ApprovalClosed>. */
+export type TakeTappedApprovalResult = ApprovalClosed | null
 
 /** Rust: src-tauri/src/ui/commands.rs - show_approval_popup returns (). */
 export type ShowApprovalPopupResult = null
@@ -2744,9 +2749,11 @@ export interface ServerEntry {
   /** SHA-256 of the pinned certificate, "AB:CD:…" */
   fingerprint: string | null
   active: boolean
+  /** Whether it may run and be connected to. Always true, except on Android */
+  enabled: boolean
 }
 
-/** "failed" means the built-in server did not start. */
+/** "failed" means the built-in server did not start, "off" that the user turned the server off. */
 export type ConnectionState =
   | 'connected'
   | 'connecting'
@@ -2754,6 +2761,7 @@ export type ConnectionState =
   | 'unauthorized'
   | 'incompatible'
   | 'failed'
+  | 'off'
 
 /** Returned by get_connection_status; payload of `connection-status-changed` */
 export interface ConnectionStatus {
@@ -3891,6 +3899,12 @@ export interface RemoveServerParams {
 /** Params for switch_server */
 export interface SwitchServerParams {
   id: string
+}
+
+/** Params for set_server_enabled, which only Android has */
+export interface SetServerEnabledParams {
+  id: string
+  enabled: boolean
 }
 
 /** Params for await_oauth_sign_in. Returns false when the user has to paste the address the browser ends at. */
@@ -5601,6 +5615,9 @@ export interface AttestProviderPrivacyParams { instanceName: string; localExecut
 export interface GetNamedRouteParams { strategyId:string }
 /** Params for mutate_named_route */
 export interface MutateNamedRouteParams { strategyId:string; expectedFingerprint:string; operation:NamedRouteAction }
+
+/** Params for take_tapped_approval */
+export type TakeTappedApprovalParams = Record<string, never>
 
 /** Params for show_approval_popup; Tauri injects the invoking window. */
 export type ShowApprovalPopupParams = Record<string, never>

@@ -45,7 +45,13 @@ pub fn run(context: tauri::Context) {
             let app = app.handle().clone();
             let backend = Backend::new(app.clone(), ServerStore::open(&config_dir));
             app.manage(backend.clone());
-            tauri::async_runtime::spawn(async move { backend.start().await });
+            tauri::async_runtime::spawn(async move {
+                #[cfg(target_os = "android")]
+                android::listen(&app, &backend);
+                backend.start().await;
+                #[cfg(target_os = "android")]
+                watch_servers(&app);
+            });
             Ok(())
         })
         .invoke_handler(ui::invoke_handler())
@@ -72,12 +78,21 @@ pub fn run(context: tauri::Context) {
 }
 
 #[cfg(target_os = "android")]
-pub use android::{resume_server, start_server};
+pub use android::{start_server, stop_server, watch_servers};
 
 #[cfg(target_os = "android")]
 mod android {
+    use std::sync::Arc;
+
+    use lr_core::control::approvals::ApprovalClosed;
+    use serde::{Deserialize, Serialize};
+    use tauri::ipc::{Channel, InvokeResponseBody};
     use tauri::plugin::{Builder, PluginHandle, TauriPlugin};
     use tauri::{AppHandle, Manager, Wry};
+    use tracing::{error, warn};
+
+    use crate::backend::{phone, Backend};
+    use crate::ui::popups;
 
     /// Its counterpart is `ServerPlugin.kt`.
     struct ServerControl(PluginHandle<Wry>);
@@ -106,9 +121,69 @@ mod android {
         call(app, "start")
     }
 
-    /// [`start_server`], unless the user stopped it.
-    pub fn resume_server(app: &AppHandle) -> Result<(), String> {
-        call(app, "resume")
+    /// Stop the service that runs the built-in server, if it runs.
+    pub fn stop_server(app: &AppHandle) -> Result<(), String> {
+        call(app, "stop")
+    }
+
+    /// Have the service that shows notifications look at the list of servers.
+    pub fn watch_servers(app: &AppHandle) {
+        if let Err(e) = call(app, "watch") {
+            warn!("No notifications about the servers: {e}");
+        }
+    }
+
+    /// What happens outside the app that concerns it.
+    #[derive(Default, Deserialize)]
+    #[serde(default)]
+    struct Outside {
+        /// The user tapped a notification about this server.
+        open: Option<String>,
+        /// It was about this request.
+        approval: Option<ApprovalClosed>,
+        /// A server was turned off in a notification.
+        changed: bool,
+    }
+
+    #[derive(Serialize)]
+    struct Listen {
+        channel: Channel,
+    }
+
+    /// Hear of [`Outside`] from now on. A notification the app was started
+    /// from decides which server it starts with.
+    pub fn listen(app: &AppHandle, backend: &Arc<Backend>) {
+        let listener = backend.clone();
+        let channel = Channel::new(move |body| {
+            let InvokeResponseBody::Json(json) = body else {
+                return Ok(());
+            };
+            let outside: Outside = serde_json::from_str(&json)?;
+            let backend = listener.clone();
+            tauri::async_runtime::spawn(async move {
+                if outside.changed {
+                    backend.servers_changed_outside().await;
+                }
+                if let Some(id) = outside.open {
+                    backend.open(&id, outside.approval).await;
+                }
+            });
+            Ok(())
+        });
+        let control = app.state::<ServerControl>();
+        let started: Result<Outside, _> =
+            (control.0).run_mobile_plugin("listen", Listen { channel });
+        match started {
+            Ok(outside) => {
+                if let Some(id) = outside.open {
+                    phone::start_with(&backend.store, &id);
+                }
+                if let Some(approval) = outside.approval {
+                    popups::tapped(app, approval);
+                }
+            }
+            Err(e) => error!("The app will not hear from its notifications: {e}"),
+        }
     }
 }
 

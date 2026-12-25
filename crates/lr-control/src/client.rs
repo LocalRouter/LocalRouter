@@ -14,8 +14,8 @@ use crate::tls::{client_config, normalize_fingerprint, LastPresented, Presented}
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 /// `ping` and `info` are answered from memory.
 const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
-/// A stream without even a heartbeat for this long is dead.
-const SILENCE: Duration = Duration::from_secs(HEARTBEAT_SECS * 3);
+/// A stream without this many heartbeats in a row is dead.
+const SILENT_HEARTBEATS: u32 = 3;
 /// No event comes close; a longer line is not one of ours.
 const MAX_EVENT_BYTES: usize = 64 * 1024 * 1024;
 
@@ -44,6 +44,45 @@ pub enum ClientError {
     Incompatible { server: u32 },
     #[error("{0}")]
     Protocol(String),
+}
+
+/// What a UI wants to hear about. Servers up to 0.0.210 only know `tray`.
+#[derive(Debug, Clone, Copy)]
+pub struct EventOptions {
+    /// Updates only a tray icon needs.
+    pub tray: bool,
+    /// Names of the events to send; empty means all.
+    pub only: &'static [&'static str],
+    pub heartbeat_secs: u64,
+}
+
+impl Default for EventOptions {
+    fn default() -> Self {
+        Self {
+            tray: false,
+            only: &[],
+            heartbeat_secs: HEARTBEAT_SECS,
+        }
+    }
+}
+
+impl EventOptions {
+    fn path(&self) -> String {
+        let mut query = url::form_urlencoded::Serializer::new(String::new());
+        if self.tray {
+            query.append_pair("tray", "true");
+        }
+        if !self.only.is_empty() {
+            query.append_pair("only", &self.only.join(","));
+        }
+        if self.heartbeat_secs != HEARTBEAT_SECS {
+            query.append_pair("heartbeat", &self.heartbeat_secs.to_string());
+        }
+        match query.finish() {
+            query if query.is_empty() => EVENTS_PATH.into(),
+            query => format!("{EVENTS_PATH}?{query}"),
+        }
+    }
 }
 
 /// Why a command did not return a result.
@@ -216,14 +255,14 @@ impl Client {
     }
 
     /// Hand every event to `on_event` until the stream breaks, and return
-    /// why. `tray` asks for the updates only a tray icon needs. The first
-    /// event is a heartbeat: from then on nothing is missed.
-    pub async fn events(&self, tray: bool, mut on_event: impl FnMut(ServerEvent)) -> ClientError {
-        let path = if tray {
-            format!("{EVENTS_PATH}?tray=true")
-        } else {
-            EVENTS_PATH.to_string()
-        };
+    /// why. The first event is a heartbeat: from then on nothing is missed.
+    pub async fn events(
+        &self,
+        options: EventOptions,
+        mut on_event: impl FnMut(ServerEvent),
+    ) -> ClientError {
+        let path = options.path();
+        let silence = Duration::from_secs(options.heartbeat_secs) * SILENT_HEARTBEATS;
         let opened =
             tokio::time::timeout(STATUS_TIMEOUT, self.send(self.request(Method::GET, &path)));
         let response = match opened.await {
@@ -235,7 +274,7 @@ impl Client {
         let mut body = response.bytes_stream();
         let mut buffer = Vec::new();
         loop {
-            let chunk = match tokio::time::timeout(SILENCE, body.next()).await {
+            let chunk = match tokio::time::timeout(silence, body.next()).await {
                 Err(_) => return ClientError::Unreachable("the server went silent".into()),
                 Ok(None) => {
                     return ClientError::Unreachable("the server closed the connection".into())
@@ -308,6 +347,26 @@ mod tests {
 
     fn address(text: &str) -> Result<String, ClientError> {
         parse_address(text).map(|url| url.as_str().trim_end_matches('/').to_string())
+    }
+
+    #[test]
+    fn a_stream_is_asked_for_what_is_wanted() {
+        let path = |options: EventOptions| options.path();
+        assert_eq!(path(EventOptions::default()), EVENTS_PATH);
+        let tray = EventOptions {
+            tray: true,
+            ..Default::default()
+        };
+        assert_eq!(path(tray), format!("{EVENTS_PATH}?tray=true"));
+        let some = EventOptions {
+            only: &["a-changed", "b"],
+            heartbeat_secs: 60,
+            ..Default::default()
+        };
+        assert_eq!(
+            path(some),
+            format!("{EVENTS_PATH}?only=a-changed%2Cb&heartbeat=60")
+        );
     }
 
     #[test]

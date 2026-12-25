@@ -2,3 +2,6 @@
 -keepclasseswithmembernames,includedescriptorclasses class * {
     native <methods>;
 }
+-keepclassmembers class ai.localrouter.app.WatchService {
+    public static void show(java.lang.String);
+}

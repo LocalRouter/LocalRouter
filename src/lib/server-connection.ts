@@ -16,6 +16,8 @@ export interface ServerBackend {
   addLocal(): Promise<ServerEntry>
   /** Rejects when the server cannot be reached; the current one stays active. */
   switchTo(id: string): Promise<void>
+  /** Runs or connects to a server, or no longer. Only on Android. */
+  setEnabled(id: string, enabled: boolean): Promise<void>
   /** Null where there is none, as in a browser. */
   getService(): Promise<BackgroundService | null>
   /** Both also switch to the server that takes over. */
@@ -43,6 +45,8 @@ export interface ServerConnectionState {
   detected: DetectedServer | null
   /** Id of the server being switched to. */
   switchingTo: string | null
+  /** Id of the server being turned on or off. */
+  turning: string | null
   /** Pairing with the detected server is in progress. */
   addingLocal: boolean
   /** The add/edit dialog, when open. */
@@ -70,6 +74,7 @@ export class ServerConnectionStore {
     servers: [],
     detected: null,
     switchingTo: null,
+    turning: null,
     addingLocal: false,
     form: null,
     service: null,
@@ -171,6 +176,20 @@ export class ServerConnectionStore {
       return
     }
     await this.performSwitch(target.id)
+  }
+
+  /** Turns a server on or off, whether this app shows it or not. */
+  async setEnabled(server: Pick<ServerEntry, 'id' | 'name'>, enabled: boolean): Promise<void> {
+    if (this.state.turning || this.state.switchingTo) return
+    this.update({ turning: server.id })
+    try {
+      await this.backend.setEnabled(server.id, enabled)
+    } catch (error) {
+      this.callbacks.onError(`${server.name} was not turned ${enabled ? 'on' : 'off'}`, error)
+    } finally {
+      this.update({ turning: null })
+    }
+    await this.refresh()
   }
 
   /** Pairs with the detected server and switches to it. */
@@ -305,26 +324,34 @@ export function statusLabel(status: ConnectionStatus | null): string {
       return 'Incompatible version'
     case 'failed':
       return 'Not running'
+    case 'off':
+      return 'Turned off'
     default:
       return 'Status unknown'
   }
 }
 
 export interface ConnectionProblem {
-  /** `progress` resolves by itself; `error` needs the user. */
-  tone: 'progress' | 'error'
+  /** `progress` resolves by itself; `error` needs the user; `off` is what the user wanted. */
+  tone: 'progress' | 'error' | 'off'
   title: string
   description: string
   detail: string | null
   /** Entering a new token is the likely fix. */
   canEditToken: boolean
+  /** What the button that may solve it says. */
+  retryLabel: string
 }
 
 /** What to tell the user when the server is not connected; null when it is. */
 export function connectionProblem(status: ConnectionStatus | null): ConnectionProblem | null {
   if (!status || status.state === 'connected') return null
   const name = status.server_name
-  const base = { detail: status.error, canEditToken: false }
+  const base = {
+    detail: status.error,
+    canEditToken: false,
+    retryLabel: status.kind === 'builtin' ? 'Start' : 'Retry',
+  }
   if (status.kind === 'builtin' && status.state === 'disconnected') {
     // It runs in a process of its own on Android, which can end without the app.
     return {
@@ -367,6 +394,17 @@ export function connectionProblem(status: ConnectionStatus | null): ConnectionPr
         tone: 'error',
         title: `${name} runs a version this app cannot control`,
         description: `${status.version ? `The server runs LocalRouter ${status.version}. ` : ''}Install the same LocalRouter version on both sides.`,
+      }
+    case 'off':
+      return {
+        ...base,
+        tone: 'off',
+        title: `${name} is turned off`,
+        description:
+          status.kind === 'builtin'
+            ? 'Apps on this phone cannot use it. Its settings are kept.'
+            : 'This phone does not connect to it, and you get no notifications about it.',
+        retryLabel: 'Turn on',
       }
     case 'failed':
       return {

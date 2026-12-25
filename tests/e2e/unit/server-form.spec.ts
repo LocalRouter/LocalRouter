@@ -29,7 +29,7 @@ function setup(server: ServerEntry | null = null, respond?: (params: TestServerP
       },
       add: async (params) => {
         added.push(params)
-        return { id: 'new', name: params.name, kind: 'remote', url: params.url, fingerprint: params.fingerprint, active: false }
+        return { id: 'new', name: params.name, kind: 'remote', url: params.url, fingerprint: params.fingerprint, active: false, enabled: true }
       },
       update: async (params) => { updated.push(params) },
     },
@@ -37,7 +37,7 @@ function setup(server: ServerEntry | null = null, respond?: (params: TestServerP
   )
   return { form, tests, added, updated }
 }
-const saved: ServerEntry = { id: 's1', name: 'Home', kind: 'remote', url: 'https://10.0.0.2:3627', fingerprint: FINGERPRINT, active: false }
+const saved: ServerEntry = { id: 's1', name: 'Home', kind: 'remote', url: 'https://10.0.0.2:3627', fingerprint: FINGERPRINT, active: false, enabled: true }
 
 test('a self-signed server is added only after its fingerprint is confirmed', async () => {
   const { form, tests, added } = setup()

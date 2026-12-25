@@ -161,6 +161,7 @@ export function createBridge(client: ControlClient, first: ServerInfo): Bridge {
     url: location.origin,
     fingerprint: null,
     active: true,
+    enabled: true,
   })
   /** Commands the desktop app answers itself (src-tauri/src/ui/commands.rs). */
   const host: Record<string, (args: Args) => unknown> = {

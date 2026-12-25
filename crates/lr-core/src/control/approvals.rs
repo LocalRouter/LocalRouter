@@ -23,7 +23,7 @@ pub const APPROVAL_CLOSED: &str = "approval-closed";
 /// answer. The popup stays, for information, until dismissed.
 pub const FIREWALL_APPROVAL_ENDED: &str = "firewall-approval-ended";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalKind {
     Firewall,

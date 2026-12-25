@@ -16,6 +16,7 @@ import type {
   RevokeControlTokenParams,
   ServerEntry,
   ServerProbe,
+  SetServerEnabledParams,
   SwitchServerParams,
   TestServerParams,
   UpdateControlSettingsParams,
@@ -35,13 +36,14 @@ const newId = () => crypto.randomUUID()
 const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString()
 
 let servers: Omit<ServerEntry, 'active'>[] = [
-  { id: 'builtin', name: 'Built-in server', kind: 'builtin', url: null, fingerprint: null },
+  { id: 'builtin', name: 'Built-in server', kind: 'builtin', url: null, fingerprint: null, enabled: true },
   {
     id: '5b0f8f3e-6f0c-4c1e-9d0a-2f6a7f1f6c11',
     name: 'Home server',
     kind: 'remote',
     url: 'https://192.168.1.20:3625',
     fingerprint: HOME_SERVER_FINGERPRINT,
+    enabled: true,
   },
 ]
 let activeId = 'builtin'
@@ -55,7 +57,7 @@ function status(): ConnectionStatus {
     server_id: server.id,
     server_name: server.name,
     kind: server.kind,
-    state: 'connected',
+    state: server.enabled ? 'connected' : 'off',
     error: null,
     version: VERSION,
     os: server.kind === 'remote' ? 'linux' : 'macos',
@@ -141,7 +143,7 @@ export const mockServers = {
     }
   },
   'add_server': (args: AddServerParams): ServerEntry => {
-    const server = { id: newId(), name: args.name, kind: 'remote' as const, url: args.url, fingerprint: args.fingerprint }
+    const server = { id: newId(), name: args.name, kind: 'remote' as const, url: args.url, fingerprint: args.fingerprint, enabled: true }
     servers = [...servers, server]
     serversChanged()
     return entry(server)
@@ -166,7 +168,7 @@ export const mockServers = {
     added_id: servers.find((server) => server.kind === 'local')?.id ?? null,
   }),
   'add_local_server': (): ServerEntry => {
-    const server = { id: newId(), name: 'Background service', kind: 'local' as const, url: LOCAL_SERVER_URL, fingerprint: null }
+    const server = { id: newId(), name: 'Background service', kind: 'local' as const, url: LOCAL_SERVER_URL, fingerprint: null, enabled: true }
     servers = [...servers, server]
     serversChanged()
     return entry(server)
@@ -175,8 +177,15 @@ export const mockServers = {
     await wait(600)
     if (!servers.some((server) => server.id === args.id)) throw 'This server no longer exists'
     activeId = args.id
+    servers = servers.map((server) => (server.id === args.id ? { ...server, enabled: true } : server))
     // The app reloads its page here; the demo only announces the change.
     void emit('connection-status-changed', status())
+    serversChanged()
+    return null
+  },
+  'set_server_enabled': (args: SetServerEnabledParams): null => {
+    servers = servers.map((server) => (server.id === args.id ? { ...server, enabled: args.enabled } : server))
+    if (args.id === activeId) void emit('connection-status-changed', status())
     serversChanged()
     return null
   },
@@ -190,7 +199,7 @@ export const mockServers = {
     await wait(900)
     serviceInstalled = true
     if (!servers.some((server) => server.kind === 'local')) {
-      servers = [...servers, { id: newId(), name: 'Background service', kind: 'local', url: null, fingerprint: null }]
+      servers = [...servers, { id: newId(), name: 'Background service', kind: 'local', url: null, fingerprint: null, enabled: true }]
     }
     activeId = servers.find((server) => server.kind === 'local')!.id
     void emit('connection-status-changed', status())

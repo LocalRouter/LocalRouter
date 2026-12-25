@@ -239,7 +239,9 @@ fn offline_menu(backend: Option<&Backend>) -> Vec<TrayMenuEntry> {
             ConnectionState::Connected | ConnectionState::Connecting => {
                 format!("{}: connecting…", status.server_name)
             }
-            ConnectionState::Failed => format!("{}: not running", status.server_name),
+            ConnectionState::Failed | ConnectionState::Off => {
+                format!("{}: not running", status.server_name)
+            }
             ConnectionState::Unauthorized => {
                 format!("{}: access token rejected", status.server_name)
             }
@@ -396,7 +398,7 @@ async fn icon(app: &AppHandle) -> (Vec<u8>, bool, String) {
     let status = backend.status();
     let text = match status.state {
         ConnectionState::Connected | ConnectionState::Connecting => "LocalRouter".to_string(),
-        ConnectionState::Failed => "LocalRouter - Not running".to_string(),
+        ConnectionState::Failed | ConnectionState::Off => "LocalRouter - Not running".to_string(),
         _ => format!("LocalRouter - Not connected to {}", status.server_name),
     };
     (PLAIN_ICON.to_vec(), true, tooltip(&text))

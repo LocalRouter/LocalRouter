@@ -15,6 +15,8 @@ pub mod mobile;
 pub mod ui;
 #[cfg(desktop)]
 pub mod updater;
+#[cfg(any(target_os = "android", test))]
+pub mod watch;
 
 pub use lr_core::{control, launcher};
 

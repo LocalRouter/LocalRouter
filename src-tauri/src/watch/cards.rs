@@ -1,0 +1,439 @@
+//! What the notifications say.
+
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
+use chrono::Utc;
+use lr_control::ClientError;
+use lr_core::control::approvals::{ApprovalKind, ApprovalRequest};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::backend::{ConnectionState, ConnectionStatus, ServerEntry, ServerKind};
+
+/// More lines than this do not fit in a notification.
+const MAX_LINES: usize = 6;
+/// Longer texts are cut by the system anyway.
+const MAX_TEXT: usize = 600;
+
+/// Read by `WatchService.kt`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Message {
+    /// The servers that are watched. No others have notifications.
+    Servers {
+        ids: Vec<String>,
+    },
+    Server(ServerCard),
+    Approval(ApprovalCard),
+    /// The request needs no answer any more.
+    ApprovalGone {
+        server: String,
+        kind: ApprovalKind,
+        request_id: String,
+    },
+    /// More follows shortly: the phone should not fall asleep.
+    Busy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tone {
+    Ok,
+    Pending,
+    /// The server answers, but something on it does not work.
+    Problem,
+    Down,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ServerCard {
+    pub id: String,
+    pub name: String,
+    pub tone: Tone,
+    pub text: String,
+    /// Shown when the notification is expanded.
+    pub lines: Vec<String>,
+    /// Milliseconds since 1970, when the server went down.
+    pub since: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Action {
+    pub id: String,
+    pub label: String,
+    /// Lets something happen, so the phone has to be unlocked for it.
+    pub unlock: bool,
+}
+
+/// A type of approval, as the dialogs of the app show it too.
+#[derive(Deserialize)]
+struct Type {
+    title: String,
+    /// Labels by the id of the action, in their order.
+    actions: serde_json::Map<String, Value>,
+}
+
+impl Type {
+    fn named(name: &str) -> &'static Self {
+        static TYPES: LazyLock<HashMap<String, Type>> = LazyLock::new(|| {
+            serde_json::from_str(include_str!("../../../src/constants/approval-types.json"))
+                .expect("a test reads it")
+        });
+        &TYPES[name]
+    }
+
+    fn actions(&self) -> Vec<Action> {
+        // A form can only be filled in in the app.
+        let here = self.actions.iter().filter(|(id, _)| *id != "submit");
+        here.map(|(id, label)| Action {
+            id: id.clone(),
+            label: label.as_str().unwrap_or_default().to_string(),
+            unlock: !["deny", "dismiss", "cancel"].contains(&&**id),
+        })
+        .collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ApprovalCard {
+    pub server: String,
+    pub server_name: String,
+    /// The app shows this server, and asks as well when it is on screen.
+    pub active: bool,
+    pub kind: ApprovalKind,
+    pub request_id: String,
+    /// Its name in `approval-types.json`, for its icon. `None` if unknown.
+    pub topic: Option<&'static str>,
+    pub title: String,
+    pub text: String,
+    /// Shown when the notification is expanded.
+    pub details: String,
+    /// What happened to the answer.
+    pub note: Option<String>,
+    pub actions: Vec<Action>,
+    pub seconds_left: Option<u64>,
+}
+
+impl ApprovalCard {
+    pub fn with_note(&self, note: &str, can_answer: bool) -> Self {
+        let mut card = self.clone();
+        card.note = Some(note.to_string());
+        if !can_answer {
+            card.actions.clear();
+        }
+        card
+    }
+}
+
+/// Part of `HealthCacheState`, as servers of other versions send it too.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Health {
+    server_running: bool,
+    server_error: Option<String>,
+    providers: HashMap<String, Item>,
+    mcp_servers: HashMap<String, Item>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct Item {
+    name: String,
+    status: String,
+    error: Option<String>,
+}
+
+/// What is known of a connected server.
+#[derive(Debug, Default)]
+pub struct State {
+    pub health: Option<Health>,
+}
+
+impl State {
+    /// The name of the MCP server `id`, which may also be a name already.
+    fn mcp_name<'a>(&'a self, id: &'a str) -> &'a str {
+        let known = self.health.as_ref().and_then(|h| h.mcp_servers.get(id));
+        known.map_or(id, |item| &item.name)
+    }
+}
+
+fn card(entry: &ServerEntry, tone: Tone, text: String, lines: Vec<String>) -> ServerCard {
+    ServerCard {
+        id: entry.id.clone(),
+        name: match entry.kind {
+            ServerKind::Builtin => "This phone".into(),
+            _ => entry.name.clone(),
+        },
+        tone,
+        text,
+        lines,
+        since: (tone == Tone::Down).then(|| Utc::now().timestamp_millis()),
+    }
+}
+
+pub fn connecting(entry: &ServerEntry) -> ServerCard {
+    let text = match entry.kind {
+        ServerKind::Builtin => "Starting…",
+        _ => "Connecting…",
+    };
+    card(entry, Tone::Pending, text.into(), vec![])
+}
+
+pub fn lost(entry: &ServerEntry, error: &ClientError) -> ServerCard {
+    let text = match ConnectionStatus::lost(entry, error).state {
+        ConnectionState::Unauthorized => "Access token rejected",
+        ConnectionState::Incompatible => "Runs a version this app cannot control",
+        _ if entry.kind == ServerKind::Builtin => "Not running",
+        _ => "Not reachable",
+    };
+    card(entry, Tone::Down, text.into(), vec![error.to_string()])
+}
+
+fn count(number: usize, one: &str) -> String {
+    format!("{number} {one}{}", if number == 1 { "" } else { "s" })
+}
+
+pub fn connected(entry: &ServerEntry, state: &State, waiting: usize) -> ServerCard {
+    let approvals = (waiting > 0).then(|| format!("{} waiting", count(waiting, "approval")));
+    let with_approvals = |text: String| match &approvals {
+        Some(approvals) => format!("{approvals} · {text}"),
+        None => text,
+    };
+    let Some(health) = &state.health else {
+        return card(entry, Tone::Ok, with_approvals("Connected".into()), vec![]);
+    };
+    if !health.server_running {
+        let lines = health.server_error.iter().cloned().collect();
+        return card(
+            entry,
+            Tone::Problem,
+            with_approvals("Gateway stopped".into()),
+            lines,
+        );
+    }
+    let on = |items: &HashMap<String, Item>| {
+        let on = items.values().filter(|item| item.status != "disabled");
+        on.cloned().collect::<Vec<_>>()
+    };
+    let (providers, mcp_servers) = (on(&health.providers), on(&health.mcp_servers));
+    let parts = [
+        (providers.len(), "provider"),
+        (mcp_servers.len(), "MCP server"),
+    ];
+    let parts = parts.into_iter().filter(|(number, _)| *number > 0);
+    let parts: Vec<String> = parts.map(|(number, one)| count(number, one)).collect();
+
+    let all = providers.into_iter().chain(mcp_servers);
+    let mut problems: Vec<Item> = all
+        .filter(|item| ["unhealthy", "degraded"].contains(&&*item.status))
+        .collect();
+    if problems.is_empty() {
+        let text = [vec!["Everything works".to_string()], parts].concat();
+        return card(entry, Tone::Ok, with_approvals(text.join(" · ")), vec![]);
+    }
+    // What is down first: "unhealthy" comes after "degraded".
+    problems.sort_by(|a, b| (&b.status, &a.name).cmp(&(&a.status, &b.name)));
+    let names: Vec<&str> = problems.iter().map(|item| &*item.name).collect();
+    let text = format!("{}: {}", count(problems.len(), "problem"), names.join(", "));
+    let mut lines: Vec<String> = problems
+        .iter()
+        .take(MAX_LINES)
+        .map(|item| {
+            let state = if item.status == "degraded" {
+                "limited"
+            } else {
+                "down"
+            };
+            let error = item.error.as_deref().map(first_line);
+            let error = error.filter(|error| !error.is_empty());
+            let error = error.map_or(String::new(), |error| format!(" – {error}"));
+            format!("{}: {state}{error}", item.name)
+        })
+        .collect();
+    if problems.len() > MAX_LINES {
+        lines.push(format!("and {} more", problems.len() - MAX_LINES));
+    }
+    card(entry, Tone::Problem, with_approvals(text), lines)
+}
+
+fn first_line(text: &str) -> &str {
+    text.trim().lines().next().unwrap_or_default()
+}
+
+fn cut(text: &str) -> String {
+    match text.char_indices().nth(MAX_TEXT) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_string(),
+    }
+}
+
+/// The arguments of a tool, one per line, or whatever else the text is.
+fn arguments(json: &str) -> String {
+    let Ok(Value::Object(object)) = serde_json::from_str(json) else {
+        return json.to_string();
+    };
+    let lines = object.iter().map(|(name, value)| match value {
+        Value::String(text) => format!("{name}: {text}"),
+        value => format!("{name}: {value}"),
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// `details` come from the server's command for this kind of request; null if
+/// they could not be loaded.
+pub fn approval(
+    entry: &ServerEntry,
+    active: bool,
+    request: &ApprovalRequest,
+    details: &Value,
+    state: &State,
+) -> ApprovalCard {
+    let about = match request.kind {
+        ApprovalKind::Firewall => firewall(request, details, state),
+        ApprovalKind::Sampling => sampling(details, state),
+        ApprovalKind::Elicitation => About {
+            kind: "elicitation",
+            subject: String::new(),
+            text: state.mcp_name(text(details, "server_id")).to_string(),
+            details: text(details, "message").to_string(),
+        },
+    };
+    let known = !details.is_null();
+    let kind = Type::named(about.kind);
+    let title = match &*about.subject {
+        _ if !known => "Approval needed".to_string(),
+        "" => kind.title.clone(),
+        subject => format!("{}: {subject}", kind.title),
+    };
+    let seconds = |name: &str| details[name].as_u64();
+    // Held push events wait for as long as it takes.
+    let ends = details["is_push_event_request"] != true;
+    let seconds_left = seconds("timeout_seconds")
+        .filter(|_| ends)
+        .map(|all| all.saturating_sub(seconds("created_at_secs_ago").unwrap_or(0)));
+    ApprovalCard {
+        server: entry.id.clone(),
+        server_name: entry.name.clone(),
+        active,
+        kind: request.kind,
+        request_id: request.request_id.clone(),
+        topic: known.then_some(about.kind),
+        title,
+        text: if known {
+            cut(&about.text)
+        } else {
+            "Open the app for details".into()
+        },
+        details: cut(&about.details),
+        note: None,
+        // Nothing is decided about what cannot be seen.
+        actions: if known { kind.actions() } else { vec![] },
+        seconds_left,
+    }
+}
+
+struct About {
+    /// Its name in `approval-types.json`.
+    kind: &'static str,
+    subject: String,
+    text: String,
+    details: String,
+}
+
+fn text<'a>(details: &'a Value, name: &str) -> &'a str {
+    details[name].as_str().unwrap_or_default()
+}
+
+/// The parts that are not empty.
+fn joined(parts: &[&str]) -> String {
+    let parts = parts.iter().filter(|part| !part.is_empty()).copied();
+    parts.collect::<Vec<_>>().join(" · ")
+}
+
+fn sampling(details: &Value, state: &State) -> About {
+    let messages = details["messages_preview"].as_array().into_iter().flatten();
+    let messages = messages.map(|m| format!("{}: {}", text(m, "role"), text(m, "content")));
+    About {
+        kind: "sampling",
+        subject: String::new(),
+        text: state.mcp_name(text(details, "server_id")).to_string(),
+        details: messages.collect::<Vec<_>>().join("\n"),
+    }
+}
+
+/// The same cases as `getRequestType` in `FirewallApprovalCard.tsx`.
+fn firewall(request: &ApprovalRequest, details: &Value, state: &State) -> About {
+    let is = |name: &str| details[name] == true;
+    let (client, tool) = (text(details, "client_name"), text(details, "tool_name"));
+    let server = state.mcp_name(text(details, "server_name"));
+
+    if is("is_push_event_request") {
+        let push = &details["push_event_details"];
+        let is_url = push["kind"] == "webhook_url";
+        return About {
+            kind: if is_url { "webhook_url" } else { "push_event" },
+            subject: text(push, "event_name").to_string(),
+            text: joined(&[client, text(push, "server_name")]),
+            details: text(
+                push,
+                if is_url {
+                    "webhook_url"
+                } else {
+                    "rendered_content"
+                },
+            )
+            .into(),
+        };
+    }
+    if is("is_secret_scan_request") {
+        let findings = details["secret_scan_details"]["findings"].as_array();
+        let findings = findings.into_iter().flatten();
+        let mut found: Vec<&str> = findings.map(|f| text(f, "rule_description")).collect();
+        found.dedup();
+        let notice = request.notify_only || is("is_notify_only");
+        return About {
+            kind: if notice {
+                "secret_notice"
+            } else {
+                "secret_scan"
+            },
+            subject: String::new(),
+            text: joined(&[client, tool]),
+            details: found.join("\n"),
+        };
+    }
+    let has = |text: &str, part: &str| text.to_lowercase().contains(part);
+    let kind = if is("is_auto_router_request") {
+        "auto_router"
+    } else if is("is_free_tier_fallback") {
+        "free_tier_fallback"
+    } else if is("is_guardrail_request") {
+        "guardrail"
+    } else if has(server, "marketplace") || has(tool, "marketplace") {
+        "marketplace"
+    } else if tool.starts_with("skill_") || tool.starts_with("Skill") || has(server, "skill") {
+        "skill"
+    } else if is("is_model_request") {
+        "model"
+    } else {
+        "tool"
+    };
+    let flagged = &details["guardrail_details"]["flagged_text"];
+    About {
+        kind,
+        subject: match kind {
+            "auto_router" | "free_tier_fallback" | "guardrail" => String::new(),
+            _ => tool.to_string(),
+        },
+        text: match kind {
+            "guardrail" => joined(&[client, tool]),
+            "auto_router" | "free_tier_fallback" => client.to_string(),
+            _ => joined(&[client, server]),
+        },
+        details: match flagged.as_str() {
+            Some(flagged) => flagged.to_string(),
+            None => arguments(text(details, "arguments_preview")),
+        },
+    }
+}

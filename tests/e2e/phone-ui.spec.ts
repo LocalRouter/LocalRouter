@@ -143,6 +143,42 @@ test('a stopped server is explained and can be started', async ({ page }) => {
   await expect(alert.getByRole('button', { name: 'Start' })).toBeVisible()
 })
 
+test('servers are turned off and on', async ({ page }, testInfo) => {
+  await asPhoneApp(page)
+  // The demo's own answer, which changes with the switches.
+  await page.addInitScript(() => {
+    const handler = Object.getOwnPropertyDescriptor(Window.prototype, '__TAURI_IPC_HANDLER__')!
+    Object.defineProperty(Window.prototype, '__TAURI_IPC_HANDLER__', {
+      get: handler.get,
+      set: (original: (cmd: string, args: unknown) => unknown) => {
+        handler.set!(original)
+        const answer = handler.get!()
+        handler.set!((cmd: string, args: unknown) => (cmd === 'get_connection_status' ? original : answer)(cmd, args))
+      },
+    })
+  })
+  await page.goto('/demo')
+  const menu = await openMenu(page)
+  await menu.getByRole('button', { name: 'Settings' }).click()
+  await page.getByRole('tab', { name: 'Servers' }).click()
+  const builtin = page.getByRole('switch', { name: 'Built-in server is on' })
+  const home = page.getByRole('switch', { name: 'Home server is on' })
+  await expect(builtin).toBeChecked()
+  await home.click()
+  await expect(home).not.toBeChecked()
+  await expect(page.getByText('Turned off')).toHaveCount(1)
+  await expectFits(page)
+
+  await builtin.click()
+  await expect(builtin).not.toBeChecked()
+  const banner = page.getByRole('status').filter({ hasText: 'Built-in server is turned off' })
+  await expect(banner).toBeVisible()
+  await page.screenshot({ path: testInfo.outputPath('off.png') })
+  await banner.getByRole('button', { name: 'Turn on' }).click()
+  await expect(banner).toBeHidden()
+  await expect(builtin).toBeChecked()
+})
+
 const approval = (id: string) => ({
   request_id: id, client_id: 'c', client_name: 'Notes app', tool_name: 'send_mail', server_name: 'mail',
   arguments_preview: '{"to":"someone"}', timeout_seconds: 60, created_at_secs_ago: 0,
@@ -173,4 +209,38 @@ test('approvals are answered on the page, one after the other', async ({ page },
   await expect(card).toBeVisible()
   await card.getByRole('button', { name: 'Deny' }).first().click()
   await expect(card).toBeHidden()
+})
+
+test('a tapped notification opens its approval first', async ({ page }) => {
+  await asPhoneApp(page, {
+    list_pending_approvals: [
+      { kind: 'firewall', request_id: '1', notify_only: false },
+      { kind: 'sampling', request_id: '2', notify_only: false },
+    ],
+    get_firewall_approval_details: approval('1'),
+    get_sampling_approval_details: {
+      request_id: '2', server_id: 'mail', message_count: 1, system_prompt: null, messages_preview: [],
+      model_preferences: null, max_tokens: null, timeout_seconds: 60, created_at_secs_ago: 0,
+    },
+    take_tapped_approval: { kind: 'sampling', request_id: '2' },
+  })
+  await page.goto('/demo')
+  const card = page.getByRole('alertdialog')
+  await expect(card.getByRole('heading', { name: 'Sampling Request' })).toBeVisible()
+  await expect(page.getByText('1 more waiting')).toBeVisible()
+
+  // Another one while the app is open, with all that its dialog offers.
+  await page.evaluate(() => {
+    const handler = (window as unknown as { __TAURI_IPC_HANDLER__: (cmd: string, args: unknown) => unknown }).__TAURI_IPC_HANDLER__
+    Object.defineProperty(window, '__TAURI_IPC_HANDLER__', {
+      value: (cmd: string, args: unknown) =>
+        cmd === 'take_tapped_approval' ? { kind: 'firewall', request_id: '1' } : handler(cmd, args),
+    })
+  })
+  await page.evaluate(async (events) => {
+    const { emit } = await import(/* @vite-ignore */ events)
+    await emit('approval-tapped')
+  }, '/src/stubs/tauri-api-event.ts')
+  await expect(card.getByRole('heading', { name: 'Tool Approval' })).toBeVisible()
+  await expect(card.getByRole('button', { name: 'Modify' })).toBeVisible()
 })
