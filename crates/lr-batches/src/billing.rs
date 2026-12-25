@@ -216,6 +216,135 @@ pub(super) fn aggregate(
     .transpose()
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct BatchUsageSummary {
+    pub jobs: u64,
+    pub terminal_jobs: u64,
+    pub active_jobs: u64,
+    pub unknown_submission_jobs: u64,
+    pub requested_rows: u64,
+    pub known_completed_requests: u64,
+    pub known_failed_requests: u64,
+    pub known_input_tokens: Option<u64>,
+    pub known_output_tokens: Option<u64>,
+    pub known_reported_charge_usd: Option<f64>,
+    pub known_inference_estimate_usd: Option<f64>,
+    pub known_budget_usage_usd: Option<f64>,
+    pub jobs_with_unknown_input_usage: u64,
+    pub jobs_with_unknown_output_usage: u64,
+    pub jobs_with_unknown_cost: u64,
+    pub reserved_cost_usd: Option<f64>,
+    pub jobs_with_unknown_reservation_cost: u64,
+}
+impl BatchStore {
+    /// Native asynchronous usage has its own durable metrics. No synchronous
+    /// latency, fake zero charge or per-row distribution is fabricated. An
+    /// owner=None query is for the trusted desktop administrator only; SDK
+    /// handlers must always supply their authenticated owner.
+    pub fn batch_usage_summary(
+        &self,
+        owner: Option<&str>,
+        provider: Option<&str>,
+    ) -> Result<BatchUsageSummary> {
+        let mut summary = BatchUsageSummary {
+            jobs: 0,
+            terminal_jobs: 0,
+            active_jobs: 0,
+            unknown_submission_jobs: 0,
+            requested_rows: 0,
+            known_completed_requests: 0,
+            known_failed_requests: 0,
+            known_input_tokens: None,
+            known_output_tokens: None,
+            known_reported_charge_usd: None,
+            known_inference_estimate_usd: None,
+            known_budget_usage_usd: None,
+            jobs_with_unknown_input_usage: 0,
+            jobs_with_unknown_output_usage: 0,
+            jobs_with_unknown_cost: 0,
+            reserved_cost_usd: None,
+            jobs_with_unknown_reservation_cost: 0,
+        };
+        if !self.root.join("batches.sqlite3").exists() {
+            return Ok(summary);
+        }
+        let _guard = self.lock.lock();
+        let connection = self.open()?;
+        let mut statement=connection.prepare("SELECT j.record,b.record,r.usage FROM batch_jobs j LEFT JOIN batch_billing b ON b.job_id=j.id LEFT JOIN batch_reservations r ON r.job_id=j.id WHERE (?1 IS NULL OR j.owner=?1)")?;
+        let rows = statement.query_map([owner], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (job, billing, reservation) = row?;
+            let job: BatchJob = decode(&job)?;
+            if provider.is_some_and(|p| p != job.provider_instance) {
+                continue;
+            }
+            summary.jobs += 1;
+            summary.requested_rows += job.rows as u64;
+            if job.status.is_terminal() {
+                summary.terminal_jobs += 1
+            } else {
+                summary.active_jobs += 1
+            }
+            if matches!(
+                job.phase,
+                BatchPhase::UploadPendingOutcome | BatchPhase::SubmitPendingOutcome
+            ) {
+                summary.unknown_submission_jobs += 1;
+            }
+            if let Some(billing) = billing {
+                let billing: BatchBilling = decode(&billing)?;
+                summary.known_completed_requests += billing.successful_requests;
+                summary.known_failed_requests += billing.failed_requests;
+                if let Some(v) = billing.actual_input_tokens {
+                    summary.known_input_tokens = Some(summary.known_input_tokens.unwrap_or(0) + v)
+                } else {
+                    summary.jobs_with_unknown_input_usage += 1
+                }
+                if let Some(v) = billing.actual_output_tokens {
+                    summary.known_output_tokens = Some(summary.known_output_tokens.unwrap_or(0) + v)
+                } else {
+                    summary.jobs_with_unknown_output_usage += 1
+                }
+                if let Some(v) = billing.reported_charge_usd {
+                    summary.known_reported_charge_usd =
+                        Some(summary.known_reported_charge_usd.unwrap_or(0.0) + v)
+                }
+                if let Some(v) = billing.upstream_inference_estimate_usd {
+                    summary.known_inference_estimate_usd =
+                        Some(summary.known_inference_estimate_usd.unwrap_or(0.0) + v)
+                }
+                if let Some(v) = billing.quota_usage.cost_usd {
+                    summary.known_budget_usage_usd =
+                        Some(summary.known_budget_usage_usd.unwrap_or(0.0) + v)
+                } else {
+                    summary.jobs_with_unknown_cost += 1
+                }
+            } else if job.phase != BatchPhase::RejectedBeforeSubmission
+                && !(job.accounting_settled && job.remote_batch_id.is_none())
+            {
+                summary.jobs_with_unknown_input_usage += 1;
+                summary.jobs_with_unknown_output_usage += 1;
+                summary.jobs_with_unknown_cost += 1;
+            }
+            if let Some(reservation) = reservation {
+                let reservation: BatchUsage = decode(&reservation)?;
+                if let Some(v) = reservation.cost_usd {
+                    summary.reserved_cost_usd = Some(summary.reserved_cost_usd.unwrap_or(0.0) + v)
+                } else {
+                    summary.jobs_with_unknown_reservation_cost += 1
+                }
+            }
+        }
+        Ok(summary)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -386,134 +515,5 @@ mod tests {
             Err(StoreError::Invalid(_))
         ));
         assert!(store.batch_billing("alice", &job.id).unwrap().is_none());
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
-pub struct BatchUsageSummary {
-    pub jobs: u64,
-    pub terminal_jobs: u64,
-    pub active_jobs: u64,
-    pub unknown_submission_jobs: u64,
-    pub requested_rows: u64,
-    pub known_completed_requests: u64,
-    pub known_failed_requests: u64,
-    pub known_input_tokens: Option<u64>,
-    pub known_output_tokens: Option<u64>,
-    pub known_reported_charge_usd: Option<f64>,
-    pub known_inference_estimate_usd: Option<f64>,
-    pub known_budget_usage_usd: Option<f64>,
-    pub jobs_with_unknown_input_usage: u64,
-    pub jobs_with_unknown_output_usage: u64,
-    pub jobs_with_unknown_cost: u64,
-    pub reserved_cost_usd: Option<f64>,
-    pub jobs_with_unknown_reservation_cost: u64,
-}
-impl BatchStore {
-    /// Native asynchronous usage has its own durable metrics. No synchronous
-    /// latency, fake zero charge or per-row distribution is fabricated. An
-    /// owner=None query is for the trusted desktop administrator only; SDK
-    /// handlers must always supply their authenticated owner.
-    pub fn batch_usage_summary(
-        &self,
-        owner: Option<&str>,
-        provider: Option<&str>,
-    ) -> Result<BatchUsageSummary> {
-        let mut summary = BatchUsageSummary {
-            jobs: 0,
-            terminal_jobs: 0,
-            active_jobs: 0,
-            unknown_submission_jobs: 0,
-            requested_rows: 0,
-            known_completed_requests: 0,
-            known_failed_requests: 0,
-            known_input_tokens: None,
-            known_output_tokens: None,
-            known_reported_charge_usd: None,
-            known_inference_estimate_usd: None,
-            known_budget_usage_usd: None,
-            jobs_with_unknown_input_usage: 0,
-            jobs_with_unknown_output_usage: 0,
-            jobs_with_unknown_cost: 0,
-            reserved_cost_usd: None,
-            jobs_with_unknown_reservation_cost: 0,
-        };
-        if !self.root.join("batches.sqlite3").exists() {
-            return Ok(summary);
-        }
-        let _guard = self.lock.lock();
-        let connection = self.open()?;
-        let mut statement=connection.prepare("SELECT j.record,b.record,r.usage FROM batch_jobs j LEFT JOIN batch_billing b ON b.job_id=j.id LEFT JOIN batch_reservations r ON r.job_id=j.id WHERE (?1 IS NULL OR j.owner=?1)")?;
-        let rows = statement.query_map([owner], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, Option<String>>(2)?,
-            ))
-        })?;
-        for row in rows {
-            let (job, billing, reservation) = row?;
-            let job: BatchJob = decode(&job)?;
-            if provider.is_some_and(|p| p != job.provider_instance) {
-                continue;
-            }
-            summary.jobs += 1;
-            summary.requested_rows += job.rows as u64;
-            if job.status.is_terminal() {
-                summary.terminal_jobs += 1
-            } else {
-                summary.active_jobs += 1
-            }
-            if matches!(
-                job.phase,
-                BatchPhase::UploadPendingOutcome | BatchPhase::SubmitPendingOutcome
-            ) {
-                summary.unknown_submission_jobs += 1;
-            }
-            if let Some(billing) = billing {
-                let billing: BatchBilling = decode(&billing)?;
-                summary.known_completed_requests += billing.successful_requests;
-                summary.known_failed_requests += billing.failed_requests;
-                if let Some(v) = billing.actual_input_tokens {
-                    summary.known_input_tokens = Some(summary.known_input_tokens.unwrap_or(0) + v)
-                } else {
-                    summary.jobs_with_unknown_input_usage += 1
-                }
-                if let Some(v) = billing.actual_output_tokens {
-                    summary.known_output_tokens = Some(summary.known_output_tokens.unwrap_or(0) + v)
-                } else {
-                    summary.jobs_with_unknown_output_usage += 1
-                }
-                if let Some(v) = billing.reported_charge_usd {
-                    summary.known_reported_charge_usd =
-                        Some(summary.known_reported_charge_usd.unwrap_or(0.0) + v)
-                }
-                if let Some(v) = billing.upstream_inference_estimate_usd {
-                    summary.known_inference_estimate_usd =
-                        Some(summary.known_inference_estimate_usd.unwrap_or(0.0) + v)
-                }
-                if let Some(v) = billing.quota_usage.cost_usd {
-                    summary.known_budget_usage_usd =
-                        Some(summary.known_budget_usage_usd.unwrap_or(0.0) + v)
-                } else {
-                    summary.jobs_with_unknown_cost += 1
-                }
-            } else if job.phase != BatchPhase::RejectedBeforeSubmission
-                && !(job.accounting_settled && job.remote_batch_id.is_none())
-            {
-                summary.jobs_with_unknown_input_usage += 1;
-                summary.jobs_with_unknown_output_usage += 1;
-                summary.jobs_with_unknown_cost += 1;
-            }
-            if let Some(reservation) = reservation {
-                let reservation: BatchUsage = decode(&reservation)?;
-                if let Some(v) = reservation.cost_usd {
-                    summary.reserved_cost_usd = Some(summary.reserved_cost_usd.unwrap_or(0.0) + v)
-                } else {
-                    summary.jobs_with_unknown_reservation_cost += 1
-                }
-            }
-        }
-        Ok(summary)
     }
 }

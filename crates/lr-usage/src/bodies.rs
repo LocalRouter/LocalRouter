@@ -572,12 +572,12 @@ pub fn parse_copilot_user(body: &Value) -> Option<UsageReport> {
         }
         let entitlement = f64_of(snap.get("entitlement"));
         let remaining = f64_of(snap.get("remaining"));
-        let used = f64_of(snap.get("percent_remaining"))
-            .map(|p| 100.0 - p)
-            .or_else(|| match (entitlement, remaining) {
+        let used = f64_of(snap.get("percent_remaining")).map(|p| 100.0 - p).or(
+            match (entitlement, remaining) {
                 (Some(e), Some(r)) if e > 0.0 => Some((e - r) / e * 100.0),
                 _ => None,
-            });
+            },
+        );
         if entitlement.is_some_and(|e| e <= 0.0) {
             continue;
         }
