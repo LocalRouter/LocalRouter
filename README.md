@@ -150,13 +150,13 @@ runs on any Docker host:
 ```bash
 docker run -d --name localrouter --stop-timeout 60 \
   -v localrouter-home:/home/app \
-  -p 127.0.0.1:3625:3625 -p 127.0.0.1:3627:3627 \
+  -p 127.0.0.1:3625:3625 \
   ghcr.io/localrouter/localrouter:latest-server
 docker exec localrouter localrouterd token create laptop
 ```
 
-Then open `https://localhost:3627`, or add that address in the desktop app, and
-enter the token.
+Then open `https://localhost:3625/control/`, or add that address in the desktop
+app, and enter the token.
 
 The desktop image runs the app itself:
 

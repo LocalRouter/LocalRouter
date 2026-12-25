@@ -22,16 +22,16 @@ class Daemon {
   readonly home = mkdtempSync(path.join(tmpdir(), 'localrouterd-ui-'))
   readonly env = { ...process.env, HOME: this.home, LOCALROUTER_ENV: 'uitest', LOCALROUTER_KEYCHAIN: 'file' }
   private process: ChildProcess | null = null
-  constructor(readonly port: number, gateway: number) {
+  constructor(readonly port: number) {
     const config = path.join(this.home, '.localrouter-uitest')
     mkdirSync(config)
     writeFileSync(
       path.join(config, 'settings.yaml'),
-      JSON.stringify({ server: { host: '127.0.0.1', port: gateway, enable_cors: true }, setup_wizard_shown: true }),
+      JSON.stringify({ server: { host: '127.0.0.1', port, enable_cors: true }, setup_wizard_shown: true }),
     )
   }
   start() {
-    this.process = spawn(PROGRAM, ['--control-port', String(this.port), '--ui-dir', path.join(ROOT, 'dist')], { env: this.env, stdio: 'ignore' })
+    this.process = spawn(PROGRAM, ['--ui-dir', path.join(ROOT, 'dist')], { env: this.env, stdio: 'ignore' })
   }
   async stop() {
     const process = this.process
@@ -48,7 +48,7 @@ let daemon: Daemon
 let problems: string[]
 
 test.beforeAll(async () => {
-  daemon = new Daemon(await freePort(), await freePort())
+  daemon = new Daemon(await freePort())
   daemon.start()
 })
 test.afterAll(async () => {
@@ -74,7 +74,7 @@ const switcher = (page: Page) => page.getByRole('button', { name: /^Server: / })
 async function signIn(page: Page, name: string, ...grants: string[]) {
   const token = daemon.run('token', 'create', name, ...grants.flatMap((grant) => ['--grant', grant]))
   await expect(async () => {
-    await page.goto(`https://127.0.0.1:${daemon.port}/`)
+    await page.goto(`https://127.0.0.1:${daemon.port}/control/`)
   }).toPass()
   await page.getByLabel('Access token').fill('lrc-wrong')
   await page.getByRole('button', { name: 'Continue' }).click()

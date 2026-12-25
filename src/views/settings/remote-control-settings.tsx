@@ -45,6 +45,7 @@ import {
   draftDiffers,
   encryptionRequired,
   presetGrants,
+  reachesOnlyItself,
   resolveControlDraft,
   type ControlDraft,
   type GrantPreset,
@@ -64,7 +65,7 @@ import { errorMessage } from "@/utils/errors"
 import { formatRelativeTime } from "@/views/push-relay/format"
 
 /** Lets LocalRouter apps on other machines control the server shown here. */
-export function RemoteControlSettings() {
+export function RemoteControlSettings({ onOpenNetworkSettings }: { onOpenNetworkSettings: () => void }) {
   const { kind, serverName } = useServerConnection()
   const [settings, setSettings] = useState<ControlSettings | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
@@ -117,7 +118,7 @@ export function RemoteControlSettings() {
   }
 
   const requestApply = (params: UpdateControlSettingsParams, resetDraft: boolean) => {
-    // Only the built-in server is reached without this listener.
+    // Only the built-in server is reached without it.
     if (kind === "builtin") void apply(params, resetDraft)
     else setPending({ params, resetDraft })
   }
@@ -157,7 +158,7 @@ export function RemoteControlSettings() {
 
   const submit = (event: FormEvent) => {
     event.preventDefault()
-    const result = resolveControlDraft(draft, settings.enabled)
+    const result = resolveControlDraft(draft, settings)
     if ("error" in result) setFormError(result.error)
     else requestApply(result.params, true)
   }
@@ -181,7 +182,7 @@ export function RemoteControlSettings() {
             checked={settings.enabled}
             disabled={saving || settings.required}
             onCheckedChange={(enabled) =>
-              requestApply({ enabled, hosts: settings.hosts, port: settings.port, tls: settings.tls }, false)
+              requestApply({ enabled, separate: settings.separate, hosts: settings.hosts, port: settings.port, tls: settings.tls }, false)
             }
           />
         </div>
@@ -222,13 +223,49 @@ export function RemoteControlSettings() {
               {settings.fingerprint
                 ? "The connecting app shows a fingerprint once. Check that it is the one above."
                 : "Only programs on the same machine can use this address."}
+              {settings.fingerprint && " Browsers can open the address with /control/ at the end."}
             </p>
           </dl>
         )}
 
         <form onSubmit={submit} aria-busy={saving}>
           <fieldset disabled={saving} className="space-y-4">
-            <div className="grid gap-4 sm:grid-cols-2">
+            <RadioGroup
+              aria-label="Port"
+              value={draft.separate ? "separate" : "shared"}
+              onValueChange={(value) => edit({ separate: value === "separate" })}
+              className="gap-3"
+            >
+              <div className="flex items-start gap-2">
+                <RadioGroupItem value="shared" id="control-shared" className="mt-0.5" />
+                <div>
+                  <Label htmlFor="control-shared">Same port as the server</Label>
+                  <p className="text-xs text-muted-foreground">
+                    Uses the port and network interfaces that apps use for models. Other machines need HTTPS and a token.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-start gap-2">
+                <RadioGroupItem value="separate" id="control-separate" className="mt-0.5" />
+                <div>
+                  <Label htmlFor="control-separate">Its own port</Label>
+                  <p className="text-xs text-muted-foreground">
+                    Choose which network interfaces can control the server, apart from those that can use models.
+                  </p>
+                </div>
+              </div>
+            </RadioGroup>
+            {!draft.separate && settings.enabled && !settings.separate && reachesOnlyItself(settings.urls) && (
+              <Alert>
+                <AlertDescription className="text-xs">
+                  Other machines cannot connect yet, because the server accepts connections from its own machine only.{" "}
+                  <button type="button" className="underline underline-offset-2" onClick={onOpenNetworkSettings}>
+                    Choose its network interfaces
+                  </button>
+                </AlertDescription>
+              </Alert>
+            )}
+            {draft.separate && <div className="grid gap-4 sm:grid-cols-2">
               <div className="sm:row-span-2">
                 <NetworkInterfacePicker
                   hosts={draft.hosts}
@@ -264,7 +301,7 @@ export function RemoteControlSettings() {
                   <p className="text-xs text-muted-foreground">Always on when other machines can connect.</p>
                 )}
               </div>
-            </div>
+            </div>}
             {formError && (
               <p role="alert" className="break-words text-xs text-destructive">
                 {formError}

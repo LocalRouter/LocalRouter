@@ -53,7 +53,7 @@ export function SettingsView({ activeSubTab, onTabChange }: SettingsViewProps) {
         </TabsContent>
 
         <TabsContent value="servers">
-          <ServersTab />
+          <ServersTab onOpenNetworkSettings={() => onTabChange("settings", "general")} />
         </TabsContent>
 
         <TabsContent value="appearance">

@@ -117,6 +117,9 @@ async fn serve_control_api(app: &AppHandle, options: ControlOptions) -> anyhow::
     let required = options.required;
     let api = ControlApi::new(app.clone(), config, options)?;
     app.manage(api.clone());
+    if let Some(server) = app.try_state::<Arc<lr_server::ServerManager>>() {
+        server.share_port(api.clone()).await;
+    }
     api::follow_config(&api);
     match api.sync().await {
         Err(e) if required => Err(anyhow::anyhow!("Remote control is unavailable: {e}")),

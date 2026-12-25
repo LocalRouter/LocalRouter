@@ -12,6 +12,8 @@ use rcgen::{
 };
 use rustls::pki_types::{pem::PemObject, CertificateDer};
 
+use super::listener::Encryption;
+
 const DIR: &str = "control-tls";
 
 pub(super) struct Certificate {
@@ -19,9 +21,17 @@ pub(super) struct Certificate {
     pub fingerprint: String,
 }
 
+pub(super) fn load(config_dir: &Path, encryption: &Encryption) -> Result<Option<Certificate>> {
+    match encryption {
+        Encryption::Off => Ok(None),
+        Encryption::Own => load_or_create(config_dir).map(Some),
+        Encryption::Gateway(tls) => with_fingerprint(tls).map(Some),
+    }
+}
+
 /// The certificate in `config_dir`, made on first use. It stays the same from
 /// then on: UIs recognize the server by it.
-pub(super) fn load_or_create(config_dir: &Path) -> Result<Certificate> {
+fn load_or_create(config_dir: &Path) -> Result<Certificate> {
     let dir = config_dir.join(DIR);
     let certificate_path = dir.join("certificate.pem");
     let private_key_path = dir.join("key.pem");
@@ -29,16 +39,25 @@ pub(super) fn load_or_create(config_dir: &Path) -> Result<Certificate> {
         std::fs::create_dir_all(&dir).context("Create the control certificate folder")?;
         create(&certificate_path, &private_key_path).context("Create the control certificate")?;
     }
-    let der = CertificateDer::from_pem_file(&certificate_path)
-        .map_err(|e| anyhow::anyhow!("Read {}: {e}", certificate_path.display()))?;
-    let config = lr_server::load_gateway_tls(&GatewayTlsConfig::Pem {
+    with_fingerprint(&GatewayTlsConfig::Pem {
         certificate_path,
         private_key_path,
         hostname: None,
         trust_certificate_path: None,
         allow_remote_http: false,
-    })?
-    .context("HTTPS is configured")?;
+    })
+}
+
+fn with_fingerprint(tls: &GatewayTlsConfig) -> Result<Certificate> {
+    let GatewayTlsConfig::Pem {
+        certificate_path, ..
+    } = tls
+    else {
+        anyhow::bail!("There is no certificate");
+    };
+    let der = CertificateDer::from_pem_file(certificate_path)
+        .map_err(|e| anyhow::anyhow!("Read {}: {e}", certificate_path.display()))?;
+    let config = lr_server::load_gateway_tls(tls)?.context("HTTPS is configured")?;
     Ok(Certificate {
         config,
         fingerprint: certificate_fingerprint(&der),

@@ -10,6 +10,8 @@ pub const API_VERSION: u32 = 1;
 /// `service` of [`Ping`].
 pub const SERVICE: &str = "localrouter-control";
 
+/// What every path of the API begins with.
+pub const API_PATH: &str = "/control/v1/";
 pub const PING_PATH: &str = "/control/v1/ping";
 pub const INFO_PATH: &str = "/control/v1/info";
 pub const INVOKE_PATH: &str = "/control/v1/invoke";

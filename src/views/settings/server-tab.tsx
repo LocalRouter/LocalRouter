@@ -7,6 +7,7 @@ import { ServerHostNotice } from "@/components/servers/ServerHostNotice"
 import { Copy, RotateCcw, Server } from "lucide-react"
 import { Button } from "@/components/ui/Button"
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/Card"
+import { useServerConnection } from "@/hooks/useServerConnection"
 import { NetworkInterfacePicker } from "@/components/shared/NetworkInterfacePicker"
 import { Input } from "@/components/ui/Input"
 import { Label } from "@/components/ui/label"
@@ -49,6 +50,7 @@ interface ServerTabProps {
 }
 
 export function ServerTab({ hideResourceLimits }: ServerTabProps = {}) {
+  const { kind } = useServerConnection()
   const [config, setConfig] = useState<ServerConfig>({
     host: "127.0.0.1",
     listen_hosts: ["127.0.0.1"],
@@ -394,6 +396,12 @@ export function ServerTab({ hideResourceLimits }: ServerTabProps = {}) {
                 </p>
               </div>
 
+              {kind === "remote" && hasUnsavedChanges && (
+                <p className="text-xs text-muted-foreground">
+                  If this app controls the server through this port, the change can disconnect it. Then edit the
+                  server’s address under Servers.
+                </p>
+              )}
               {(isUpdating || hasUnsavedChanges) && (
                 <div className="flex gap-2">
                   <Button type="submit" size="sm" disabled={isUpdating || !canSave}>

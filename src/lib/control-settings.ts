@@ -4,13 +4,15 @@ import type { ControlGrant, ControlSettings, ControlTlsMode, UpdateControlSettin
 import { ALL_GRANTS, isLoopbackHost, READ_ONLY_GRANTS } from './server-connection'
 
 export interface ControlDraft {
+  /** Its own port and addresses, instead of the gateway's */
+  separate: boolean
   hosts: string[]
   port: string
   tls: ControlTlsMode
 }
 
-export function controlDraft(settings: Pick<ControlSettings, 'hosts' | 'port' | 'tls'>): ControlDraft {
-  return { hosts: settings.hosts, port: String(settings.port), tls: settings.tls }
+export function controlDraft(settings: Pick<ControlSettings, 'separate' | 'hosts' | 'port' | 'tls'>): ControlDraft {
+  return { separate: settings.separate, hosts: settings.hosts, port: String(settings.port), tls: settings.tls }
 }
 
 const isEveryHost = (host: string) => host === '0.0.0.0' || host === '::'
@@ -27,18 +29,30 @@ export function encryptionRequired(draft: ControlDraft): boolean {
   return draft.hosts.some((host) => !isLoopbackHost(host))
 }
 
+/** Every address is one that only the server's own machine can use. */
+export function reachesOnlyItself(urls: readonly string[]): boolean {
+  return urls.length > 0 && urls.every((url) => isLoopbackHost(new URL(url).hostname))
+}
+
 export type ControlDraftResult = { params: UpdateControlSettingsParams } | { error: string }
 
-export function resolveControlDraft(draft: ControlDraft, enabled: boolean): ControlDraftResult {
+export function resolveControlDraft(draft: ControlDraft, settings: ControlSettings): ControlDraftResult {
+  const { enabled } = settings
+  // The other fields are not on display then.
+  if (!draft.separate) {
+    return { params: { enabled, separate: false, hosts: settings.hosts, port: settings.port, tls: settings.tls } }
+  }
   if (draft.hosts.length === 0) return { error: 'Select at least one network interface.' }
   const port = Number(draft.port)
   if (!/^\d+$/.test(draft.port.trim()) || port < 1 || port > 65535) {
     return { error: 'The port must be between 1 and 65535.' }
   }
-  return { params: { enabled, hosts: draft.hosts, port, tls: encryptionRequired(draft) ? 'self_signed' : draft.tls } }
+  return { params: { enabled, separate: true, hosts: draft.hosts, port, tls: encryptionRequired(draft) ? 'self_signed' : draft.tls } }
 }
 
 export function draftDiffers(draft: ControlDraft, settings: ControlSettings): boolean {
+  if (draft.separate !== settings.separate) return true
+  if (!draft.separate) return false
   return (
     [...draft.hosts].sort().join() !== [...settings.hosts].sort().join() ||
     draft.port.trim() !== String(settings.port) ||

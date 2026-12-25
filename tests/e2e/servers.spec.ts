@@ -144,7 +144,15 @@ test('adding a server confirms its fingerprint, then it can be renamed and remov
 test('remote control encrypts outside connections and shows a new token once', async ({ page }, testInfo) => {
   await openServers(page)
   await page.getByRole('switch', { name: 'Allow remote control' }).click()
-  await expect(page.getByText('http://127.0.0.1:3627', { exact: true }).last()).toBeVisible()
+  // On the server's own port at first, which the demo keeps to its machine.
+  await expect(page.getByText('https://127.0.0.1:3625', { exact: true })).toBeVisible()
+  await expect(page.getByLabel('Encryption')).toHaveCount(0)
+  await page.screenshot({ path: testInfo.outputPath('shared-port.png'), fullPage: true })
+  await page.getByRole('button', { name: 'Choose its network interfaces' }).click()
+  await expect(page.getByText('Network Settings', { exact: true })).toBeVisible()
+  await page.getByRole('tab', { name: 'Servers' }).click()
+
+  await page.getByRole('radio', { name: 'Its own port' }).click()
   await page.getByRole('checkbox', { name: /^Tailscale/ }).click()
   await expect(page.getByLabel('Encryption')).toBeDisabled()
   await page.getByRole('button', { name: 'Save', exact: true }).click()

@@ -18,7 +18,6 @@ docker run -d --name localrouter --hostname localrouter \
   --restart unless-stopped --stop-timeout 60 \
   -v localrouter-home:/home/app \
   -p 127.0.0.1:3625:3625 \
-  -p 127.0.0.1:3627:3627 \
   ghcr.io/localrouter/localrouter:latest-server
 ```
 
@@ -36,11 +35,11 @@ docker exec localrouter localrouterd info
 
 Then do one of these:
 
-- Open `https://localhost:3627` in a browser. The browser warns about the
+- Open `https://localhost:3625/control/` in a browser. The browser warns about the
   self-signed certificate. Compare the certificate's SHA-256 fingerprint with
   the one above, continue, and enter the token.
 - In the desktop app, open **Settings → Servers**, choose **Add server**, and
-  enter `https://localhost:3627` and the token.
+  enter `https://localhost:3625` and the token.
 
 The OpenAI-compatible API is at `http://localhost:3625`.
 
@@ -49,19 +48,19 @@ connecting in detail.
 
 ## Access from other machines
 
-The commands above publish both ports to the Docker host only. To reach them
-from other machines, leave out `127.0.0.1:` and use the host's address, for
-example `https://192.168.1.20:3627`. The address in the container's log is the
+The command above publishes the port to the Docker host only. To reach it from
+other machines, leave out `127.0.0.1:` and use the host's address, for example
+`https://192.168.1.20:3625`. The address in the container's log is the
 container's own, which other machines cannot reach.
 
-| Port | Use |
-| ---- | --- |
-| 3625 | Gateway: the OpenAI-compatible API and MCP, for the apps that use models. |
-| 3627 | Control address: for the desktop app and the browser UI. HTTPS and an access token are required. |
+| Address | Use |
+| ------- | --- |
+| `http://…:3625` | The OpenAI-compatible API and MCP, for the apps that use models. |
+| `https://…:3625/control/` | The browser UI, and the desktop app's way in. HTTPS and an access token are required. |
 
-The control port gives full control over the server. Publish it no wider than
-you need. The gateway port uses plain HTTP unless HTTPS is set up in the
-server's settings.
+To publish the two differently, give remote control a port of its own: add
+`-e LOCALROUTER_CONTROL_HOST=0.0.0.0 -p 127.0.0.1:3627:3627`. The UI is then at
+`https://localhost:3627`, and port 3625 is for models only.
 
 ## Docker Compose
 
@@ -74,7 +73,6 @@ services:
     stop_grace_period: 60s
     ports:
       - "127.0.0.1:3625:3625"
-      - "127.0.0.1:3627:3627"
     volumes:
       - localrouter-home:/home/app
 
@@ -101,9 +99,7 @@ docker run ... -v "$(pwd)/localrouter-home:/home/app" ...
 ```
 
 On first start the container writes `server.host: 0.0.0.0` to `settings.yaml`,
-so that the published gateway port works. `LOCALROUTER_CONTROL_HOST=0.0.0.0`,
-set in the image, does the same for the control address; it cannot be changed
-from the UI. `LOCALROUTER_KEYCHAIN=file` selects `secrets.json`, because a
+so that the published port works. `LOCALROUTER_KEYCHAIN=file` selects `secrets.json`, because a
 container has no system keyring.
 
 The server stops its MCP servers and coding agents when the container stops.

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use uuid::Uuid;
 
-pub(crate) const CONFIG_VERSION: u32 = 34;
+pub(crate) const CONFIG_VERSION: u32 = 35;
 
 /// Keyring service name for provider API keys
 pub const PROVIDER_KEYRING_SERVICE: &str = "LocalRouter-Providers";
@@ -1455,6 +1455,11 @@ fn default_max_request_body_bytes() -> u64 {
 impl ServerConfig {
     pub fn listen_hosts(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.host.as_str()).chain(self.additional_hosts.iter().map(String::as_str))
+    }
+
+    /// The addresses to listen on, each once.
+    pub fn listen_ips(&self) -> lr_types::AppResult<Vec<std::net::IpAddr>> {
+        crate::validation::listen_ips(self.listen_hosts())
     }
 
     /// The configured native API body limit, clamped to the supported range

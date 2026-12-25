@@ -95,7 +95,9 @@ fn parse_address(text: &str) -> Result<Url, ClientError> {
     }
     url.set_query(None);
     url.set_fragment(None);
-    let path = url.path().trim_end_matches('/').to_string();
+    // What a browser shows for the server is as good as its address.
+    let path = url.path().trim_end_matches('/');
+    let path = path.strip_suffix("/control").unwrap_or(path).to_string();
     url.set_path(&path);
     Ok(url)
 }
@@ -314,6 +316,10 @@ mod tests {
         assert_eq!(
             address(" https://server:3627/ ").unwrap(),
             "https://server:3627"
+        );
+        assert_eq!(
+            address("server:3625/control/").unwrap(),
+            "https://server:3625"
         );
         assert_eq!(
             address("https://host/router/?a#b").unwrap(),

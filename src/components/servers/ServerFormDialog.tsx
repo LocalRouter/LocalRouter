@@ -137,7 +137,7 @@ function ServerFormContent({ form }: { form: ServerForm }) {
               <Input
                 id="server-url"
                 value={values.url}
-                placeholder="https://192.168.1.20:3627"
+                placeholder="https://192.168.1.20:3625"
                 autoFocus={!editing}
                 autoCapitalize="none"
                 autoCorrect="off"

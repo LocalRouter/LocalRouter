@@ -64,16 +64,15 @@ RUN localrouterd --version
 
 # A container has no system keyring: secrets go to
 # ~/.localrouter/secrets.json. Published ports only reach an address other
-# than the container's loopback; the gateway's is set by docker-entrypoint.sh.
-ENV LOCALROUTER_KEYCHAIN=file \
-    LOCALROUTER_CONTROL_HOST=0.0.0.0
+# than the container's loopback, which docker-entrypoint.sh sets.
+ENV LOCALROUTER_KEYCHAIN=file
 
 USER app
 ENV HOME=/home/app
 WORKDIR /home/app
 
-# Gateway (OpenAI-compatible API and MCP), and control address (UI).
-EXPOSE 3625 3627
+# The OpenAI-compatible API, MCP, and the UI under /control/.
+EXPOSE 3625
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=60s \
     CMD curl -fsSk --noproxy '*' -o /dev/null "$(localrouterd info | sed -n 's/^Address: *//p')/control/v1/ping" || exit 1

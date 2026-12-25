@@ -11,6 +11,9 @@ use std::net::IpAddr;
 pub struct ControlConfig {
     /// Accept UIs from outside this process. The headless daemon always does.
     pub enabled: bool,
+    /// Listen on a port and addresses of its own, which the fields below give.
+    /// Otherwise it answers on the gateway's, under its own path.
+    pub separate: bool,
     pub host: String,
     /// More addresses to listen on, all with the same port.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -48,6 +51,7 @@ impl Default for ControlConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            separate: false,
             host: "127.0.0.1".to_string(),
             additional_hosts: Vec::new(),
             // Next to the gateway and proxy ports, debug builds apart.
@@ -74,7 +78,7 @@ impl ControlConfig {
 
     pub fn validate(&self) -> AppResult<()> {
         let ips = self.listen_ips()?;
-        if self.tls == ControlTls::Off && !ips.iter().all(IpAddr::is_loopback) {
+        if self.separate && self.tls == ControlTls::Off && !ips.iter().all(IpAddr::is_loopback) {
             return Err(AppError::Config(
                 "Remote control from other machines needs encryption".into(),
             ));
@@ -90,6 +94,7 @@ mod tests {
     #[test]
     fn other_machines_need_encryption() {
         let mut control = ControlConfig {
+            separate: true,
             tls: ControlTls::Off,
             ..Default::default()
         };
@@ -105,6 +110,7 @@ mod tests {
     #[test]
     fn it_listens_on_chosen_addresses() {
         let mut control = ControlConfig {
+            separate: true,
             additional_hosts: vec!["100.64.0.10".into()],
             ..Default::default()
         };
@@ -123,6 +129,7 @@ mod tests {
     fn a_partial_section_takes_defaults() {
         let control: ControlConfig = serde_yaml::from_str("enabled: true").unwrap();
         assert!(control.enabled);
+        assert!(!control.separate);
         assert_eq!(control.host, "127.0.0.1");
         assert_eq!(control.tls, ControlTls::SelfSigned);
     }

@@ -51,7 +51,7 @@ export class ApprovalFrames {
     const label = approvalLabel(request.kind, request.request_id)
     if (this.frames.has(label)) return
     const frame = document.createElement('iframe')
-    frame.src = `/?${PARAMETER}=${encodeURIComponent(label)}`
+    frame.src = `${location.pathname}?${PARAMETER}=${encodeURIComponent(label)}`
     frame.title = request.notify_only ? 'Notice' : 'Approval required'
     frame.className = 'block w-full h-full border-0 bg-background'
     const box = document.createElement('div')

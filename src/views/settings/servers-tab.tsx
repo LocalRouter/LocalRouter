@@ -26,12 +26,16 @@ import { errorMessage } from "@/utils/errors"
 import { BackgroundServiceCard } from "./background-service-card"
 import { RemoteControlSettings } from "./remote-control-settings"
 
-export function ServersTab() {
-  return isBrowserUi() ? <BrowserSession /> : <AppServers />
+interface ServersTabProps {
+  onOpenNetworkSettings: () => void
+}
+
+export function ServersTab(props: ServersTabProps) {
+  return isBrowserUi() ? <BrowserSession {...props} /> : <AppServers {...props} />
 }
 
 /** In a browser there is one server: the one this page came from. */
-function BrowserSession() {
+function BrowserSession({ onOpenNetworkSettings }: ServersTabProps) {
   const { status, serverName } = useServerConnection()
   return (
     <div className="space-y-6 max-w-2xl">
@@ -54,12 +58,12 @@ function BrowserSession() {
           </Button>
         </CardContent>
       </Card>
-      <RemoteControlSettings />
+      <RemoteControlSettings onOpenNetworkSettings={onOpenNetworkSettings} />
     </div>
   )
 }
 
-function AppServers() {
+function AppServers({ onOpenNetworkSettings }: ServersTabProps) {
   const { status, servers, currentId, detected, switchingTo, addingLocal, service, serviceTask } = useServerConnection()
   const busy = switchingTo !== null || serviceTask !== null
   const [removing, setRemoving] = useState<ServerEntry | null>(null)
@@ -188,7 +192,7 @@ function AppServers() {
 
       <BackgroundServiceCard />
 
-      <RemoteControlSettings />
+      <RemoteControlSettings onOpenNetworkSettings={onOpenNetworkSettings} />
 
       <AlertDialog open={removing !== null} onOpenChange={(open) => !open && setRemoving(null)}>
         <AlertDialogContent>

@@ -15,8 +15,9 @@ WorkingDirectory=~
 # The system keyring of a machine without a desktop does not survive a reboot.
 Environment=LOCALROUTER_KEYCHAIN=file
 
-# Let other machines control this server (HTTPS, access token required).
-# Without this the address is set in Settings > Servers > Remote control.
+# Let other machines control this server (HTTPS, access token required), on port
+# 3627. Without this it is controlled through the gateway's port, or as set in
+# Settings > Servers > Remote control.
 #Environment=LOCALROUTER_CONTROL_HOST=0.0.0.0
 
 Restart=on-failure

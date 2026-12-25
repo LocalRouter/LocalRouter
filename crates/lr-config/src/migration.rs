@@ -199,6 +199,10 @@ pub fn migrate_config(mut config: AppConfig) -> AppResult<AppConfig> {
         config = migrate_to_v34(config)?;
     }
 
+    if config.version < 35 {
+        config = migrate_to_v35(config)?;
+    }
+
     // Update version to current
     config.version = CONFIG_VERSION;
 
@@ -1018,9 +1022,45 @@ fn migrate_to_v34(mut config: AppConfig) -> AppResult<AppConfig> {
     Ok(config)
 }
 
+/// Migrate to version 35: remote control that is in use, or was given an
+/// address, keeps its own port.
+///
+/// It answers on the gateway's port by default now, but saved servers of other
+/// machines hold the address it had.
+fn migrate_to_v35(mut config: AppConfig) -> AppResult<AppConfig> {
+    let unused = crate::ControlConfig {
+        tokens: config.control.tokens.clone(),
+        ..Default::default()
+    };
+    config.control.separate = config.control != unused;
+    info!(
+        separate = config.control.separate,
+        "Migrating to version 35: remote control shares the gateway's port unless it was in use"
+    );
+    config.version = 35;
+    Ok(config)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_control_in_use_keeps_its_port() {
+        let migrated = |control: &str| {
+            let yaml = format!("version: 34\ncontrol: {control}");
+            let config: AppConfig = serde_yaml::from_str(&yaml).unwrap();
+            migrate_config(config).unwrap().control.separate
+        };
+        assert!(!migrated("{}"));
+        assert!(!migrated(
+            "{ enabled: false, tls: self_signed, tokens: [] }"
+        ));
+        assert!(migrated("{ enabled: true }"));
+        assert!(migrated("{ port: 4000 }"));
+        assert!(migrated("{ additional_hosts: [100.64.0.10] }"));
+        assert!(!AppConfig::default().control.separate);
+    }
 
     #[test]
     fn test_auto_install_on_for_new_configs_off_for_migrated_ones() {

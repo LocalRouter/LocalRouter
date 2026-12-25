@@ -326,12 +326,12 @@ jobs:
           trap 'docker logs server' EXIT
           docker exec server localrouterd --version | grep -Fx "localrouterd ${VERSION}"
           for _ in $(seq 60); do
-            if docker exec server curl -fsS http://127.0.0.1:3627/control/v1/ping; then
+            if docker exec server curl -fsS http://127.0.0.1:3625/control/v1/ping; then
               break
             fi
             sleep 1
           done
-          docker exec server curl -fsS -o /dev/null http://127.0.0.1:3627/
+          docker exec server curl -fsS -o /dev/null http://127.0.0.1:3625/control/
           docker exec server curl -fsS -o /dev/null http://127.0.0.1:3625/health
           token="$(docker exec server localrouterd token create verify)"
           [ -n "$token" ]

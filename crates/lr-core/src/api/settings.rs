@@ -29,6 +29,8 @@ pub struct ControlSettings {
     pub enabled: bool,
     /// Nothing but remote control reaches this server, so it stays on.
     pub required: bool,
+    /// It has a port of its own, on `hosts`, instead of the gateway's.
+    pub separate: bool,
     pub hosts: Vec<String>,
     pub port: u16,
     pub tls: ControlTls,
@@ -54,6 +56,7 @@ fn settings(api: &ControlApi) -> ControlSettings {
     ControlSettings {
         enabled: config.enabled,
         required: api.options.required,
+        separate: config.separate,
         hosts: config.listen_hosts().map(Into::into).collect(),
         port: config.port,
         tls: config.tls,
@@ -94,6 +97,9 @@ pub fn get_control_settings(api: State<'_, Arc<ControlApi>>) -> ControlSettings 
 #[command]
 pub async fn update_control_settings(
     enabled: bool,
+    // Not sent by UIs from before the choice. An address they set is meant to
+    // be used.
+    separate: Option<bool>,
     hosts: Vec<String>,
     port: u16,
     tls: ControlTls,
@@ -108,6 +114,9 @@ pub async fn update_control_settings(
         return Err("Remote control is the only way to reach this server".into());
     }
     let effective = api.effective();
+    let same_address =
+        effective.listen_hosts().eq(&hosts) && effective.port == port && effective.tls == tls;
+    let separate = separate.unwrap_or(effective.separate || !same_address);
     let fixed = |set: bool, changes: bool, what: &str| {
         if set && changes {
             Err(format!("The {what} is fixed by how the server was started"))
@@ -116,6 +125,11 @@ pub async fn update_control_settings(
         }
     };
     let options = &api.options;
+    fixed(
+        options.own_port(),
+        effective.separate != separate,
+        "choice of a separate port",
+    )?;
     fixed(
         options.host.is_some(),
         !effective.listen_hosts().eq(&hosts),
@@ -132,6 +146,9 @@ pub async fn update_control_settings(
             if !options.required {
                 control.enabled = enabled;
             }
+            if !options.own_port() {
+                control.separate = separate;
+            }
             if options.host.is_none() {
                 control.host = host.clone();
                 control.additional_hosts = additional_hosts.to_vec();
@@ -147,6 +164,7 @@ pub async fn update_control_settings(
     if let Err(error) = api.sync().await {
         let restore = config.update(|config| {
             config.control.enabled = before.enabled;
+            config.control.separate = before.separate;
             config.control.host = before.host;
             config.control.additional_hosts = before.additional_hosts;
             config.control.port = before.port;

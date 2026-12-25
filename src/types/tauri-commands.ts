@@ -2839,6 +2839,8 @@ export interface ControlSettings {
   enabled: boolean
   /** Headless server: remote control is its only UI and cannot be disabled */
   required: boolean
+  /** It has a port of its own, given by the next three, instead of the gateway's */
+  separate: boolean
   /** Addresses chosen to listen on */
   hosts: string[]
   port: number
@@ -3903,6 +3905,7 @@ export interface AwaitOAuthSignInParams {
 /** Params for update_control_settings */
 export interface UpdateControlSettingsParams {
   enabled: boolean
+  separate: boolean
   hosts: string[]
   port: number
   tls: ControlTlsMode

@@ -59,16 +59,17 @@ enum Command {
 
 #[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
 struct RunArgs {
-    /// Address for UIs to connect to; 0.0.0.0 for other machines
-    /// [default: the saved setting, initially 127.0.0.1]
+    /// Address of their own for UIs to connect to; 0.0.0.0 for other machines
+    /// [default: the saved setting, initially the gateway's port]
     #[arg(long, value_name = "IP", env = "LOCALROUTER_CONTROL_HOST")]
     control_host: Option<IpAddr>,
 
-    /// Port for UIs to connect to [default: the saved setting, initially 3627]
+    /// Port of their own for UIs to connect to; 3627 if only the address is given
+    /// [default: the saved setting, initially the gateway's port]
     #[arg(long, value_name = "PORT", env = "LOCALROUTER_CONTROL_PORT")]
     control_port: Option<u16>,
 
-    /// Encryption of the control address. `off` works only for connections
+    /// Encryption, with an address or port of their own. `off` works only for connections
     /// from this machine [default: the saved setting, initially self-signed]
     #[arg(long, value_name = "MODE", env = "LOCALROUTER_CONTROL_TLS")]
     control_tls: Option<Tls>,

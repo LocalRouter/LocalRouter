@@ -255,14 +255,15 @@ cargo tauri dev              # only when you WANT auto-rebuild on Rust changes
 ```
 
 Dev ports: app/server `33625`, HTTPS inspection proxy `33626`, control API
-`33627` (release builds: `3625`, `3626`, `3627`). The control API is off by
+`33627` when it has a port of its own (release builds: `3625`, `3626`, `3627`).
+By default it answers on the server's port, under `/control`. It is off by
 default in the app and always on in `localrouterd`.
 
 To work on the server without the app, or on the browser UI:
 
 ```bash
 npm run build                                  # the UI it serves
-cargo run -p localrouterd -- --ui-dir dist     # then open https://127.0.0.1:33627
+cargo run -p localrouterd -- --ui-dir dist     # then open https://127.0.0.1:33625/control/
 cargo run -p localrouterd -- token create dev  # the token to sign in with
 ```
 

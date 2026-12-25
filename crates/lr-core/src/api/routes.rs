@@ -2,15 +2,17 @@
 
 use std::sync::Arc;
 
-use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Request, State};
 use axum::http::request::Parts;
-use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::http::uri::Authority;
+use axum::http::{header, HeaderMap, Method, StatusCode, Uri};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use lr_control::{ApiError, Grant, Ping, ServerInfo, API_VERSION, SERVICE, TOKEN_HEADER};
 use lr_server::GatewayConnection;
-use serde_json::Value;
+use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
@@ -20,8 +22,11 @@ use crate::dispatch;
 /// Arguments may carry images and audio.
 const MAX_ARGUMENTS: usize = 128 * 1024 * 1024;
 
-pub(super) fn router(api: Arc<ControlApi>, stop: CancellationToken) -> Router {
-    Router::new()
+/// `alone`: what to answer to requests that are not for the control API, when
+/// nothing else on its port does.
+pub(super) fn router(api: Arc<ControlApi>, stop: CancellationToken, alone: Alone) -> Router {
+    let ui = get(ui::serve);
+    let router = Router::new()
         .route(lr_control::PING_PATH, get(ping))
         .route(lr_control::INFO_PATH, get(server_info))
         .route(
@@ -38,9 +43,60 @@ pub(super) fn router(api: Arc<ControlApi>, stop: CancellationToken) -> Router {
             &format!("{}/", lr_control::GATEWAY_PATH),
             any(gateway::forward),
         )
-        .fallback(ui::serve)
-        .layer(axum::Extension(Stop(stop)))
-        .with_state(api)
+        .route(ui::PATH, ui.clone())
+        .route(&format!("{}/", ui::PATH), ui.clone())
+        .route(&format!("{}/{{*path}}", ui::PATH), ui)
+        .layer(axum::middleware::from_fn(encrypted));
+    let router = match alone {
+        Alone::OwnPort => router.route("/", get(|| async { ui::open() })),
+        Alone::GatewayStopped => router.fallback(gateway_stopped),
+    };
+    router.layer(axum::Extension(Stop(stop))).with_state(api)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Alone {
+    /// Lead browsers to the UI.
+    OwnPort,
+    /// Tell apps that the gateway is off.
+    GatewayStopped,
+}
+
+/// The gateway may accept plain HTTP from other machines on the same port.
+/// Tokens must not cross the network that way.
+async fn encrypted(
+    ConnectInfo(connection): ConnectInfo<GatewayConnection>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if connection.encrypted || connection.peer.ip().to_canonical().is_loopback() {
+        return next.run(request).await;
+    }
+    let api = request.uri().path().starts_with(lr_control::API_PATH);
+    if request.method() == Method::GET && !api {
+        if let Some(there) = https(request.headers(), request.uri()) {
+            return Redirect::temporary(&there).into_response();
+        }
+    }
+    failure(
+        StatusCode::FORBIDDEN,
+        "Remote control from another machine needs https://",
+    )
+}
+
+/// The same address with HTTPS.
+fn https(headers: &HeaderMap, uri: &Uri) -> Option<String> {
+    let host: Authority = headers.get(header::HOST)?.to_str().ok()?.parse().ok()?;
+    Some(format!("https://{host}{}", uri.path_and_query()?))
+}
+
+/// In the form in which OpenAI's API reports errors.
+async fn gateway_stopped() -> Response {
+    let error = json!({ "error": {
+        "message": "The LocalRouter server is stopped",
+        "type": "service_unavailable",
+    }});
+    (StatusCode::SERVICE_UNAVAILABLE, Json(error)).into_response()
 }
 
 /// Ends the listener's open streams.

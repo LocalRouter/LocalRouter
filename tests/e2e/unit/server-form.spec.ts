@@ -152,6 +152,7 @@ test('editing reuses the stored token and warns when the certificate changed', a
 
 test('addresses are completed and checked', () => {
   expect(normalizeServerUrl(' 10.0.0.2:3627/ ')).toBe('https://10.0.0.2:3627')
+  expect(normalizeServerUrl('https://10.0.0.2:3625/control/')).toBe('https://10.0.0.2:3625')
   expect(normalizeServerUrl('localhost:3627')).toBe('http://localhost:3627')
   expect(normalizeServerUrl('127.0.0.1:3627')).toBe('http://127.0.0.1:3627')
   expect(normalizeServerUrl('[::1]:3627')).toBe('http://[::1]:3627')

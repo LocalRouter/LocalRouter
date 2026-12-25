@@ -17,7 +17,7 @@ hand.
    your home network, or **Tailscale** to connect from anywhere.
 2. Create an access token there.
 3. On the phone, tap the name at the top, then **Add server…**. Enter the
-   address (for example `https://192.168.1.20:3627`) and the token.
+   address (for example `https://192.168.1.20:3625`) and the token.
 4. Compare the certificate's fingerprint with the one the computer shows.
 
 [Running LocalRouter as a separate server](REMOTE_SERVER.md) explains

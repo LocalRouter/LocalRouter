@@ -23,10 +23,12 @@ pub use manager::{ServerManager, ServerStatus};
 mod body_limits;
 mod content_scan;
 mod gateway_tls;
+mod port_sharing;
 mod secret_placeholders;
 pub use gateway_tls::{
     generate_gateway_certificate, load_gateway_tls, GatewayConnection, GatewayListener,
 };
+pub use port_sharing::{GatewaySockets, PortSharer, PortSharing};
 pub use secret_placeholders::attach_monitor as attach_secret_monitor;
 
 use std::net::SocketAddr;
@@ -80,6 +82,19 @@ impl Default for ServerConfig {
             tls: lr_config::GatewayTlsConfig::Off,
             port: 8080,
             enable_cors: true,
+        }
+    }
+}
+
+impl ServerConfig {
+    /// Where the gateway listens with these settings, given its actual port.
+    fn sockets(&self, port: u16) -> GatewaySockets {
+        GatewaySockets {
+            addresses: std::iter::once(&self.host)
+                .chain(&self.additional_hosts)
+                .filter_map(|host| Some(SocketAddr::new(host.parse().ok()?, port)))
+                .collect(),
+            tls: self.tls.clone(),
         }
     }
 }
@@ -198,7 +213,8 @@ pub async fn start_server(
         health_cache,
     )
     .with_mcp(mcp_server_manager);
-    let (handle, port, shutdown) = serve_state(config, state.clone()).await?;
+    let (handle, port, shutdown) =
+        serve_state(config, state.clone(), PortSharing::default()).await?;
     Ok((state, handle, port, shutdown))
 }
 
@@ -208,6 +224,7 @@ pub async fn start_server(
 pub async fn serve_state(
     config: ServerConfig,
     state: AppState,
+    sharing: PortSharing,
 ) -> anyhow::Result<(tokio::task::JoinHandle<()>, u16, CancellationToken)> {
     let tls_config = config.tls.clone();
     let tls = tokio::task::spawn_blocking(move || load_gateway_tls(&tls_config)).await??;
@@ -248,7 +265,11 @@ pub async fn serve_state(
         batch_runtime.cancel_all_workers();
     });
     let app = build_app(state.clone(), config.enable_cors, shutdown.clone())
-        .layer(axum::Extension(BoundServerPort(port)));
+        .layer(axum::Extension(BoundServerPort(port)))
+        .layer(axum::middleware::from_fn_with_state(
+            sharing.clone(),
+            port_sharing::dispatch,
+        ));
     if let Some(relay) = &state.push_relay {
         relay.set_local_base_url(format!("http://127.0.0.1:{port}"));
     }
@@ -323,9 +344,11 @@ pub async fn serve_state(
             let shutdown = shutdown_for_serve.clone();
             let tls = tls.clone();
             let hostname = hostname.clone();
+            let sharing = sharing.clone();
             async move {
                 let listener =
-                    gateway_tls::GatewayListener::new(listener, tls, hostname, allow_remote_http);
+                    gateway_tls::GatewayListener::new(listener, tls, hostname, allow_remote_http)
+                        .share(sharing);
                 if let Err(e) = axum::serve(
                     listener,
                     app.into_make_service_with_connect_info::<gateway_tls::GatewayConnection>(),

@@ -14,7 +14,7 @@ import {
   controlDraft,
   draftDiffers,
   encryptionRequired,
-  presetGrants,
+  presetGrants, reachesOnlyItself,
   resolveControlDraft,
   selectHost,
 } from '../../../src/lib/control-settings'
@@ -222,11 +222,11 @@ test('remote control is always encrypted off the machine', () => {
   for (const host of ['127.0.0.1', '127.1.2.3', '::1', '[::1]', 'localhost']) expect(isLoopbackHost(host), host).toBe(true)
   for (const host of ['0.0.0.0', '::', '192.168.1.2', '127.0.0.1.example.com', '']) expect(isLoopbackHost(host), host).toBe(false)
 
-  const saved = { hosts: ['127.0.0.1'], port: 3627, tls: 'off' as const }
+  const saved = { separate: true, hosts: ['127.0.0.1'], port: 3627, tls: 'off' as const }
   const settings = { ...saved, enabled: true, required: false, urls: [], waiting: [], error: null, fingerprint: null, tokens: [] }
   const draft = controlDraft(saved)
   expect(draftDiffers(draft, settings)).toBe(false)
-  expect(resolveControlDraft(draft, true)).toEqual({ params: { enabled: true, ...saved } })
+  expect(resolveControlDraft(draft, settings)).toEqual({ params: { enabled: true, ...saved } })
 
   const tailscale = selectHost(draft.hosts, '100.64.0.10', true)
   expect(tailscale).toEqual(['127.0.0.1', '100.64.0.10'])
@@ -237,10 +237,20 @@ test('remote control is always encrypted off the machine', () => {
   const open = { ...draft, hosts: tailscale }
   expect(encryptionRequired(open)).toBe(true)
   expect(draftDiffers(open, settings)).toBe(true)
-  expect(resolveControlDraft(open, true)).toEqual({ params: { enabled: true, hosts: tailscale, port: 3627, tls: 'self_signed' } })
+  expect(resolveControlDraft(open, settings)).toEqual({ params: { enabled: true, separate: true, hosts: tailscale, port: 3627, tls: 'self_signed' } })
 
-  expect(resolveControlDraft({ ...draft, hosts: [] }, true)).toHaveProperty('error')
+  expect(resolveControlDraft({ ...draft, hosts: [] }, settings)).toHaveProperty('error')
   for (const port of ['', '0', '70000', '3627x', '1e3']) {
-    expect(resolveControlDraft({ ...draft, port }, true), port).toHaveProperty('error')
+    expect(resolveControlDraft({ ...draft, port }, settings), port).toHaveProperty('error')
   }
+
+  // On the server's port the address is not remote control's to choose.
+  const shared = { ...draft, separate: false, hosts: [], port: 'x' }
+  expect(draftDiffers(shared, settings)).toBe(true)
+  expect(draftDiffers(shared, { ...settings, separate: false })).toBe(false)
+  expect(resolveControlDraft(shared, settings)).toEqual({ params: { enabled: true, ...saved, separate: false } })
+
+  expect(reachesOnlyItself(['https://127.0.0.1:3625'])).toBe(true)
+  expect(reachesOnlyItself(['https://127.0.0.1:3625', 'https://100.64.0.10:3625'])).toBe(false)
+  expect(reachesOnlyItself([])).toBe(false)
 })

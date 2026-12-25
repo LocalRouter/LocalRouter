@@ -30,6 +30,8 @@ use tokio::{
 };
 use tokio_rustls::TlsAcceptor;
 
+use crate::port_sharing::PortSharing;
+
 /// Generate a CA for this single gateway certificate. The CA signing key is
 /// discarded. Only the gateway's leaf key is written to disk.
 pub fn generate_gateway_certificate(
@@ -150,6 +152,9 @@ pub fn load_gateway_tls(config: &GatewayTlsConfig) -> Result<Option<Arc<rustls::
 }
 
 const MAX_PENDING_HANDSHAKES: usize = 64;
+/// While everyone may use plain HTTP, whoever has sent nothing yet is pending
+/// too, such as a connection opened in advance.
+const MAX_PENDING_OPTIONAL_TLS: usize = 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub trait GatewayStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -160,12 +165,14 @@ type Accepted = (GatewayIo, GatewayConnection);
 type Handshake = Pin<Box<dyn Future<Output = io::Result<Accepted>> + Send>>;
 
 /// Accepts HTTPS, and plain HTTP from this machine, on one socket. Without a
-/// TLS configuration it accepts plain HTTP from everywhere.
+/// TLS configuration it accepts plain HTTP from everywhere, and HTTPS as well
+/// while the port is shared with a service that has a certificate.
 pub struct GatewayListener {
     tcp: TcpListener,
     acceptor: Option<TlsAcceptor>,
     hostname: Option<Arc<str>>,
     allow_remote_http: bool,
+    sharing: PortSharing,
     pending: FuturesUnordered<Handshake>,
     limits: Option<Limits>,
 }
@@ -275,9 +282,15 @@ impl GatewayListener {
             acceptor: tls.map(TlsAcceptor::from),
             hostname,
             allow_remote_http,
+            sharing: PortSharing::default(),
             pending: FuturesUnordered::new(),
             limits: None,
         }
+    }
+
+    pub(crate) fn share(mut self, sharing: PortSharing) -> Self {
+        self.sharing = sharing;
+        self
     }
 }
 
@@ -298,13 +311,10 @@ impl Listener for GatewayListener {
                 }
             },
         };
-        let Some(acceptor) = &self.acceptor else {
-            loop {
-                let (tcp, peer) = Listener::accept(&mut self.tcp).await;
-                let Some(place) = admit(peer) else { continue };
-                let addresses = GatewayConnection::from_socket(&tcp, peer, self.hostname.clone());
-                return (placed(Box::new(tcp), place), addresses);
-            }
+        let max_pending = if self.acceptor.is_some() {
+            MAX_PENDING_HANDSHAKES
+        } else {
+            MAX_PENDING_OPTIONAL_TLS
         };
         loop {
             tokio::select! {
@@ -315,18 +325,26 @@ impl Listener for GatewayListener {
                     }
                 }
                 (tcp, peer) = Listener::accept(&mut self.tcp),
-                    if self.pending.len() < MAX_PENDING_HANDSHAKES =>
+                    if self.pending.len() < max_pending =>
                 {
                     let Some(place) = admit(peer) else { continue };
-                    let acceptor = acceptor.clone();
-                    let addresses = GatewayConnection::from_socket(&tcp, peer, self.hostname.clone());
-                    let allow_http = self.allow_remote_http || peer.ip().to_canonical().is_loopback();
+                    let mut addresses =
+                        GatewayConnection::from_socket(&tcp, peer, self.hostname.clone());
+                    let (acceptor, http) = match &self.acceptor {
+                        Some(acceptor) if self.allow_remote_http
+                            || peer.ip().to_canonical().is_loopback() =>
+                        {
+                            (acceptor.clone(), PlainHttp::Allowed)
+                        }
+                        Some(acceptor) => (acceptor.clone(), PlainHttp::Refused),
+                        None => match self.sharing.tls() {
+                            Some(tls) => (TlsAcceptor::from(tls), PlainHttp::Expected),
+                            None => return (placed(Box::new(tcp), place), addresses),
+                        },
+                    };
                     self.pending.push(Box::pin(async move {
-                        let io = tokio::time::timeout(
-                            HANDSHAKE_TIMEOUT,
-                            negotiate(tcp, acceptor, allow_http),
-                        )
-                        .await??;
+                        let (io, encrypted) = negotiate(tcp, acceptor, http).await?;
+                        addresses.encrypted = encrypted;
                         Ok((placed(io, place), addresses))
                     }));
                 }
@@ -340,22 +358,41 @@ impl Listener for GatewayListener {
             peer: addr,
             local: Some(addr),
             hostname: self.hostname.clone(),
+            encrypted: false,
         })
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlainHttp {
+    Refused,
+    Allowed,
+    /// The usual case, so a client that takes its time gets it.
+    Expected,
+}
+
+/// The stream to read requests from, and whether it is encrypted.
 async fn negotiate(
     tcp: TcpStream,
     acceptor: TlsAcceptor,
-    allow_http: bool,
-) -> io::Result<GatewayIo> {
+    http: PlainHttp,
+) -> io::Result<(GatewayIo, bool)> {
     // All supported TLS versions begin with a handshake record. Peek so
     // neither the TLS implementation nor Hyper loses any bytes.
+    let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
     let mut first = [0];
-    match (tcp.peek(&mut first).await?, first[0]) {
+    let peeked = match tokio::time::timeout_at(deadline, tcp.peek(&mut first)).await {
+        Ok(peeked) => peeked?,
+        Err(_) if http == PlainHttp::Expected => return Ok((Box::new(tcp), false)),
+        Err(elapsed) => return Err(elapsed.into()),
+    };
+    match (peeked, first[0]) {
         (0, _) => Err(io::ErrorKind::UnexpectedEof.into()),
-        (_, 0x16) => Ok(Box::new(acceptor.accept(tcp).await?)),
-        _ if allow_http => Ok(Box::new(tcp)),
+        (_, 0x16) => {
+            let tls = tokio::time::timeout_at(deadline, acceptor.accept(tcp)).await??;
+            Ok((Box::new(tls), true))
+        }
+        _ if http != PlainHttp::Refused => Ok((Box::new(tcp), false)),
         _ => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "HTTPS is required for remote gateway connections",
@@ -368,6 +405,8 @@ pub struct GatewayConnection {
     pub peer: SocketAddr,
     pub local: Option<SocketAddr>,
     pub hostname: Option<Arc<str>>,
+    /// With TLS that ends here.
+    pub encrypted: bool,
 }
 
 impl GatewayConnection {
@@ -376,6 +415,7 @@ impl GatewayConnection {
             peer,
             local: tcp.local_addr().ok(),
             hostname,
+            encrypted: false,
         }
     }
 }
@@ -416,6 +456,52 @@ mod tests {
         drop(first);
         let _third = connect().await;
         listener.accept().await;
+    }
+
+    #[tokio::test]
+    async fn a_shared_port_is_patient_with_silent_clients() {
+        struct Sharer(Arc<rustls::ServerConfig>);
+        #[async_trait::async_trait]
+        impl crate::PortSharer for Sharer {
+            fn claim(&self, _: &str) -> Option<axum::Router> {
+                None
+            }
+            fn tls(&self) -> Option<Arc<rustls::ServerConfig>> {
+                Some(self.0.clone())
+            }
+            async fn make_room(&self) {}
+            fn gateway_listens(&self, _: Option<crate::GatewaySockets>) {}
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let tls = generate_gateway_certificate(dir.path(), Vec::new(), None).unwrap();
+        let tls = load_gateway_tls(&tls).unwrap().unwrap();
+        let sharer: Arc<dyn crate::PortSharer> = Arc::new(Sharer(tls));
+        let sharing = PortSharing::default();
+        sharing.set(&sharer);
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        let mut listener = GatewayListener::new(tcp, None, None, false).share(sharing);
+
+        // It is not cut off for having sent nothing, only handed on later.
+        let mut silent = TcpStream::connect(address).await.unwrap();
+        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .err()
+            .expect("it could still begin with TLS");
+        tokio::time::pause();
+        let (mut accepted, connection) = listener.accept().await;
+        tokio::time::resume();
+        assert!(!connection.encrypted);
+        silent.write_all(b"hi").await.unwrap();
+        let mut read = [0; 2];
+        accepted.read_exact(&mut read).await.unwrap();
+        assert_eq!(&read, b"hi");
+
+        // Without the sharer everything is plain HTTP again, at once.
+        drop(sharer);
+        let _plain = TcpStream::connect(address).await.unwrap();
+        let (_, connection) = listener.accept().await;
+        assert!(!connection.encrypted);
     }
 
     #[test]

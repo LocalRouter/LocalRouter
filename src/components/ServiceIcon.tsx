@@ -222,7 +222,8 @@ export default function ServiceIcon({
       {showImage ? (
         <img
           key={source}
-          src={source}
+          // Bundled files are next to the page, which need not be at the root.
+          src={bundled && source === bundled ? import.meta.env.BASE_URL + bundled.slice(1) : source}
           alt={`${service} logo`}
           width={size}
           height={size}

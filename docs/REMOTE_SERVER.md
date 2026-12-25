@@ -13,12 +13,14 @@ There are two ways to get a server that others can control:
 - **A desktop app with remote control turned on.** Use it to control the
   LocalRouter on your workstation from another machine.
 
-A server has two addresses:
+A server uses one port for both of its uses:
 
-| Address | Default | Used by |
-| ------- | ------- | ------- |
-| Gateway | `http://127.0.0.1:3625` | Apps that use models and MCP. This is the same with and without `localrouterd`. |
-| Control address | `https://127.0.0.1:3627` | The desktop app or a browser that controls the server. |
+| Address | Used by |
+| ------- | ------- |
+| `http://127.0.0.1:3625` | Apps that use models and MCP. This is the same with and without `localrouterd`. |
+| `https://127.0.0.1:3625/control/` | The desktop app or a browser that controls the server. |
+
+Remote control can also have a [port of its own](#a-port-of-its-own).
 
 ## Install localrouterd
 
@@ -63,13 +65,14 @@ keep the desktop app and the server on the same version.
 
 | Option | Environment variable | Meaning |
 | ------ | -------------------- | ------- |
-| `--control-host <IP>` | `LOCALROUTER_CONTROL_HOST` | Control address. `0.0.0.0` lets other machines connect. |
-| `--control-port <PORT>` | `LOCALROUTER_CONTROL_PORT` | Control port. |
-| `--control-tls <off\|self-signed>` | `LOCALROUTER_CONTROL_TLS` | Encryption. `off` works only with a loopback address. |
+| `--control-host <IP>` | `LOCALROUTER_CONTROL_HOST` | Address of remote control's own. `0.0.0.0` lets other machines connect. |
+| `--control-port <PORT>` | `LOCALROUTER_CONTROL_PORT` | Port of remote control's own, `3627` if only the address is given. |
+| `--control-tls <off\|self-signed>` | `LOCALROUTER_CONTROL_TLS` | Encryption there. `off` works only with a loopback address. |
 | `--ui-dir <DIR>` | `LOCALROUTER_UI_DIR` | Folder with the browser UI. |
 
 Without these options the server uses its saved settings. An option overrides
-the setting, and the UI then cannot change it.
+the setting, and the UI then cannot change it. Each of the `--control` options
+gives remote control a [port of its own](#a-port-of-its-own).
 
 `localrouterd info` shows the address and the certificate fingerprint of the
 running server. Its log goes to standard error.
@@ -115,31 +118,49 @@ use coding agents.
 
 ## Let other machines connect
 
-By default the control address accepts connections from its own machine only.
+By default a server accepts connections from its own machine only.
 
-- **`localrouterd`**: start it with `--control-host 0.0.0.0`, or set
-  `LOCALROUTER_CONTROL_HOST=0.0.0.0` for the service. A specific address of the
-  machine, such as `192.168.1.20`, limits it to that network.
-- **Desktop app**: open **Settings → Servers**. Under **Remote control**, turn
-  on the switch, select the network interfaces to use, and choose **Save**.
-  Then create a token there.
+1. In a desktop app, open **Settings → Servers** and turn on **Remote
+   control**. In `localrouterd` it is always on.
+2. Open **Settings → General → Network Settings**, select the network
+   interfaces to use, and choose **Save & Restart**. Without a UI at hand, set
+   `host` under `server` in `~/.localrouter/settings.yaml`, for example to
+   `0.0.0.0`.
+3. Create an access token.
 
-With [Tailscale](https://tailscale.com), use its address only: select
-**Tailscale**, or start `localrouterd` with the address that `tailscale ip -4`
-shows. Then only devices in your tailnet can connect, wherever they are. If
-Tailscale is not connected when the server starts, the address works as soon as
-it is.
+Apps on those networks can then use models too, if they have a client's key. To
+let other machines control the server but not use models, or the other way
+round, give remote control a port of its own.
 
-Open port 3627 in the machine's firewall if it has one.
+With [Tailscale](https://tailscale.com), select **Tailscale** only. Then only
+devices in your tailnet can connect, wherever they are.
 
-This does not change the gateway. To let apps on other machines use models,
-select the gateway's address under **Settings → General → Network Settings**.
+Open the port in the machine's firewall if it has one.
+
+Requests for models may arrive over plain HTTP, as before. Remote control from
+another machine always needs HTTPS, on the same port. If HTTPS is set up for the
+gateway, remote control uses that certificate, otherwise one of its own.
+
+### A port of its own
+
+Under **Settings → Servers → Remote control**, choose **Its own port**, then the
+network interfaces and the port, initially 3627. Or start `localrouterd` with
+`--control-host 0.0.0.0`, or with one address of the machine, such as
+`192.168.1.20` or the one that `tailscale ip -4` shows. Then:
+
+- The network interfaces for models do not matter to remote control. If a
+  network is not connected when the server starts, its address works as soon as
+  it is.
+- Neither the API nor the UI of remote control is on the gateway's port.
+
+Remote control that was turned on in version 0.0.209, which had no shared port,
+keeps its own.
 
 ## Connect from the desktop app
 
 1. Open **Settings → Servers** and choose **Add server**, or choose
    **LocalRouter** at the top of the sidebar, then **Add server…**.
-2. Enter the address, for example `https://192.168.1.20:3627`, and the access
+2. Enter the address, for example `https://192.168.1.20:3625`, and the access
    token. Choose **Test connection**.
 3. The app shows the SHA-256 fingerprint of the server's certificate. Compare
    it with the one that the server shows: in its log, with `localrouterd info`,
@@ -162,17 +183,17 @@ fingerprint again before you continue.
 
 ## Connect from a browser
 
-Open the control address, for example `https://192.168.1.20:3627`. The browser
-warns about the self-signed certificate. Before you continue, open the
-certificate in the browser and compare its SHA-256 fingerprint with the
-server's. Then enter an access token.
+Open the server's address with `/control/`, for example
+`https://192.168.1.20:3625/control/`. The browser warns about the self-signed
+certificate. Before you continue, open the certificate in the browser and
+compare its SHA-256 fingerprint with the server's. Then enter an access token.
 
 The browser forgets the token when you close the tab, unless you select **Keep
 me signed in on this browser**. **Sign out** in the server menu removes it from
 the browser. It does not revoke the token.
 
-On the server's own machine `http://127.0.0.1:3627` also works, without the
-warning.
+On the server's own machine `http://127.0.0.1:3625/control/` also works, without
+the warning.
 
 A desktop app with remote control turned on serves the browser UI too.
 
@@ -200,7 +221,7 @@ The service is the app's own program, started with `--server`:
 - After an update of the app it restarts with the new version, once no request
   is in progress.
 - Its log is `~/.localrouter/logs/server.log`.
-- The control address is always on, by default for this computer only.
+- Remote control is always on, by default for this computer only.
 - Remove the service before you uninstall the app.
 
 The Flatpak, Snap, Docker and Nix packages cannot install it, and neither can
@@ -227,7 +248,7 @@ On macOS the system can ask once per API key whether `localrouterd` may use
 it. The question appears on the screen of the server's Mac.
 
 To run a second, independent server, set `LOCALROUTER_ENV=<name>`. It then uses
-`~/.localrouter-<name>`. Give it other gateway and control ports, and add it to
+`~/.localrouter-<name>`. Give it another port, and add it to
 the desktop app with its address and a token.
 
 ## Differences when the server is on another machine
@@ -254,16 +275,21 @@ the desktop app with its address and a token.
   within the server's own machine.
 - The certificate is made by the server and stays the same. It is safe only if
   you compare the fingerprint when you first connect.
-- The control address is separate from the gateway. Keys of gateway clients do
-  not work there, and access tokens do not work on the gateway.
-- Do not expose the control address to the internet. Use a VPN or an SSH
+- Keys of gateway clients do not work for remote control, and access tokens do
+  not work for models. Websites cannot use remote control, whatever the gateway
+  allows them.
+- A reverse proxy or tunnel in front of the gateway also forwards `/control`. If
+  it is open to others, block that path or give remote control its own port.
+- Stopping the server in the UI stops models and MCP. While remote control is
+  on, it keeps answering on the port, so that you can start the server again.
+- Do not expose remote control to the internet. Use a VPN or an SSH
   tunnel, which also works while the server listens on `127.0.0.1` only:
 
   ```bash
-  ssh -N -L 13627:127.0.0.1:3627 user@server
+  ssh -N -L 13625:127.0.0.1:3625 user@server
   ```
 
-  Then connect to `http://127.0.0.1:13627` with a token. SSH encrypts the
+  Then connect to `http://127.0.0.1:13625` with a token. SSH encrypts the
   connection.
 - Run the server as a user of its own if it should not be able to use your
   files.
@@ -278,7 +304,7 @@ the desktop app with its address and a token.
 quit the desktop app or stop the service that uses it.
 
 **The background service does not start**: the app shows the reason, and
-`~/.localrouter/logs/server.log` has more. Port 3627 must be free.
+`~/.localrouter/logs/server.log` has more. Port 3625 must be free.
 
 **The app rejects an `http://` address**: only addresses of the same machine
 can be used without encryption. Use `https://`.
@@ -287,7 +313,7 @@ can be used without encryption. Use `https://`.
 server. Create a new one.
 
 **The connection times out**: the server listens on `127.0.0.1` only, or a
-firewall blocks port 3627. `localrouterd info` on the server shows whether it
+firewall blocks the port. `localrouterd info` on the server shows whether it
 runs.
 
 **The browser shows "This is the control address of a LocalRouter server"**:

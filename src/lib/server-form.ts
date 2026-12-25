@@ -57,7 +57,8 @@ export function sameFingerprint(a: string | null | undefined, b: string | null |
 
 /**
  * Completes an address typed without a scheme: HTTPS, except on this machine,
- * where servers do not encrypt by default. Returns null when unusable.
+ * where servers do not encrypt by default. The browser UI's address will do.
+ * Returns null when unusable.
  */
 export function normalizeServerUrl(input: string): string | null {
   const text = input.trim()
@@ -73,7 +74,7 @@ export function normalizeServerUrl(input: string): string | null {
   try {
     const url = new URL(candidate)
     if ((url.protocol !== 'http:' && url.protocol !== 'https:') || !url.hostname) return null
-    return candidate.replace(/\/+$/, '')
+    return candidate.replace(/\/+$/, '').replace(/\/control$/, '')
   } catch {
     return null
   }
@@ -166,7 +167,7 @@ export class ServerForm {
     if (this.state.busy) return
     const url = normalizeServerUrl(this.state.values.url)
     if (!url) {
-      this.update({ error: 'Enter the server’s address, for example https://192.168.1.20:3627' })
+      this.update({ error: 'Enter the server’s address, for example https://192.168.1.20:3625' })
       return
     }
     const token = this.state.values.token.trim() || null

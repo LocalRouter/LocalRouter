@@ -28,7 +28,7 @@ const DEMO_FINGERPRINT =
   '3F:9A:C2:17:5E:88:0B:D4:61:2C:FE:73:90:A5:1D:4B:E6:38:07:BC:52:F1:8E:24:9D:60:C7:1A:B3:45:DA:6F'
 const HOME_SERVER_FINGERPRINT =
   'A1:4C:77:E0:92:3B:5D:18:CF:06:84:B9:2E:F3:61:AA:57:0D:C8:94:1B:E2:70:3D:86:5F:19:B4:C0:2A:7E:D5'
-const LOCAL_SERVER_URL = 'http://127.0.0.1:3627'
+const LOCAL_SERVER_URL = 'http://127.0.0.1:3625'
 
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 const newId = () => crypto.randomUUID()
@@ -40,7 +40,7 @@ let servers: Omit<ServerEntry, 'active'>[] = [
     id: '5b0f8f3e-6f0c-4c1e-9d0a-2f6a7f1f6c11',
     name: 'Home server',
     kind: 'remote',
-    url: 'https://192.168.1.20:3627',
+    url: 'https://192.168.1.20:3625',
     fingerprint: HOME_SERVER_FINGERPRINT,
   },
 ]
@@ -69,9 +69,10 @@ const serversChanged = () => void emit('servers-changed')
 let control: ControlSettings = {
   enabled: false,
   required: false,
+  separate: false,
   hosts: ['127.0.0.1'],
   port: 3627,
-  tls: 'off',
+  tls: 'self_signed',
   urls: [],
   waiting: [],
   error: null,
@@ -215,14 +216,15 @@ export const mockServers = {
 
   'get_control_settings': (): ControlSettings => control,
   'update_control_settings': (args: UpdateControlSettingsParams): ControlSettings => {
-    const encrypted = args.tls === 'self_signed'
-    const all = args.hosts.includes('0.0.0.0') ? ['192.168.1.105', '100.64.0.10'] : args.hosts
+    // The demo's gateway listens on this machine only, on port 3625.
+    const encrypted = !args.separate || args.tls === 'self_signed'
+    const all = !args.separate ? ['127.0.0.1'] : args.hosts.includes('0.0.0.0') ? ['192.168.1.105', '100.64.0.10'] : args.hosts
     const outside = all.filter((host) => host !== '127.0.0.1')
     const hosts = outside.length ? outside : all
     control = {
       ...control,
       ...args,
-      urls: args.enabled ? hosts.map((host) => `${encrypted ? 'https' : 'http'}://${host}:${args.port}`) : [],
+      urls: args.enabled ? hosts.map((host) => `${encrypted ? 'https' : 'http'}://${host}:${args.separate ? args.port : 3625}`) : [],
       fingerprint: encrypted ? DEMO_FINGERPRINT : null,
     }
     controlChanged()

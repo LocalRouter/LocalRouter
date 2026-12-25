@@ -15,8 +15,9 @@
     <string>/opt/localrouterd/localrouterd</string>
   </array>
 
-  <!-- Let other machines control this server (HTTPS, access token required).
-       Without this the address is set in Settings > Servers > Remote control.
+  <!-- Let other machines control this server (HTTPS, access token required),
+       on port 3627. Without this it is controlled through the gateway's port, or
+       as set in Settings > Servers > Remote control.
   <key>EnvironmentVariables</key>
   <dict>
     <key>LOCALROUTER_CONTROL_HOST</key>

@@ -2,10 +2,16 @@
 //! in this process, over HTTP for UIs elsewhere. `lr-control` holds the
 //! protocol and the client.
 //!
-//! It has its own listener, apart from the gateway: apps that may use models
-//! must not thereby reach the controls. Every request but `ping` and the
-//! browser UI's files carries a token, and a token carries grants. Tokens are
-//! 256 random bits, so guessing needs no throttling.
+//! It answers under `/control` on the gateway's port, or on a port of its own.
+//! Either way it is apart from the gateway: apps that may use models do not
+//! thereby reach the controls. Every request but `ping` and the browser UI's
+//! files carries a token, and a token carries grants. Tokens are 256 random
+//! bits, so guessing needs no throttling. From other machines it takes
+//! encrypted requests only, also where the gateway takes others.
+//!
+//! On the gateway's port it must outlast the gateway: a UI elsewhere can stop
+//! the gateway, and then has to be able to start it again. So while the
+//! gateway does not listen, the control API holds the port alone.
 
 mod events;
 mod gateway;
@@ -18,17 +24,19 @@ mod ui;
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use lr_config::{ConfigManager, ControlConfig, ControlTls, ControlToken};
 use lr_control::Grant;
+use lr_server::{GatewaySockets, PortSharer};
 use parking_lot::{Mutex, RwLock};
 use subtle::ConstantTimeEq;
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 
 use crate::host::AppHandle;
-use listener::{Listen, Running};
+use listener::{Listen, Running, Service};
 pub use routes::host_name;
 pub use ui::{UiAssets, UiFile};
 
@@ -44,8 +52,24 @@ pub struct ControlOptions {
     pub ui: Option<Arc<dyn UiAssets>>,
 }
 
+impl ControlOptions {
+    /// The host gave it an address, which the gateway's port does not have.
+    fn own_port(&self) -> bool {
+        self.host.is_some() || self.port.is_some() || self.tls.is_some()
+    }
+}
+
+/// What is known about the gateway's sockets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Gateway {
+    /// It is about to listen, and says when it does or could not.
+    Starting,
+    Listens(GatewaySockets),
+    Off,
+}
+
 /// Where the API can be reached, and why not.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Status {
     /// For UIs on other machines, when it listens for them.
     pub urls: Vec<String>,
@@ -78,6 +102,11 @@ pub struct ControlApi {
     config: ConfigManager,
     pub(crate) options: ControlOptions,
     running: tokio::sync::Mutex<Option<Running>>,
+    /// What answers on the gateway's port, if the API shares it.
+    shared: RwLock<Option<Arc<Service>>>,
+    gateway: RwLock<Gateway>,
+    /// Stopped for good.
+    closed: AtomicBool,
     status: RwLock<Status>,
     /// Hash of the token in the endpoint file.
     local_token_hash: String,
@@ -86,6 +115,8 @@ pub struct ControlApi {
     /// Changes when a token may no longer be valid.
     tokens_changed: watch::Sender<()>,
     last_used: Mutex<HashMap<String, DateTime<Utc>>>,
+    /// The settings or the gateway's sockets changed.
+    changed: Notify,
 }
 
 pub(crate) fn new_token() -> anyhow::Result<String> {
@@ -110,12 +141,16 @@ impl ControlApi {
             config,
             options,
             running: tokio::sync::Mutex::new(None),
+            shared: RwLock::default(),
+            gateway: RwLock::new(Gateway::Starting),
+            closed: AtomicBool::new(false),
             status: RwLock::default(),
             local_token_hash: token_hash(&local_token),
             local_token,
             tokens: RwLock::new(tokens),
             tokens_changed: watch::Sender::new(()),
             last_used: Mutex::default(),
+            changed: Notify::new(),
         }))
     }
 
@@ -123,6 +158,7 @@ impl ControlApi {
     pub(crate) fn effective(&self) -> ControlConfig {
         let mut config = self.config.get().control;
         config.enabled |= self.options.required;
+        config.separate |= self.options.own_port();
         if let Some(host) = self.options.host {
             config.host = host.to_string();
             config.additional_hosts.clear();
@@ -152,23 +188,55 @@ impl ControlApi {
         }
 
         let mut running = self.running.lock().await;
+        if self.closed.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let wanted = if config.enabled {
-            Listen::from_config(&config).map(Some)
+            let listen = if config.separate {
+                Listen::separate(&config)
+            } else {
+                let gateway = self.gateway.read().clone();
+                match gateway {
+                    Gateway::Starting => return Ok(()),
+                    Gateway::Listens(sockets) => Ok(Listen::shared(sockets)),
+                    Gateway::Off => Listen::instead_of_gateway(&self.config.get().server),
+                }
+            };
+            listen.map(Some)
         } else {
             Ok(None)
         };
         let wanted = wanted.inspect_err(|error| self.status.write().error = Some(error.clone()))?;
-        if running.as_ref().map(|r| &r.listen) == wanted.as_ref() {
-            // An earlier attempt may have failed.
-            self.status.write().error = None;
-            return Ok(());
-        }
-        if let Some(old) = running.take() {
-            old.stop();
-        }
-        let result = match wanted {
-            Some(listen) => listener::start(self.clone(), listen).await.map(Some),
-            None => Ok(None),
+
+        // The same address, so open connections and streams go on. Whether it
+        // needs sockets for it can have changed.
+        let same = matches!((&*running, &wanted), (Some(running), Some(wanted))
+            if running.service.listen == *wanted);
+        let result = match (running.take(), wanted) {
+            (Some(old), Some(_)) if same => {
+                let service = old.service.clone();
+                let served = old.sockets.is_some() == self.needs_sockets(&service.listen);
+                if served && !old.moved {
+                    // An earlier attempt may have failed.
+                    self.status.write().error = None;
+                    *running = Some(old);
+                    return Ok(());
+                }
+                if let Some(sockets) = old.sockets {
+                    sockets.close().await;
+                }
+                self.open(service).await.map(Some)
+            }
+            (old, wanted) => {
+                *self.shared.write() = None;
+                if let Some(old) = old {
+                    old.stop().await;
+                }
+                match wanted {
+                    Some(listen) => self.serve(listen).await.map(Some),
+                    None => Ok(None),
+                }
+            }
         };
         match result {
             Ok(started) => {
@@ -180,6 +248,7 @@ impl ControlApi {
                 Ok(())
             }
             Err(e) => {
+                *self.shared.write() = None;
                 let error = format!("{e:#}");
                 *self.status.write() = Status {
                     error: Some(error.clone()),
@@ -190,6 +259,25 @@ impl ControlApi {
         }
     }
 
+    async fn serve(self: &Arc<Self>, listen: Listen) -> anyhow::Result<Running> {
+        let service = Service::new(self, listen).await?;
+        if service.listen.shared {
+            *self.shared.write() = Some(service.clone());
+        }
+        self.open(service).await
+    }
+
+    async fn open(self: &Arc<Self>, service: Arc<Service>) -> anyhow::Result<Running> {
+        listener::start(self.clone(), service.clone())
+            .await
+            .inspect_err(|_| service.end())
+    }
+
+    /// Whether the gateway's sockets do not do.
+    fn needs_sockets(&self, listen: &Listen) -> bool {
+        !listen.shared || *self.gateway.read() == Gateway::Off
+    }
+
     /// An address became available while listening on others.
     fn listening(&self, status: Status) {
         *self.status.write() = status;
@@ -197,8 +285,11 @@ impl ControlApi {
     }
 
     pub(crate) async fn stop(&self) {
-        if let Some(running) = self.running.lock().await.take() {
-            running.stop();
+        self.closed.store(true, Ordering::Relaxed);
+        let running = self.running.lock().await.take();
+        *self.shared.write() = None;
+        if let Some(running) = running {
+            running.stop().await;
         }
         *self.status.write() = Status::default();
     }
@@ -238,21 +329,61 @@ impl ControlApi {
     }
 }
 
-/// Follow edits of the settings, whoever makes them.
+/// While the API shares the gateway's port.
+#[async_trait::async_trait]
+impl PortSharer for ControlApi {
+    fn claim(&self, path: &str) -> Option<axum::Router> {
+        let rest = path.strip_prefix(ui::PATH)?;
+        if !rest.is_empty() && !rest.starts_with('/') {
+            return None;
+        }
+        Some(self.shared.read().as_ref()?.router.clone())
+    }
+
+    fn tls(&self) -> Option<Arc<rustls::ServerConfig>> {
+        self.shared.read().as_ref()?.tls()
+    }
+
+    async fn make_room(&self) {
+        let mut running = self.running.lock().await;
+        *self.gateway.write() = Gateway::Starting;
+        if let Some(running) = running.as_mut().filter(|r| r.service.listen.shared) {
+            if let Some(sockets) = running.sockets.take() {
+                running.moved = true;
+                sockets.close().await;
+            }
+        }
+    }
+
+    fn gateway_listens(&self, sockets: Option<GatewaySockets>) {
+        *self.gateway.write() = match sockets {
+            Some(sockets) => Gateway::Listens(sockets),
+            None => Gateway::Off,
+        };
+        self.changed.notify_one();
+    }
+}
+
+/// Follow edits of the settings, whoever makes them, and the gateway.
 pub(crate) fn follow_config(api: &Arc<ControlApi>) {
-    let changed = Arc::new(tokio::sync::Notify::new());
-    let notify = changed.clone();
-    api.app
-        .listen("config-changed", move |_| notify.notify_one());
+    let notify = Arc::downgrade(api);
+    api.app.listen("config-changed", move |_| {
+        if let Some(api) = notify.upgrade() {
+            api.changed.notify_one();
+        }
+    });
     let api = api.clone();
     tokio::spawn(async move {
         loop {
-            changed.notified().await;
-            let before = api.status().error;
+            api.changed.notified().await;
+            let before = api.status();
             if let Err(e) = api.sync().await {
-                if before.as_ref() != Some(&e) {
+                if before.error.as_ref() != Some(&e) {
                     tracing::error!("Remote control is unavailable: {e}");
                 }
+            }
+            if api.status() != before {
+                let _ = api.app.emit(settings::CHANGED, ());
             }
         }
     });

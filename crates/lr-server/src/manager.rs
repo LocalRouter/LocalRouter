@@ -7,6 +7,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
+use super::port_sharing::{GatewaySockets, PortSharer, PortSharing};
 use super::{serve_state, state::AppState, ServerBindError, ServerConfig};
 use lr_mcp::McpServerManager;
 use lr_providers::registry::ProviderRegistry;
@@ -62,6 +63,9 @@ pub struct ServerManager {
     /// Serializes starts, stops, and retry attempts.
     start_lock: Arc<tokio::sync::Mutex<()>>,
     retry_cancel: RwLock<Option<CancellationToken>>,
+    sharing: PortSharing,
+    /// What the sharer was last told.
+    sockets: RwLock<Option<GatewaySockets>>,
 }
 
 impl ServerManager {
@@ -76,6 +80,23 @@ impl ServerManager {
             start_error: Arc::new(RwLock::new(None)),
             start_lock: Arc::new(tokio::sync::Mutex::new(())),
             retry_cancel: RwLock::new(None),
+            sharing: PortSharing::default(),
+            sockets: RwLock::new(None),
+        }
+    }
+
+    /// Let `sharer` answer on the gateway's port from now on, and tell it
+    /// where that is.
+    pub async fn share_port(&self, sharer: Arc<dyn PortSharer>) {
+        let _starting = self.start_lock.lock().await;
+        self.sharing.set(&sharer);
+        sharer.gateway_listens(self.sockets.read().clone());
+    }
+
+    fn tell_sharer(&self, sockets: Option<GatewaySockets>) {
+        *self.sockets.write() = sockets.clone();
+        if let Some(sharer) = self.sharing.get() {
+            sharer.gateway_listens(sockets);
         }
     }
 
@@ -205,24 +226,33 @@ impl ServerManager {
     }
 
     async fn serve_locked(&self, config: &ServerConfig, state: AppState) -> anyhow::Result<()> {
-        let (handle, actual_port, shutdown_token) =
-            match serve_state(config.clone(), state.clone()).await {
-                Ok(served) => served,
-                Err(e) => {
-                    let message = format!("{e:#}");
-                    if self.get_start_error().as_ref() != Some(&message) {
-                        *self.start_error.write() = Some(message.clone());
-                        state.health_cache.update_server_start_failed(
-                            config.host.clone(),
-                            config.port,
-                            message.clone(),
-                        );
-                        state.emit_event("server-status-changed", "stopped");
-                        state.emit_event("server-restart-failed", &message);
-                    }
-                    return Err(e);
+        if let Some(sharer) = self.sharing.get() {
+            sharer.make_room().await;
+        }
+        let served = serve_state(config.clone(), state.clone(), self.sharing.clone()).await;
+        self.tell_sharer(
+            served
+                .as_ref()
+                .ok()
+                .map(|(_, port, _)| config.sockets(*port)),
+        );
+        let (handle, actual_port, shutdown_token) = match served {
+            Ok(served) => served,
+            Err(e) => {
+                let message = format!("{e:#}");
+                if self.get_start_error().as_ref() != Some(&message) {
+                    *self.start_error.write() = Some(message.clone());
+                    state.health_cache.update_server_start_failed(
+                        config.host.clone(),
+                        config.port,
+                        message.clone(),
+                    );
+                    state.emit_event("server-status-changed", "stopped");
+                    state.emit_event("server-restart-failed", &message);
                 }
-            };
+                return Err(e);
+            }
+        };
         *self.start_error.write() = None;
 
         // Update to the new server
@@ -245,6 +275,7 @@ impl ServerManager {
         let _stopping = self.start_lock.lock().await;
         self.cancel_retry_locked();
         self.stop_locked().await;
+        self.tell_sharer(None);
     }
 
     async fn stop_locked(&self) {
