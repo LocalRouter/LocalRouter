@@ -1,5 +1,8 @@
 use crate::types::{EventStatus, MonitorEvent, MonitorEventData, MonitorEventSummary};
 
+/// `finish_reason` of an LLM call whose client left before the answer's end.
+pub const STOPPED_BY_CLIENT: &str = "stopped by the client";
+
 fn secret_action(data: &MonitorEventData) -> Option<&'static str> {
     match data {
         MonitorEventData::SecretScan {
@@ -52,6 +55,7 @@ pub fn generate_summary(event: &MonitorEvent) -> String {
             status_code,
             error,
             routing_info,
+            finish_reason,
             ..
         } => match event.status {
             EventStatus::Pending => {
@@ -60,6 +64,10 @@ pub fn generate_summary(event: &MonitorEvent) -> String {
                     "{} → {} ({} msgs{})",
                     endpoint, model, message_count, stream_label
                 )
+            }
+            EventStatus::Complete if finish_reason.as_deref() == Some(STOPPED_BY_CLIENT) => {
+                let prov = provider.as_deref().unwrap_or("?");
+                format!("{prov}/{model} — {STOPPED_BY_CLIENT}")
             }
             EventStatus::Complete => {
                 let prov = provider.as_deref().unwrap_or("?");

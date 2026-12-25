@@ -240,7 +240,9 @@ impl PassiveInterceptor {
             .as_ref()
             .and_then(|p| p.cost_usd(provider, &model, usage));
 
+        let stopped = stopped_by_client(ex);
         let status = match ex.status {
+            _ if stopped => EventStatus::Complete,
             _ if ex.error.is_some() => EventStatus::Error,
             Some(code) if code >= 400 => EventStatus::Error,
             Some(_) => EventStatus::Complete,
@@ -248,7 +250,7 @@ impl PassiveInterceptor {
         };
         // A successful response cut off after it reported its usage (the
         // client hung up mid-stream) was still billed upstream.
-        let billed = status == EventStatus::Complete
+        let billed = (status == EventStatus::Complete && !stopped)
             || (ex.status.is_some_and(|code| (200..300).contains(&code))
                 && (resp_meta.input_tokens.is_some() || resp_meta.output_tokens.is_some()));
         // A duplicate hop was counted by the first hop; recording it again
@@ -278,7 +280,8 @@ impl PassiveInterceptor {
             );
         }
         if let Some(metrics) = metrics {
-            if billed {
+            // Nothing failed when the client had enough.
+            if billed || stopped {
                 metrics.record_success(&RequestMetrics {
                     api_key_name: &ex.client_id,
                     provider,
@@ -472,12 +475,12 @@ impl PassiveInterceptor {
                 *rt = resp_meta.reasoning_tokens;
                 *cu = cost_usd;
                 *lm = ex.latency_ms;
-                *fr = resp_meta.stop_reason.clone();
+                *fr = finish_reason(ex, &resp_meta);
                 *cp = resp_meta.content_preview.clone();
                 *rb = response_json;
                 *rr = raw_response;
-                if ex.error.is_some() {
-                    *err = ex.error.clone();
+                if let Some(error) = failure(ex) {
+                    *err = Some(error);
                 }
             }
         });
@@ -532,13 +535,13 @@ impl PassiveInterceptor {
             reasoning_tokens: resp_meta.reasoning_tokens,
             cost_usd,
             latency_ms: ex.latency_ms,
-            finish_reason: resp_meta.stop_reason.clone(),
+            finish_reason: finish_reason(ex, &resp_meta),
             content_preview: resp_meta.content_preview.clone(),
             streamed: Some(req_meta.stream),
             response_body: response_json,
             raw_request,
             raw_response,
-            error: ex.error.clone(),
+            error: failure(ex),
             routing_info: None,
             trace_id: ex
                 .trace
@@ -714,7 +717,8 @@ fn passthrough_from_observed(ex: &ObservedExchange) -> Option<PassthroughExchang
         // Known only for a body forwarded without buffering.
         bytes_sent: ex.request_capture.as_ref().map_or(0, |c| c.total_len),
         latency_ms: ex.latency_ms,
-        error: ex.error.clone(),
+        // Some clients never read an answer they do not need.
+        error: failure(ex),
         ..Default::default()
     })
 }
@@ -836,6 +840,29 @@ impl crate::reverse::ReverseRecorder for PassiveInterceptor {
             None => PassiveInterceptor::record(self, &observed),
         }
     }
+}
+
+/// Whether the client left in the middle of a good answer: the user stopped
+/// it, or an agent had news and asked again. Neither side failed.
+fn stopped_by_client(ex: &ObservedExchange) -> bool {
+    let left = [crate::tap::CLIENT_LEFT, crate::websocket::CLIENT_LEFT];
+    ex.status.is_none_or(|code| code < 400)
+        && ex
+            .error
+            .as_deref()
+            .is_some_and(|error| left.contains(&error))
+}
+
+/// What went wrong with an exchange.
+fn failure(ex: &ObservedExchange) -> Option<String> {
+    ex.error.clone().filter(|_| !stopped_by_client(ex))
+}
+
+fn finish_reason(ex: &ObservedExchange, response: &ResponseMeta) -> Option<String> {
+    if stopped_by_client(ex) {
+        return Some(lr_monitor::STOPPED_BY_CLIENT.into());
+    }
+    response.stop_reason.clone()
 }
 
 /// Map the capture site onto the monitor's source enum.
@@ -2076,6 +2103,60 @@ data: {\"type\":\"message_start\",\"message\":{\"model\":\"m\",\"usage\":{\"inpu
         f.recorder.record(&ex);
         assert_eq!(f.strategy_usage(), (2, 40, 1.0));
         assert!(!f.settled()[1].billed);
+    }
+
+    /// Codex drops an answer to ask again when one of its agents has news.
+    #[test]
+    fn a_request_its_client_stopped_did_not_fail() {
+        let f = fixture();
+        let failures = || {
+            let end = chrono::Utc::now() + chrono::Duration::minutes(1);
+            let points = f
+                .metrics
+                .get_global_range(end - chrono::Duration::hours(1), end);
+            points.iter().map(|p| p.failed_requests).sum::<u64>()
+        };
+        let stopped = |status, error: &str| {
+            let mut ex = f.exchange("/v1/messages", json!({}));
+            ex.status = status;
+            ex.response_body = None;
+            ex.error = Some(error.into());
+            f.recorder.record(&ex);
+            let newest = f.recorder.monitor.list(0, 1, None).events;
+            newest.into_iter().next().unwrap()
+        };
+        for (status, error) in [
+            (Some(200), crate::tap::CLIENT_LEFT),
+            (None, crate::websocket::CLIENT_LEFT),
+        ] {
+            let event = stopped(status, error);
+            assert_eq!(event.status, EventStatus::Complete);
+            assert!(
+                event.summary.ends_with("stopped by the client"),
+                "{event:?}"
+            );
+        }
+        // It counts as a request, but its tokens are unknown.
+        let (requests, tokens, _) = f.strategy_usage();
+        assert_eq!((requests, tokens), (2, 0));
+        assert!(f.settled().iter().all(|settled| !settled.billed));
+        assert_eq!(failures(), 0);
+
+        let event = stopped(Some(500), crate::tap::CLIENT_LEFT);
+        assert_eq!(event.status, EventStatus::Error);
+        let event = stopped(Some(200), "Response body failed: reset");
+        assert_eq!(event.status, EventStatus::Error);
+        assert_eq!(failures(), 2);
+    }
+
+    #[test]
+    fn an_answer_nobody_reads_is_no_failed_connection() {
+        let f = fixture();
+        let mut ex = f.exchange("/backend-api/codex/analytics-events/events", json!({}));
+        ex.error = Some(crate::tap::CLIENT_LEFT.into());
+        assert_eq!(passthrough_from_observed(&ex).unwrap().error, None);
+        ex.error = Some("upstream connect: refused".into());
+        assert!(passthrough_from_observed(&ex).unwrap().error.is_some());
     }
 
     #[test]

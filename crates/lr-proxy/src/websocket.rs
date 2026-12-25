@@ -1326,6 +1326,11 @@ impl WsSession {
     }
 }
 
+/// The error of a request whose client closed the connection before its end.
+pub(crate) const CLIENT_LEFT: &str =
+    "Client closed the WebSocket before a terminal response event \
+     (the client abandoned the request)";
+
 /// Which side ended a relayed connection first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -1350,9 +1355,7 @@ impl EndedBy {
     /// Error for a cycle still open when the connection ended.
     fn cycle_error(self, relay_reason: Option<String>) -> String {
         match self {
-            EndedBy::Client => "Client closed the WebSocket before a terminal response event \
-                 (the client abandoned the request)"
-                .into(),
+            EndedBy::Client => CLIENT_LEFT.into(),
             EndedBy::Upstream => {
                 "Upstream closed the WebSocket before a terminal response event".into()
             }
@@ -3746,7 +3749,7 @@ mod codex_disconnect_tests {
         assert_eq!(interceptor.requests.load(Ordering::SeqCst), 1);
     }
 
-    async fn abandoned_cycle_error(client_closes: bool) -> String {
+    async fn abandoned_cycle(client_closes: bool) -> (EventStatus, Value) {
         let store = Arc::new(MonitorEventStore::new(16));
         let session = Arc::new(WsSession::new(
             counting(&store),
@@ -3784,24 +3787,22 @@ mod codex_disconnect_tests {
         relay_task.await.unwrap();
         let events = store.list(0, 10, None);
         assert_eq!(events.events.len(), 1);
-        assert_eq!(events.events[0].status, EventStatus::Error);
-        event_json(&store, &events.events[0].id)["data"]["error"]
-            .as_str()
-            .unwrap()
-            .to_owned()
+        let data = event_json(&store, &events.events[0].id)["data"].take();
+        (events.events[0].status, data)
     }
 
     #[tokio::test]
     async fn abandoned_cycle_names_the_side_that_closed() {
-        let client = abandoned_cycle_error(true).await;
+        let (status, client) = abandoned_cycle(true).await;
+        assert_eq!(status, EventStatus::Complete, "the client had enough");
+        assert_eq!(client["finish_reason"], lr_monitor::STOPPED_BY_CLIENT);
+        assert!(client["error"].is_null(), "{client}");
+        let (status, upstream) = abandoned_cycle(false).await;
+        assert_eq!(status, EventStatus::Error);
+        let error = upstream["error"].as_str().unwrap();
         assert!(
-            client.starts_with("Client closed the WebSocket"),
-            "{client}"
-        );
-        let upstream = abandoned_cycle_error(false).await;
-        assert!(
-            upstream.starts_with("Upstream closed the WebSocket"),
-            "{upstream}"
+            error.starts_with("Upstream closed the WebSocket"),
+            "{error}"
         );
     }
 }

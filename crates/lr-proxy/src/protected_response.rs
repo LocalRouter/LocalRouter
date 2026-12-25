@@ -126,7 +126,7 @@ where
                 .expect("wire capture")
                 .take()
                 .unwrap_or_default();
-            let dropped = "Response delivery interrupted before completion: downstream body closed";
+            let dropped = crate::tap::CLIENT_LEFT;
             let terminal_delivered = completed.load(std::sync::atomic::Ordering::Acquire);
             if terminal_delivered && wire.error.as_deref() == Some(dropped) {
                 wire.error = None;

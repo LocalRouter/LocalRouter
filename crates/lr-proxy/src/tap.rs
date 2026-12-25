@@ -59,6 +59,10 @@ impl Capture {
     }
 }
 
+/// The error of a response whose client left before its end.
+pub(crate) const CLIENT_LEFT: &str =
+    "Response delivery interrupted before completion: downstream body closed";
+
 /// Bytes of a response's end a [`TappedBody`] keeps past its head.
 pub(crate) const TAIL_CAP: usize = 1024 * 1024;
 /// Most bytes the tail keeps so that it starts at the beginning of the line
@@ -318,9 +322,7 @@ impl<B> Drop for TappedBody<B> {
         // Drop nested taps first so their captured wire data is available to
         // the outer completion callback, including on client cancellation.
         drop(self.inner.take());
-        self.fire((!self.finished).then(|| {
-            "Response delivery interrupted before completion: downstream body closed".into()
-        }));
+        self.fire((!self.finished).then(|| CLIENT_LEFT.into()));
     }
 }
 
