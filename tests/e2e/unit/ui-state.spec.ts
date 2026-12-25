@@ -150,7 +150,8 @@ test('a slow backend load times out instead of blocking startup', async () => {
 
 test('a backend that starts late still provides the values', async () => {
   const backend = new FakeBackend({ k: 'server', late: 1 })
-  const { promise, resolve } = Promise.withResolvers<void>()
+  let resolve = () => {}
+  const promise = new Promise<void>((done) => { resolve = done })
   const slow: UiStateBackend = { load: () => promise.then(() => backend.load()), save: (key, value) => backend.save(key, value) }
   const store = new UiStateStore(slow, new FakeMirror({ k: '"stale"', late: '0', mine: '1' }), 20)
   await store.init()
