@@ -38,7 +38,7 @@ phone and after an update of the app; so does the built-in server when it is on.
 servers ignore them, which works too.
 
 **Notifications.** Status: channel of low importance, action "Turn off"; swiped
-away it returns when the app starts. A request that is swiped away is not
+away it stays away until the server is turned off and on or the phone restarts. A request that is swiped away is not
 answered and gets no other notification; it expires on its own. Approval: channel of high importance, details hidden on
 the lock screen, "Allow" needs the phone unlocked. All types of approvals have
 one, notices included. Tapping opens the app on that server with the existing
@@ -64,5 +64,6 @@ actions of each type. The dialogs and the notifications both read it.
 - [x] UI: switches, off state, menu
 - [x] docs/MOBILE.md, docs/REMOTE_SERVER.md
 - [x] Plan review, test coverage review, bug hunt
-- [ ] Try it on the phone (notifications, icons and removal work; buttons, taps and swipes are to be tried)
+- [x] Try it on the phone (notifications, icons, swipes, taps that open the dialog; the buttons
+  were not pressed there)
 - [x] Commit and push

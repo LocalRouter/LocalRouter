@@ -103,7 +103,10 @@ class WatchService : Service() {
   }
   /** The state of each server, by its id. The first one belongs to the service. */
   private val states = LinkedHashMap<String, Notification>()
-  /** Servers whose notification the user swiped away. It returns when the app starts. */
+  /**
+   * Servers whose notification the user swiped away. It returns when the server
+   * is turned off and on, or this process starts anew.
+   */
   private val hidden = HashSet<String>()
   /**
    * Tags of the requests the user swiped away. They wait on without a
@@ -195,13 +198,7 @@ class WatchService : Service() {
         val tag = intent.getStringExtra(EXTRA_TAG)
         if (tag != null) rememberSwiped { add(tag) } else if (server != null) hidden += server
       }
-      else -> {
-        for (id in hidden.toList()) {
-          hidden -= id
-          if (id in states) showState(id)
-        }
-        reloadServers()
-      }
+      else -> reloadServers()
     }
     return START_STICKY
   }
