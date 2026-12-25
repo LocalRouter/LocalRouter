@@ -1,5 +1,5 @@
 import { thisDevice } from "@/lib/host"
-import { useEffect, useState, useSyncExternalStore, type FormEvent } from "react"
+import { useState, useSyncExternalStore, type FormEvent } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { toast } from "sonner"
 import { AlertTriangle, CheckCircle2, Loader2, ShieldQuestion } from "lucide-react"
@@ -37,9 +37,13 @@ export function ServerFormDialog() {
   // Keeps the content in place while the dialog closes.
   const [form, setForm] = useState<ServerForm | null>(null)
 
-  useEffect(() => {
-    if (target) setForm(createForm(target))
-  }, [target])
+  const [shownFor, setShownFor] = useState<typeof target>(null)
+  // While rendering, so that the form of last time is never shown again. It
+  // stays while the dialog closes.
+  if (target && target !== shownFor) {
+    setShownFor(target)
+    setForm(createForm(target))
+  }
 
   return (
     <Dialog open={target !== null} onOpenChange={(open) => !open && serverConnection.closeForm()}>
