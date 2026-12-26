@@ -37,10 +37,21 @@ phone and after an update of the app; so does the built-in server when it is on.
 (seconds, 15–300), so a phone gets only what it shows and sleeps longer. Older
 servers ignore them, which works too.
 
-**Notifications.** Status: channel of low importance, action "Turn off"; swiped
-away it returns when the app is opened or switches servers, and when the server
-goes down or comes back. A request that is swiped away is not
-answered and gets no other notification; it expires on its own. Approval: channel of high importance, details hidden on
+**Notifications.** There are three channels, so each can be set on its own.
+
+- `status`, low importance: the permanent notification Android demands of a
+  foreground service, one for each server, with the action "Turn off". It says
+  only whether there is a connection, so it can be minimized. Swiped away it
+  returns when the app is opened or switches servers.
+- `problems`, default importance: one for each server while something is down,
+  the gateway stopped, or the server was away for a minute (`ProblemCard`). It
+  alerts again only for a new problem, and goes away when all are solved. Swiped
+  problems stay away until they are solved. An outage says nothing while the
+  phone itself is offline. What only answers slowly is left to the first one.
+- `approval-requests`, high importance, with vibration.
+
+A request that is swiped away is not
+answered and gets no other notification; it expires on its own. Its details are hidden on
 the lock screen, "Allow" needs the phone unlocked. All types of approvals have
 one, notices included. Tapping opens the app on that server with the existing
 dialog of that request in front, for everything else (edit, always, reveal).

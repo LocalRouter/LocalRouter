@@ -12,10 +12,19 @@ class DefaultNetwork(private val used: (changed: Boolean) -> Unit) :
   ConnectivityManager.NetworkCallback() {
   private var current: Network? = null
 
+  @Volatile
+  var online = false
+    private set
+
   override fun onAvailable(network: Network) {
     val changed = current != null && current != network
     current = network
+    online = true
     used(changed)
+  }
+
+  override fun onLost(network: Network) {
+    online = false
   }
 
   fun follow(context: Context) = manager(context).registerDefaultNetworkCallback(this)

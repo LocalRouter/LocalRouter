@@ -24,7 +24,10 @@ pub enum Message {
     Servers {
         ids: Vec<String>,
     },
+    /// Always shown, so it only says whether there is a connection.
     Server(ServerCard),
+    /// Shown while something is wrong.
+    Problems(ProblemCard),
     Approval(ApprovalCard),
     /// The request needs no answer any more.
     ApprovalGone {
@@ -41,7 +44,7 @@ pub enum Message {
 pub enum Tone {
     Ok,
     Pending,
-    /// The server answers, but something on it does not work.
+    /// The server answers, but its gateway does not run.
     Problem,
     Down,
 }
@@ -56,6 +59,21 @@ pub struct ServerCard {
     pub lines: Vec<String>,
     /// Milliseconds since 1970, when the server went down.
     pub since: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ProblemCard {
+    pub server: String,
+    /// What is wrong. Nothing is shown if it is empty.
+    pub keys: Vec<String>,
+    /// Problems not among `keys` are solved. Otherwise they are unknown.
+    pub complete: bool,
+    /// The server cannot be reached.
+    pub down: bool,
+    pub title: String,
+    pub text: String,
+    /// Shown when the notification is expanded.
+    pub lines: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -144,6 +162,24 @@ struct Item {
     error: Option<String>,
 }
 
+impl Item {
+    fn is_problem(&self) -> bool {
+        ["unhealthy", "degraded"].contains(&&*self.status)
+    }
+
+    fn line(&self) -> String {
+        let state = if self.status == "degraded" {
+            "limited"
+        } else {
+            "down"
+        };
+        let error = self.error.as_deref().map(first_line);
+        let error = error.filter(|error| !error.is_empty());
+        let error = error.map_or(String::new(), |error| format!(" – {error}"));
+        format!("{}: {state}{error}", self.name)
+    }
+}
+
 /// What is known of a connected server.
 #[derive(Debug, Default)]
 pub struct State {
@@ -151,6 +187,23 @@ pub struct State {
 }
 
 impl State {
+    /// While something is checked again, what was known of it still counts.
+    pub fn update(&mut self, mut health: Health) {
+        if let Some(old) = &self.health {
+            for (new, old) in [
+                (&mut health.providers, &old.providers),
+                (&mut health.mcp_servers, &old.mcp_servers),
+            ] {
+                for (id, item) in new.iter_mut().filter(|(_, item)| item.status == "pending") {
+                    if let Some(old) = old.get(id).filter(|old| old.is_problem()) {
+                        *item = old.clone();
+                    }
+                }
+            }
+        }
+        self.health = Some(health);
+    }
+
     /// The name of the MCP server `id`, which may also be a name already.
     fn mcp_name<'a>(&'a self, id: &'a str) -> &'a str {
         let known = self.health.as_ref().and_then(|h| h.mcp_servers.get(id));
@@ -158,13 +211,17 @@ impl State {
     }
 }
 
+fn name(entry: &ServerEntry) -> String {
+    match entry.kind {
+        ServerKind::Builtin => "This phone".into(),
+        _ => entry.name.clone(),
+    }
+}
+
 fn card(entry: &ServerEntry, tone: Tone, text: String, lines: Vec<String>) -> ServerCard {
     ServerCard {
         id: entry.id.clone(),
-        name: match entry.kind {
-            ServerKind::Builtin => "This phone".into(),
-            _ => entry.name.clone(),
-        },
+        name: name(entry),
         tone,
         text,
         lines,
@@ -188,6 +245,96 @@ pub fn lost(entry: &ServerEntry, error: &ClientError) -> ServerCard {
         _ => "Not reachable",
     };
     card(entry, Tone::Down, text.into(), vec![error.to_string()])
+}
+
+/// It has been like this for a while.
+pub fn unreachable(entry: &ServerEntry, error: &ClientError) -> ProblemCard {
+    let lost = lost(entry, error);
+    ProblemCard {
+        server: lost.id,
+        keys: vec!["down".into()],
+        complete: false,
+        down: true,
+        title: format!("{}: {}", lost.name, lower_first(&lost.text)),
+        text: lost.lines[0].clone(),
+        lines: vec![],
+    }
+}
+
+/// What is down on a connected server. What only answers slowly is not worth
+/// an interruption.
+pub fn problems(entry: &ServerEntry, state: &State) -> ProblemCard {
+    let server = entry.id.clone();
+    let Some(health) = &state.health else {
+        return ProblemCard {
+            server,
+            ..Default::default()
+        };
+    };
+    if !health.server_running {
+        let error = health.server_error.as_deref().map(first_line);
+        let error = error.filter(|error| !error.is_empty());
+        return ProblemCard {
+            server,
+            keys: vec!["gateway".into()],
+            title: format!("{}: gateway stopped", name(entry)),
+            text: error.unwrap_or("Apps cannot use it").to_string(),
+            ..Default::default()
+        };
+    }
+    let kinds = [
+        ("provider", &health.providers),
+        ("mcp", &health.mcp_servers),
+    ];
+    let all = kinds
+        .into_iter()
+        .flat_map(|(kind, items)| items.iter().map(move |(id, item)| (kind, id, item)));
+    let mut down: Vec<_> = all
+        .filter(|(_, _, item)| item.status == "unhealthy")
+        .collect();
+    down.sort_by_key(|(kind, id, item)| (&item.name, *kind, *id));
+    let (title, text, lines) = match &*down {
+        [] => Default::default(),
+        [(_, _, item)] => {
+            let error = first_line(item.error.as_deref().unwrap_or_default());
+            let title = format!("{}: {} is down", name(entry), item.name);
+            (title, error.to_string(), vec![])
+        }
+        many => {
+            let names: Vec<_> = many.iter().map(|(_, _, item)| &*item.name).collect();
+            let title = format!("{}: {} are down", name(entry), many.len());
+            let lines = limited(many.iter().map(|(_, _, item)| item.line()).collect());
+            (title, names.join(", "), lines)
+        }
+    };
+    ProblemCard {
+        server,
+        keys: down
+            .iter()
+            .map(|(kind, id, _)| format!("{kind}/{id}"))
+            .collect(),
+        complete: true,
+        down: false,
+        title,
+        text,
+        lines,
+    }
+}
+
+fn lower_first(text: &str) -> String {
+    let mut chars = text.chars();
+    let first = chars.next().map(|c| c.to_ascii_lowercase());
+    first.into_iter().chain(chars).collect()
+}
+
+/// As many lines as fit.
+fn limited(mut lines: Vec<String>) -> Vec<String> {
+    if lines.len() > MAX_LINES {
+        let more = lines.len() - MAX_LINES;
+        lines.truncate(MAX_LINES);
+        lines.push(format!("and {more} more"));
+    }
+    lines
 }
 
 fn count(number: usize, one: &str) -> String {
@@ -224,37 +371,13 @@ pub fn connected(entry: &ServerEntry, state: &State, waiting: usize) -> ServerCa
     let parts = parts.into_iter().filter(|(number, _)| *number > 0);
     let parts: Vec<String> = parts.map(|(number, one)| count(number, one)).collect();
 
+    let text = [vec!["Connected".to_string()], parts].concat().join(" · ");
     let all = providers.into_iter().chain(mcp_servers);
-    let mut problems: Vec<Item> = all
-        .filter(|item| ["unhealthy", "degraded"].contains(&&*item.status))
-        .collect();
-    if problems.is_empty() {
-        let text = [vec!["Everything works".to_string()], parts].concat();
-        return card(entry, Tone::Ok, with_approvals(text.join(" · ")), vec![]);
-    }
+    let mut problems: Vec<Item> = all.filter(Item::is_problem).collect();
     // What is down first: "unhealthy" comes after "degraded".
     problems.sort_by(|a, b| (&b.status, &a.name).cmp(&(&a.status, &b.name)));
-    let names: Vec<&str> = problems.iter().map(|item| &*item.name).collect();
-    let text = format!("{}: {}", count(problems.len(), "problem"), names.join(", "));
-    let mut lines: Vec<String> = problems
-        .iter()
-        .take(MAX_LINES)
-        .map(|item| {
-            let state = if item.status == "degraded" {
-                "limited"
-            } else {
-                "down"
-            };
-            let error = item.error.as_deref().map(first_line);
-            let error = error.filter(|error| !error.is_empty());
-            let error = error.map_or(String::new(), |error| format!(" – {error}"));
-            format!("{}: {state}{error}", item.name)
-        })
-        .collect();
-    if problems.len() > MAX_LINES {
-        lines.push(format!("and {} more", problems.len() - MAX_LINES));
-    }
-    card(entry, Tone::Problem, with_approvals(text), lines)
+    let lines = limited(problems.iter().map(Item::line).collect());
+    card(entry, Tone::Ok, with_approvals(text), lines)
 }
 
 fn first_line(text: &str) -> &str {

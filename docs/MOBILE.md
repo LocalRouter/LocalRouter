@@ -32,10 +32,13 @@ the system keeps the app running. Android does better:
 The phone stays connected to every server that is on, also while the app is
 closed and after a restart of the phone.
 
-- **Status**: each server has a lasting notification. It says whether the server
-  can be reached, whether its gateway runs, and which providers and MCP servers
-  have problems. Expand it for the reasons. Its icon changes when something has a
-  problem or the server is down.
+- **Connected servers (always shown)**: a permanent notification for each server
+  that is on. Android asks for it as long as the app keeps a connection. It says
+  whether the server can be reached; expand it for details. Minimize this category
+  in the system's settings if it is in the way; the others stay as they are.
+- **Problems**: appears when a provider or MCP server is down, the gateway stopped,
+  the server rejects the access token, or it could not be reached for a minute.
+  It goes away by itself once that is solved.
 - **Approvals**: each request is a notification of its own, with the main buttons
   of its dialog, such as **Deny Once** and **Allow Once**, and the icon and color
   of its type. So are notices, such as
@@ -45,8 +48,9 @@ closed and after a restart of the phone.
   lock screen does not show what the request is about.
 
 Swiping a notification away answers nothing. A request then waits in the app until
-it is answered or expires. The status of a server returns when you open the app
-or switch servers, and when the server goes down or comes back.
+it is answered or expires. A problem stays away until something else breaks, or it
+is solved and comes again. The permanent notification returns when you open the
+app or switch servers.
 
 The access token needs **Intercept** for approvals. Without it you only get the
 status.

@@ -17,6 +17,7 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -24,6 +25,7 @@ import android.os.PowerManager
 import androidx.annotation.Keep
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.os.postDelayed
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -40,16 +42,20 @@ class WatchService : Service() {
     const val EXTRA_KIND = "kind"
     const val EXTRA_REQUEST = "request"
     private const val EXTRA_ANSWER = "answer"
-    private const val EXTRA_TAG = "tag"
+    private const val EXTRA_TAGS = "tag"
     private const val ACTION_ANSWER = "ai.localrouter.app.ANSWER"
     private const val ACTION_TURN_OFF = "ai.localrouter.app.TURN_OFF"
     private const val ACTION_SWIPED = "ai.localrouter.app.SWIPED"
 
     private const val STATUS_CHANNEL = "status"
     private const val APPROVAL_CHANNEL = "approval-requests"
+    private const val PROBLEM_CHANNEL = "problems"
     /** Until the state of a server is known. */
     private const val STARTING = 2
     private const val APPROVAL = 3
+    private const val PROBLEM = 4
+    /** After the phone is online again, for the servers to answer. */
+    private const val SETTLE_MS = 30_000L
     /** More swiped requests than this never wait at once. */
     private const val MAX_SWIPED = 100
     /** Long enough to ask the server for details and show them. */
@@ -101,15 +107,16 @@ class WatchService : Service() {
   }
   /** The state of each server, by its id. The first one belongs to the service. */
   private val states = LinkedHashMap<String, Notification>()
-  private val down = HashSet<String>()
+  /** The newest problems of each server, by its id. */
+  private val problems = HashMap<String, JSONObject>()
   /**
    * Servers whose notification the user swiped away. It returns when the user
-   * opens the app, and when the server goes down or comes back.
+   * opens the app.
    */
   private val hidden = HashSet<String>()
   /**
-   * Tags of the requests the user swiped away. They wait on without a
-   * notification, also after a restart of this process.
+   * Tags of the requests and problems the user swiped away. They go on without
+   * a notification, also after a restart of this process.
    */
   private val swiped by lazy {
     LinkedHashSet(JSONArray(settings.getString("swiped", "[]")).strings())
@@ -121,7 +128,10 @@ class WatchService : Service() {
   /** How often the list of servers was asked for and has not come yet. */
   private var reloads = 0
 
-  private val network = DefaultNetwork { changed -> retry(changed) }
+  private val network = DefaultNetwork { changed ->
+    retry(changed)
+    main.postDelayed(SETTLE_MS) { if (service === this) problems.values.toList().forEach(::showProblems) }
+  }
 
   private val screenOn =
     object : BroadcastReceiver() {
@@ -136,8 +146,9 @@ class WatchService : Service() {
     super.onCreate()
     service = this
     createChannels()
-    // Left by a process that was killed. What still applies comes back.
-    cancelAll()
+    // Left by a process that was killed. What still applies comes back, and
+    // problems would make a sound again.
+    cancelAll(except = PROBLEM)
     // The system expects this soon.
     belong(STARTING, starting())
     if (!loaded) {
@@ -151,9 +162,11 @@ class WatchService : Service() {
     registerReceiver(screenOn, IntentFilter(Intent.ACTION_SCREEN_ON))
   }
 
-  private fun cancelAll() {
+  private fun cancelAll(except: Int? = null) {
     for (shown in notifications.activeNotifications) {
-      if (shown.id != ServerService.NOTIFICATION) notifications.cancel(shown.tag, shown.id)
+      if (shown.id != ServerService.NOTIFICATION && shown.id != except) {
+        notifications.cancel(shown.tag, shown.id)
+      }
     }
   }
 
@@ -184,8 +197,8 @@ class WatchService : Service() {
             intent.getStringExtra(EXTRA_ANSWER).orEmpty())
         }
       ACTION_SWIPED -> {
-        val tag = intent.getStringExtra(EXTRA_TAG)
-        if (tag != null) rememberSwiped { add(tag) } else if (server != null) hidden += server
+        val tags = intent.getStringArrayExtra(EXTRA_TAGS)
+        if (tags != null) rememberSwiped { addAll(tags) } else if (server != null) hidden += server
       }
       else -> {
         for (id in hidden.toList()) {
@@ -211,6 +224,10 @@ class WatchService : Service() {
     when (message.getString("type")) {
       "servers" -> keepOnly(message.getJSONArray("ids").strings())
       "server" -> showServer(message)
+      "problems" -> {
+        problems[message.getString("server")] = message
+        showProblems(message)
+      }
       "approval" -> showApproval(message)
       "approval_gone" -> {
         val tag = tagOf(message)
@@ -228,6 +245,23 @@ class WatchService : Service() {
     if (!card.isNull("note")) updates.post(tag, show) else if (tag !in swiped) show()
   }
 
+  /** One notification for each server, until its problems are solved. */
+  private fun showProblems(card: JSONObject) {
+    val server = card.getString("server")
+    val all = "$server/problem/"
+    val tags = card.getJSONArray("keys").strings().map { all + it }
+    if (card.getBoolean("complete")) {
+      val solved = swiped.filter { it.startsWith(all) && it !in tags }
+      if (solved.isNotEmpty()) rememberSwiped { removeAll(solved.toSet()) }
+    }
+    if (tags.all { it in swiped }) {
+      updates.drop(all)
+      notifications.cancel(server, PROBLEM)
+    } else if (!card.getBoolean("down") || network.online) {
+      updates.post(all) { notifications.notify(server, PROBLEM, problem(card, tags)) }
+    }
+  }
+
   private fun rememberSwiped(change: LinkedHashSet<String>.() -> Unit) {
     swiped.change()
     while (swiped.size > MAX_SWIPED) swiped.remove(swiped.first())
@@ -240,9 +274,15 @@ class WatchService : Service() {
     for (id in states.keys - ids.toSet()) {
       states.remove(id)
       hidden.remove(id)
-      down.remove(id)
       updates.drop(id)
       if (idOf(id) != own) notifications.cancel(idOf(id))
+    }
+    problems.keys.retainAll(ids.toSet())
+    for (shown in notifications.activeNotifications) {
+      if (shown.id == PROBLEM && shown.tag !in ids) {
+        updates.drop("${shown.tag}/problem/")
+        notifications.cancel(shown.tag, PROBLEM)
+      }
     }
     adopt()
     reloads--
@@ -257,13 +297,6 @@ class WatchService : Service() {
   private fun showServer(card: JSONObject) {
     val id = card.getString("id")
     states[id] = state(card)
-    val turned =
-      when (card.getString("tone")) {
-        "down" -> down.add(id)
-        "pending" -> false
-        else -> down.remove(id)
-      }
-    if (turned) hidden -= id
     adopt()
     showState(id)
   }
@@ -312,6 +345,9 @@ class WatchService : Service() {
         APPROVAL_CHANNEL, getString(R.string.approval_channel), NotificationManager.IMPORTANCE_HIGH)
     approvals.enableVibration(true)
     notifications.createNotificationChannel(approvals)
+    notifications.createNotificationChannel(
+      NotificationChannel(
+        PROBLEM_CHANNEL, getString(R.string.problem_channel), NotificationManager.IMPORTANCE_DEFAULT))
   }
 
   private fun starting(): Notification =
@@ -356,6 +392,40 @@ class WatchService : Service() {
     return builder.build()
   }
 
+  private fun problem(card: JSONObject, tags: List<String>): Notification {
+    val server = card.getString("server")
+    val text = card.getString("text")
+    val lines = card.getJSONArray("lines").strings().ifEmpty { listOf(text) }
+    val look =
+      if (card.getBoolean("down")) Look(R.drawable.ic_down, 0xFFEF4444)
+      else Look(R.drawable.ic_problem, 0xFFF59E0B)
+    val shown =
+      notifications.activeNotifications
+        .find { it.id == PROBLEM && it.tag == server }
+        ?.notification?.extras?.getStringArray(EXTRA_TAGS).orEmpty().toSet()
+    // Those that are only unknown for now are not new when they return.
+    val known = if (card.getBoolean("complete")) tags else tags + shown
+    return NotificationCompat.Builder(this, PROBLEM_CHANNEL)
+      .setSmallIcon(look.icon)
+      .setLargeIcon(picture(look))
+      .setColor(look.color.toInt())
+      .setContentTitle(card.getString("title"))
+      .setContentText(text)
+      .setStyle(NotificationCompat.BigTextStyle().bigText(lines.joinToString("\n")))
+      .setContentIntent(open(server))
+      .setDeleteIntent(
+        send(ACTION_SWIPED, server, "$server/problem") {
+          putExtra(EXTRA_TAGS, known.toTypedArray())
+        })
+      .addExtras(Bundle().apply { putStringArray(EXTRA_TAGS, known.toTypedArray()) })
+      // Again for one that is new.
+      .setOnlyAlertOnce(shown.containsAll(tags))
+      .setSilent(isAppOnScreen())
+      .setCategory(NotificationCompat.CATEGORY_ERROR)
+      .setGroup("$server/problem")
+      .build()
+  }
+
   private fun approval(card: JSONObject): Notification {
     val server = card.getString("server")
     val request = tagOf(card)
@@ -378,7 +448,7 @@ class WatchService : Service() {
             putExtra(EXTRA_KIND, card.getString("kind"))
             putExtra(EXTRA_REQUEST, card.getString("request_id"))
           })
-        .setDeleteIntent(send(ACTION_SWIPED, server, request) { putExtra(EXTRA_TAG, request) })
+        .setDeleteIntent(send(ACTION_SWIPED, server, request) { putExtra(EXTRA_TAGS, arrayOf(request)) })
         .setOnlyAlertOnce(true)
         .setPriority(NotificationCompat.PRIORITY_HIGH)
         .setGroup(request)

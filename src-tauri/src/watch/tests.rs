@@ -10,7 +10,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use tokio::sync::broadcast;
 
-use super::cards::{connected, State, Tone};
+use super::cards::{connected, problems, unreachable, State, Tone};
 use super::*;
 use crate::backend::store::{test_store, BUILTIN};
 
@@ -156,6 +156,15 @@ impl Phone {
         .await
     }
 
+    /// The next word on problems, also that there are none.
+    async fn problems(&mut self) -> ProblemCard {
+        self.next("problems", |message| match message {
+            Message::Problems(card) => Some(card.clone()),
+            _ => None,
+        })
+        .await
+    }
+
     async fn approval(&mut self) -> ApprovalCard {
         self.next("an approval", |message| match message {
             Message::Approval(card) => Some(card.clone()),
@@ -207,7 +216,7 @@ fn health(error: Option<&str>) -> Value {
     })
 }
 
-const FINE: &str = "Everything works · 1 provider · 1 MCP server";
+const FINE: &str = "Connected · 1 provider · 1 MCP server";
 
 #[tokio::test]
 async fn the_state_of_a_server_is_followed() {
@@ -217,22 +226,33 @@ async fn the_state_of_a_server_is_followed() {
     let id = phone.add("Home", &url);
     assert_eq!(phone.servers().await, std::slice::from_ref(&id));
     assert_eq!(phone.state("Connecting…").await.name, "Home");
+    assert!(phone.problems().await.keys.is_empty());
     assert_eq!(phone.state(FINE).await.tone, Tone::Ok);
 
     // Shown once, however often it is said.
     fake.emit(HEALTH_CHANGED, health(None));
     fake.emit(HEALTH_CHANGED, health(Some("timeout\nmore")));
-    let next = phone.next("a state", |message| match message {
-        Message::Server(card) => Some(card.clone()),
-        _ => None,
-    });
-    let problem = next.await;
-    assert_eq!(problem.text, "1 problem: GitHub");
-    assert_eq!(problem.tone, Tone::Problem);
-    assert_eq!(problem.lines, ["GitHub: down – timeout"]);
+    let problem = phone.problems().await;
+    assert_eq!(problem.title, "Home: GitHub is down");
+    assert_eq!(problem.text, "timeout");
+    assert_eq!(
+        (problem.keys, problem.complete),
+        (vec!["mcp/gh".to_string()], true)
+    );
+    // The one that is always shown stays as calm as it was.
+    let card = phone.state(FINE).await;
+    assert_eq!(card.tone, Tone::Ok);
+    assert_eq!(card.lines, ["GitHub: down – timeout"]);
+
+    // Checking it again solves nothing.
+    let mut again = health(None);
+    again["mcp_servers"]["gh"]["status"] = json!("pending");
+    fake.emit(HEALTH_CHANGED, again);
 
     // What was missed is asked for.
     fake.emit(RESYNC_EVENT, Value::Null);
+    let solved = phone.problems().await;
+    assert!(solved.keys.is_empty() && solved.complete);
     phone.state(FINE).await;
 
     // A connection that breaks and comes back says nothing.
@@ -417,7 +437,7 @@ async fn a_notice_is_dismissed_and_a_question_cancelled() {
     assert_eq!(phone.approval().await.actions[0].id, "dismiss");
     assert_eq!(phone.approval().await.actions[0].id, "cancel");
     // A notice waits for nothing.
-    phone.state("1 approval waiting · Everything works").await;
+    phone.state("1 approval waiting · Connected").await;
     phone
         .watcher
         .answer(&id, ApprovalKind::Firewall, "n", "dismiss")
@@ -583,9 +603,14 @@ fn a_state_names_what_is_down_first() {
         "off": item("Off", "disabled"), "new": item("New", "pending"),
     });
     let mixed = json!({ "server_running": true, "providers": providers });
-    let card = connected(&entry, &state(mixed), 2);
-    assert_eq!(card.text, "2 approvals waiting · 3 problems: B, C, A");
+    let card = connected(&entry, &state(mixed.clone()), 2);
+    assert_eq!(card.text, "2 approvals waiting · Connected · 4 providers");
     assert_eq!(card.lines, ["B: down", "C: down", "A: limited"]);
+    // Slow answers interrupt nobody.
+    let problem = problems(&entry, &state(mixed));
+    assert_eq!(problem.title, "This phone: 2 are down");
+    assert_eq!(problem.keys, ["provider/b", "provider/c"]);
+    assert_eq!((&*problem.text, problem.lines.len()), ("B, C", 2));
 
     for i in 0..5 {
         providers[format!("x{i}")] = item(&format!("X{i}"), "unhealthy");
@@ -595,8 +620,38 @@ fn a_state_names_what_is_down_first() {
     assert_eq!((card.lines.len(), &*card.lines[6]), (7, "and 2 more"));
 
     let stopped = json!({ "server_running": false, "server_error": "port in use" });
+    let problem = problems(&entry, &state(stopped.clone()));
+    assert_eq!(problem.title, "This phone: gateway stopped");
+    assert_eq!((&*problem.text, problem.complete), ("port in use", false));
     let card = connected(&entry, &state(stopped), 0);
     assert_eq!((&*card.text, card.tone), ("Gateway stopped", Tone::Problem));
     assert_eq!(card.lines, ["port in use"]);
     assert_eq!(connected(&entry, &State::default(), 0).text, "Connected");
+}
+
+#[test]
+fn a_server_that_stays_away_is_a_problem() {
+    let dir = tempfile::tempdir().unwrap();
+    let entry = test_store(dir.path())
+        .add_remote("Home", "http://home", "token", None)
+        .unwrap();
+    let card = unreachable(&entry, &ClientError::Unreachable("refused".into()));
+    assert_eq!(card.title, "Home: not reachable");
+    assert!(card.text.contains("refused"));
+    // Its other problems are unknown, not solved.
+    assert!(card.down && !card.complete);
+    assert_eq!(card.keys, ["down"]);
+    let card = unreachable(&entry, &ClientError::Unauthorized);
+    assert_eq!(card.title, "Home: access token rejected");
+}
+
+#[tokio::test]
+async fn a_rejected_token_is_said_at_once() {
+    let router = Router::new().fallback(|| async { StatusCode::UNAUTHORIZED });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    let mut phone = Phone::new();
+    phone.add("Home", &url);
+    assert!(phone.problems().await.down);
 }

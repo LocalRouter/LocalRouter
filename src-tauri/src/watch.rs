@@ -28,7 +28,7 @@ use tracing::{info, warn};
 
 use crate::backend::{target, ServerEntry, ServerKind, ServerStore};
 pub use cards::{ApprovalCard, Message};
-use cards::{Health, ServerCard, State};
+use cards::{Health, ProblemCard, ServerCard, State};
 
 const HEALTH_CHANGED: &str = "health-status-changed";
 
@@ -46,6 +46,8 @@ const EVENTS: EventOptions = EventOptions {
 
 /// Pause before reconnecting, doubled up to the second value.
 const RETRY: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(120));
+/// A server that is away for less long is not worth an interruption.
+const GRACE: Duration = Duration::from_secs(60);
 /// The built-in server may just be starting.
 const BUILTIN_PATIENCE: u32 = 4;
 
@@ -79,6 +81,8 @@ pub struct Watcher {
     active: Mutex<String>,
     /// The state shown of each server.
     states: Mutex<HashMap<String, ServerCard>>,
+    /// The problems shown of each server.
+    problems: Mutex<HashMap<String, ProblemCard>>,
     /// Connections that wait to try again do so now.
     retry: Notify,
     /// All connections start anew.
@@ -124,6 +128,7 @@ impl Watcher {
             approvals: Mutex::default(),
             active: Mutex::default(),
             states: Mutex::default(),
+            problems: Mutex::default(),
             retry: Notify::new(),
             anew: Notify::new(),
         })
@@ -163,6 +168,7 @@ impl Watcher {
                 watched.task.abort();
                 self.forget_approvals(id);
                 self.states.lock().remove(id);
+                self.problems.lock().remove(id);
             }
             same
         });
@@ -201,6 +207,7 @@ impl Watcher {
         self.show_state(cards::connecting(entry));
         let mut pause = RETRY.0;
         let mut failures = 0;
+        let mut lost_at = Instant::now();
         loop {
             let mut attached = false;
             let error = tokio::select! {
@@ -214,18 +221,22 @@ impl Watcher {
             };
             if attached {
                 info!("Lost the connection to {}: {error}", entry.name);
-                (pause, failures) = (RETRY.0, 0);
+                (pause, failures, lost_at) = (RETRY.0, 0, Instant::now());
             } else {
                 failures += 1;
                 if failures > patience {
                     self.show_state(cards::lost(entry, &error));
                 }
-                if matches!(
+                // Only the user can change that.
+                let for_good = matches!(
                     error,
                     ClientError::Unauthorized | ClientError::Incompatible { .. }
-                ) {
-                    // Only the user can change that.
+                );
+                if for_good {
                     pause = RETRY.1;
+                }
+                if for_good || lost_at.elapsed() >= GRACE {
+                    self.show_problems(cards::unreachable(entry, &error));
                 }
             }
             tokio::select! {
@@ -305,7 +316,8 @@ impl Watcher {
     /// Everything that may have changed unnoticed.
     async fn load(&self, client: &Client, server: &Server, state: &mut State) {
         match call(client, "get_health_cache", Value::Null).await {
-            Ok(health) => state.health = health,
+            Ok(Some(health)) => state.update(health),
+            Ok(None) => {}
             Err(e) => warn!("No status from {}: {e}", server.entry.name),
         }
         let pending: Vec<ApprovalRequest> =
@@ -346,7 +358,7 @@ impl Watcher {
         let key = |kind, request_id| (server.entry.id.clone(), kind, request_id);
         let result = match event {
             HEALTH_CHANGED => {
-                serde_json::from_str::<Health>(payload).map(|health| state.health = Some(health))
+                serde_json::from_str::<Health>(payload).map(|health| state.update(health))
             }
             APPROVAL_REQUESTED => match serde_json::from_str(payload) {
                 Ok(request) => {
@@ -456,7 +468,20 @@ impl Watcher {
         self.board.show(Message::Server(card));
     }
 
+    /// Show the problems of a server, unless they are what is shown.
+    fn show_problems(&self, card: ProblemCard) {
+        let mut problems = self.problems.lock();
+        // What was shown before this process started stays until more is known.
+        let known = problems.get(&card.server);
+        if known == Some(&card) || (known.is_none() && card.keys.is_empty() && !card.complete) {
+            return;
+        }
+        problems.insert(card.server.clone(), card.clone());
+        self.board.show(Message::Problems(card));
+    }
+
     fn show_connected(&self, server: &Server, state: &State) {
+        self.show_problems(cards::problems(&server.entry, state));
         let waiting = {
             let approvals = self.approvals.lock();
             let here = approvals
