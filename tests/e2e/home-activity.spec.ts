@@ -142,6 +142,15 @@ test('30-day traffic has 8-hour points', async ({ page }) => {
   )
 })
 
+test('the time range is remembered', async ({ page }) => {
+  const range = (name: string) => page.getByRole('button', { name, exact: true })
+  await range('last 24 hours').click()
+  await expect(range('last 24 hours')).toHaveAttribute('aria-pressed', 'true')
+  await page.reload()
+  await expect(range('last 24 hours')).toHaveAttribute('aria-pressed', 'true')
+  await expect(range('last 10 minutes')).toHaveAttribute('aria-pressed', 'false')
+})
+
 test('traffic folds away like usage limits and remembers it', async ({ page }) => {
   const traffic = page.getByRole('region', { name: 'Request traffic' })
   const toggle = traffic.getByRole('button', { name: 'Traffic', exact: true })

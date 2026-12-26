@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test'
 import { UiStateStore, type UiStateBackend, type UiStateMirror } from '../../../src/lib/ui-state-store'
-import { decodeCollapsed, decodeDetailSize, decodeDock } from '../../../src/views/dashboard/section-state'
+import { decodeCollapsed, decodeDetailSize, decodeDock, decodeRange } from '../../../src/views/dashboard/section-state'
 
 class FakeBackend implements UiStateBackend {
   saves: [string, unknown][] = []
@@ -196,6 +196,8 @@ test('section decoders accept current and legacy values and reject the rest', ()
   expect(decodeCollapsed('maybe')).toBeUndefined()
   expect(decodeDock('bottom')).toBe('bottom')
   expect(decodeDock('left')).toBeUndefined()
+  expect(decodeRange('day')).toBe('day')
+  for (const other of ['year', 'toString', 1]) expect(decodeRange(other)).toBeUndefined()
   expect(decodeDetailSize(42)).toBe(42)
   expect(decodeDetailSize('60')).toBe(60)
   expect(decodeDetailSize(10)).toBeUndefined()

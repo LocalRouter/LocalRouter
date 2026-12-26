@@ -1,18 +1,21 @@
-import { useState } from 'react'
+import { usePersistentUiState } from '@/hooks/usePersistentUiState'
 import type { TimeRange } from '@/types/tauri-commands'
 import { inFlightCounts } from './activity-data'
 import { RequestMonitor } from './request-monitor'
 import { RequestTraffic } from './request-traffic'
+import { decodeRange } from './section-state'
 import { UsageLimits } from './usage-limits'
 import { useHomeActivity } from './use-home-activity'
 import { useInFlightRequests } from './use-in-flight'
+
+const RANGE_KEY = 'localrouter.dashboard.traffic.range'
 
 interface DashboardViewProps {
   onTabChange?: (view: string, subTab?: string | null) => void
 }
 
 export function DashboardView({ onTabChange }: DashboardViewProps = {}) {
-  const [range, setRange] = useState<TimeRange>('ten_minutes')
+  const [range, setRange] = usePersistentUiState<TimeRange>(RANGE_KEY, 'ten_minutes', decodeRange)
   const home = useHomeActivity(range)
   const inFlight = useInFlightRequests(home.refreshSoon)
 
