@@ -22,7 +22,7 @@ interface ServerMenuProps {
   align?: "start" | "end"
 }
 
-/** Lists every server; picking one switches to it. */
+/** Lists the servers that are on; picking one switches to it. */
 export function ServerMenu({ children, onManageServers, side = "bottom", align = "start" }: ServerMenuProps) {
   const { status, servers, currentId, detected, switchingTo, addingLocal, serviceTask } = useServerConnection()
   const busy = switchingTo !== null || serviceTask !== null
@@ -42,7 +42,7 @@ export function ServerMenu({ children, onManageServers, side = "bottom", align =
         <DropdownMenuLabel className="text-xs font-normal text-muted-foreground">
           {status ? `${statusLabel(status)}${status.state === "connected" ? ` · ${grantsLabel(status.grants)}` : ""}` : "Servers"}
         </DropdownMenuLabel>
-        {servers.map((server) => (
+        {servers.filter((server) => server.enabled).map((server) => (
           <DropdownMenuItem
             key={server.id}
             disabled={busy}

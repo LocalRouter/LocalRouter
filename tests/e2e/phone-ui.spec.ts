@@ -170,6 +170,12 @@ test('servers are turned off and on', async ({ page }, testInfo) => {
   await expect(page.getByText('Turned off')).toHaveCount(1)
   await expectFits(page)
 
+  // Only what is on can be switched to.
+  await page.getByRole('button', { name: /^Server: / }).click()
+  await expect(page.getByRole('menuitem', { name: /Built-in server/ })).toBeVisible()
+  await expect(page.getByRole('menuitem', { name: /Home server/ })).toHaveCount(0)
+  await page.keyboard.press('Escape')
+
   await builtin.click()
   await expect(builtin).not.toBeChecked()
   const banner = page.getByRole('status').filter({ hasText: 'Built-in server is turned off' })

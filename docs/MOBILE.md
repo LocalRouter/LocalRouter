@@ -52,8 +52,8 @@ The access token needs **Intercept** for approvals. Without it you only get the
 status.
 
 Turn a server off with **Turn off** in its notification, or in the app under
-**Settings → Servers**. The phone then no longer connects to it. For the built-in
-server it means that it does not run.
+**Settings → Servers**. The phone then no longer connects to it, and the switcher
+leaves it out. For the built-in server it means that it does not run.
 
 The connection sends something at least once a minute while nothing happens. If
 notifications come late, allow unrestricted battery use for LocalRouter in the
@@ -65,7 +65,7 @@ system's settings.
 | --- | --- | --- |
 | Serves other apps | While it is on, also while the app is closed | Only while LocalRouter is open |
 | Stop it | **Turn off** in its notification, or its switch in **Settings → Servers** | Close the app |
-| Start it | The same switch, or switch to it | Open the app |
+| Start it | The same switch | Open the app |
 | Settings and credentials | In the app's private folder, left out of backups | Settings in the app's folder, credentials in the keychain |
 
 A phone does not let an app start other programs. A server on a phone
