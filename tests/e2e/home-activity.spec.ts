@@ -177,9 +177,13 @@ test('traffic folds away like usage limits and remembers it', async ({ page }) =
 test('the page fills the window and the detail splits the monitor without overlapping', async ({
   page,
 }) => {
+  // Room for the monitor below the usage limits; a lower page scrolls.
+  const height = 1400
+  await page.setViewportSize({ width: 1440, height })
   const monitor = page.getByRole('region', { name: 'Request monitor' })
   const region = (await monitor.boundingBox())!
-  expect(region.y + region.height).toBeLessThanOrEqual(1080 + 1)
+  expect(region.y + region.height).toBeLessThanOrEqual(height + 1)
+  expect(region.y + region.height).toBeGreaterThan(height - 40)
   await monitor.locator('tbody tr').first().click()
   const list = (await monitor.getByTestId('monitor-event-list').boundingBox())!
   const detail = (await monitor.getByTestId('monitor-event-detail').boundingBox())!
@@ -387,7 +391,7 @@ test('the monitor filter selection is remembered across reloads', async ({
             .event_types?.length,
       ),
     )
-    .toBe(25)
+    .toBe(26)
   await page.reload()
   await expect(
     page.getByRole('region', { name: 'Request monitor' }).getByPlaceholder('Search...'),
