@@ -13,6 +13,7 @@
 //!
 //! Extracted from `chat.rs` (Commit 1 of the shared-pipeline refactor).
 
+use std::collections::HashMap;
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
@@ -122,7 +123,8 @@ pub(crate) fn maybe_repair_json_content(
 /// Streaming JSON repair for one chat response. Records a JsonRepair monitor
 /// event next to the LLM call when the finished stream needed repairs.
 pub(crate) struct StreamingRepair {
-    repairer: lr_json_repair::StreamingJsonRepairer,
+    /// One per choice, by its index.
+    repairers: HashMap<u32, lr_json_repair::StreamingJsonRepairer>,
     state: AppState,
     llm_event_id: String,
     model: String,
@@ -156,10 +158,7 @@ impl StreamingRepair {
             .and_then(|c| c.json_repair.syntax_repair)
             .unwrap_or(config.json_repair.syntax_repair);
         (enabled && syntax_repair).then(|| Self {
-            repairer: lr_json_repair::StreamingJsonRepairer::new(
-                None,
-                lr_json_repair::RepairOptions::default(),
-            ),
+            repairers: HashMap::new(),
             state: state.clone(),
             llm_event_id: llm_event_id.to_string(),
             model: request.model.clone(),
@@ -170,19 +169,25 @@ impl StreamingRepair {
     /// finish reason flushes the repairer and records any repairs made.
     pub(crate) fn apply(&mut self, choices: &mut [crate::types::ChatCompletionChunkChoice]) {
         for choice in choices {
+            let repairer = self.repairers.entry(choice.index).or_insert_with(|| {
+                lr_json_repair::StreamingJsonRepairer::new(
+                    None,
+                    lr_json_repair::RepairOptions::default(),
+                )
+            });
             if let Some(text) = choice.delta.content.take() {
-                let repaired = self.repairer.push_content(&text);
+                let repaired = repairer.push_content(&text);
                 if !repaired.is_empty() {
                     choice.delta.content = Some(repaired);
                 }
             }
             if choice.finish_reason.is_some() {
-                let flushed = self.repairer.finish();
+                let flushed = repairer.finish();
                 if !flushed.is_empty() {
                     let existing = choice.delta.content.take().unwrap_or_default();
                     choice.delta.content = Some(format!("{}{}", existing, flushed));
                 }
-                let actions = self.repairer.take_actions();
+                let actions = repairer.take_actions();
                 if !actions.is_empty() {
                     super::monitor_helpers::record_json_repair(
                         &self.state,
