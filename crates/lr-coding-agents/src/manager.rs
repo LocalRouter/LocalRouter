@@ -178,8 +178,6 @@ impl CodingAgentManager {
         if max == 0 {
             return Ok(());
         }
-        // Read before the sessions: a start enters the map before it leaves
-        // this counter.
         let mut running = self.starting.load(Ordering::SeqCst);
         for session in self.all_sessions() {
             running += usize::from(session.lock().await.status == SessionStatus::Active);
@@ -361,7 +359,7 @@ impl CodingAgentManager {
         permission_mode: Option<CodingPermissionMode>,
         agent_session_id: Option<String>,
     ) -> Result<StartResponse, CodingAgentError> {
-        let _starting = {
+        let starting = {
             let _admission = self.admission.lock().await;
             self.check_limit().await?;
             Starting::new(&self.starting)
@@ -400,10 +398,15 @@ impl CodingAgentManager {
         session.process = Some(agent_process(spawned));
 
         let session_arc = Arc::new(Mutex::new(session));
-        self.sessions.insert(
-            session_id.clone(),
-            (client_id.to_string(), session_arc.clone()),
-        );
+        {
+            // No check for the limit may see the session twice or not at all.
+            let _admission = self.admission.lock().await;
+            self.sessions.insert(
+                session_id.clone(),
+                (client_id.to_string(), session_arc.clone()),
+            );
+            drop(starting);
+        }
 
         spawn_output_reader(session_arc, self.change_tx.clone());
         self.drop_old_sessions().await;
@@ -458,6 +461,7 @@ impl CodingAgentManager {
                     if let Some(ref process) = session.process {
                         process.cancel.cancel();
                     }
+                    session.continuing = None;
                     session.status = SessionStatus::Interrupted;
                     session.last_activity = chrono::Utc::now();
 
@@ -605,10 +609,14 @@ impl CodingAgentManager {
 
         // Claim the session before spawning: it counts against the limit, and
         // a second message cannot start another process.
-        let (client_id, previous_status) = {
+        let (client_id, claim) = {
             let _admission = self.admission.lock().await;
             self.check_limit().await?;
             let mut session = session_arc.lock().await;
+            // Sessions leave the map while they are locked.
+            if !self.sessions.contains_key(session_id) {
+                return Err(CodingAgentError::SessionNotFound(session_id.to_string()));
+            }
             if session.status == SessionStatus::Active {
                 return Err(CodingAgentError::IoError(
                     "Session is already running".to_string(),
@@ -619,7 +627,14 @@ impl CodingAgentManager {
                 process.reader_cancel.cancel();
             }
             let previous = std::mem::replace(&mut session.status, SessionStatus::Active);
-            (session.client_id.clone(), previous)
+            let id = uuid::Uuid::new_v4();
+            session.continuing = Some(id);
+            let claim = Claim {
+                session: session_arc.clone(),
+                id,
+                previous,
+            };
+            (session.client_id.clone(), claim)
         };
 
         let spawned = spawn_via_executor(
@@ -641,13 +656,24 @@ impl CodingAgentManager {
 
         {
             let mut session = session_arc.lock().await;
-            let spawned = match spawned {
+            let mut spawned = match spawned {
                 Ok(spawned) => spawned,
                 Err(e) => {
-                    session.status = previous_status;
+                    claim.give_up(&mut session);
+                    self.notify_changed();
                     return Err(e);
                 }
             };
+            if session.continuing != Some(claim.id) {
+                if let Some(cancel) = &spawned.cancel {
+                    cancel.cancel();
+                }
+                let _ = spawned.child.start_kill();
+                return Err(CodingAgentError::IoError(
+                    "The session was stopped while its agent was starting".to_string(),
+                ));
+            }
+            session.continuing = None;
             session.process = Some(agent_process(spawned));
             session.last_activity = chrono::Utc::now();
             session.exit_code = None;
@@ -857,10 +883,8 @@ impl CodingAgentManager {
         {
             let mut session = session_arc.lock().await;
             stop_process(&mut session);
+            self.sessions.remove(session_id);
         }
-
-        // Now remove from the map
-        self.sessions.remove(session_id);
         info!(session_id = %session_id, "Coding agent session ended by admin");
         self.notify_changed();
         Ok(())
@@ -1058,8 +1082,45 @@ fn agent_process(spawned: SpawnedChild) -> AgentProcess {
     }
 }
 
+/// A finished session that counts as running while its next process starts.
+/// Dropping it, also when the caller gives up, undoes that unless the process
+/// is there or the session was stopped.
+struct Claim {
+    session: Arc<Mutex<CodingSession>>,
+    id: uuid::Uuid,
+    /// The status before the claim.
+    previous: SessionStatus,
+}
+
+impl Claim {
+    fn give_up(&self, session: &mut CodingSession) {
+        if session.continuing == Some(self.id) {
+            session.continuing = None;
+            session.status = self.previous.clone();
+        }
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        if let Ok(mut session) = self.session.clone().try_lock_owned() {
+            self.give_up(&mut session);
+        } else if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let (session, id, previous) = (self.session.clone(), self.id, self.previous.clone());
+            runtime.spawn(async move {
+                let mut session = session.lock().await;
+                if session.continuing == Some(id) {
+                    session.continuing = None;
+                    session.status = previous;
+                }
+            });
+        }
+    }
+}
+
 /// Stop a session's process, its output reader and its open approvals.
 fn stop_process(session: &mut CodingSession) {
+    session.continuing = None;
     if let Some(process) = session.process.as_mut() {
         process.reader_cancel.cancel();
         process.cancel.cancel();
@@ -2469,6 +2530,53 @@ done"#;
             Err(CodingAgentError::SpawnFailed { .. })
         ));
         assert_eq!(f.status("done").await, SessionStatus::Done);
+    }
+
+    #[tokio::test]
+    async fn stopping_a_session_whose_agent_starts_ends_that_agent() {
+        let f = fixture("exec sleep 30", 0, CodingAgentApprovalMode::Ask);
+        let session = f.insert("done", SessionStatus::Done).await;
+        // Asked for between claiming the session and starting the process.
+        let stopped = session.clone();
+        f.manager
+            .set_approval_service_factory(Some(Arc::new(move |_| {
+                let mut session = stopped.try_lock().unwrap();
+                assert_eq!(session.status, SessionStatus::Active);
+                stop_process(&mut session);
+                session.status = SessionStatus::Interrupted;
+                Arc::new(executors::approvals::NoopExecutorApprovalService)
+            })));
+        let say = f.manager.say("done", "client", Some("more"), false, None);
+        assert!(matches!(say.await, Err(CodingAgentError::IoError(_))));
+        assert_eq!(f.status("done").await, SessionStatus::Interrupted);
+        assert!(session.lock().await.process.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_continuation_nobody_waits_for_leaves_the_session_finished() {
+        let f = fixture("exit 0", 1, CodingAgentApprovalMode::Allow);
+        let session = f.insert("done", SessionStatus::Done).await;
+        for locked in [false, true] {
+            let id = uuid::Uuid::new_v4();
+            {
+                let mut session = session.lock().await;
+                session.status = SessionStatus::Active;
+                session.continuing = Some(id);
+            }
+            let claim = Claim {
+                session: session.clone(),
+                id,
+                previous: SessionStatus::Done,
+            };
+            let lock = match locked {
+                true => Some(session.lock().await),
+                false => None,
+            };
+            drop(claim);
+            drop(lock);
+            tokio::task::yield_now().await;
+            assert_eq!(f.status("done").await, SessionStatus::Done);
+        }
     }
 
     #[tokio::test]
