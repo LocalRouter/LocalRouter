@@ -1034,25 +1034,9 @@ async fn run_agentic_loop_inner(
                         .memory_folder
                         .clone()
                         .unwrap_or_else(|| session.read().client_id.clone());
-                    let file_stem = path
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                    let exchange = format!("{}\n\n{}", user_text, assistant_text);
-                    let timestamp = chrono::Utc::now().to_rfc3339();
                     lr_types::spawn_traced(async move {
-                        if let Err(e) = svc
-                            .transcript
-                            .append_exchange(&path, &user_text, &assistant_text, &timestamp)
-                            .await
-                        {
-                            tracing::warn!("Memory: failed to write transcript: {}", e);
-                        }
-                        svc.touch_session(&path);
-                        if let Err(e) = svc.index_transcript(&memory_folder, &file_stem, &exchange)
-                        {
-                            tracing::warn!("Memory: FTS5 index failed: {}", e);
-                        }
+                        svc.record_exchange(&memory_folder, &path, &user_text, &assistant_text)
+                            .await;
                     });
                 }
             }

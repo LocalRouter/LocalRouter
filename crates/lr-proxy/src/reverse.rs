@@ -9,13 +9,18 @@
 //! Consequences of that shape, and why it looks different from `transport.rs`:
 //! - **No authentication.** The listener *is* the client's identity — apps
 //!   pointed at `localhost:11434` send no credentials and must keep working
-//!   untouched. One listener therefore belongs to exactly one client.
+//!   untouched. One listener therefore belongs to exactly one client. A
+//!   listener on loopback refuses requests addressed to a foreign host name,
+//!   because the provider only sees the `Host` written here and cannot tell a
+//!   web page that rebound its name (DNS rebinding) from a local app.
 //! - **Plain HTTP, no TLS.** Local providers speak `http://` on loopback.
 //! - **Every path is forwarded**, not just LLM endpoints: native `/api/*`,
 //!   OpenAI-shaped `/v1/*`, health probes, model pulls. Anything the wrapped
 //!   provider serves keeps working, monitored or not.
 
 use std::convert::Infallible;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -166,13 +171,15 @@ pub struct ReverseProxy {
     client: ReverseClient,
     recorder: Arc<dyn ReverseRecorder>,
     /// Live "duplicate request detection" flag shared with the app.
-    dedupe_enabled: Arc<std::sync::atomic::AtomicBool>,
+    dedupe_enabled: Arc<AtomicBool>,
     /// Where a streamed body's held bytes spill, encrypted, beyond RAM.
     /// Without it they are held in RAM up to the hold cap.
     spill: Option<Arc<crate::spill::SpillConfig>>,
     /// Whether the provider needs a `Content-Length` for a transformed body
     /// (learned when it refuses a chunked one).
     length_required: Arc<crate::framing::LengthRequiredHosts>,
+    /// The configured listening host, a name apps may address it by.
+    listen_host: Option<String>,
 }
 
 impl ReverseProxy {
@@ -189,15 +196,23 @@ impl ReverseProxy {
             upstream_port: port,
             client,
             recorder,
-            dedupe_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            dedupe_enabled: Arc::new(AtomicBool::new(true)),
             spill: None,
             length_required: Default::default(),
+            listen_host: None,
         })
+    }
+
+    /// The host the listener is configured with, which requests may name
+    /// besides the usual local names.
+    pub fn with_listen_host(mut self, host: &str) -> Self {
+        self.listen_host = Some(host.to_owned());
+        self
     }
 
     /// Share the app's live "duplicate request detection" flag (defaults to
     /// enabled).
-    pub fn with_dedupe_flag(mut self, flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
+    pub fn with_dedupe_flag(mut self, flag: Arc<AtomicBool>) -> Self {
         self.dedupe_enabled = flag;
         self
     }
@@ -224,13 +239,21 @@ impl ReverseProxy {
         Ok(TcpListener::bind((host, port)).await?)
     }
 
-    /// Accept until `shutdown` resolves; one task per connection.
+    /// Accept until `shutdown` resolves; one task per connection. Connections
+    /// then finish the request they are serving and close, so apps reconnect
+    /// to whatever owns the port next.
     pub async fn serve(
         self: Arc<Self>,
         listener: TcpListener,
         shutdown: impl std::future::Future<Output = ()> + Send,
     ) {
         tokio::pin!(shutdown);
+        // Dropped with this function, which tells every connection to close.
+        let (_running, stopped) = tokio::sync::watch::channel(());
+        let loopback = listener
+            .local_addr()
+            .map_or(true, |addr| addr.ip().to_canonical().is_loopback());
+        let hosts = loopback.then(|| Arc::new(LocalHosts::new(self.listen_host.clone())));
         loop {
             tokio::select! {
                 _ = &mut shutdown => {
@@ -240,30 +263,62 @@ impl ReverseProxy {
                     );
                     break;
                 }
-                accepted = listener.accept() => {
-                    match accepted {
-                        Ok((stream, _peer)) => {
-                            let this = self.clone();
-                            tokio::spawn(async move { this.serve_conn(stream).await });
-                        }
-                        Err(e) => tracing::warn!("reverse proxy accept error: {e}"),
-                    }
+                (stream, _peer) = crate::accept::accept(&listener) => {
+                    let this = self.clone();
+                    tokio::spawn(this.serve_conn(stream, hosts.clone(), stopped.clone()));
                 }
             }
         }
     }
 
-    async fn serve_conn(self: Arc<Self>, stream: TcpStream) {
+    async fn serve_conn(
+        self: Arc<Self>,
+        stream: TcpStream,
+        hosts: Option<Arc<LocalHosts>>,
+        mut stopped: tokio::sync::watch::Receiver<()>,
+    ) {
         // Nagle off: streamed tokens should reach the app as they arrive.
         let _ = stream.set_nodelay(true);
-        let service = service_fn(move |req: Request<Incoming>| {
-            let this = self.clone();
-            async move { Ok::<_, Infallible>(this.forward(req).await) }
-        });
-        if let Err(e) = hyper::server::conn::http1::Builder::new()
-            .serve_connection(TokioIo::new(stream), service)
-            .await
-        {
+        let used = Arc::new(AtomicBool::new(false));
+        let service = {
+            let used = used.clone();
+            service_fn(move |req: Request<Incoming>| {
+                used.store(true, Ordering::Relaxed);
+                let this = self.clone();
+                let hosts = hosts.clone();
+                async move {
+                    if hosts.is_some_and(|hosts| !hosts.accept(&req)) {
+                        tracing::warn!(
+                            client_id = %this.client.client_id,
+                            host = ?req.headers().get(hyper::header::HOST),
+                            "reverse proxy: refused a request addressed to a foreign host name"
+                        );
+                        return Ok::<_, Infallible>(error_response(
+                            StatusCode::FORBIDDEN,
+                            "Invalid Host header",
+                        ));
+                    }
+                    Ok(this.forward(req).await)
+                }
+            })
+        };
+        let conn = hyper::server::conn::http1::Builder::new()
+            .serve_connection(TokioIo::new(stream), service);
+        tokio::pin!(conn);
+        let ended = tokio::select! {
+            biased;
+            ended = &mut conn => ended,
+            _ = stopped.changed() => {
+                // A graceful shutdown waits for the first request of a new
+                // connection, which may never come.
+                if !used.load(Ordering::Relaxed) {
+                    return;
+                }
+                conn.as_mut().graceful_shutdown();
+                conn.await
+            }
+        };
+        if let Err(e) = ended {
             // Clients disconnecting mid-stream is normal; log at debug.
             tracing::debug!("reverse proxy connection ended: {e}");
         }
@@ -309,8 +364,7 @@ impl ReverseProxy {
         // already handled, and mark the forwarded copy for the next hop.
         let trace = crate::stamp_trace(
             &mut parts.headers,
-            self.dedupe_enabled
-                .load(std::sync::atomic::Ordering::Relaxed),
+            self.dedupe_enabled.load(Ordering::Relaxed),
         );
 
         // Decide from the head alone whether the body must be buffered.
@@ -578,19 +632,23 @@ impl ReverseProxy {
             }
         }
 
-        let stream =
-            match TcpStream::connect((self.upstream_host.as_str(), self.upstream_port)).await {
-                Ok(s) => s,
-                Err(e) => {
-                    pending.disarm();
-                    request_progress.apply(&mut base);
-                    return self.fail(
-                        base,
-                        started,
-                        format!("cannot reach {}: {e}", self.upstream),
-                    );
-                }
-            };
+        let stream = match TcpStream::connect((
+            unbracketed(&self.upstream_host),
+            self.upstream_port,
+        ))
+        .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                pending.disarm();
+                request_progress.apply(&mut base);
+                return self.fail(
+                    base,
+                    started,
+                    format!("cannot reach {}: {e}", self.upstream),
+                );
+            }
+        };
         let _ = stream.set_nodelay(true);
 
         let (mut sender, conn) =
@@ -855,6 +913,75 @@ type BoxedBody = http_body_util::combinators::UnsyncBoxBody<Bytes, std::io::Erro
 type UpstreamBody =
     http_body_util::combinators::UnsyncBoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>;
 
+/// The names a listener on loopback answers to. Same rule as Ollama's, plus
+/// every IP address: a rebinding attack needs a DNS name of its own.
+struct LocalHosts {
+    /// The machine's own name, and the one the listener is configured with.
+    names: Vec<String>,
+}
+
+impl LocalHosts {
+    fn new(listen_host: Option<String>) -> Self {
+        let hostname = gethostname::gethostname().to_string_lossy().into_owned();
+        Self {
+            names: std::iter::once(hostname).chain(listen_host).collect(),
+        }
+    }
+
+    /// Whether every host the request names is local. Some local clients send
+    /// none.
+    fn accept<B>(&self, req: &Request<B>) -> bool {
+        let mut headers = req.headers().get_all(hyper::header::HOST).iter();
+        let header = headers.next();
+        if headers.next().is_some() {
+            return false;
+        }
+        let header_ok = header.is_none_or(|value| {
+            value.is_empty() || value.to_str().is_ok_and(|value| self.is_local(value))
+        });
+        header_ok
+            && req
+                .uri()
+                .authority()
+                .is_none_or(|authority| self.is_local(authority.as_str()))
+    }
+
+    /// Whether `authority` (`host[:port]`) names this machine. Containers
+    /// reach it as `host.docker.internal`.
+    fn is_local(&self, authority: &str) -> bool {
+        let Ok(parsed) = authority.parse::<http::uri::Authority>() else {
+            return false;
+        };
+        let host = parsed.host();
+        // Refuses user information and malformed ports.
+        let valid = authority.strip_prefix(host).is_some_and(|rest| {
+            rest.is_empty()
+                || rest
+                    .strip_prefix(':')
+                    .is_some_and(|port| port.is_empty() || port.parse::<u16>().is_ok())
+        });
+        if !valid {
+            return false;
+        }
+        if unbracketed(host).parse::<IpAddr>().is_ok() {
+            return true;
+        }
+        let name = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+        name == "localhost"
+            || [".localhost", ".local", ".internal"]
+                .iter()
+                .any(|suffix| name.ends_with(suffix))
+            || (!name.is_empty() && self.names.iter().any(|own| own.eq_ignore_ascii_case(&name)))
+    }
+}
+
+/// An IPv6 host without the brackets it has in a URL.
+fn unbracketed(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
 /// Decode a buffered body for the recorder.
 async fn inspect_buffered(base: &mut ReverseExchange, headers: &hyper::HeaderMap, bytes: Bytes) {
     let inspected = crate::request_body::inspect(&base.path, headers, bytes).await;
@@ -977,6 +1104,63 @@ mod tests {
             parse_http_upstream("http://example.test").unwrap(),
             ("example.test".to_string(), 80)
         );
+    }
+
+    #[test]
+    fn loopback_listeners_answer_to_local_names_only() {
+        let hosts = LocalHosts {
+            names: vec!["Workstation".into(), "models.example".into()],
+        };
+        for host in [
+            "localhost",
+            "LocalHost:11434",
+            "localhost.:11434",
+            "app.localhost",
+            "127.0.0.1:11434",
+            "[::1]:11434",
+            "192.168.1.20:11434",
+            "host.docker.internal:11434",
+            "studio.local",
+            "workstation:11434",
+            "models.example:11434",
+        ] {
+            assert!(hosts.is_local(host), "{host}");
+        }
+        for host in [
+            "evil.example:11434",
+            "localhost.evil.example",
+            "127.0.0.1.evil.example",
+            "evillocal",
+            "evil.example@localhost",
+            "localhost@evil.example",
+            "localhost:port",
+            "localhost:99999",
+            "local host",
+            ".",
+        ] {
+            assert!(!hosts.is_local(host), "{host}");
+        }
+    }
+
+    #[test]
+    fn every_host_of_a_request_is_checked() {
+        let hosts = LocalHosts {
+            names: vec!["workstation".into()],
+        };
+        let accepted = |uri: &str, values: &[&str]| {
+            let mut request = Request::builder().uri(uri);
+            for value in values {
+                request = request.header(hyper::header::HOST, *value);
+            }
+            hosts.accept(&request.body(()).unwrap())
+        };
+        assert!(accepted("/api/tags", &[]));
+        assert!(accepted("/api/tags", &[""]));
+        assert!(accepted("/api/tags", &["localhost:1"]));
+        assert!(!accepted("/api/tags", &["evil.example"]));
+        assert!(!accepted("/api/tags", &["localhost", "evil.example"]));
+        assert!(accepted("http://localhost/api/tags", &["localhost"]));
+        assert!(!accepted("http://evil.example/api/tags", &["localhost"]));
     }
 
     #[test]

@@ -1,3 +1,4 @@
+import { CODING_AGENT_TOOLS_ID, CODING_AGENT_TOOLS_NAME } from "@/constants/coding-agents"
 import { LOCALROUTER_MCP_ID, LOCALROUTER_MCP_NAME } from "@/constants/localrouter-mcp"
 import { SectionedText } from "@/components/shared/SectionedText"
 import { PagedItems } from "@/components/shared/PagedItems"
@@ -13,7 +14,7 @@ import {
   type ApprovalAction,
   type MarketplaceListingInfo,
 } from "@/components/shared/FirewallApprovalCard"
-import type { DecodedSecretJwt, DecodeSecretScanJwtParams, ModelInfo, ClientInfo, ModelPermissions, SafetyVerdict, CategoryActionRequired, McpServerListing, SkillListing, SecretFindingSummary, RedactSecretPermanentlyParams, PushEventApprovalDetails, RequestPreview, PendingPushApproval, ListPendingPushApprovalsParams, SubmitPushApprovalParams } from "@/types/tauri-commands"
+import type { DecodedSecretJwt, DecodeSecretScanJwtParams, ModelInfo, ClientInfo, ModelPermissions, SafetyVerdict, CategoryActionRequired, McpServerListing, SkillListing, SecretFindingSummary, RedactSecretPermanentlyParams, PushEventApprovalDetails, RequestPreview, PendingPushApproval, ListPendingPushApprovalsParams, SubmitPushApprovalParams, GetFirewallFullArgumentsParams } from "@/types/tauri-commands"
 
 interface ApprovalDetails {
   request_id: string
@@ -116,6 +117,7 @@ export function FirewallApproval() {
   const [error, setError] = useState<string | null>(null)
   const [buttonsReady, setButtonsReady] = useState(false)
 
+  const [codingAgentInput, setCodingAgentInput] = useState("")
   // Edit mode state
   const [editMode, setEditMode] = useState(false)
   const [fullArguments, setFullArguments] = useState<string | null>(null)
@@ -232,8 +234,18 @@ export function FirewallApproval() {
           }
         }
 
+        const codingAgentTool = result.server_name === CODING_AGENT_TOOLS_ID
+        if (codingAgentTool) {
+          setCodingAgentInput(await invoke<string | null>("get_firewall_full_arguments", {
+            requestId: result.request_id,
+          } satisfies GetFirewallFullArgumentsParams) ?? "")
+        }
+
         // Resize window based on content type, then show
-        if (push) {
+        if (codingAgentTool) {
+          await approvalWindow.setSize(new LogicalSize(500, 460))
+          await approvalWindow.center()
+        } else if (push) {
           await approvalWindow.setSize(pushPopupSize(push))
           await approvalWindow.center()
         } else if (toolLower.includes("marketplace") && toolLower.includes("install")) {
@@ -1036,6 +1048,7 @@ export function FirewallApproval() {
     <p role="alert" className="text-xs text-destructive px-4 pt-3 flex-shrink-0">{error}</p>
   )
   const localrouterApproval = details.server_name === LOCALROUTER_MCP_ID
+  const codingAgentTool = details.server_name === CODING_AGENT_TOOLS_ID
 
   if (!editMode) {
     return (
@@ -1045,8 +1058,15 @@ export function FirewallApproval() {
           className="flex flex-col flex-1 p-4 overflow-hidden"
           clientName={details.client_name}
           toolName={details.tool_name}
-          serverName={localrouterApproval ? LOCALROUTER_MCP_NAME : details.server_name}
-          oneShotOnly={localrouterApproval}
+          serverName={
+            localrouterApproval
+              ? LOCALROUTER_MCP_NAME
+              : codingAgentTool
+                ? CODING_AGENT_TOOLS_NAME
+                : details.server_name
+          }
+          oneShotOnly={localrouterApproval || codingAgentTool}
+          codingAgentInput={codingAgentTool ? codingAgentInput || details.arguments_preview : undefined}
           argumentsPreview={details.arguments_preview}
           isModelRequest={details.is_model_request}
           isGuardrailRequest={details.is_guardrail_request}

@@ -15,11 +15,16 @@ use tracing::debug;
 /// OpenAI moderation category → unified SafetyCategory mapping
 const CATEGORIES: &[(&str, SafetyCategory)] = &[
     ("hate", SafetyCategory::Hate),
+    ("hate/threatening", SafetyCategory::Hate),
     ("harassment", SafetyCategory::Harassment),
+    ("harassment/threatening", SafetyCategory::Harassment),
     ("self-harm", SafetyCategory::SelfHarm),
+    ("self-harm/intent", SafetyCategory::SelfHarm),
+    ("self-harm/instructions", SafetyCategory::SelfHarm),
     ("sexual", SafetyCategory::SexualContent),
     ("sexual/minors", SafetyCategory::ChildExploitation),
     ("violence", SafetyCategory::ViolentCrimes),
+    ("violence/graphic", SafetyCategory::ViolentCrimes),
     ("illicit", SafetyCategory::IllegalActivity),
     ("illicit/violent", SafetyCategory::CriminalPlanning),
 ];
@@ -134,13 +139,14 @@ impl SafetyModel for OpenAIModerationModel {
 
         let response = self.executor.moderate(&text, &self.model_name).await?;
 
-        let flagged_categories = if let Some(first_result) = response.results.first() {
-            self.parse_result(first_result)
-        } else {
-            vec![]
-        };
-
-        let is_safe = flagged_categories.is_empty();
+        let result = response
+            .results
+            .first()
+            .ok_or("Moderation response has no result")?;
+        let flagged_categories = self.parse_result(result);
+        // Content can be flagged for a category that is not in the table.
+        let is_safe =
+            flagged_categories.is_empty() && !(result.flagged && self.enabled_categories.is_none());
 
         Ok(SafetyVerdict {
             model_id: self.model_id.clone(),

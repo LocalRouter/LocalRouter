@@ -1823,7 +1823,8 @@ async fn answer_firewall_approval(
         .list_pending()
         .iter()
         .any(|pending| {
-            pending.request_id == request_id && pending.server_name == super::admin_mcp::ID
+            pending.request_id == request_id
+                && lr_mcp::gateway::firewall::is_one_shot(&pending.server_name)
         })
     {
         let action = if action == FirewallApprovalAction::AllowOnce && edited_arguments.is_none() {
@@ -2352,7 +2353,7 @@ pub(crate) fn reevaluate_pending_approvals(
         if info.is_secret_scan_request
             || info.is_notify_only
             || info.is_push_event_request
-            || info.server_name == super::admin_mcp::ID
+            || lr_mcp::gateway::firewall::is_one_shot(&info.server_name)
         {
             continue;
         }

@@ -231,6 +231,9 @@ pub struct LlamaCppEmbeddedProvider {
     library: Arc<Library>,
     supervisor: Arc<Supervisor>,
     clients: parking_lot::Mutex<HashMap<String, (u16, Arc<OpenAICompatibleProvider>)>>,
+    /// The executable each engine was started with and the flags it knows,
+    /// by process key.
+    caps: parking_lot::Mutex<HashMap<String, (PathBuf, LlamaCaps)>>,
 }
 
 impl LlamaCppEmbeddedProvider {
@@ -246,6 +249,7 @@ impl LlamaCppEmbeddedProvider {
             library,
             supervisor,
             clients: parking_lot::Mutex::new(HashMap::new()),
+            caps: parking_lot::Mutex::new(HashMap::new()),
         }
     }
 
@@ -279,7 +283,10 @@ impl LlamaCppEmbeddedProvider {
             .filter(|p| {
                 p.key.starts_with(&prefix)
                     && p.key != model_key
-                    && p.state == lr_engines::EngineState::Running
+                    && matches!(
+                        p.state,
+                        lr_engines::EngineState::Starting | lr_engines::EngineState::Running
+                    )
             })
             .collect();
         while running.len() >= self.settings.max_loaded_models {
@@ -293,19 +300,46 @@ impl LlamaCppEmbeddedProvider {
             else {
                 break;
             };
-            let victim = running.remove(pos);
-            tracing::info!("Unloading {} to make room for {}", victim.key, model_key);
-            self.supervisor.stop(&victim.key).await;
+            let victim = &mut running[pos];
+            if self
+                .supervisor
+                .stop_if_idle(&victim.key, Duration::ZERO)
+                .await
+            {
+                tracing::info!("Unloaded {} to make room for {}", victim.key, model_key);
+                running.remove(pos);
+            } else {
+                // Used again meanwhile.
+                victim.in_flight = 1;
+            }
         }
     }
 
     async fn ensure_engine(&self, model: &str) -> AppResult<lr_engines::EngineHandle> {
         let entry = self.entry(model)?;
         let command = self.command().await?;
-        let caps = lr_engines::detect::llama_capabilities(&command).await;
+        let key = format!("{}{}", self.key_prefix(), entry.id);
+        // A running engine keeps the flags it was started with: others would
+        // restart it in the middle of its requests.
+        let started_with = self
+            .supervisor
+            .is_running(&key)
+            .then(|| self.caps.lock().get(&key).cloned())
+            .flatten()
+            .filter(|(program, _)| *program == command.program);
+        let caps = match started_with {
+            Some((_, caps)) => caps,
+            None => lr_engines::detect::llama_capabilities(&command)
+                .await
+                .map_err(|e| {
+                    AppError::Provider(format!("Provider '{PROVIDER_TYPE}' is unreachable: {e}"))
+                })?,
+        };
+        self.caps
+            .lock()
+            .insert(key.clone(), (command.program.clone(), caps));
         let mut args = command.leading_args.clone();
         args.extend(self.settings.server_args(&entry, &caps));
-        let key = format!("{}{}", self.key_prefix(), entry.id);
         if !self.supervisor.is_running(&key) {
             self.make_room(&key).await;
         }

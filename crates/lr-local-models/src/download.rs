@@ -120,6 +120,7 @@ pub struct CompletedDownload {
 }
 
 type CompletionHook = Arc<dyn Fn(CompletedDownload) + Send + Sync>;
+type InUseFn = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
 type TokenFn = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -240,6 +241,7 @@ pub struct DownloadManager {
     jobs: Mutex<Vec<Job>>,
     persist_lock: Mutex<()>,
     hooks: RwLock<Vec<CompletionHook>>,
+    in_use: RwLock<Option<InUseFn>>,
 }
 
 impl DownloadManager {
@@ -264,6 +266,7 @@ impl DownloadManager {
             jobs: Mutex::new(jobs),
             persist_lock: Mutex::new(()),
             hooks: RwLock::new(Vec::new()),
+            in_use: RwLock::new(None),
         })
     }
 
@@ -276,6 +279,13 @@ impl DownloadManager {
     /// before the job is reported as `Done`.
     pub fn on_complete(&self, f: Arc<dyn Fn(CompletedDownload) + Send + Sync>) {
         self.hooks.write().push(f);
+    }
+
+    /// Register how to tell whether an installed model uses a file.
+    /// [`DownloadManager::remove_finished`] deletes no complete file without
+    /// it. Called with the job list locked.
+    pub fn set_in_use(&self, f: InUseFn) {
+        *self.in_use.write() = Some(f);
     }
 
     /// Snapshot of all jobs.
@@ -484,7 +494,8 @@ impl DownloadManager {
     }
 
     /// Cancel a job and delete its partial files. Completed files of the job
-    /// are kept.
+    /// are kept for a new download of the model, until the job is cleared
+    /// from the list ([`DownloadManager::remove_finished`]).
     pub fn cancel(&self, id: &str) {
         let (view, cleanup) = {
             let mut jobs = self.jobs.lock();
@@ -520,23 +531,43 @@ impl DownloadManager {
         self.events.on_update(&view);
     }
 
-    /// Forget finished (done, failed, cancelled) jobs. Partials of failed jobs
-    /// are deleted.
+    /// Forget finished (done, failed, cancelled) jobs. What failed and
+    /// cancelled jobs left on disk is deleted, except files that another job
+    /// or an installed model uses.
     pub fn remove_finished(&self) {
-        let removed: Vec<JobRecord> = {
+        let in_use = self.in_use.read().clone();
+        {
+            // Locked through deletion, so that a new job cannot find a file
+            // here that is about to go.
             let mut jobs = self.jobs.lock();
             let (gone, keep): (Vec<Job>, Vec<Job>) = std::mem::take(&mut *jobs)
                 .into_iter()
                 .partition(|j| j.rec.state.is_finished() && j.rt.cancel.is_none());
             *jobs = keep;
-            gone.into_iter().map(|j| j.rec).collect()
-        };
-        for rec in removed.iter().filter(|r| r.state == DownloadState::Failed) {
-            remove_partials(rec);
+            if gone.is_empty() {
+                return;
+            }
+            let (done, given_up): (Vec<Job>, Vec<Job>) = gone
+                .into_iter()
+                .partition(|j| j.rec.state == DownloadState::Done);
+            let files_of = |job: &Job| -> Vec<PathBuf> {
+                let dir = &job.rec.target_dir;
+                job.rec.files.iter().map(|f| dir.join(&f.path)).collect()
+            };
+            let wanted: HashSet<PathBuf> = jobs.iter().chain(&done).flat_map(files_of).collect();
+            for path in given_up.iter().flat_map(files_of) {
+                if wanted.contains(&path) {
+                    continue;
+                }
+                remove_partial(&path);
+                if in_use.as_ref().is_some_and(|in_use| !in_use(&path)) {
+                    if let Err(e) = util::delete_stored_file(&path, &self.storage_dir) {
+                        tracing::warn!("could not delete {}: {e}", path.display());
+                    }
+                }
+            }
         }
-        if !removed.is_empty() {
-            self.persist();
-        }
+        self.persist();
     }
 
     // -- internals ---------------------------------------------------------
@@ -1109,10 +1140,13 @@ async fn hash_prefix(
 /// Delete `.partial` and `.partial.json` files of unfinished files of a job.
 fn remove_partials(rec: &JobRecord) {
     for f in &rec.files {
-        let dest = rec.target_dir.join(&f.path);
-        let _ = std::fs::remove_file(util::with_suffix(&dest, ".partial"));
-        let _ = std::fs::remove_file(util::with_suffix(&dest, ".partial.json"));
+        remove_partial(&rec.target_dir.join(&f.path));
     }
+}
+
+fn remove_partial(dest: &Path) {
+    let _ = std::fs::remove_file(util::with_suffix(dest, ".partial"));
+    let _ = std::fs::remove_file(util::with_suffix(dest, ".partial.json"));
 }
 
 /// Bytes still to be downloaded (sizes minus what is already on disk).
@@ -1835,6 +1869,49 @@ mod tests {
         }
         fx.mgr.cancel("idle");
         assert!(!util::with_suffix(&fx.dest("m.gguf"), ".partial").exists());
+    }
+
+    #[tokio::test]
+    async fn clearing_a_cancelled_job_deletes_its_unused_complete_files() {
+        let part = data(20_000, 11);
+        let names = ["1.gguf", "2.gguf", "3.gguf", "4.gguf"];
+        let sibling = |n| (n, Some(part.len() as u64), Some(sha(&part)));
+        let fx = fixture(&names.map(sibling)).await;
+        for name in &names[..3] {
+            fx.lfs_file(name, &part).await;
+        }
+        // The last part never arrives.
+        Mock::given(path(format!("/{REPO}/resolve/{COMMIT}/4.gguf")))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+            .mount(&fx.hub)
+            .await;
+        let installed = fx.dest("2.gguf");
+        fx.mgr
+            .set_in_use(Arc::new(move |path| path == installed.as_path()));
+        let id = fx
+            .mgr
+            .start(REPO, None, names.map(String::from).to_vec())
+            .await
+            .unwrap();
+        fx.wait(&id, |j| j.current_file.as_deref() == Some("4.gguf"))
+            .await;
+        fx.mgr.cancel(&id);
+        fx.wait_idle(&id).await;
+        assert!(fx.dest("1.gguf").is_file(), "kept for a new download");
+
+        // Another job completes with one of the files.
+        let other = fx
+            .mgr
+            .start(REPO, None, vec!["3.gguf".into()])
+            .await
+            .unwrap();
+        fx.wait(&other, |j| j.state == DownloadState::Done).await;
+
+        fx.mgr.remove_finished();
+        assert!(fx.mgr.jobs().is_empty());
+        assert!(!fx.dest("1.gguf").exists());
+        assert!(fx.dest("2.gguf").is_file(), "used by an installed model");
+        assert!(fx.dest("3.gguf").is_file(), "part of a complete download");
     }
 
     #[tokio::test]

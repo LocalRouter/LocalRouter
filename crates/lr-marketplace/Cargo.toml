@@ -21,6 +21,7 @@ tokio = { workspace = true }
 parking_lot = { workspace = true }
 uuid = { workspace = true }
 dashmap = { workspace = true }
+futures = { workspace = true }
 reqwest = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
@@ -28,6 +29,7 @@ urlencoding = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3.8"
+wiremock = "0.6"
 
 [lints]
 workspace = true

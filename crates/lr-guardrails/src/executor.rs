@@ -192,7 +192,7 @@ impl ProviderExecutor {
         let text = resp_json["choices"]
             .get(0)
             .and_then(|c| c["text"].as_str())
-            .unwrap_or("")
+            .ok_or("Provider response has no completion text")?
             .to_string();
 
         // Extract logprobs if present
@@ -240,7 +240,10 @@ impl ProviderExecutor {
         let resp_json: serde_json::Value =
             serde_json::from_str(&resp_text).map_err(|e| format!("Invalid Ollama JSON: {}", e))?;
 
-        let text = resp_json["response"].as_str().unwrap_or("").to_string();
+        let text = resp_json["response"]
+            .as_str()
+            .ok_or("Ollama response has no completion text")?
+            .to_string();
 
         // Ollama doesn't return logprobs in standard /api/generate
         Ok(CompletionResponse {
@@ -322,7 +325,7 @@ impl ChatCompletionExecutor {
         let text = resp_json["choices"]
             .get(0)
             .and_then(|c| c["message"]["content"].as_str())
-            .unwrap_or("")
+            .ok_or("Chat completion response has no text")?
             .to_string();
 
         Ok(CompletionResponse {
@@ -380,6 +383,11 @@ fn parse_openai_logprobs(resp: &serde_json::Value) -> Option<LogprobsResult> {
 pub fn extract_yes_probability(logprobs: &LogprobsResult) -> Option<f32> {
     // Look at the first token's top logprobs
     let first = logprobs.tokens.first()?;
+    // A model that begins with anything else has not answered, however likely
+    // it found "no" as an alternative.
+    if !matches!(first.token.trim().to_lowercase().as_str(), "yes" | "no") {
+        return None;
+    }
 
     let mut yes_logprob: Option<f64> = None;
     let mut no_logprob: Option<f64> = None;
@@ -417,15 +425,22 @@ pub fn extract_yes_probability(logprobs: &LogprobsResult) -> Option<f32> {
     }
 }
 
+/// The first word of an answer, in lowercase.
+pub fn first_word(text: &str) -> String {
+    text.split(|c: char| !c.is_alphanumeric())
+        .find(|word| !word.is_empty())
+        .unwrap_or_default()
+        .to_lowercase()
+}
+
 /// Fallback: determine Yes/No from generated text when logprobs unavailable
 pub fn parse_yes_no_text(text: &str) -> Option<bool> {
-    let trimmed = text.trim().to_lowercase();
-    if trimmed.starts_with("yes") {
-        Some(true)
-    } else if trimmed.starts_with("no") {
-        Some(false)
-    } else {
-        debug!("Could not parse Yes/No from model output: {}", text);
-        None
+    match first_word(text).as_str() {
+        "yes" => Some(true),
+        "no" => Some(false),
+        _ => {
+            debug!("Could not parse Yes/No from model output: {}", text);
+            None
+        }
     }
 }

@@ -36,8 +36,8 @@ pub use von::{VonEmbeddedProvider, VonEmbeddedProviderFactory};
 pub struct EmbeddedModelState {
     /// Model id as clients use it (without the provider prefix).
     pub model: String,
-    /// `running`, `exited` or `failed` for models with a process; models
-    /// without one are omitted (unloaded).
+    /// The state of the model's process; models without one are omitted
+    /// (unloaded).
     pub state: lr_engines::EngineState,
     pub port: Option<u16>,
     pub idle_secs: Option<u64>,
@@ -276,6 +276,12 @@ pub(crate) fn hf_repo_cached(cache: &std::path::Path, repo: &str) -> bool {
         .unwrap_or(false)
 }
 
+struct ActiveDownload {
+    id: uuid::Uuid,
+    /// Key of the engine process that downloads.
+    key: String,
+}
+
 /// Downloads run by Local Embedded engines: a download is a network-enabled
 /// engine start whose readiness means the model is fetched and loaded; the
 /// engine is stopped afterwards and a marker records the model as
@@ -284,7 +290,9 @@ pub(crate) struct EngineDownloads {
     provider_type: &'static str,
     supervisor: Arc<lr_engines::Supervisor>,
     marker_dir: std::path::PathBuf,
-    active: parking_lot::Mutex<HashMap<String, String>>,
+    /// Running downloads by model. One that was cancelled is gone from here
+    /// (or replaced by the next download) while its task still winds down.
+    active: parking_lot::Mutex<HashMap<String, ActiveDownload>>,
     errors: parking_lot::Mutex<HashMap<String, String>>,
     /// Tests point this at a scratch hub cache.
     hub_cache_override: parking_lot::Mutex<Option<std::path::PathBuf>>,
@@ -348,30 +356,45 @@ impl EngineDownloads {
         F: FnOnce(lr_engines::EngineHandle) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Result<(), AppError>> + Send + 'static,
     {
+        let id = uuid::Uuid::new_v4();
         {
             let mut active = self.active.lock();
             if active.contains_key(model) {
                 return Ok(());
             }
-            active.insert(model.to_string(), spec.key.clone());
+            active.insert(
+                model.to_string(),
+                ActiveDownload {
+                    id,
+                    key: spec.key.clone(),
+                },
+            );
         }
         self.errors.lock().remove(model);
         let this = self.clone();
         let model = model.to_string();
-        let key = spec.key.clone();
         tokio::spawn(async move {
+            if !this.is_active(&model, id) {
+                return; // cancelled already
+            }
             let result = match this.supervisor.ensure(spec).await {
                 Ok(handle) => {
                     let lease = handle.lease();
-                    let r = after_ready(handle).await;
+                    let r = after_ready(handle.clone()).await;
                     drop(lease);
+                    this.supervisor.stop_process(&handle).await;
                     r
+                }
+                // Cancelled, or the provider was removed.
+                Err(EngineError::Stopped { .. }) => {
+                    this.finish(&model, id);
+                    return;
                 }
                 Err(e) => Err(engine_error(this.provider_type, e)),
             };
-            this.supervisor.stop(&key).await;
-            let cancelled = this.active.lock().remove(&model).is_none();
+            let cancelled = !this.finish(&model, id);
             match result {
+                Ok(()) if cancelled => {}
                 Ok(()) => {
                     let marker = this.marker(&model);
                     let written = std::fs::create_dir_all(&this.marker_dir)
@@ -395,6 +418,22 @@ impl EngineDownloads {
         Ok(())
     }
 
+    /// Whether download `id` of `model` was neither cancelled nor finished.
+    fn is_active(&self, model: &str, id: uuid::Uuid) -> bool {
+        self.active.lock().get(model).is_some_and(|d| d.id == id)
+    }
+
+    /// Forget download `id` of `model`. Returns whether it was still active,
+    /// i.e. not cancelled.
+    fn finish(&self, model: &str, id: uuid::Uuid) -> bool {
+        let mut active = self.active.lock();
+        let ours = active.get(model).is_some_and(|d| d.id == id);
+        if ours {
+            active.remove(model);
+        }
+        ours
+    }
+
     /// Test helper: record `model` as downloaded with `repo` present in a
     /// scratch hub cache under `dir`.
     #[cfg(test)]
@@ -412,9 +451,16 @@ impl EngineDownloads {
     /// Stop a running download (the partial files stay in the cache and the
     /// next download resumes them).
     pub(crate) async fn cancel(&self, model: &str) {
-        let key = self.active.lock().remove(model);
-        if let Some(key) = key {
-            self.supervisor.stop(&key).await;
+        let stopping = {
+            // Held until the process is taken down, so that the next download
+            // of the model cannot be the one that is stopped.
+            let mut active = self.active.lock();
+            active
+                .remove(model)
+                .map(|download| self.supervisor.begin_stop(&download.key))
+        };
+        if let Some(stopping) = stopping {
+            stopping.await;
         }
     }
 }
@@ -562,19 +608,86 @@ pub(crate) async fn resolve_engine(
 #[cfg(test)]
 pub(crate) fn fake_engine_path() -> Option<std::path::PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?.parent()?; // target/debug/deps -> target/debug
     let name = if cfg!(windows) {
         "lr-fake-engine.exe"
     } else {
         "lr-fake-engine"
     };
-    let path = dir.join(name);
-    path.is_file().then_some(path)
+    // The test binary is somewhere below the profile's folder
+    // (target/debug), where cargo puts programs.
+    exe.ancestors()
+        .skip(1)
+        .map(|dir| dir.join(name))
+        .find(|path| path.is_file())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    async fn wait_until(what: &str, done: impl Fn() -> bool) {
+        for _ in 0..400 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("timed out: {what}");
+    }
+
+    #[tokio::test]
+    async fn cancelled_download_ends_its_process_and_is_not_recorded() {
+        let Some(fake) = fake_engine_path() else {
+            eprintln!("skipping: lr-fake-engine not built (run the workspace tests)");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = lr_engines::Supervisor::new(dir.path());
+        let downloads = EngineDownloads::new("kev", supervisor.clone());
+        let spec = |loading_ms: &str| lr_engines::LaunchSpec {
+            key: "kev:Kev:download:m".into(),
+            label: "fake".into(),
+            program: fake.clone(),
+            args: vec![],
+            env: vec![("FAKE_LOADING_MS".into(), loading_ms.into())],
+            port: lr_engines::PortArg::Flag("--port".into()),
+            api_key_env: "ENGINE_KEY".into(),
+            ready_path: "/health".into(),
+            start_timeout: Duration::from_secs(60),
+            idle_timeout: None,
+        };
+        let start = |loading_ms: &str| {
+            downloads
+                .start("m", spec(loading_ms), |_| async { Ok(()) })
+                .unwrap()
+        };
+        let has_process = || supervisor.processes().iter().any(|p| p.pid.is_some());
+
+        start("60000");
+        wait_until("the download starts", has_process).await;
+        downloads.cancel("m").await;
+        assert!(!downloads.is_downloading("m"));
+        assert!(!has_process());
+        assert!(!downloads.marker("m").is_file());
+        assert_eq!(downloads.error("m"), None);
+
+        // Cancelled before its engine was asked for: none is started.
+        start("60000");
+        downloads.cancel("m").await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!has_process());
+
+        // Downloading again at once is not undone by the one being stopped.
+        start("60000");
+        wait_until("the download starts", has_process).await;
+        let (_, ()) = tokio::join!(downloads.cancel("m"), async { start("300") });
+        assert!(downloads.is_downloading("m"));
+        wait_until("the download ends", || !downloads.is_downloading("m")).await;
+        assert_eq!(downloads.error("m"), None);
+        assert!(downloads.marker("m").is_file());
+        wait_until("the process ends", || !has_process()).await;
+    }
 
     fn cfg(k: &str, v: &str) -> HashMap<String, String> {
         [(k.to_string(), v.to_string())].into_iter().collect()

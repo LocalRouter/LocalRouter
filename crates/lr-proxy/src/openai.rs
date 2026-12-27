@@ -6,6 +6,8 @@
 //! (model, tokens, cost inputs, previews) and reconstruct SSE streams into a
 //! full response body so streamed calls are captured like plain ones.
 
+use std::collections::BTreeMap;
+
 use serde_json::Value;
 
 use crate::wire::{RequestMeta, ResponseMeta};
@@ -96,7 +98,8 @@ pub fn reconstruct_chat_sse(raw: &str) -> (ResponseMeta, Value) {
     let mut meta = ResponseMeta::default();
     let mut content = String::new();
     // Tool calls accumulate by index: (id, name, arguments-json).
-    let mut tools: Vec<(Option<String>, String, String)> = Vec::new();
+    // Ordered by index in a map, so a sparse index never allocates a gap.
+    let mut tools: BTreeMap<u64, (Option<String>, String, String)> = BTreeMap::new();
 
     for json in crate::wire::sse_json_events(raw) {
         if meta.message_id.is_none() {
@@ -136,11 +139,8 @@ pub fn reconstruct_chat_sse(raw: &str) -> (ResponseMeta, Value) {
         }
         if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
             for call in calls {
-                let idx = call.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                if idx >= tools.len() {
-                    tools.resize_with(idx + 1, Default::default);
-                }
-                let slot = &mut tools[idx];
+                let idx = call.get("index").and_then(Value::as_u64).unwrap_or(0);
+                let slot = tools.entry(idx).or_default();
                 if let Some(id) = call.get("id").and_then(Value::as_str) {
                     slot.0 = Some(id.to_string());
                 }
@@ -160,7 +160,7 @@ pub fn reconstruct_chat_sse(raw: &str) -> (ResponseMeta, Value) {
 
     // Assemble a non-streaming-shaped body for the monitor's response view.
     let tool_calls: Vec<Value> = tools
-        .into_iter()
+        .into_values()
         .map(|(id, name, args)| {
             serde_json::json!({
                 "id": id,
@@ -275,8 +275,6 @@ pub fn parse_responses_response(body: &Value) -> ResponseMeta {
 /// streams leave terminal `output` empty, so completed items and text events are
 /// retained while the terminal envelope supplies usage and completion metadata.
 pub fn reconstruct_responses_sse(raw: &str) -> (ResponseMeta, Value) {
-    use std::collections::BTreeMap;
-
     let mut envelope = serde_json::json!({});
     let mut items: BTreeMap<u64, Value> = BTreeMap::new();
     let mut parts: BTreeMap<(u64, &'static str, u64), Value> = BTreeMap::new();
@@ -448,6 +446,31 @@ mod tests {
         assert_eq!(resp.reasoning_tokens, Some(2));
         assert_eq!(resp.stop_reason.as_deref(), Some("stop"));
         assert_eq!(resp.content_preview.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn huge_tool_call_indices_are_kept_without_allocating_the_gap() {
+        let event = |index: u64, name: &str| {
+            format!(
+                "data: {}\n\n",
+                json!({"choices":[{"delta":{"content":"x","tool_calls":[
+                    {"index":index,"id":name,"function":{"name":name,"arguments":"{}"}}
+                ]}}]})
+            )
+        };
+        let raw = [
+            event(0, "normal"),
+            event(u64::MAX, "last"),
+            event(4_000_000_000, "far"),
+        ]
+        .concat();
+        let (meta, body) = reconstruct_chat_sse(&raw);
+        assert_eq!(meta.content_preview.as_deref(), Some("xxx"));
+        let calls = body["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .unwrap();
+        let ids: Vec<_> = calls.iter().map(|c| c["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["normal", "far", "last"]);
     }
 
     #[test]

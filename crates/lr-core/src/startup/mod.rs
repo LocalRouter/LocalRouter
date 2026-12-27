@@ -877,6 +877,12 @@ pub(crate) async fn bring_up(app: &AppHandle) -> anyhow::Result<()> {
             let coding_agent_manager = Arc::new(
                 lr_coding_agents::manager::CodingAgentManager::new(coding_agents_config),
             );
+            coding_agent_manager.set_tool_approver(Arc::new(
+                lr_mcp::gateway::coding_agent_approval::FirewallToolApprover::new(
+                    app_state.mcp_gateway.firewall_manager.clone(),
+                    config_manager.clone(),
+                ),
+            ));
             // Register coding agents virtual server
             let coding_agents_vs = Arc::new(
                 lr_mcp::gateway::virtual_coding_agents::CodingAgentVirtualServer::new(

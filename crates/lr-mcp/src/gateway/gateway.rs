@@ -90,10 +90,6 @@ pub struct McpGateway {
     /// Firewall manager for tool call approval flow
     pub firewall_manager: Arc<FirewallManager>,
 
-    /// Coding agent approval manager for agent tool/question approvals
-    pub coding_agent_approval_manager:
-        Arc<super::coding_agent_approval::CodingAgentApprovalManager>,
-
     /// Sampling approval manager for user approval flow (permission=Ask).
     /// Wrapped in RwLock so it can be replaced with a shared instance from AppState.
     pub(crate) sampling_approval_manager:
@@ -238,17 +234,6 @@ impl McpGateway {
             None => Arc::new(FirewallManager::default()),
         };
 
-        // Create coding agent approval manager with broadcast support if available
-        let coding_agent_approval_manager = match &notification_broadcast {
-            Some(broadcast) => Arc::new(
-                super::coding_agent_approval::CodingAgentApprovalManager::new_with_broadcast(
-                    120,
-                    broadcast.clone(),
-                ),
-            ),
-            None => Arc::new(super::coding_agent_approval::CodingAgentApprovalManager::new(120)),
-        };
-
         // Create sampling approval manager with broadcast support if available
         let sampling_approval_manager = match &notification_broadcast {
             Some(broadcast) => Arc::new(
@@ -279,7 +264,6 @@ impl McpGateway {
             router,
             elicitation_manager,
             firewall_manager,
-            coding_agent_approval_manager,
             sampling_approval_manager: Arc::new(parking_lot::RwLock::new(
                 sampling_approval_manager,
             )),

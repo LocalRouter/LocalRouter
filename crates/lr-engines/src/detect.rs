@@ -16,6 +16,9 @@ use crate::process::host_command;
 use crate::recipes::{kev_uv_run_args, recipe, EngineRecipe, InstallKind, InstallOption, RecipeId};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// An engine is about to start from the answer, and the first run of a new
+/// executable can be slow (malware scan, cold disk).
+const HELP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// An install option plus what we know about it on this machine.
 #[derive(Debug, Clone, Serialize)]
@@ -337,13 +340,22 @@ pub(crate) async fn run_capture_env(
     args: &[&str],
     env: Vec<(String, String)>,
 ) -> Option<String> {
+    run_capture_within(PROBE_TIMEOUT, path, args, env).await
+}
+
+async fn run_capture_within(
+    timeout: Duration,
+    path: &Path,
+    args: &[&str],
+    env: Vec<(String, String)>,
+) -> Option<String> {
     let mut cmd = host_command(path, args.iter().map(|s| s.to_string()), env);
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     let child = cmd.spawn().ok()?;
-    let output = tokio::time::timeout(PROBE_TIMEOUT, child.wait_with_output())
+    let output = tokio::time::timeout(timeout, child.wait_with_output())
         .await
         .ok()?
         .ok()?;
@@ -400,34 +412,89 @@ pub fn parse_llama_help(help: &str) -> LlamaCaps {
     }
 }
 
-static LLAMA_CAPS: Mutex<Option<HashMap<PathBuf, LlamaCaps>>> = Mutex::new(None);
+/// An executable as it is on disk now: an upgrade changes the time.
+type Executable = (PathBuf, Option<std::time::SystemTime>);
 
-/// Probe (once per executable) which flags llama.cpp supports.
-pub async fn llama_capabilities(command: &EngineCommand) -> LlamaCaps {
+static LLAMA_CAPS: Mutex<Option<HashMap<Executable, LlamaCaps>>> = Mutex::new(None);
+
+/// Probe (once per executable) which flags llama.cpp supports. A probe
+/// without a usable answer is an error, not a build without flags: guessed
+/// flags would run the model without tools and with a small context.
+pub async fn llama_capabilities(command: &EngineCommand) -> Result<LlamaCaps, String> {
+    let modified = std::fs::metadata(&command.program)
+        .and_then(|m| m.modified())
+        .ok();
+    let executable = (command.program.clone(), modified);
     if let Some(caps) = LLAMA_CAPS
         .lock()
         .as_ref()
-        .and_then(|m| m.get(&command.program).copied())
+        .and_then(|m| m.get(&executable).copied())
     {
-        return caps;
+        return Ok(caps);
     }
     let mut args: Vec<&str> = command.leading_args.iter().map(String::as_str).collect();
     args.push("--help");
-    let caps = run_capture(&command.program, &args)
-        .await
-        .map(|help| parse_llama_help(&help))
-        .unwrap_or_default();
-    LLAMA_CAPS
-        .lock()
-        .get_or_insert_with(HashMap::new)
-        .insert(command.program.clone(), caps);
-    caps
+    for _ in 0..2 {
+        let help = run_capture_within(HELP_TIMEOUT, &command.program, &args, Vec::new()).await;
+        let Some(help) = help.filter(|h| h.contains("--model") || h.contains("--ctx-size")) else {
+            continue;
+        };
+        let caps = parse_llama_help(&help);
+        LLAMA_CAPS
+            .lock()
+            .get_or_insert_with(HashMap::new)
+            .insert(executable, caps);
+        return Ok(caps);
+    }
+    Err(format!(
+        "{} did not list its options when run with --help",
+        command.program.display()
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::platform::{Arch, Os};
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn llama_flags_are_probed_until_they_are_known_and_after_an_upgrade() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("llama-server");
+        let write = |script: &str, modified: u64| {
+            std::fs::write(&program, script).unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&program)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(modified))
+                .unwrap();
+        };
+        let command = EngineCommand {
+            program: program.clone(),
+            leading_args: vec![],
+            binary: "llama-server".into(),
+        };
+        // Fails on the first two calls, i.e. for one whole probe.
+        let count = dir.path().join("count");
+        write(
+            &format!(
+                "#!/bin/sh\necho x >> '{0}'\n[ $(wc -l < '{0}') -gt 2 ] || exit 1\necho '--model --jinja --fit'\n",
+                count.display()
+            ),
+            1_000,
+        );
+        assert!(llama_capabilities(&command).await.is_err());
+        let caps = llama_capabilities(&command).await.unwrap();
+        assert!(caps.jinja && caps.fit && !caps.offline);
+
+        write("#!/bin/sh\necho '--model --offline'\n", 2_000);
+        let caps = llama_capabilities(&command).await.unwrap();
+        assert!(caps.offline && !caps.jinja);
+    }
 
     fn mac() -> Platform {
         Platform {

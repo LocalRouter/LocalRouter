@@ -24,7 +24,7 @@ pub use types::{
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use regex::Regex;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -221,18 +221,7 @@ impl ContentStore {
             )?;
             let source_id = conn.last_insert_rowid();
 
-            for chunk in &chunks {
-                let source_id_str = source_id.to_string();
-                let ct = chunk.content_type.as_str();
-                conn.execute(
-                    "INSERT INTO chunks (title, content, source_id, content_type, line_start, line_end) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![chunk.title, chunk.content, source_id_str, ct, chunk.line_start as i64, chunk.line_end as i64],
-                )?;
-                conn.execute(
-                    "INSERT INTO chunks_trigram (title, content, source_id, content_type, line_start, line_end) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![chunk.title, chunk.content, source_id_str, ct, chunk.line_start as i64, chunk.line_end as i64],
-                )?;
-            }
+            Self::insert_chunks(&conn, source_id, &chunks)?;
 
             // Extract and store vocabulary
             if !content.is_empty() {
@@ -270,6 +259,109 @@ impl ContentStore {
                 Err(e)
             }
         }
+    }
+
+    fn insert_chunks(
+        conn: &Connection,
+        source_id: i64,
+        chunks: &[Chunk],
+    ) -> Result<(), ContextError> {
+        let source_id = source_id.to_string();
+        for table in ["chunks", "chunks_trigram"] {
+            let mut stmt = conn.prepare_cached(&format!(
+                "INSERT INTO {table} (title, content, source_id, content_type, line_start, line_end) VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+            ))?;
+            for chunk in chunks {
+                stmt.execute(params![
+                    chunk.title,
+                    chunk.content,
+                    source_id,
+                    chunk.content_type.as_str(),
+                    chunk.line_start as i64,
+                    chunk.line_end as i64
+                ])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Add text to the end of a source, after a blank line. A label that is
+    /// not indexed yet is created.
+    ///
+    /// Only the added text is chunked and embedded. Appends to one label from
+    /// several threads all survive.
+    pub fn append(&self, label: &str, text: &str) -> Result<(), ContextError> {
+        const SEPARATOR: &str = "\n\n";
+
+        let mut chunks = chunk::chunk_content(text);
+        let code_chunks = chunks
+            .iter()
+            .filter(|c| c.content_type == ContentType::Code)
+            .count();
+
+        let conn = self.conn.lock();
+        // Take the write lock before reading what is appended to.
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<(), ContextError> {
+            let existing: Option<(i64, String)> = conn
+                .query_row(
+                    "SELECT id, content FROM sources WHERE label = ?1",
+                    params![label],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let (source_id, first_line) = match existing {
+                Some((id, content)) => (
+                    id,
+                    content.matches('\n').count() + SEPARATOR.matches('\n').count(),
+                ),
+                None => {
+                    conn.execute("INSERT INTO sources (label) VALUES (?1)", params![label])?;
+                    (conn.last_insert_rowid(), 0)
+                }
+            };
+
+            // Chunks without a position in the text (JSON) start at line 0.
+            for chunk in chunks.iter_mut().filter(|c| c.line_start > 0) {
+                chunk.line_start += first_line;
+                chunk.line_end += first_line;
+            }
+
+            conn.execute(
+                "UPDATE sources SET
+                    content = CASE WHEN ?2 THEN content || ?3 ELSE '' END || ?4,
+                    total_lines = ?5,
+                    chunk_count = chunk_count + ?6,
+                    code_chunk_count = code_chunk_count + ?7,
+                    indexed_at = datetime('now')
+                 WHERE id = ?1",
+                params![
+                    source_id,
+                    first_line > 0,
+                    SEPARATOR,
+                    text,
+                    (first_line + text.lines().count()) as i64,
+                    chunks.len() as i64,
+                    code_chunks as i64
+                ],
+            )?;
+            Self::insert_chunks(&conn, source_id, &chunks)?;
+            Self::extract_vocabulary(&conn, text);
+            conn.execute_batch("COMMIT")?;
+            Ok(())
+        })();
+
+        if let Err(e) = result {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(e);
+        }
+        // Embedding may be slow: leave the database to others meanwhile.
+        drop(conn);
+
+        #[cfg(feature = "vector")]
+        self.index_vectors(label, &chunks);
+
+        Ok(())
     }
 
     /// Batch-index multiple items under a shared root path.
@@ -1054,6 +1146,72 @@ mod tests {
          Required parameters:\n\
          - model: The model to use\n\
          - messages: Array of message objects\n"
+    }
+
+    #[test]
+    fn append_keeps_everything_past_the_read_cap() {
+        let store = ContentStore::new().unwrap();
+        for i in 0..100 {
+            let text = format!("uniqueword{i} {}", "filler text here ".repeat(120));
+            store.append("log", &text).unwrap();
+        }
+        for i in 0..100 {
+            let results = store
+                .search(&[format!("uniqueword{i}")], 3, None, &DateRange::default())
+                .unwrap();
+            let hit = results[0]
+                .hits
+                .iter()
+                .find(|h| h.content.contains(&format!("uniqueword{i} ")))
+                .unwrap_or_else(|| panic!("uniqueword{i} was not found"));
+            // The hit's line leads to the same text.
+            let read = store
+                .read("log", Some(&hit.line_start.to_string()), Some(1))
+                .unwrap();
+            assert!(read.content.contains(&format!("uniqueword{i} ")));
+        }
+    }
+
+    #[test]
+    fn append_does_not_change_what_is_stored() {
+        let store = ContentStore::new().unwrap();
+        let long_line = "x".repeat(LONG_LINE_THRESHOLD * 3);
+        store.append("log", &long_line).unwrap();
+        store.append("log", "# Heading\n\nsecond\n").unwrap();
+        store.append("log", "third").unwrap();
+
+        let stored: String = store
+            .conn
+            .lock()
+            .query_row("SELECT content FROM sources", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            stored,
+            format!("{long_line}\n\n# Heading\n\nsecond\n\n\nthird")
+        );
+        let source = &store.list_sources(None, None).unwrap()[0];
+        assert_eq!(source.total_lines, stored.lines().count());
+    }
+
+    #[test]
+    fn appends_from_several_threads_all_survive() {
+        let store = ContentStore::new().unwrap();
+        std::thread::scope(|scope| {
+            for thread in 0..4 {
+                let store = &store;
+                scope.spawn(move || {
+                    for i in 0..10 {
+                        store.append("log", &format!("word{thread}x{i}")).unwrap();
+                    }
+                });
+            }
+        });
+        let read = store.read("log", None, Some(1000)).unwrap();
+        for thread in 0..4 {
+            for i in 0..10 {
+                assert!(read.content.contains(&format!("word{thread}x{i}")));
+            }
+        }
     }
 
     #[test]

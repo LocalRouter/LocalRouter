@@ -4,6 +4,8 @@
 //! server routes don't understand — so the proxy parses it here purely for
 //! monitor attribution. Nothing in this module mutates traffic; it only reads.
 
+use std::collections::BTreeMap;
+
 use serde_json::Value;
 
 use crate::wire::{RequestMeta, ResponseMeta};
@@ -20,6 +22,13 @@ pub fn is_messages_path(path: &str) -> bool {
     // Tolerate query strings and API-version prefixes.
     let path = path.split('?').next().unwrap_or(path);
     path == "/v1/messages" || path.ends_with("/v1/messages")
+}
+
+/// True if a path is the token count of a Messages request: the same body as
+/// a Messages call, answered with a number and never billed.
+pub fn is_count_tokens_path(path: &str) -> bool {
+    let path = path.split('?').next().unwrap_or(path);
+    path.ends_with("/v1/messages/count_tokens")
 }
 
 /// Extract request metadata from a parsed Anthropic Messages request body.
@@ -104,20 +113,16 @@ pub fn reconstruct_sse(raw: &str) -> (ResponseMeta, Value) {
         id: Option<String>,
         partial_json: String,
     }
-    fn block_at(blocks: &mut Vec<Block>, idx: usize) -> &mut Block {
-        if idx >= blocks.len() {
-            blocks.resize_with(idx + 1, Block::default);
-        }
-        &mut blocks[idx]
-    }
 
-    let mut blocks: Vec<Block> = Vec::new();
+    // An ordered map, so a sparse index from the upstream never allocates the
+    // gap before it.
+    let mut blocks: BTreeMap<u64, Block> = BTreeMap::new();
     let mut message = serde_json::Map::new();
     let mut usage = serde_json::Map::new();
     let mut meta = ResponseMeta::default();
 
     for json in crate::wire::sse_json_events(raw) {
-        let idx = json.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let idx = json.get("index").and_then(Value::as_u64).unwrap_or(0);
 
         match json.get("type").and_then(Value::as_str) {
             Some("message_start") => {
@@ -137,7 +142,7 @@ pub fn reconstruct_sse(raw: &str) -> (ResponseMeta, Value) {
             }
             Some("content_block_start") => {
                 if let Some(cb) = json.get("content_block") {
-                    let b = block_at(&mut blocks, idx);
+                    let b = blocks.entry(idx).or_default();
                     b.kind = cb
                         .get("type")
                         .and_then(Value::as_str)
@@ -149,7 +154,7 @@ pub fn reconstruct_sse(raw: &str) -> (ResponseMeta, Value) {
             }
             Some("content_block_delta") => {
                 let delta = json.get("delta");
-                let b = block_at(&mut blocks, idx);
+                let b = blocks.entry(idx).or_default();
                 if let Some(t) = delta.and_then(|d| d.get("text")).and_then(Value::as_str) {
                     b.text.push_str(t);
                 } else if let Some(t) = delta
@@ -165,6 +170,21 @@ pub fn reconstruct_sse(raw: &str) -> (ResponseMeta, Value) {
                 }
             }
             Some("message_delta") => {
+                // Counts are cumulative: with server-side tools the prompt
+                // grows after `message_start`, so a later value replaces an
+                // earlier one.
+                for (slot, key) in [
+                    (&mut meta.input_tokens, "input_tokens"),
+                    (
+                        &mut meta.cache_creation_tokens,
+                        "cache_creation_input_tokens",
+                    ),
+                    (&mut meta.cache_read_tokens, "cache_read_input_tokens"),
+                ] {
+                    if let Some(v) = usage_u64(json.get("usage"), key) {
+                        *slot = Some(v);
+                    }
+                }
                 if let Some(v) = usage_u64(json.get("usage"), "output_tokens") {
                     meta.output_tokens = Some(v);
                     usage.insert("output_tokens".into(), v.into());
@@ -194,7 +214,7 @@ pub fn reconstruct_sse(raw: &str) -> (ResponseMeta, Value) {
     let mut content_preview = String::new();
     let mut reasoning_preview = String::new();
     let content: Vec<Value> = blocks
-        .into_iter()
+        .into_values()
         .map(|b| match b.kind.as_str() {
             "thinking" => {
                 reasoning_preview.push_str(&b.text);
@@ -362,6 +382,51 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usa
         assert_eq!(body["content"][0]["thinking"], "I should be brief.");
         assert_eq!(body["content"][1]["text"], "Hey!");
         assert_eq!(body["usage"]["cache_creation_input_tokens"], 39325);
+    }
+
+    #[test]
+    fn final_cumulative_usage_replaces_the_initial_counts() {
+        let start = r#"{"type":"message_start","message":{"usage":{"input_tokens":10,"cache_creation_input_tokens":3,"cache_read_input_tokens":1}}}"#;
+        let counts = |raw: &str| {
+            let (meta, _) = reconstruct_sse(raw);
+            (
+                meta.input_tokens,
+                meta.cache_creation_tokens,
+                meta.cache_read_tokens,
+                meta.output_tokens,
+            )
+        };
+        let delta = r#"{"type":"message_delta","usage":{"input_tokens":34,"cache_creation_input_tokens":0,"cache_read_input_tokens":5,"output_tokens":42}}"#;
+        let raw = format!("data: {start}\n\ndata: {delta}\n\n");
+        assert_eq!(counts(&raw), (Some(34), Some(0), Some(5), Some(42)));
+        let (_, body) = reconstruct_sse(&raw);
+        assert_eq!(body["usage"]["input_tokens"], 34);
+
+        // A field the last event leaves out keeps its first value.
+        let delta = r#"{"type":"message_delta","usage":{"input_tokens":null,"output_tokens":42}}"#;
+        let raw = format!("data: {start}\n\ndata: {delta}\n\n");
+        assert_eq!(counts(&raw), (Some(10), Some(3), Some(1), Some(42)));
+    }
+
+    #[test]
+    fn huge_block_indices_are_kept_without_allocating_the_gap() {
+        let event = |index: u64, text: &str| {
+            format!(
+                "data: {}\n\n",
+                json!({"type":"content_block_delta","index":index,"delta":{"text":text}})
+            )
+        };
+        let raw = [
+            event(0, "normal"),
+            event(u64::MAX, "last"),
+            event(4_000_000_000, "far"),
+        ]
+        .concat();
+        let (meta, body) = reconstruct_sse(&raw);
+        assert_eq!(meta.content_preview.as_deref(), Some("normalfarlast"));
+        let blocks = body["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0]["text"], "normal");
     }
 
     #[test]

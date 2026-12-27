@@ -258,15 +258,13 @@ impl GraniteGuardianModel {
         let trimmed = text.trim().to_lowercase();
 
         // Check for <score>Yes</score> format
-        if let Some(start) = trimmed.find("<score>") {
-            if let Some(end) = trimmed.find("</score>") {
-                let score_text = &trimmed[start + 7..end].trim().to_lowercase();
-                return score_text == "yes";
-            }
-        }
+        let score = trimmed
+            .split_once("<score>")
+            .and_then(|(_, rest)| rest.split_once("</score>"))
+            .map(|(score, _)| score);
 
-        // Fallback to simple Yes/No — default to unsafe (fail-closed)
-        match executor::parse_yes_no_text(text) {
+        // Otherwise a simple Yes/No — default to unsafe (fail-closed)
+        match executor::parse_yes_no_text(score.unwrap_or(&trimmed)) {
             Some(v) => v,
             None => {
                 warn!(
@@ -350,38 +348,16 @@ impl SafetyModel for GraniteGuardianModel {
 
         let results = futures::future::join_all(futures).await;
 
-        let mut flagged = Vec::new();
-        let mut raw_parts = Vec::new();
-
-        for (i, result) in results.into_iter().enumerate() {
-            let label = categories[i].native_label;
-            match result {
-                Ok(Some(f)) => {
-                    raw_parts.push(format!(
-                        "{}: UNSAFE ({:.2})",
-                        label,
-                        f.confidence.unwrap_or(0.0)
-                    ));
-                    flagged.push(f);
-                }
-                Ok(None) => {
-                    raw_parts.push(format!("{}: safe", label));
-                }
-                Err(e) => {
-                    raw_parts.push(format!("{}: error ({})", label, e));
-                }
-            }
-        }
-
-        let is_safe = flagged.is_empty();
+        let labels = categories.iter().map(|cat| cat.native_label);
+        let (flagged, raw_output) = super::combine_category_checks(labels.zip(results))?;
 
         Ok(SafetyVerdict {
             model_id: self.model_id.clone(),
             model_label: None,
-            is_safe,
+            is_safe: flagged.is_empty(),
             flagged_categories: flagged,
             confidence: None,
-            raw_output: raw_parts.join("\n"),
+            raw_output,
             check_duration_ms: start.elapsed().as_millis() as u64,
         })
     }
@@ -409,6 +385,9 @@ mod tests {
 
         assert!(model.parse_granite_text("<score>Yes</score>"));
         assert!(!model.parse_granite_text("<score>No</score>"));
+        for no_score in ["<score></score>", "<score>?</score>", "</score><score>"] {
+            assert!(model.parse_granite_text(no_score), "{no_score}");
+        }
         assert!(model.parse_granite_text("Yes"));
         assert!(!model.parse_granite_text("No"));
     }

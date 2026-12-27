@@ -302,7 +302,11 @@ impl Drop for LayaEmbeddedProvider {
         let supervisor = self.supervisor.clone();
         let key = self.spec_key();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move { supervisor.stop(&key).await });
+            handle.spawn(async move {
+                supervisor.stop(&key).await;
+                // Its downloads.
+                supervisor.stop_prefix(&format!("{key}:")).await;
+            });
         }
     }
 }

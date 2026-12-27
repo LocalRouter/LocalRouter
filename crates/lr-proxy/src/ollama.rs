@@ -133,6 +133,7 @@ pub fn parse_response(endpoint: OllamaEndpoint, body: &Value) -> ResponseMeta {
 pub fn reconstruct_ndjson(endpoint: OllamaEndpoint, raw: &str) -> (ResponseMeta, Value) {
     let mut content = String::new();
     let mut thinking = String::new();
+    let mut tool_calls: Vec<Value> = Vec::new();
     let mut last_complete: Option<Value> = None;
     let mut any: Option<Value> = None;
 
@@ -156,6 +157,10 @@ pub fn reconstruct_ndjson(endpoint: OllamaEndpoint, raw: &str) -> (ResponseMeta,
         if let Some(t) = think {
             thinking.push_str(t);
         }
+        // Ollama sends each call whole, never as argument deltas.
+        if let Some(calls) = obj.pointer("/message/tool_calls").and_then(Value::as_array) {
+            tool_calls.extend(calls.iter().cloned());
+        }
         if obj.get("done").and_then(Value::as_bool).unwrap_or(false) {
             last_complete = Some(obj.clone());
         }
@@ -171,7 +176,7 @@ pub fn reconstruct_ndjson(endpoint: OllamaEndpoint, raw: &str) -> (ResponseMeta,
     }
 
     // Assemble a body shaped like the non-streaming response.
-    let body = match endpoint {
+    let mut body = match endpoint {
         OllamaEndpoint::Chat => json!({
             "model": meta.model,
             "message": { "role": "assistant", "content": content },
@@ -189,6 +194,16 @@ pub fn reconstruct_ndjson(endpoint: OllamaEndpoint, raw: &str) -> (ResponseMeta,
             "eval_count": meta.output_tokens,
         }),
     };
+    let message = match endpoint {
+        OllamaEndpoint::Chat => &mut body["message"],
+        OllamaEndpoint::Generate => &mut body,
+    };
+    if !thinking.is_empty() {
+        message["thinking"] = thinking.into();
+    }
+    if endpoint == OllamaEndpoint::Chat && !tool_calls.is_empty() {
+        message["tool_calls"] = tool_calls.into();
+    }
     (meta, body)
 }
 
@@ -271,8 +286,38 @@ mod tests {
             "{\"message\":{\"thinking\":\"hmm \",\"content\":\"\"},\"done\":false}\n",
             "{\"message\":{\"thinking\":\"ok\",\"content\":\"Hi\"},\"done\":true,\"eval_count\":3}\n",
         );
-        let (meta, _) = reconstruct_ndjson(OllamaEndpoint::Chat, raw);
+        let (meta, body) = reconstruct_ndjson(OllamaEndpoint::Chat, raw);
         assert_eq!(meta.reasoning_preview.as_deref(), Some("hmm ok"));
         assert_eq!(meta.content_preview.as_deref(), Some("Hi"));
+        assert_eq!(body["message"]["thinking"], "hmm ok");
+        assert!(body["message"].get("tool_calls").is_none());
+
+        let raw = "{\"thinking\":\"hmm\",\"response\":\"Hi\",\"done\":true}\n";
+        let (_, body) = reconstruct_ndjson(OllamaEndpoint::Generate, raw);
+        assert_eq!(body["thinking"], "hmm");
+    }
+
+    #[test]
+    fn keeps_streamed_tool_calls_in_order() {
+        let call = |name: &str| json!({"function": {"name": name, "arguments": {"city": "Bern"}}});
+        let line = |calls: Value| {
+            format!(
+                "{}\n",
+                json!({"model": "llama3", "message": {"role": "assistant", "content": "", "tool_calls": calls}, "done": false})
+            )
+        };
+        let raw = [
+            line(json!([call("weather")])),
+            line(json!([call("time")])),
+            "{\"model\":\"llama3\",\"message\":{\"content\":\"\"},\"done\":true,\"prompt_eval_count\":26,\"eval_count\":8}\n"
+                .to_string(),
+        ]
+        .concat();
+        let (meta, body) = reconstruct_ndjson(OllamaEndpoint::Chat, &raw);
+        assert_eq!(
+            body["message"]["tool_calls"],
+            json!([call("weather"), call("time")])
+        );
+        assert_eq!((meta.input_tokens, meta.output_tokens), (Some(26), Some(8)));
     }
 }

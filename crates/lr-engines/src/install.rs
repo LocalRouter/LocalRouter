@@ -11,13 +11,15 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use serde::Serialize;
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
 use crate::download::{run_download, DownloadError, DownloadJob, GITHUB_API};
 use crate::platform::{Os, Platform};
-use crate::process::host_command;
+use crate::process::{for_each_line, host_command, stop_tree};
 use crate::recipes::{recipe, InstallKind, RecipeId};
+
+/// How long a cancelled command may take to end before it is killed.
+const CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -233,17 +235,13 @@ async fn run(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("could not start {}: {e}", shell.display()))?;
-    let pid = child.id();
 
     let pipe = |reader: Option<Box<dyn tokio::io::AsyncRead + Send + Unpin>>, stream| {
         let sink = sink.clone();
         let id = run_id.to_string();
         tokio::spawn(async move {
             let Some(reader) = reader else { return };
-            let mut lines = BufReader::new(reader).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                sink.on_line(&id, stream, &line);
-            }
+            for_each_line(reader, |line| sink.on_line(&id, stream, line)).await;
         })
     };
     let out = pipe(
@@ -264,7 +262,7 @@ async fn run(
     let status = tokio::select! {
         status = child.wait() => status.map_err(|e| e.to_string())?,
         _ = token.cancelled() => {
-            kill_tree(pid, &mut child).await;
+            stop_tree(&mut child, CANCEL_GRACE).await;
             let _ = out.await;
             let _ = err.await;
             return Ok(None);
@@ -273,34 +271,6 @@ async fn run(
     let _ = out.await;
     let _ = err.await;
     Ok(status.code())
-}
-
-/// Kill the install and everything it started.
-async fn kill_tree(pid: Option<u32>, child: &mut tokio::process::Child) {
-    #[cfg(unix)]
-    if let Some(pid) = pid {
-        // The child leads its own process group (process_group(0)).
-        unsafe {
-            libc::killpg(pid as libc::pid_t, libc::SIGTERM);
-        }
-        if tokio::time::timeout(std::time::Duration::from_secs(3), child.wait())
-            .await
-            .is_ok()
-        {
-            return;
-        }
-        unsafe {
-            libc::killpg(pid as libc::pid_t, libc::SIGKILL);
-        }
-    }
-    #[cfg(windows)]
-    if let Some(pid) = pid {
-        let _ = tokio::process::Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &pid.to_string()])
-            .output()
-            .await;
-    }
-    let _ = child.kill().await;
 }
 
 #[cfg(test)]
@@ -365,6 +335,22 @@ mod tests {
         assert!(lines.contains(&(OutputStream::Stdout, "hello".to_string())));
         assert!(lines.contains(&(OutputStream::Stderr, "oops".to_string())));
         assert_eq!(*sink.finished.lock(), Some((Some(3), false)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_that_is_not_utf8_does_not_end_the_command() {
+        let runner = InstallRunner::new();
+        let sink = Arc::new(Collect::default());
+        runner.run_shell(
+            r"printf '\377\n'; sleep 0.2; echo after".to_string(),
+            Os::Linux,
+            sink.clone(),
+        );
+        wait(&sink).await;
+        let lines = sink.lines.lock().clone();
+        assert!(lines.contains(&(OutputStream::Stdout, "after".to_string())));
+        assert_eq!(*sink.finished.lock(), Some((Some(0), false)));
     }
 
     #[cfg(unix)]

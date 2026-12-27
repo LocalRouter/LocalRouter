@@ -328,7 +328,6 @@ pub static TABLE: &[CommandSpec] = command_table! {
         crate::control::commands::cancel_elicitation,
         crate::control::commands_push_relay::list_pending_push_approvals,
         crate::control::commands_push_relay::submit_push_approval,
-        crate::control::commands_coding_agents::submit_coding_agent_approval,
         crate::control::commands_monitor::set_monitor_intercept_rule,
         crate::control::approvals::list_pending_approvals,
     }

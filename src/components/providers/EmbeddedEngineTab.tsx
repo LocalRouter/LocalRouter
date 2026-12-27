@@ -568,7 +568,7 @@ export function EmbeddedEngineTab({ providerType, instanceName, binaryPath }: Em
                       <ScrollText className="mr-1 h-4 w-4" />
                       Logs
                     </Button>
-                    {p.state === "running" && (
+                    {(p.state === "running" || p.state === "starting") && (
                       <Button variant="outline" size="sm" onClick={() => stop(p.key)}>
                         <Square className="mr-1 h-4 w-4" />
                         Stop
@@ -576,7 +576,7 @@ export function EmbeddedEngineTab({ providerType, instanceName, binaryPath }: Em
                     )}
                   </div>
                 </div>
-                {p.last_error && p.state !== "running" && (
+                {p.last_error && (p.state === "failed" || p.state === "exited") && (
                   <p className="whitespace-pre-wrap break-words text-xs text-red-500">
                     {p.last_error}
                   </p>

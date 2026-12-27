@@ -30,7 +30,7 @@ impl Drop for CancellationGuard {
     }
 }
 
-/// What a [`TappedBody`] captured of a response body.
+/// What was captured of a response body.
 ///
 /// When the whole body fit, `bytes` holds all of it and `tail` is empty.
 /// Otherwise `bytes` is the head, `omitted` bytes after it were not kept, and
@@ -160,6 +160,78 @@ impl Tail {
     }
 }
 
+/// Collects a bounded copy of a response as it passes: the first `cap` bytes
+/// and, [`with_tail`](Self::with_tail), its end and the usage it reports.
+pub(crate) struct ResponseCapture {
+    head: Vec<u8>,
+    cap: usize,
+    tail: Option<Tail>,
+    usage: Option<crate::usage_stream::UsageScanner>,
+}
+
+impl ResponseCapture {
+    fn head_only(cap: usize) -> Self {
+        Self {
+            head: Vec::new(),
+            cap,
+            tail: None,
+            usage: None,
+        }
+    }
+
+    /// Keep the end of the response too; at most `cap` + [`TAIL_LINE_CAP`] +
+    /// [`TAIL_CAP`] bytes plus one push are held.
+    pub(crate) fn with_tail(cap: usize) -> Self {
+        Self::with_tail_limits(cap, TAIL_CAP, TAIL_LINE_CAP)
+    }
+
+    fn with_tail_limits(cap: usize, tail_cap: usize, line_cap: usize) -> Self {
+        Self {
+            tail: (tail_cap > 0).then(|| Tail::new(tail_cap, line_cap)),
+            // The terminal event may outgrow the end: its usage is read as
+            // it passes.
+            usage: Some(crate::usage_stream::UsageScanner::new()),
+            ..Self::head_only(cap)
+        }
+    }
+
+    pub(crate) fn push(&mut self, data: &[u8]) {
+        if let Some(usage) = &mut self.usage {
+            usage.push(data);
+        }
+        let take = self.cap.saturating_sub(self.head.len()).min(data.len());
+        if take > 0 {
+            self.head.extend_from_slice(&data[..take]);
+        }
+        if let Some(tail) = &mut self.tail {
+            if take < data.len() {
+                tail.push(&data[take..]);
+            }
+        }
+    }
+
+    pub(crate) fn finish(self, error: Option<String>) -> Capture {
+        let mut bytes = self.head;
+        let (mut tail, omitted) = match self.tail {
+            Some(tail) => tail.into_parts(),
+            None => (Vec::new(), 0),
+        };
+        if omitted == 0 {
+            // Nothing omitted: head and tail are the whole body.
+            bytes.append(&mut tail);
+        }
+        Capture {
+            bytes,
+            error,
+            tail,
+            omitted,
+            usage: self
+                .usage
+                .and_then(crate::usage_stream::UsageScanner::finish),
+        }
+    }
+}
+
 type Completion = Box<dyn FnOnce(Capture) + Send>;
 
 /// Wraps an inner body, teeing data frames into a bounded capture: the first
@@ -167,10 +239,7 @@ type Completion = Box<dyn FnOnce(Capture) + Send>;
 /// When the inner body ends, `on_end` is invoked exactly once.
 pub struct TappedBody<B> {
     inner: Option<B>,
-    buf: Vec<u8>,
-    cap: usize,
-    tail: Option<Tail>,
-    usage: Option<crate::usage_stream::UsageScanner>,
+    capture: ResponseCapture,
     finished: bool,
     on_end: Option<Completion>,
 }
@@ -181,13 +250,17 @@ impl<B> TappedBody<B> {
     where
         B: Body,
     {
+        Self::capturing(inner, ResponseCapture::head_only(cap), on_end)
+    }
+
+    fn capturing(inner: B, capture: ResponseCapture, on_end: Completion) -> Self
+    where
+        B: Body,
+    {
         let finished = inner.is_end_stream();
         Self {
             inner: Some(inner),
-            buf: Vec::new(),
-            cap,
-            tail: None,
-            usage: None,
+            capture,
             finished,
             on_end: Some(on_end),
         }
@@ -213,57 +286,23 @@ impl<B> TappedBody<B> {
     where
         B: Body,
     {
-        let mut tapped = Self::new(inner, cap, on_end);
-        tapped.tail = (tail_cap > 0).then(|| Tail::new(tail_cap, line_cap));
-        // The terminal event may outgrow the end: its usage is read as it
-        // passes.
-        tapped.usage = Some(crate::usage_stream::UsageScanner::new());
-        tapped
-    }
-
-    fn record(&mut self, data: &[u8]) {
-        if let Some(usage) = &mut self.usage {
-            usage.push(data);
-        }
-        let take = self.cap.saturating_sub(self.buf.len()).min(data.len());
-        if take > 0 {
-            self.buf.extend_from_slice(&data[..take]);
-        }
-        if let Some(tail) = &mut self.tail {
-            if take < data.len() {
-                tail.push(&data[take..]);
-            }
-        }
+        Self::capturing(
+            inner,
+            ResponseCapture::with_tail_limits(cap, tail_cap, line_cap),
+            on_end,
+        )
     }
 
     fn fire(&mut self, error: Option<String>) {
         if let Some(cb) = self.on_end.take() {
-            let mut bytes = std::mem::take(&mut self.buf);
-            let (mut tail, omitted) = match self.tail.take() {
-                Some(tail) => tail.into_parts(),
-                None => (Vec::new(), 0),
-            };
-            if omitted == 0 {
-                // Nothing omitted: head and tail are the whole body.
-                bytes.append(&mut tail);
-            }
-            let usage = self
-                .usage
-                .take()
-                .and_then(crate::usage_stream::UsageScanner::finish);
-            cb(Capture {
-                bytes,
-                error,
-                tail,
-                omitted,
-                usage,
-            });
+            let capture = std::mem::replace(&mut self.capture, ResponseCapture::head_only(0));
+            cb(capture.finish(error));
         }
     }
 
     #[cfg(test)]
     fn max_tail_held(&self) -> usize {
-        self.tail.as_ref().map_or(0, |t| t.max_held)
+        self.capture.tail.as_ref().map_or(0, |t| t.max_held)
     }
 }
 
@@ -284,7 +323,7 @@ where
                 if let Some(data) = frame.data_ref() {
                     // A cheap clone of the shared bytes, to borrow `self`.
                     let data = data.clone();
-                    self.record(&data);
+                    self.capture.push(&data);
                 }
                 if self.inner.as_ref().is_some_and(Body::is_end_stream) {
                     self.finished = true;

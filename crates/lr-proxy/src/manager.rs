@@ -1,11 +1,10 @@
 //! Proxy lifecycle: build the shared context and run the accept loop.
 
 use std::future::Future;
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use rustls::RootCertStore;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 
 use crate::cert::CertAuthority;
 use crate::error::ProxyError;
@@ -109,20 +108,10 @@ impl ProxyManager {
                     tracing::info!("proxy accept loop shutting down");
                     break;
                 }
-                accepted = listener.accept() => {
-                    match accepted {
-                        Ok((stream, peer)) => self.spawn_conn(stream, peer),
-                        Err(e) => {
-                            tracing::warn!("proxy accept error: {e}");
-                        }
-                    }
+                (stream, _peer) = crate::accept::accept(&listener) => {
+                    tokio::spawn(handle_connection(stream, self.ctx.clone()));
                 }
             }
         }
-    }
-
-    fn spawn_conn(&self, stream: TcpStream, _peer: SocketAddr) {
-        let ctx = self.ctx.clone();
-        tokio::spawn(handle_connection(stream, ctx));
     }
 }
