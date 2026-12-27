@@ -34,35 +34,12 @@
 
 ## Install
 
+Download the installer for macOS, Windows or Linux from
+[localrouter.ai/download](https://localrouter.ai/download). DMG, NSIS, MSI,
+AppImage, `.deb`, `.rpm`, `.flatpak` and `.snap` builds are attached to every
+[release](https://github.com/LocalRouter/LocalRouter/releases).
+
 ```bash
-# macOS
-brew install --cask localrouter/tap/localrouter
-
-# Windows
-winget install LocalRouter.LocalRouter
-scoop bucket add localrouter https://github.com/LocalRouter/homebrew-tap
-scoop install localrouter
-
-# Arch
-yay -S localrouter-bin
-
-# Debian / Ubuntu
-curl -fsSL https://packages.localrouter.ai/localrouter.asc \
-  | sudo tee /etc/apt/keyrings/localrouter.asc > /dev/null
-echo "deb [signed-by=/etc/apt/keyrings/localrouter.asc] https://packages.localrouter.ai/apt stable main" \
-  | sudo tee /etc/apt/sources.list.d/localrouter.list
-sudo apt update && sudo apt install localrouter
-
-# Fedora / RHEL
-sudo dnf config-manager --add-repo https://packages.localrouter.ai/yum/localrouter.repo
-sudo dnf install localrouter
-
-# Flatpak (LocalRouter's own repo — like a Homebrew tap)
-flatpak install --from https://packages.localrouter.ai/flatpak/localrouter.flatpakref
-
-# Snap
-sudo snap install localrouter --classic
-
 # Nix (flake, x86_64-linux / aarch64-linux)
 nix run github:LocalRouter/LocalRouter               # try it without installing
 nix profile install github:LocalRouter/LocalRouter
@@ -71,15 +48,10 @@ nix profile install github:LocalRouter/LocalRouter
 docker pull ghcr.io/localrouter/localrouter:latest-server
 ```
 
-Or download an installer directly from
-[localrouter.ai/download](https://localrouter.ai/download) — DMG, MSI, NSIS,
-`.deb`, `.rpm`, AppImage, `.flatpak` and `.snap` builds are attached to every
-[release](https://github.com/LocalRouter/LocalRouter/releases).
-
-When LocalRouter is installed through a package manager it detects this and
-disables its built-in updater, so upgrades always flow through the channel you
-installed from. See [`packaging/`](packaging/README.md) for how each channel is
-published.
+The app updates itself when it was installed from the DMG, an installer or the
+AppImage. A `.deb`, `.rpm`, `.flatpak` or `.snap` install tells you about new
+versions, and you download them. Nix and Docker upgrade the usual way. See
+[`packaging/`](packaging/README.md) for the package managers.
 
 The gateway can keep running without the app: **Settings → Servers → Install as
 background service**. A server can also run on another machine (`localrouterd`),

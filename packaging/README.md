@@ -8,9 +8,12 @@ these choices.
 
 ## Channels
 
-Every channel publishes automatically from `.github/workflows/release.yml`.
-The differences are only in *where* the release lands and whether a third
-party reviews it afterwards.
+`.github/workflows/release.yml` renders every channel. A channel whose
+credentials are missing is skipped without failing the release, so look at the
+channel itself before you tell users about it. **Nix, Docker and the release
+assets are live. The other channels are not set up yet** (see One-time setup),
+and nothing that users read may offer them until they are: the main README, the
+docs and the app's Updates tab.
 
 | Channel | Serves | Publishes to | Third-party gate |
 |---|---|---|---|
@@ -157,7 +160,7 @@ As a flake input (NixOS or home-manager):
 ```
 
 Flake-input users upgrade with `nix flake update localrouter` and a rebuild.
-macOS is not offered through Nix; use the Homebrew cask there.
+macOS is not offered through Nix; use the DMG there.
 
 ## Not used, and why
 
@@ -219,9 +222,20 @@ the bundle it placed, and an in-place self-update leaves the cask permanently
 "outdated" while the next `brew upgrade` overwrites whatever the app installed.
 
 `crates/lr-utils/src/install_source.rs` detects the owning package manager and
-`src-tauri/src/updater/mod.rs` refuses to run the timer when one is found. The
-Updates settings tab then shows the correct upgrade command instead of a dead
-"Check for updates" button.
+`src-tauri/src/updater/mod.rs` refuses to replace the app when one is found. The
+Updates settings tab then shows the correct upgrade command instead of an
+install button.
+
+A `.deb`, `.rpm`, Flatpak or Snap install comes from the release assets while its
+repository does not exist, so no command can upgrade it. The app then only looks
+for new versions and points to the download (`InstallSource::is_notify_only`).
+When a repository goes live, remove its source from `is_notify_only`, give it an
+`upgrade_command`, and add it to the main README.
+
+On Windows the updater needs the installer that was used: an `.exe` over an
+`.msi` install would first ask to uninstall it. `latest.json` has an entry for
+each (`scripts/create-latest-json.py`). An `.msi` update needs somebody to
+confirm it, so it is never installed unattended.
 
 Detection order matters and is tested: live runtime signals (`APPIMAGE`,
 `/.flatpak-info`, `$SNAP`) are checked **before** the
