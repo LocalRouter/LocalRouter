@@ -23,7 +23,7 @@ import { Switch } from "@/components/ui/switch"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 
 import { buildMcpAuthUpdate, getMcpAuthMethod, retainedMcpTransportHeaders, type McpAuthMethod, type McpAuthConfig, type OAuthEndpoints } from "@/utils/mcp-auth-update"
-import { resolveMcpCreateTransport } from "@/utils/mcp-create-transport"
+import { joinCommand, resolveMcpCreateTransport, resolveTemplateCommand } from "@/utils/mcp-create-transport"
 import { resolveMcpTemplateUrl } from "@/utils/mcp-template-url"
 import { Checkbox } from "@/components/ui/checkbox"
 import type { McpOAuthDiscovery, DiscoverMcpOAuthEndpointsParams, UpdateMcpServerParams } from "@/types/tauri-commands"
@@ -566,8 +566,11 @@ export function McpServersPanel({
     setSelectedSource(null)
     const tc = server.transport_config as Record<string, unknown>
     const nextTransport = server.transport === "Stdio" ? "Stdio" : "Sse"
-    const nextCommand = nextTransport === "Stdio"
-      ? [tc.command as string || "", ...((tc.args as string[]) || [])].join(" ") : ""
+    const legacyArgs = (tc.args as string[] | undefined) ?? []
+    // With separate arguments the command is a program; without, a whole command line.
+    const nextCommand = nextTransport !== "Stdio" ? ""
+      : legacyArgs.length > 0 ? joinCommand([tc.command as string || "", ...legacyArgs])
+      : tc.command as string || ""
     const nextUrl = nextTransport === "Sse" ? (tc.url as string || "") : ""
     const nextEnv = nextTransport === "Stdio" ? (tc.env as Record<string, string> || {}) : {}
     const nextCwd = nextTransport === "Stdio" ? (tc.cwd as string || "") : ""
@@ -1463,17 +1466,7 @@ export function McpServersPanel({
                 <div>
                   <label className="block text-xs font-medium text-muted-foreground mb-1">Command</label>
                   <code className="block text-xs bg-muted rounded p-2 break-all text-muted-foreground">
-                    {(() => {
-                      const t = selectedSource.template!
-                      let args = [...(t.args || [])]
-                      t.fields?.forEach(f => {
-                        if (f.type === "arg") {
-                          const val = templateFieldValues[f.id]
-                          if (val) args = args.map(a => a.includes(`{{${f.id}}}`) ? a.replace(`{{${f.id}}}`, val) : a)
-                        }
-                      })
-                      return [t.command, ...args].join(" ")
-                    })()}
+                    {resolveTemplateCommand(selectedSource.template, templateFieldValues, { showPlaceholders: true })}
                   </code>
                 </div>
               )}
