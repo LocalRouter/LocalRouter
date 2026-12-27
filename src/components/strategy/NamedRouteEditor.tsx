@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import {
   Card,
@@ -19,9 +19,9 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
+import { listenSafe } from '@/hooks/useTauriListener'
 import { RoutingPolicyEditor } from './RoutingPolicyEditor'
 import type {
-  AutoModelConfig,
   GetNamedRouteParams,
   MutateNamedRouteParams,
   NamedRouteAction,
@@ -31,13 +31,11 @@ import type {
 export function NamedRouteEditor({
   strategyId,
   clientId,
-  autoConfig,
   onUpdate,
   readOnly = false,
 }: {
   strategyId: string
   clientId?: string
-  autoConfig: AutoModelConfig
   onUpdate: () => void
   readOnly?: boolean
 }) {
@@ -45,34 +43,39 @@ export function NamedRouteEditor({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [label, setLabel] = useState('')
-  const [snapshotText, setSnapshotText] = useState('')
+  // The text while it is edited, and the saved draft it started from.
+  const [edit, setEdit] = useState<{ text: string; base: string } | null>(null)
   const [confirm, setConfirm] = useState<NamedRouteAction | null>(null)
-  const activeKey = JSON.stringify(autoConfig)
-  useEffect(() => {
-    let live = true
-    setStatus(null)
+  // Only the latest answer counts.
+  const request = useRef(0)
+  const load = () => {
+    const current = ++request.current
     setError(null)
     void invoke<NamedRouteStatus>('get_named_route', {
       strategyId,
     } satisfies GetNamedRouteParams)
       .then((value) => {
-        if (live) setStatus(value)
+        if (current === request.current) setStatus(value)
       })
       .catch((error) => {
-        if (live) setError(String(error))
+        if (current === request.current) setError(String(error))
       })
-    return () => {
-      live = false
-    }
-  }, [strategyId, activeKey])
-  const savedDraftKey = JSON.stringify(status?.versions.draft ?? null)
+  }
   useEffect(() => {
-    setSnapshotText(
-      status?.versions.draft
-        ? JSON.stringify(status.versions.draft, null, 2)
-        : '',
-    )
-  }, [savedDraftKey])
+    setStatus(null)
+    setEdit(null)
+    load()
+    // The fingerprint covers the whole strategy, so any change makes it outdated.
+    const changes = listenSafe('strategies-changed', load)
+    return () => {
+      request.current++
+      changes.cleanup()
+    }
+  }, [strategyId])
+  const savedText = status?.versions.draft
+    ? JSON.stringify(status.versions.draft, null, 2)
+    : ''
+  const snapshotText = edit?.text ?? savedText
   async function mutate(operation: NamedRouteAction) {
     if (!status) return
     setBusy(true)
@@ -83,6 +86,7 @@ export function NamedRouteEditor({
         expectedFingerprint: status.fingerprint,
         operation,
       } satisfies MutateNamedRouteParams)
+      request.current++
       setStatus(value)
       onUpdate()
     } catch (error) {
@@ -141,14 +145,7 @@ export function NamedRouteEditor({
               <Button
                 variant="outline"
                 disabled={busy}
-                onClick={() => {
-                  setError(null)
-                  void invoke<NamedRouteStatus>('get_named_route', {
-                    strategyId,
-                  } satisfies GetNamedRouteParams)
-                    .then(setStatus)
-                    .catch((error) => setError(String(error)))
-                }}
+                onClick={load}
               >
                 Reload
               </Button>
@@ -204,16 +201,29 @@ export function NamedRouteEditor({
                     aria-label="Draft routing snapshot JSON"
                     className="w-full min-h-48 rounded-md border bg-background p-3 font-mono text-xs"
                     value={snapshotText}
-                    onChange={(event) => setSnapshotText(event.target.value)}
+                    onChange={(event) =>
+                      setEdit({
+                        text: event.target.value,
+                        base: edit?.base ?? savedText,
+                      })
+                    }
                     disabled={readOnly || busy}
                   />
+                  {edit && edit.base !== savedText && (
+                    <p role="status" className="text-xs text-amber-600">
+                      The saved draft has changed since you began to edit it
+                      here. Saving replaces it.
+                    </p>
+                  )}
                   <Button
                     variant="outline"
                     disabled={readOnly || busy}
                     onClick={() => {
                       try {
                         const snapshot = JSON.parse(snapshotText)
-                        action({ action: 'save_draft', snapshot })
+                        void mutate({ action: 'save_draft', snapshot })
+                          .then(() => setEdit(null))
+                          .catch(() => {})
                       } catch (error) {
                         setError(String(error))
                       }
@@ -221,6 +231,15 @@ export function NamedRouteEditor({
                   >
                     Save complete draft
                   </Button>
+                  {edit && (
+                    <Button
+                      variant="ghost"
+                      disabled={busy}
+                      onClick={() => setEdit(null)}
+                    >
+                      Undo edit
+                    </Button>
+                  )}
                 </details>
                 <p className="text-xs text-muted-foreground">
                   Save policy edits before publishing. Publication uses the
@@ -332,6 +351,7 @@ export function NamedRouteEditor({
             <AlertDialogCancel>Cancel</AlertDialogCancel>
             <AlertDialogAction
               onClick={() => {
+                if (confirm?.action === 'discard_draft') setEdit(null)
                 if (confirm) action(confirm)
                 setConfirm(null)
               }}

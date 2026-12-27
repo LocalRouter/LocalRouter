@@ -22,6 +22,7 @@ import { AdaptiveRoutingEditor } from '@/components/strategy/AdaptiveRoutingEdit
 import { useState, useEffect, useCallback, useRef } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { listenSafe } from "@/hooks/useTauriListener"
+import { usePendingSave } from "@/hooks/use-pending-save"
 import { toast } from "sonner"
 import { Bot, Coins, Gauge, Loader2, ShieldCheck } from "lucide-react"
 import { useIncrementalModels } from "@/hooks/useIncrementalModels"
@@ -38,7 +39,7 @@ import { ProxyAllowedModels } from "@/components/client/ProxyAllowedModels"
 import { InfoTooltip } from "@/components/ui/info-tooltip"
 import { PermissionStateButton } from "@/components/permissions"
 import type { ModelPricingInfo } from "@/components/strategy/DragThresholdModelSelector"
-import type { FreeTierKind, ModelFreeTierInfo, ProviderFreeTierStatus, PermissionState } from "@/types/tauri-commands"
+import type { FreeTierKind, ModelFreeTierInfo, ProviderFreeTierStatus, PermissionState, UpdateStrategyParams } from "@/types/tauri-commands"
 
 import { RoutingPolicyEditor, policyModelRefs, persistRoutingPolicy } from '@/components/strategy/RoutingPolicyEditor'
 import type { AutoModelConfig } from '@/types/tauri-commands'
@@ -185,10 +186,20 @@ export function UnifiedModelsTab({
   // Incremental models
   const { models, loadingProviders, isFullyLoaded } = useIncrementalModels()
 
-  // Debounce refs
-  const updateTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const pendingUpdatesRef = useRef<Partial<StrategyConfig> | null>(null)
-  const rateLimitTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const mountedRef = useRef(true)
+  // What the server has, without the edits that wait or are being saved
+  const savedStrategyRef = useRef<StrategyConfig | null>(null)
+  // Edits wait here until the user pauses. They belong to the strategy they
+  // were made to, also when another client is shown by then.
+  const edits = usePendingSave<Partial<StrategyConfig>>(
+    300,
+    (strategyId, updates) => saveEdits(strategyId, updates),
+    (earlier, later) => ({ ...earlier, ...later }),
+  )
+  const rateLimitEdits = usePendingSave<StrategyRateLimit[]>(
+    500,
+    (strategyId, limits) => saveRateLimits(strategyId, limits),
+  )
   // Monotonic request id — used to discard responses from superseded loads
   // (e.g. when the user switches client mid-fetch and the older response
   // arrives after the newer one).
@@ -203,21 +214,18 @@ export function UnifiedModelsTab({
     // renders, even briefly, and so the loading guard kicks in.
     setStrategy(null)
     setLoading(true)
-    // Don't cancel pending debounced saves — their setTimeout closures captured
-    // the previous strategy.id, so they correctly persist edits to the OLD
-    // strategy. Cancelling here would silently drop the user's last edit.
 
     const reqId = ++loadReqIdRef.current
     loadData(reqId)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client.strategy_id])
 
-  // Cleanup debounce timeouts and invalidate in-flight loads on unmount
+  // Invalidate in-flight loads on unmount
   useEffect(() => {
+    mountedRef.current = true
     return () => {
+      mountedRef.current = false
       loadReqIdRef.current++
-      if (updateTimeoutRef.current) clearTimeout(updateTimeoutRef.current)
-      if (rateLimitTimeoutRef.current) clearTimeout(rateLimitTimeoutRef.current)
     }
   }, [])
 
@@ -239,7 +247,15 @@ export function UnifiedModelsTab({
         strategyId: client.strategy_id,
       })
       if (loadReqIdRef.current !== reqId) return
-      setStrategy(ensureAutoConfig(strategyData))
+      const saved = ensureAutoConfig(strategyData)
+      savedStrategyRef.current = saved
+      // The server does not know the edits that still wait.
+      const limits = rateLimitEdits.pending(client.strategy_id)
+      setStrategy(ensureAutoConfig({
+        ...saved,
+        ...edits.pending(client.strategy_id),
+        ...(limits && { rate_limits: limits }),
+      }))
     } catch (error) {
       if (loadReqIdRef.current !== reqId) return
       console.error("Failed to load strategy:", error)
@@ -299,39 +315,63 @@ export function UnifiedModelsTab({
   // Debounced strategy update
   // -------------------------------------------------------------------------
 
+  /** Show what the server has after a change was refused, unless a newer edit
+   *  waits: saving that settles it. */
+  const showServerState = (strategyId: string) => {
+    if (!mountedRef.current || strategyId !== client.strategy_id) return
+    if (edits.pending(strategyId) || rateLimitEdits.pending(strategyId)) return
+    // Without a connection it cannot be asked again.
+    if (savedStrategyRef.current?.id === strategyId) setStrategy(savedStrategyRef.current)
+    void loadData()
+  }
+
+  const rememberSaved = (strategyId: string, updates: Partial<StrategyConfig>) => {
+    const saved = savedStrategyRef.current
+    if (saved?.id === strategyId) savedStrategyRef.current = { ...saved, ...updates }
+  }
+
+  const saveEdits = async (strategyId: string, updates: Partial<StrategyConfig>) => {
+    setSaving(true)
+    try {
+      await invoke("update_strategy", {
+        strategyId,
+        name: updates.name,
+        allowedModels: updates.allowed_models,
+        modelPermissions: updates.model_permissions,
+        autoConfig: updates.auto_config,
+        rateLimits: updates.rate_limits,
+        responseCache: updates.response_cache,
+        freeTierOnly: updates.free_tier_only,
+        freeTierFallback: updates.free_tier_fallback,
+      } satisfies UpdateStrategyParams)
+      rememberSaved(strategyId, updates)
+      onUpdate()
+    } catch (error) {
+      console.error("Failed to update strategy:", error)
+      toast.error(`Failed to update model access: ${error}`)
+      showServerState(strategyId)
+      throw error
+    } finally {
+      setSaving(false)
+    }
+  }
+
   const updateStrategy = useCallback((updates: Partial<StrategyConfig>) => {
     if (!strategy) return
-
-    pendingUpdatesRef.current = { ...pendingUpdatesRef.current, ...updates }
+    edits.add(strategy.id, updates)
     setStrategy(prev => prev ? { ...prev, ...updates } : null)
+  }, [strategy, edits])
 
-    if (updateTimeoutRef.current) clearTimeout(updateTimeoutRef.current)
-    updateTimeoutRef.current = setTimeout(async () => {
-      const pending = pendingUpdatesRef.current
-      pendingUpdatesRef.current = null
-      if (!pending) return
-
-      setSaving(true)
-      try {
-        await invoke("update_strategy", {
-          strategyId: strategy.id,
-          name: null,
-          allowedModels: pending.allowed_models || null,
-          modelPermissions: pending.model_permissions || null,
-          autoConfig: pending.auto_config !== undefined ? pending.auto_config : null,
-          rateLimits: pending.rate_limits || null,
-          freeTierOnly: pending.free_tier_only ?? null,
-          freeTierFallback: pending.free_tier_fallback ?? null,
-          responseCache: pending.response_cache ?? null,
-        })
-        onUpdate()
-      } catch (error) {
-        console.error("Failed to update strategy:", error)
-      } finally {
-        setSaving(false)
-      }
-    }, 300)
-  }, [strategy, onUpdate])
+  /** Save fields that have a button of their own, after the edits that wait. */
+  const saveNow = async (save: () => Promise<unknown>) => {
+    await edits.flush()
+    setSaving(true)
+    try {
+      await save()
+      await loadData()
+      onUpdate()
+    } finally { setSaving(false) }
+  }
 
   // -------------------------------------------------------------------------
   // Model change handlers — keep model_permissions + auto_config in sync
@@ -432,34 +472,28 @@ export function UnifiedModelsTab({
   // Rate limits (debounced separately at 500ms)
   // -------------------------------------------------------------------------
 
+  const saveRateLimits = async (strategyId: string, limits: StrategyRateLimit[]) => {
+    setSavingRateLimits(true)
+    try {
+      await invoke("update_strategy", { strategyId, rateLimits: limits } satisfies UpdateStrategyParams)
+      rememberSaved(strategyId, { rate_limits: limits })
+      toast.success("Rate limits updated")
+      onUpdate()
+    } catch (error) {
+      console.error("Failed to update rate limits:", error)
+      toast.error(`Failed to update rate limits: ${error}`)
+      showServerState(strategyId)
+      throw error
+    } finally {
+      setSavingRateLimits(false)
+    }
+  }
+
   const handleRateLimitsChange = useCallback((limits: StrategyRateLimit[]) => {
     if (!strategy) return
-
+    rateLimitEdits.add(strategy.id, limits)
     setStrategy(prev => prev ? { ...prev, rate_limits: limits } : null)
-
-    if (rateLimitTimeoutRef.current) clearTimeout(rateLimitTimeoutRef.current)
-    rateLimitTimeoutRef.current = setTimeout(async () => {
-      setSavingRateLimits(true)
-      try {
-        await invoke("update_strategy", {
-          strategyId: strategy.id,
-          name: null,
-          allowedModels: null,
-          autoConfig: null,
-          rateLimits: limits,
-          freeTierOnly: null,
-          freeTierFallback: null,
-        })
-        toast.success("Rate limits updated")
-        onUpdate()
-      } catch (error) {
-        console.error("Failed to update rate limits:", error)
-        toast.error("Failed to update rate limits")
-      } finally {
-        setSavingRateLimits(false)
-      }
-    }, 500)
-  }, [strategy, onUpdate])
+  }, [strategy, rateLimitEdits])
 
   // -------------------------------------------------------------------------
   // Free tier handlers
@@ -580,16 +614,7 @@ export function UnifiedModelsTab({
 
   return (
     <div className="space-y-4">
-      {!restricted && <RoutingProfileBindingEditor strategyId={strategy.id} disabled={saving} beforeChange={async () => {
-        if (updateTimeoutRef.current) clearTimeout(updateTimeoutRef.current)
-        const pending = pendingUpdatesRef.current
-        if (pending) {
-          await invoke('update_strategy', { strategyId: strategy.id, name: pending.name, allowedModels: pending.allowed_models,
-            modelPermissions: pending.model_permissions, autoConfig: pending.auto_config, rateLimits: pending.rate_limits,
-            responseCache: pending.response_cache, freeTierOnly: pending.free_tier_only, freeTierFallback: pending.free_tier_fallback } satisfies import('@/types/tauri-commands').UpdateStrategyParams)
-          pendingUpdatesRef.current = null
-        }
-      }} onUpdate={() => { void loadData(); onUpdate() }} onEdit={id => onViewChange?.('decision-routing', id)} />}
+      {!restricted && <RoutingProfileBindingEditor strategyId={strategy.id} disabled={saving} beforeChange={() => edits.flush()} onUpdate={() => { void loadData(); onUpdate() }} onEdit={id => onViewChange?.('decision-routing', id)} />}
       {/* Section 1: Model Selection.
           Gateway clients pick from the provider/model catalog and prioritize.
           Proxy clients talk to their own upstream, so there is nothing to route
@@ -782,76 +807,18 @@ export function UnifiedModelsTab({
       </Card>
       )}
 
-      {!restricted && <ResponseCacheEditor clientId={client.id} value={strategy.response_cache} readOnly={saving}
-        onSave={async response_cache => {
-          if (updateTimeoutRef.current) clearTimeout(updateTimeoutRef.current)
-          const pending = pendingUpdatesRef.current
-          setSaving(true)
-          try {
-            await invoke('update_strategy', { strategyId: strategy.id, responseCache: response_cache, name: pending?.name,
-              allowedModels: pending?.allowed_models, modelPermissions: pending?.model_permissions,
-              autoConfig: pending?.auto_config, rateLimits: pending?.rate_limits,
-              freeTierOnly: pending?.free_tier_only, freeTierFallback: pending?.free_tier_fallback } satisfies import('@/types/tauri-commands').UpdateStrategyParams)
-            pendingUpdatesRef.current = null
-            await loadData()
-            onUpdate()
-          } finally { setSaving(false) }
-        }} />}
+      {!restricted && <ResponseCacheEditor key={client.id} clientId={client.id} value={strategy.response_cache} readOnly={saving}
+        onSave={response_cache => saveNow(() => invoke('update_strategy', { strategyId: strategy.id, responseCache: response_cache } satisfies UpdateStrategyParams))} />}
 
       {!restricted && autoConfig && <AdaptiveRoutingEditor value={autoConfig.adaptive_routing} readOnly={saving || !!strategy.routing_profile}
-        onSave={async adaptive_routing => {
-          const pending = pendingUpdatesRef.current
-          const latestAuto = pending?.auto_config === undefined ? autoConfig : pending.auto_config
-          if (!latestAuto) throw new Error('Auto router settings changed. Reload before saving.')
-          if (updateTimeoutRef.current) clearTimeout(updateTimeoutRef.current)
-          setSaving(true)
-          try {
-            await invoke('update_strategy', { strategyId: strategy.id, name: pending?.name,
-              allowedModels: pending?.allowed_models, modelPermissions: pending?.model_permissions,
-              autoConfig: { ...latestAuto, adaptive_routing }, rateLimits: pending?.rate_limits,
-              responseCache: pending?.response_cache, freeTierOnly: pending?.free_tier_only, freeTierFallback: pending?.free_tier_fallback } satisfies import('@/types/tauri-commands').UpdateStrategyParams)
-            pendingUpdatesRef.current = null
-            await loadData()
-            onUpdate()
-          } finally { setSaving(false) }
-        }} />}
+        onSave={adaptive_routing => saveNow(() => invoke('update_strategy', { strategyId: strategy.id, autoConfig: { ...autoConfig, adaptive_routing } } satisfies UpdateStrategyParams))} />}
       {!restricted && autoConfig && <SessionRoutingEditor value={autoConfig.session_routing} readOnly={saving || !!strategy.routing_profile}
-        onSave={async session_routing => {
-          const pending = pendingUpdatesRef.current
-          const latestAuto = pending?.auto_config === undefined ? autoConfig : pending.auto_config
-          if (!latestAuto) throw new Error('Auto router settings changed. Reload before saving.')
-          if (updateTimeoutRef.current) clearTimeout(updateTimeoutRef.current)
-          setSaving(true)
-          try {
-            await invoke('update_strategy', { strategyId: strategy.id, name: pending?.name,
-              allowedModels: pending?.allowed_models, modelPermissions: pending?.model_permissions,
-              autoConfig: { ...latestAuto, session_routing }, rateLimits: pending?.rate_limits,
-              responseCache: pending?.response_cache, freeTierOnly: pending?.free_tier_only, freeTierFallback: pending?.free_tier_fallback } satisfies import('@/types/tauri-commands').UpdateStrategyParams)
-            pendingUpdatesRef.current = null
-            await loadData()
-            onUpdate()
-          } finally { setSaving(false) }
-        }} />}
+        onSave={session_routing => saveNow(() => invoke('update_strategy', { strategyId: strategy.id, autoConfig: { ...autoConfig, session_routing } } satisfies UpdateStrategyParams))} />}
 
-      {!restricted && !strategy.routing_profile && autoConfig && <NamedRouteEditor key={strategy.id} strategyId={strategy.id} clientId={client.id} autoConfig={autoConfig} readOnly={saving} onUpdate={()=>{void loadData();onUpdate()}}/>}
+      {!restricted && !strategy.routing_profile && autoConfig && <NamedRouteEditor key={strategy.id} strategyId={strategy.id} clientId={client.id} readOnly={saving} onUpdate={()=>{void loadData();onUpdate()}}/>}
 
       {!restricted && autoConfig && <RoutingPolicyEditor clientId={client.id} strategyId={strategy.id} value={autoConfig.routing_policy} readOnly={saving || !!strategy.routing_profile}
-        onSave={async policy => {
-          // Flush prior auto-list edits before persisting the complete policy.
-          if (updateTimeoutRef.current) clearTimeout(updateTimeoutRef.current)
-          const pending = pendingUpdatesRef.current
-          pendingUpdatesRef.current = null
-          setSaving(true)
-          try {
-            if (pending) await invoke('update_strategy', { strategyId: strategy.id, name: pending.name,
-              allowedModels: pending.allowed_models, modelPermissions: pending.model_permissions,
-              autoConfig: pending.auto_config, rateLimits: pending.rate_limits,
-              freeTierOnly: pending.free_tier_only, freeTierFallback: pending.free_tier_fallback })
-            await persistRoutingPolicy(strategy.id, policy, autoConfig, strategy.model_permissions)
-            await loadData()
-            onUpdate()
-          } finally { setSaving(false) }
-        }} />}
+        onSave={policy => saveNow(() => persistRoutingPolicy(strategy.id, policy, autoConfig, strategy.model_permissions))} />}
     </div>
   )
 }

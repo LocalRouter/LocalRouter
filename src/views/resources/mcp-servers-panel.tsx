@@ -293,6 +293,18 @@ export function McpServersPanel({
     saveServerConfigRef.current = saveServerConfig
   }, [saveServerConfig])
 
+  /** Save now what waits for a pause in typing. */
+  const flushAutoSave = () => {
+    if (!autoSaveTimer.current) return
+    clearTimeout(autoSaveTimer.current)
+    autoSaveTimer.current = null
+    void saveServerConfigRef.current(editRevisionRef.current)
+  }
+
+  // Leaving the settings or the server. Before the auto-save effect, whose
+  // cleanup clears the timer; the ref still has the form that is left.
+  useEffect(() => flushAutoSave, [detailTab, selectedId])
+
   // Debounced auto-save when form fields change
   useEffect(() => {
     if (detailTab !== "settings" || !selectedId) return
@@ -303,11 +315,13 @@ export function McpServersPanel({
     setSaveStatus("Unsaved changes — saving automatically…")
     if (autoSaveTimer.current) clearTimeout(autoSaveTimer.current)
     autoSaveTimer.current = setTimeout(() => {
+      autoSaveTimer.current = null
       void saveServerConfigRef.current(revision)
     }, 600)
 
     return () => {
       if (autoSaveTimer.current) clearTimeout(autoSaveTimer.current)
+      autoSaveTimer.current = null
     }
   }, [serverName, transportType, command, url, envVars, cwd, headers, authMethod, bearerToken, oauthClientId, oauthClientSecret, detailTab, selectedId])
 
@@ -592,6 +606,8 @@ export function McpServersPanel({
     if (!serverToDelete) return
     try {
       await invoke("delete_mcp_server", { serverId: serverToDelete.id })
+      if (autoSaveTimer.current) clearTimeout(autoSaveTimer.current)
+      autoSaveTimer.current = null
       forgetResourceIcon(`mcp:${serverToDelete.id}`)
       toast.success("Server deleted")
       if (selectedId === serverToDelete.id) { onSelect(null) }

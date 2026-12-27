@@ -565,7 +565,7 @@ export function StrategyModelConfiguration({
                             } finally { setSaving(false) }
                           }} />}
 
-                        {autoConfig && <NamedRouteEditor key={strategyId} strategyId={strategyId} autoConfig={autoConfig} readOnly={readOnly || saving} onUpdate={()=>{void loadData();onSave?.()}}/>}
+                        {autoConfig && <NamedRouteEditor key={strategyId} strategyId={strategyId} readOnly={readOnly || saving} onUpdate={()=>{void loadData();onSave?.()}}/>}
 
                         {autoConfig && <RoutingPolicyEditor strategyId={strategyId} value={autoConfig.routing_policy} readOnly={readOnly || saving}
                           onSave={async policy => {
