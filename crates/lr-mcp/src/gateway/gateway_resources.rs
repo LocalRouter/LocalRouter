@@ -300,7 +300,11 @@ impl McpGateway {
                 JsonRpcError::invalid_params("Missing resource name or URI"),
             ));
         }
-        let (server_id, original_name) = match self
+        let ResourceTarget {
+            server_id,
+            original_name,
+            uri: target_uri,
+        } = match self
             .resolve_resource_target(&session, resource_name, uri_param)
             .await?
         {
@@ -320,24 +324,16 @@ impl McpGateway {
             }
         };
 
+        // The URI permissions are checked for is the one that is read
+        let uri = uri_param.map(str::to_string).or(target_uri);
+
         // Resource permissions are keyed by URI
         let permitted = {
             let session_read = session.read().await;
-            let uri = params
-                .get("uri")
-                .and_then(|u| u.as_str())
-                .map(str::to_string)
-                .or_else(|| {
-                    session_read
-                        .resource_uri_mapping
-                        .iter()
-                        .find(|(_, (sid, orig))| *sid == server_id && *orig == original_name)
-                        .map(|(uri, _)| uri.clone())
-                });
-            match uri {
+            match &uri {
                 Some(uri) => session_read
                     .mcp_permissions
-                    .resolve_resource(&server_id, &uri)
+                    .resolve_resource(&server_id, uri)
                     .is_enabled(),
                 None => session_read
                     .mcp_permissions
@@ -361,17 +357,26 @@ impl McpGateway {
             ));
         }
 
-        // Transform request based on routing method
+        // MCP reads a resource by its URI. `name` is LocalRouter's own
+        // addition and goes no further: it would also become the `Mcp-Name`
+        // header, which must name the URI. Only a name without a known URI
+        // is passed on, without its namespace.
         let mut transformed_request = request.clone();
-        if resource_name.is_some() {
-            // Routed by namespaced name - strip namespace from name parameter
-            if let Some(params) = transformed_request.params.as_mut() {
-                if let Some(obj) = params.as_object_mut() {
+        if let Some(obj) = transformed_request
+            .params
+            .as_mut()
+            .and_then(Value::as_object_mut)
+        {
+            match &uri {
+                Some(uri) => {
+                    obj.remove("name");
+                    obj.insert("uri".to_string(), json!(uri));
+                }
+                None => {
                     obj.insert("name".to_string(), json!(original_name));
                 }
             }
         }
-        // If routed by URI, leave parameters unchanged - backend will handle its own URIs
 
         // Emit pending monitor event for resource read
         let (mon_client_id, mon_client_name, mon_session_id) = {
@@ -382,9 +387,11 @@ impl McpGateway {
                 s.monitor_session_id.clone(),
             )
         };
-        let mon_uri = resource_name
-            .map(|n| n.to_string())
-            .unwrap_or_else(|| original_name.clone());
+        let mon_uri = uri
+            .as_deref()
+            .or(resource_name)
+            .unwrap_or_default()
+            .to_string();
         let mon_event_id = self.emit_monitor_event(
             lr_monitor::MonitorEventType::McpResourceRead,
             mon_client_id,
@@ -494,7 +501,7 @@ impl McpGateway {
             .resolve_resource_target(&session, None, Some(&uri))
             .await?
         {
-            Some((server_id, _)) => server_id,
+            Some(target) => target.server_id,
             None => {
                 return Ok(JsonRpcResponse::error(
                     request.id.unwrap_or(Value::Null),

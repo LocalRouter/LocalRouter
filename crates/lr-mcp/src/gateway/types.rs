@@ -254,6 +254,16 @@ pub struct NamespacedResource {
     pub mime_type: Option<String>,
 }
 
+/// The upstream resource a name or URI refers to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceTarget {
+    pub server_id: String,
+    /// The server's own name for it (its URI when routed by a template).
+    pub original_name: String,
+    /// `None` when only a namespaced name is known that no list carries.
+    pub uri: Option<String>,
+}
+
 /// Namespaced prompt with metadata
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NamespacedPrompt {

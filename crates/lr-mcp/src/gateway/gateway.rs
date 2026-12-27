@@ -2243,13 +2243,15 @@ impl McpGateway {
                         .get("name")
                         .and_then(Value::as_str)
                         .and_then(|name| state.resource_mapping.get(name))
+                        .map(|target| &target.server_id)
                         .or_else(|| {
                             params
                                 .get("uri")
                                 .and_then(Value::as_str)
                                 .and_then(|uri| state.resource_uri_mapping.get(uri))
+                                .map(|(id, _)| id)
                         });
-                    let Some((id, _)) = mapped else {
+                    let Some(id) = mapped else {
                         return;
                     };
                     self.server_manager.get_config(id).map(|c| slugify(&c.name))
@@ -3193,7 +3195,7 @@ impl McpGateway {
             let owner = self
                 .resolve_resource_target(&session, None, Some(uri))
                 .await?
-                .map(|(server_id, _)| server_id);
+                .map(|target| target.server_id);
             let permitted = match &owner {
                 Some(server_id) => session
                     .read()
@@ -4824,7 +4826,7 @@ impl McpGateway {
         state.tool_mapping.retain(|_, (id, _)| granted.contains(id));
         state
             .resource_mapping
-            .retain(|_, (id, _)| granted.contains(id));
+            .retain(|_, target| granted.contains(&target.server_id));
         state
             .resource_uri_mapping
             .retain(|_, (id, _)| granted.contains(id));
@@ -5803,7 +5805,9 @@ fn resource_update_context(
             state
                 .resource_mapping
                 .iter()
-                .find(|(_, (owner, name))| owner == server_id && name == original)
+                .find(|(_, target)| {
+                    target.server_id == server_id && target.original_name == *original
+                })
                 .map(|(namespaced, _)| namespaced.clone())
         });
     super::push_relay::ResourceUpdateContext {

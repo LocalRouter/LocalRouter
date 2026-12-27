@@ -129,8 +129,8 @@ pub struct GatewaySession {
     /// Tool name mapping: namespaced_name -> (server_id, original_name)
     pub tool_mapping: HashMap<String, (String, String)>,
 
-    /// Resource name mapping: namespaced_name -> (server_id, original_name)
-    pub resource_mapping: HashMap<String, (String, String)>,
+    /// Resource name mapping: namespaced_name -> the resource it names
+    pub resource_mapping: HashMap<String, ResourceTarget>,
 
     /// Resource URI mapping: uri -> (server_id, original_name)
     /// Used for routing resources/read by URI instead of namespaced name
@@ -480,14 +480,18 @@ impl GatewaySession {
     ) {
         let failed = failed_server_ids(failures);
         self.resource_mapping
-            .retain(|_, (server_id, _)| failed.contains(server_id.as_str()));
+            .retain(|_, target| failed.contains(target.server_id.as_str()));
         self.resource_uri_mapping
             .retain(|_, (server_id, _)| failed.contains(server_id.as_str()));
         for resource in resources {
             // Map by namespaced name
             self.resource_mapping.insert(
                 resource.name.clone(),
-                (resource.server_id.clone(), resource.original_name.clone()),
+                ResourceTarget {
+                    server_id: resource.server_id.clone(),
+                    original_name: resource.original_name.clone(),
+                    uri: Some(resource.uri.clone()),
+                },
             );
 
             // Also map by URI for URI-based routing

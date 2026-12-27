@@ -262,6 +262,16 @@ async fn resources_resolve_without_a_prior_list() {
     let read = send(&gateway, "resources/read", json!({"uri": "file:///a.txt"})).await;
     assert_eq!(read_text(&read), "from files");
 
+    // By namespaced name: the server is asked for the resource's URI, the
+    // only parameter MCP defines
+    let read = send(&gateway, "resources/read", json!({"name": "files__a"})).await;
+    assert_eq!(read_text(&read), "from files");
+    let routed = requests_of(&files, "resources/read").await;
+    assert_eq!(
+        routed.last().unwrap()["params"],
+        json!({"uri": "file:///a.txt"})
+    );
+
     // Appeared after the session's listing: found by listing again
     let read = send(
         &gateway,
