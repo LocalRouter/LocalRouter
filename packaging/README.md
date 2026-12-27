@@ -8,9 +8,10 @@ these choices.
 
 ## Channels
 
-`.github/workflows/release.yml` renders every channel. A channel whose
-credentials are missing is skipped without failing the release, so look at the
-channel itself before you tell users about it. **Nix, Docker and the release
+`.github/workflows/release.yml` publishes Nix and the release assets, and starts
+`docker.yml`. Its `publish-packages` job, for Homebrew, Scoop, the AUR, APT/YUM
+and the Flatpak repository, is switched off (`if: false`), and so are the upload
+to the Snap Store and the WinGet manifests. **Nix, Docker and the release
 assets are live. The other channels are not set up yet** (see One-time setup),
 and nothing that users read may offer them until they are: the main README, the
 docs and the app's Updates tab.
@@ -181,8 +182,9 @@ macOS is not offered through Nix; use the DMG there.
 
 ## One-time setup
 
-Prerequisites for the automated jobs. Each channel skips (or degrades)
-gracefully while its piece is missing, so these can be done incrementally.
+Prerequisites for the automated jobs. Once they are met, remove the `if: false`
+of the channel's job or step in `release.yml`; the comment there says what else
+it needs.
 
 1. **`LocalRouter/homebrew-tap`** (public). Holds `Casks/localrouter.rb` and
    `bucket/localrouter.json`. Users then run:
