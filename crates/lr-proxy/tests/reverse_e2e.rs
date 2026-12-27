@@ -983,3 +983,180 @@ async fn rate_limit_refusals_carry_retry_after() {
         );
     }
 }
+
+/// Reads until `end` arrived.
+async fn read_until(stream: &mut TcpStream, end: &[u8]) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut read = Vec::new();
+    while !read.ends_with(end) {
+        let mut buffer = [0u8; 1024];
+        let count = tokio::time::timeout(LIMIT, stream.read(&mut buffer))
+            .await
+            .expect("answer in time")
+            .unwrap();
+        assert!(count > 0, "closed after {}", String::from_utf8_lossy(&read));
+        read.extend_from_slice(&buffer[..count]);
+    }
+    String::from_utf8(read).unwrap()
+}
+
+/// Reads what is left until the proxy closes the connection.
+async fn read_to_close(stream: &mut TcpStream) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut rest = String::new();
+    tokio::time::timeout(LIMIT, stream.read_to_string(&mut rest))
+        .await
+        .expect("closed in time")
+        .unwrap();
+    rest
+}
+
+/// Hang guard, not a performance bound.
+const LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+#[tokio::test]
+async fn stopping_closes_connections_without_a_request() {
+    use tokio::io::AsyncWriteExt;
+    let up = start_upstream().await;
+    let (port, shutdown) = start_reverse(up, Arc::new(CapturingRecorder::default())).await;
+
+    let mut idle = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    // Accepted before the next connection, which is known to be served.
+    let mut silent = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut last = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    for stream in [&mut idle, &mut last] {
+        stream
+            .write_all(b"GET /api/tags HTTP/1.1\r\nhost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let answer = read_until(stream, b"\"body\":null}").await;
+        assert!(answer.starts_with("HTTP/1.1 201"), "{answer}");
+    }
+
+    shutdown.send(()).unwrap();
+    for stream in [&mut idle, &mut silent, &mut last] {
+        assert_eq!(read_to_close(stream).await, "");
+    }
+}
+
+#[tokio::test]
+async fn stopping_lets_a_running_response_finish() {
+    use tokio::io::AsyncWriteExt;
+    // An upstream that sends the second half of its answer when told to.
+    let upstream = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let up = upstream.local_addr().unwrap().port();
+    let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let (mut stream, _) = upstream.accept().await.unwrap();
+        read_until(&mut stream, b"\r\n\r\n").await;
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nfirst")
+            .await
+            .unwrap();
+        finished.await.unwrap();
+        stream.write_all(b"-last").await.unwrap();
+    });
+    let (port, shutdown) = start_reverse(up, Arc::new(CapturingRecorder::default())).await;
+
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    stream
+        .write_all(b"GET /api/tags HTTP/1.1\r\nhost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    read_until(&mut stream, b"first").await;
+    shutdown.send(()).unwrap();
+    // The port is free once the accept loop has ended.
+    tokio::time::timeout(LIMIT, async {
+        while TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("listener closed");
+    finish.send(()).unwrap();
+    assert_eq!(read_to_close(&mut stream).await, "-last");
+}
+
+#[tokio::test]
+async fn a_foreign_host_never_reaches_the_provider() {
+    use tokio::io::AsyncWriteExt;
+    let upstream = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let up = upstream.local_addr().unwrap().port();
+    let recorder = Arc::new(CapturingRecorder::default());
+    let (port, _shutdown) = start_reverse(up, recorder.clone()).await;
+
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    stream
+        .write_all(
+            b"GET /api/tags HTTP/1.1\r\nhost: evil.example:11434\r\nconnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let answer = read_to_close(&mut stream).await;
+    assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+    assert!(answer.contains("Invalid Host header"), "{answer}");
+    assert!(recorder.seen.lock().await.is_empty());
+    use futures::FutureExt;
+    assert!(
+        upstream.accept().now_or_never().is_none(),
+        "the provider saw a connection"
+    );
+}
+
+#[tokio::test]
+async fn local_names_and_requests_without_a_host_reach_the_provider() {
+    use tokio::io::AsyncWriteExt;
+    let up = start_upstream().await;
+    let (port, _shutdown) = start_reverse(up, Arc::new(CapturingRecorder::default())).await;
+    for host in [
+        "host: localhost:11434\r\n",
+        "host: [::1]:11434\r\n",
+        "host: host.docker.internal:11434\r\n",
+        "",
+    ] {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        stream
+            .write_all(
+                format!("GET /api/tags HTTP/1.1\r\n{host}connection: close\r\n\r\n").as_bytes(),
+            )
+            .await
+            .unwrap();
+        let answer = read_to_close(&mut stream).await;
+        assert!(answer.starts_with("HTTP/1.1 201"), "{host}: {answer}");
+        assert!(
+            answer.contains(&format!("\"host\":\"127.0.0.1:{up}\"")),
+            "{host}: {answer}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_ipv6_upstream_is_reached() {
+    let Ok(upstream) = TcpListener::bind(("::1", 0)).await else {
+        return; // No IPv6 on this machine.
+    };
+    let up = upstream.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        let (mut stream, _) = upstream.accept().await.unwrap();
+        let head = read_until(&mut stream, b"\r\n\r\n").await;
+        assert!(head.contains(&format!("host: [::1]:{up}")), "{head}");
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+            .await
+            .unwrap();
+    });
+    let proxy = Arc::new(
+        ReverseProxy::new(
+            &format!("http://[::1]:{up}"),
+            ReverseClient::default(),
+            Arc::new(CapturingRecorder::default()),
+        )
+        .unwrap(),
+    );
+    let listener = ReverseProxy::bind("127.0.0.1", 0).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(proxy.serve(listener, std::future::pending()));
+    let (status, _, body) = request(port, "GET", "/api/tags", "").await;
+    assert_eq!((status, body.as_str()), (200, "ok"));
+}

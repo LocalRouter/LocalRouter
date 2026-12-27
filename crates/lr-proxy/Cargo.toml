@@ -40,6 +40,7 @@ rustls-native-certs = "0.8"
 # HTTP framing for the MITM data-path
 hyper = { version = "1", features = ["http1", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+gethostname = "1.1"
 http-body = "1"
 http-body-util = "0.1"
 http = "1"

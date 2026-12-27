@@ -6041,6 +6041,7 @@ dependencies = [
  "codex-client",
  "flate2",
  "futures",
+ "gethostname",
  "http",
  "http-body",
  "http-body-util",
