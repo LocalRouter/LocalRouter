@@ -978,7 +978,7 @@ pub async fn mcp_gateway_handler(
         allowed_servers.clear();
         if matches!(
             request.method.as_str(),
-            "sampling/createMessage" | "elicitation/create"
+            "sampling/createMessage" | "elicitation/create" | "elicitation/requestInput"
         ) {
             let response = JsonRpcResponse::error(
                 request.id.unwrap_or(serde_json::Value::Null),

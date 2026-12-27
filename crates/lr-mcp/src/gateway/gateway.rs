@@ -194,6 +194,10 @@ pub struct McpGateway {
     /// Open streams that keep their session alive ([`Self::hold_session`]).
     pub(crate) session_holds: Arc<super::session_lifecycle::SessionHolds>,
 
+    /// Client requests in progress that a client can cancel before they reach
+    /// a server.
+    pub(crate) running_requests: Arc<super::session_lifecycle::RunningRequests>,
+
     /// Per-client list-cache invalidation counters.
     pub(crate) cache_epochs: Arc<super::session_lifecycle::CacheEpochs>,
 
@@ -299,6 +303,7 @@ impl McpGateway {
             snapshot_recorder: Arc::new(SnapshotRecorder::new()),
             push_stream_sinks: Arc::new(super::push_relay::PushStreamSinks::default()),
             session_holds: Arc::default(),
+            running_requests: Arc::default(),
             cache_epochs: Arc::default(),
             retired_capabilities: Arc::default(),
         }
@@ -1214,6 +1219,8 @@ impl McpGateway {
             allowed_servers.len()
         );
 
+        self.check_session_owner(session_key, client_id).await?;
+
         // For initialize requests, always start with a fresh session.
         // This prevents lock contention with any previous task that may still
         // be running on the old session (e.g., from a replaced SSE connection).
@@ -1238,6 +1245,10 @@ impl McpGateway {
         let session: Arc<RwLock<GatewaySession>> = self
             .get_or_create_session(session_key, client_id, allowed_servers, roots)
             .await?;
+
+        // A request in progress keeps its session alive, however long the
+        // tool runs or the user takes to answer an approval.
+        let _hold = (!method.starts_with("notifications/")).then(|| self.hold_session(session_key));
 
         // Build a synthetic Client for virtual server state updates
         let mut synthetic_client = {
@@ -1396,6 +1407,9 @@ impl McpGateway {
                     }
                     if let Some(request_id) = params.get("requestId") {
                         let request_id_str = super::session::pending_request_key(request_id);
+                        // Ends a wait for approval, and keeps a call that has
+                        // not reached its server from being sent
+                        self.running_requests.cancel(session_key, &request_id_str);
 
                         let server_id = {
                             let session_read = session.read().await;
@@ -1444,8 +1458,20 @@ impl McpGateway {
                 }
             }
 
+            // Upstream servers get the client's own roots while none are
+            // configured, so a change of those is theirs to know
+            if method == "notifications/roots/list_changed" {
+                let transports = {
+                    let state = session.read().await;
+                    state.transports.clone().filter(|_| state.roots.is_empty())
+                };
+                if let Some(transports) = transports {
+                    notify_roots_changed(transports);
+                }
+            }
+
             // notifications/initialized is already sent to servers during handle_initialize.
-            // Other notifications are silently consumed.
+            // Other notifications concern only the gateway or nobody.
             return Ok(JsonRpcResponse {
                 jsonrpc: "2.0".to_string(),
                 id: Value::Null,
@@ -1779,6 +1805,26 @@ impl McpGateway {
             request.id.unwrap_or(Value::Null),
             serde_json::to_value(&result)?,
         ))
+    }
+
+    /// Refuse a session key that belongs to another client: a session's
+    /// tools, subscriptions and server connections are its own client's.
+    async fn check_session_owner(&self, session_key: &str, client_id: &str) -> AppResult<()> {
+        let Some(session) = self.get_session(session_key) else {
+            return Ok(());
+        };
+        // Bounded: a session whose lock stays taken can be replaced only by
+        // a client known to own it.
+        let owner = tokio::time::timeout(Duration::from_secs(5), session.read())
+            .await
+            .map_err(|_| AppError::Mcp("The MCP session is busy".to_string()))?
+            .client_id
+            .clone();
+        if owner != client_id {
+            tracing::warn!("Refused an MCP session key that belongs to another client");
+            return Err(AppError::Mcp("Unknown or expired MCP session".to_string()));
+        }
+        Ok(())
     }
 
     /// Get or create a session
@@ -3001,19 +3047,19 @@ impl McpGateway {
             "completion/complete" => self.handle_completion_complete(session, request).await,
 
             // Server→client requests: a client sending one is not an MCP flow
-            "sampling/createMessage" | "elicitation/create" => Ok(JsonRpcResponse::error(
-                request.id.unwrap_or(Value::Null),
-                JsonRpcError::custom(
-                    -32601,
-                    format!(
-                        "{} is a request MCP servers send to clients; the LocalRouter gateway does not accept it from clients",
-                        request.method
+            "sampling/createMessage" | "elicitation/create" | "elicitation/requestInput" => {
+                Ok(JsonRpcResponse::error(
+                    request.id.unwrap_or(Value::Null),
+                    JsonRpcError::custom(
+                        -32601,
+                        format!(
+                            "{} is a request MCP servers send to clients; the LocalRouter gateway does not accept it from clients",
+                            request.method
+                        ),
+                        None,
                     ),
-                    None,
-                ),
-            )),
-
-            "elicitation/requestInput" => self.handle_elicitation_request(session, request).await,
+                ))
+            }
 
             "roots/list" => self.handle_roots_list(session, request).await,
 
@@ -3072,78 +3118,6 @@ impl McpGateway {
             request.id.unwrap_or(Value::Null),
             roots_result(&roots),
         ))
-    }
-
-    /// Handle elicitation/requestInput
-    async fn handle_elicitation_request(
-        &self,
-        session: Arc<RwLock<GatewaySession>>,
-        request: JsonRpcRequest,
-    ) -> AppResult<JsonRpcResponse> {
-        // Check elicitation permission
-        let elicitation_permission = session.read().await.mcp_elicitation_permission.clone();
-
-        if matches!(elicitation_permission, lr_config::PermissionState::Off) {
-            return Ok(JsonRpcResponse::error(
-                request.id.unwrap_or(Value::Null),
-                JsonRpcError::custom(
-                    -32601,
-                    "Elicitation is disabled for this client".to_string(),
-                    None,
-                ),
-            ));
-        }
-
-        // Parse elicitation request from params
-        let elicitation_req: crate::protocol::ElicitationRequest = match request.params.as_ref() {
-            Some(params) => serde_json::from_value(params.clone()).map_err(|e| {
-                AppError::InvalidParams(format!("Invalid elicitation request: {}", e))
-            })?,
-            None => {
-                return Ok(JsonRpcResponse::error(
-                    request.id.unwrap_or(Value::Null),
-                    JsonRpcError::invalid_params(
-                        "Missing params for elicitation request".to_string(),
-                    ),
-                ));
-            }
-        };
-
-        // Get the server ID that initiated this request
-        // Note: In the MCP spec, elicitation/requestInput is sent BY servers TO clients,
-        // not the other way around. This handler exists for cases where a client explicitly
-        // sends this request to the gateway (uncommon). For proper backend→client elicitation,
-        // the notification callback mechanism should be used instead.
-        //
-        // Try to get server_id from params, fall back to "_gateway" to indicate
-        // the request came through the unified gateway rather than a specific backend.
-        let server_id = request
-            .params
-            .as_ref()
-            .and_then(|p| p.get("server_id"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| "_gateway".to_string());
-
-        // Request input from user via elicitation manager
-        match self
-            .elicitation_manager
-            .request_input(
-                server_id,
-                elicitation_req,
-                None, // Use default timeout
-            )
-            .await
-        {
-            Ok(response) => Ok(JsonRpcResponse::success(
-                request.id.unwrap_or(Value::Null),
-                serde_json::to_value(response)?,
-            )),
-            Err(e) => Ok(JsonRpcResponse::error(
-                request.id.unwrap_or(Value::Null),
-                JsonRpcError::custom(-32603, format!("Elicitation failed: {}", e), None),
-            )),
-        }
     }
 
     /// Handle completion/complete request
@@ -4932,6 +4906,7 @@ impl McpGateway {
         client: &lr_config::Client,
         allowed_servers: &[String],
     ) -> AppResult<()> {
+        self.check_session_owner(session_key, &client.id).await?;
         let session = self
             .get_or_create_session(session_key, &client.id, allowed_servers.to_vec(), vec![])
             .await?;
@@ -5761,6 +5736,10 @@ fn roots_result(roots: &[crate::protocol::Root]) -> Value {
 fn notify_roots_changed(transports: Arc<SessionTransportSet>) {
     tokio::spawn(async move {
         for server_id in transports.running_server_ids() {
+            // The stateless revision has no such notification
+            if transports.revision(&server_id).is_stateless() {
+                continue;
+            }
             let notification =
                 JsonRpcRequest::new(None, "notifications/roots/list_changed".to_string(), None);
             if let Err(e) = transports.send_request(&server_id, notification).await {

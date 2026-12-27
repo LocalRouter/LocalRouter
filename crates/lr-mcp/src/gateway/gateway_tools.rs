@@ -124,6 +124,11 @@ impl McpGateway {
                     )));
                 }
 
+                if !self.elicitation_offered(session_key).await {
+                    input_responses.push(json!({ "id": id, "response": { "action": "decline" } }));
+                    continue;
+                }
+
                 let message = params
                     .get("message")
                     .and_then(|v| v.as_str())
@@ -170,6 +175,20 @@ impl McpGateway {
             "Backend {} still required input after {} MRTR rounds",
             server_id, MAX_INPUT_ROUNDS
         )))
+    }
+
+    /// Whether a server may ask the user for input in this session.
+    async fn elicitation_offered(&self, session_key: &str) -> bool {
+        if matches!(
+            *self.live_elicitation_mode.read(),
+            lr_config::ElicitationMode::Off
+        ) {
+            return false;
+        }
+        match self.get_session(session_key) {
+            Some(session) => session.read().await.client_mode != lr_config::ClientMode::LlmOnly,
+            None => true,
+        }
     }
 
     /// Handle tools/list request
@@ -451,6 +470,7 @@ impl McpGateway {
                 context.restore(arguments, true)?;
             }
         }
+        let cancellation = self.track_request(&session, request.id.as_ref()).await;
         // Extract tool name from params
         let tool_name = match request
             .params
@@ -482,38 +502,47 @@ impl McpGateway {
                 vs.display_name()
             );
             return self
-                .dispatch_virtual_tool_call(vs, session, &tool_name, request)
+                .dispatch_virtual_tool_call(vs, session, &tool_name, request, cancellation)
                 .await;
         }
 
         // Look up tool in session mapping to get server_id (UUID) and original_name
         // The mapping stores: namespaced_name -> (server_id, original_name)
         // where namespaced_name uses human-readable server name but server_id is the UUID for routing
-        let mapped = session.read().await.tool_mapping.get(&tool_name).cloned();
-        let mapped = match mapped {
-            Some(m) => Some(m),
-            // The mapping is filled by tools/list. Clients may call a tool
-            // from a list they fetched on an earlier session (reconnect,
-            // session expiry, server restart), so refresh once before failing.
-            None => {
-                let list_request = JsonRpcRequest::new(
-                    Some(json!("_tools_call_lookup")),
-                    "tools/list".to_string(),
-                    None,
-                );
-                match self.refresh_tools_catalog(&session, list_request).await {
-                    Ok(_) => session.read().await.tool_mapping.get(&tool_name).cloned(),
-                    Err(e) => {
-                        tracing::warn!(
-                            "tools/call: refreshing tool list for {} failed: {}",
-                            tool_name,
-                            e
-                        );
-                        None
-                    }
-                }
-            }
+        // Protected arguments are checked against the tool's input schema,
+        // which only the cached list has.
+        let needs_schema = lr_types::secret_context::current().is_some();
+        let lookup = || async {
+            let state = session.read().await;
+            let mapped = state.tool_mapping.get(&tool_name).cloned();
+            let schema = state
+                .cached_tools
+                .as_ref()
+                .filter(|_| needs_schema)
+                .and_then(|cache| cache.data.iter().find(|tool| tool.name == tool_name))
+                .map(|tool| tool.input_schema.clone());
+            (mapped, schema)
         };
+        let (mut mapped, mut protected_schema) = lookup().await;
+        // tools/list fills both. Clients may call a tool from a list they
+        // fetched on an earlier session (reconnect, session expiry, server
+        // restart), and a server may have invalidated the cached list since,
+        // so refresh once before failing.
+        if mapped.is_none() || (needs_schema && protected_schema.is_none()) {
+            let list_request = JsonRpcRequest::new(
+                Some(json!("_tools_call_lookup")),
+                "tools/list".to_string(),
+                None,
+            );
+            match self.refresh_tools_catalog(&session, list_request).await {
+                Ok(_) => (mapped, protected_schema) = lookup().await,
+                Err(e) => tracing::warn!(
+                    "tools/call: refreshing tool list for {} failed: {}",
+                    tool_name,
+                    e
+                ),
+            }
+        }
         let Some((server_id, original_name)) = mapped else {
             // A tool whose server failed to start is not "not found": say
             // which server is down and why, so the model stops retrying.
@@ -529,20 +558,11 @@ impl McpGateway {
             ));
         };
 
-        let protected_schema = if lr_types::secret_context::current().is_some() {
-            let s = session.read().await;
-            Some(
-                s.cached_tools
-                    .as_ref()
-                    .and_then(|cache| cache.data.iter().find(|tool| tool.name == tool_name))
-                    .map(|tool| tool.input_schema.clone())
-                    .ok_or_else(|| {
-                        AppError::InvalidParams("Protected tool has no input schema".into())
-                    })?,
-            )
-        } else {
-            None
-        };
+        if needs_schema && protected_schema.is_none() {
+            return Err(AppError::InvalidParams(
+                "Protected tool has no input schema".into(),
+            ));
+        }
         if let Some(schema) = &protected_schema {
             let arguments = request
                 .params
@@ -555,9 +575,21 @@ impl McpGateway {
 
         // Firewall check for MCP tools
         // Pass both namespaced name (for session tracking/display) and original name (for permission lookup)
-        let firewall_result = self
-            .check_firewall_mcp_tool(&session, &tool_name, &original_name, &server_id, &request)
-            .await?;
+        let firewall_result = unless_cancelled(
+            &cancellation,
+            self.check_firewall_mcp_tool(
+                &session,
+                &tool_name,
+                &original_name,
+                &server_id,
+                &request,
+            ),
+        )
+        .await;
+        let Some(firewall_result) = firewall_result else {
+            return Ok(request_cancelled(request.id));
+        };
+        let firewall_result = firewall_result?;
 
         if let FirewallDecisionResult::Blocked(resp) = &firewall_result {
             return Ok(resp.clone());
@@ -625,6 +657,27 @@ impl McpGateway {
             transformed_request.id
         );
 
+        let transports = {
+            let session_read = session.read().await;
+            session_read
+                .transports
+                .clone()
+                .ok_or_else(|| AppError::Mcp("Session not initialized".to_string()))?
+        };
+
+        // Track the call for cancellation forwarding
+        let pending_guard = super::session::PendingCallGuard::track(
+            &session,
+            transformed_request.id.as_ref(),
+            &server_id,
+        )
+        .await;
+
+        // From here on a cancellation is forwarded to the server
+        if is_cancelled(&cancellation) {
+            return Ok(request_cancelled(transformed_request.id));
+        }
+
         // Emit pending monitor event for MCP tool call
         let (mon_client_id, mon_client_name, mon_session_id) = {
             let s = session.read().await;
@@ -661,22 +714,6 @@ impl McpGateway {
         );
 
         let tool_call_start = std::time::Instant::now();
-
-        let transports = {
-            let session_read = session.read().await;
-            session_read
-                .transports
-                .clone()
-                .ok_or_else(|| AppError::Mcp("Session not initialized".to_string()))?
-        };
-
-        // Track the call for cancellation forwarding
-        let pending_guard = super::session::PendingCallGuard::track(
-            &session,
-            transformed_request.id.as_ref(),
-            &server_id,
-        )
-        .await;
 
         // Route to server. Stateless (2026-07-28) backends may answer with
         // resultType: "input_required" (MRTR, SEP-2322); those rounds are
@@ -806,6 +843,18 @@ impl McpGateway {
         } else {
             result
         }
+    }
+
+    /// Let the client cancel this request until the guard drops. `None` for a
+    /// request without an id.
+    pub(crate) async fn track_request(
+        &self,
+        session: &Arc<RwLock<GatewaySession>>,
+        id: Option<&Value>,
+    ) -> Option<super::session_lifecycle::RunningRequest> {
+        let id = super::session::pending_request_key(id.filter(|id| !id.is_null())?);
+        let session_key = session.read().await.session_key.clone();
+        Some(self.running_requests.track(&session_key, &id))
     }
 
     /// Check access control for an MCP tool call.
@@ -1113,6 +1162,7 @@ impl McpGateway {
         session: Arc<RwLock<GatewaySession>>,
         tool_name: &str,
         request: JsonRpcRequest,
+        cancellation: Option<super::session_lifecycle::RunningRequest>,
     ) -> AppResult<JsonRpcResponse> {
         use super::virtual_server::*;
 
@@ -1196,16 +1246,23 @@ impl McpGateway {
         };
         let decision = match firewall_result {
             VirtualFirewallResult::Standard(check) => {
-                self.apply_firewall_result(
-                    &session,
-                    check,
-                    &client_id,
-                    tool_name,
-                    vs.id(),
-                    &request,
-                    vs_intercept_category,
+                let decision = unless_cancelled(
+                    &cancellation,
+                    self.apply_firewall_result(
+                        &session,
+                        check,
+                        &client_id,
+                        tool_name,
+                        vs.id(),
+                        &request,
+                        vs_intercept_category,
+                    ),
                 )
-                .await?
+                .await;
+                match decision {
+                    Some(decision) => decision?,
+                    None => return Ok(request_cancelled(request.id)),
+                }
             }
             VirtualFirewallResult::Handled(d) => d,
         };
@@ -1642,12 +1699,17 @@ impl McpGateway {
         if let Some(obj) = new_result.as_object_mut() {
             obj.remove("structuredContent");
         }
+        // Only the text is indexed: images, audio, links and embedded
+        // resources stay in the response.
         if let Some(content) = new_result.get_mut("content").and_then(|c| c.as_array_mut()) {
-            content.clear();
-            content.push(json!({
-                "type": "text",
-                "text": compressed_text,
-            }));
+            content.retain(|item| item.get("text").and_then(Value::as_str).is_none());
+            content.insert(
+                0,
+                json!({
+                    "type": "text",
+                    "text": compressed_text,
+                }),
+            );
         }
 
         let saved = byte_size.saturating_sub(compressed_text.len()) as u64;
@@ -1668,6 +1730,36 @@ impl McpGateway {
             ..response
         }
     }
+}
+
+/// The outcome of `wait`, or `None` as soon as the client cancels the
+/// request, which withdraws the approval popup it waits for.
+pub(crate) async fn unless_cancelled<T>(
+    request: &Option<super::session_lifecycle::RunningRequest>,
+    wait: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let Some(request) = request else {
+        return Some(wait.await);
+    };
+    tokio::select! {
+        biased;
+        _ = request.token().cancelled() => None,
+        outcome = wait => Some(outcome),
+    }
+}
+
+pub(crate) fn is_cancelled(request: &Option<super::session_lifecycle::RunningRequest>) -> bool {
+    request
+        .as_ref()
+        .is_some_and(|request| request.token().is_cancelled())
+}
+
+/// The answer to a request its client cancelled before it was sent on.
+pub(crate) fn request_cancelled(id: Option<Value>) -> JsonRpcResponse {
+    JsonRpcResponse::error(
+        id.unwrap_or(Value::Null),
+        JsonRpcError::custom(-32000, "Request cancelled by the client".to_string(), None),
+    )
 }
 
 /// Error text for a call to a tool whose server (by namespace prefix) is

@@ -2,6 +2,7 @@
 //!
 //! - [`SessionHolds`]: open streams (legacy SSE / Streamable HTTP GET,
 //!   `events/stream`, `subscriptions/listen`) keep their session alive.
+//! - [`RunningRequests`]: cancelling a request that waits for approval.
 //! - [`CacheEpochs`]: list-cache invalidation that never waits on (or
 //!   skips) a busy session.
 //! - [`RetiredCapabilities`]: a session that expired in the background
@@ -10,6 +11,7 @@
 use dashmap::DashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 
 use super::types::ClientCapabilities;
 
@@ -77,6 +79,62 @@ impl Drop for SessionHold {
                 state.released_at = Some(Instant::now());
             }
         }
+    }
+}
+
+type RequestKey = (String, String);
+
+/// Cancellation of client requests in progress, by session key and request
+/// id. A request forwarded to a server is cancelled there; this also ends one
+/// that still waits for the user's approval.
+#[derive(Default)]
+pub(crate) struct RunningRequests {
+    requests: DashMap<RequestKey, (CancellationToken, usize)>,
+}
+
+/// One request in progress (see [`RunningRequests`]).
+pub(crate) struct RunningRequest {
+    requests: Arc<RunningRequests>,
+    key: RequestKey,
+    token: CancellationToken,
+}
+
+impl RunningRequests {
+    /// Track the request until the guard drops.
+    pub(crate) fn track(self: &Arc<Self>, session_key: &str, request_id: &str) -> RunningRequest {
+        let key = (session_key.to_string(), request_id.to_string());
+        let token = {
+            let mut entry = self.requests.entry(key.clone()).or_default();
+            entry.1 += 1;
+            entry.0.clone()
+        };
+        RunningRequest {
+            requests: self.clone(),
+            key,
+            token,
+        }
+    }
+
+    pub(crate) fn cancel(&self, session_key: &str, request_id: &str) {
+        let key = (session_key.to_string(), request_id.to_string());
+        if let Some(entry) = self.requests.get(&key) {
+            entry.0.cancel();
+        }
+    }
+}
+
+impl RunningRequest {
+    pub(crate) fn token(&self) -> &CancellationToken {
+        &self.token
+    }
+}
+
+impl Drop for RunningRequest {
+    fn drop(&mut self) {
+        self.requests.requests.remove_if_mut(&self.key, |_, entry| {
+            entry.1 = entry.1.saturating_sub(1);
+            entry.1 == 0
+        });
     }
 }
 
@@ -196,6 +254,23 @@ mod tests {
         let _open = holds.hold("s");
         holds.prune(|_| false);
         assert!(holds.keeps_alive("s", Duration::ZERO));
+    }
+
+    #[test]
+    fn a_request_is_cancelled_only_while_it_runs() {
+        let running = Arc::new(RunningRequests::default());
+        let request = running.track("s", "1");
+        running.cancel("other", "1");
+        running.cancel("s", "2");
+        assert!(!request.token().is_cancelled());
+        running.cancel("s", "1");
+        assert!(request.token().is_cancelled());
+        drop(request);
+        assert!(running.requests.is_empty());
+        assert!(
+            !running.track("s", "1").token().is_cancelled(),
+            "a later request with the same id starts anew"
+        );
     }
 
     #[test]
