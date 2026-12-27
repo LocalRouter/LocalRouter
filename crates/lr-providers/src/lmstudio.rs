@@ -10,7 +10,7 @@ use reqwest_middleware::ClientWithMiddleware;
 use serde::{Deserialize, Serialize};
 use std::pin::Pin;
 use std::time::Instant;
-use tracing::debug;
+use tracing::{debug, trace};
 
 use super::{
     Capability, ChatMessage, ChunkChoice, ChunkDelta, CompletionChoice, CompletionChunk,
@@ -288,7 +288,7 @@ impl ModelProvider for LMStudioProvider {
         })?;
 
         let models_response: LMStudioModelsResponse = serde_json::from_str(&body).map_err(|e| {
-            debug!("LM Studio raw response: {}", body);
+            trace!("LM Studio raw response: {}", body);
             AppError::Provider(format!("Failed to parse LM Studio models response: {}", e))
         })?;
 

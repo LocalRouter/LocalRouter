@@ -156,3 +156,31 @@ impl From<AppError> for String {
         err.to_string()
     }
 }
+
+/// What was wrong with a JSON text and where. For the log: the error itself
+/// can quote the text, which may hold conversations or credentials.
+pub fn json_error_place(error: &serde_json::Error) -> String {
+    use serde_json::error::Category;
+    let kind = match error.classify() {
+        Category::Io => "read error",
+        Category::Syntax => "invalid JSON",
+        Category::Data => "unexpected data",
+        Category::Eof => "incomplete JSON",
+    };
+    format!("{kind} at line {}, column {}", error.line(), error.column())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_json_error_is_described_without_the_text_it_quotes() {
+        let error = serde_json::from_str::<u32>("\"secret text\"").unwrap_err();
+        assert!(error.to_string().contains("secret text"));
+        assert_eq!(
+            json_error_place(&error),
+            "unexpected data at line 1, column 13"
+        );
+    }
+}

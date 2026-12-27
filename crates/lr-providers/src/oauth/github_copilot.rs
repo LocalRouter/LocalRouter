@@ -198,6 +198,19 @@ impl Default for GitHubCopilotOAuthProvider {
     }
 }
 
+/// Read an answer of the token endpoint. One that is no OAuth answer is an
+/// error that names only the status and the size: the body can hold the token.
+fn parse_token_response(status: reqwest::StatusCode, body: &str) -> AppResult<TokenResponse> {
+    serde_json::from_str(body).map_err(|_| {
+        let message = format!(
+            "GitHub token request failed: unexpected answer of {} bytes with status {status}",
+            body.len()
+        );
+        error!("{message}");
+        AppError::Provider(message)
+    })
+}
+
 #[async_trait]
 impl OAuthProvider for GitHubCopilotOAuthProvider {
     fn provider_id(&self) -> &str {
@@ -336,28 +349,8 @@ impl OAuthProvider for GitHubCopilotOAuthProvider {
         // read and parse the body BEFORE reacting to a non-success status.
         let status = response.status();
         let response_text = response.text().await.unwrap_or_default();
-        debug!(
-            "GitHub token poll response (status {}): {}",
-            status, response_text
-        );
-
-        let token_response: Option<TokenResponse> = serde_json::from_str(&response_text).ok();
-
-        let token_response = match token_response {
-            Some(t) => t,
-            None => {
-                // Body wasn't a recognizable OAuth response. Surface as a real
-                // error and propagate the HTTP status if it was a failure.
-                error!(
-                    "Failed to parse GitHub token response (status {}): {}",
-                    status, response_text
-                );
-                return Err(AppError::Provider(format!(
-                    "GitHub token request failed {}: {}",
-                    status, response_text
-                )));
-            }
-        };
+        debug!("GitHub token poll response: status {}", status);
+        let token_response = parse_token_response(status, &response_text)?;
 
         // Apply the response to the flow state under a single write lock,
         // then act on the resulting TokenAction outside the lock.
@@ -428,6 +421,24 @@ impl OAuthProvider for GitHubCopilotOAuthProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unreadable_token_answer_is_not_quoted() {
+        let ok = reqwest::StatusCode::OK;
+        assert!(parse_token_response(
+            ok,
+            r#"{"access_token":"gho_secret","token_type":"bearer","scope":""}"#
+        )
+        .is_ok());
+        for body in [
+            r#"{"access_token":"gho_secret""#,
+            r#"{"access_token":["gho_secret"]}"#,
+        ] {
+            let error = parse_token_response(ok, body).err().unwrap().to_string();
+            assert!(!error.contains("gho_secret"), "{error}");
+            assert!(error.contains("200"), "{error}");
+        }
+    }
 
     fn credentials(token: &str) -> OAuthCredentials {
         OAuthCredentials {

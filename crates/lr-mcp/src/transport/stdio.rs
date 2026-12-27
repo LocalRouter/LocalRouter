@@ -416,10 +416,11 @@ impl StdioTransport {
                             }
                             Err(e) => {
                                 tracing::error!(
-                                    "Failed to parse JSON-RPC message: {}\nLine: {}",
-                                    e,
-                                    trimmed
+                                    "The MCP server wrote a line of {} bytes to stdout that is no JSON-RPC message ({}); the trace log level shows it",
+                                    trimmed.len(),
+                                    lr_types::errors::json_error_place(&e)
                                 );
+                                tracing::trace!("Line that is no JSON-RPC message: {trimmed}");
                             }
                         }
                     }

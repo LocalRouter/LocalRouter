@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
-use tracing::{debug, error};
+use tracing::{debug, error, trace};
 
 use super::{
     Capability, ChatMessage, ChunkChoice, ChunkDelta, CompletionChoice, CompletionChunk,
@@ -566,9 +566,11 @@ impl StreamParser for OllamaStreamParser {
             Ok(response) => vec![Ok(self.chunk(response))],
             Err(e) => {
                 error!(
-                    "Failed to parse Ollama stream chunk: {} - Line: {}",
-                    e, line
+                    "Failed to parse Ollama stream chunk of {} bytes: {}",
+                    line.len(),
+                    lr_types::errors::json_error_place(&e)
                 );
+                trace!("Unparsed Ollama stream chunk: {line}");
                 Vec::new()
             }
         }
@@ -889,7 +891,7 @@ impl ModelProvider for OllamaProvider {
         let model = request.model.clone();
         let ollama_request = OllamaChatRequest::new(request, true)?;
 
-        debug!("Ollama streaming request body: {:?}", ollama_request);
+        trace!("Ollama streaming request body: {:?}", ollama_request);
 
         let response = self
             .http_client
