@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test'
-import { joinCommand, resolveMcpCreateTransport, resolveTemplateCommand } from '../../../src/utils/mcp-create-transport'
+import { joinCommand, resolveMcpCreateTransport, resolveTemplateCommand, withHomeDir } from '../../../src/utils/mcp-create-transport'
 import type { McpServerTemplate } from '../../../src/components/mcp/McpServerTemplates'
 
 const base: McpServerTemplate = {
@@ -56,4 +56,15 @@ test('each template value reaches the server as one unchanged argument', () => {
 
 test('a program and arguments stored apart become one command line', () => {
   expect(joinCommand(['C:\\Program Files\\node.exe', 'run me', '-y', ''])).toBe("'C:\\Program Files\\node.exe' 'run me' -y ''")
+})
+
+test('a template that offers the home directory gets its path', () => {
+  const template: McpServerTemplate = { ...base, args: ['--root={{HOME_DIR}}', '{{dir}}'], fields: [
+    { id: 'dir', type: 'arg', label: '', placeholder: '', defaultValue: '{{HOME_DIR}}' },
+    { id: 'ref', type: 'arg', label: '', placeholder: '' },
+  ] }
+  const resolved = withHomeDir(template, 'C:\\Users\\A $& B')
+  expect(resolved.args).toEqual(['--root=C:\\Users\\A $& B', '{{dir}}'])
+  expect(resolved.fields?.map(field => field.defaultValue)).toEqual(['C:\\Users\\A $& B', undefined])
+  expect(withHomeDir(template, null)).toBe(template)
 })

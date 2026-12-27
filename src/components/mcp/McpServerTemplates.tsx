@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core'
 import ServiceIcon from '../ServiceIcon'
 import { Tooltip, TooltipTrigger, TooltipContent, TooltipProvider } from '../ui/tooltip'
 import { cn } from '@/lib/utils'
+import { HOME_DIR_PLACEHOLDER, withHomeDir } from '@/utils/mcp-create-transport'
 import { generateVocalCordApiKey } from '@/utils/vocalcord-api-key'
 import type { AvailableRuntimes } from '@/types/tauri-commands'
 
@@ -56,9 +57,6 @@ export interface McpServerTemplate {
   docsUrl?: string
   devOnly?: boolean
 }
-
-// Placeholder that will be replaced with the user's home directory
-const HOME_DIR_PLACEHOLDER = '{{HOME_DIR}}'
 
 export const MCP_SERVER_TEMPLATES: McpServerTemplate[] = [
   // === From the LocalRouter team ===
@@ -589,28 +587,8 @@ export const McpServerTemplates: React.FC<McpServerTemplatesProps> = ({ onSelect
       .catch((err) => console.error('Failed to detect runtimes:', err))
   }, [])
 
-  // Replace placeholders in template args and field defaults with actual values
-  const resolveTemplate = (template: McpServerTemplate): McpServerTemplate => {
-    if (!homeDir) return template
-
-    const resolvedArgs = template.args?.map(arg =>
-      arg.includes(HOME_DIR_PLACEHOLDER) ? arg.replace(HOME_DIR_PLACEHOLDER, homeDir) : arg
-    )
-
-    const resolvedFields = template.fields?.map(field => ({
-      ...field,
-      defaultValue: field.defaultValue?.replace(HOME_DIR_PLACEHOLDER, homeDir),
-    }))
-
-    return {
-      ...template,
-      ...(resolvedArgs && { args: resolvedArgs }),
-      ...(resolvedFields && { fields: resolvedFields }),
-    }
-  }
-
   const handleSelectTemplate = (template: McpServerTemplate) => {
-    onSelectTemplate(resolveTemplate(template))
+    onSelectTemplate(withHomeDir(template, homeDir))
   }
 
   const isRuntimeAvailable = (template: McpServerTemplate): boolean => {

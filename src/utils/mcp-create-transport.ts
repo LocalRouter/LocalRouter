@@ -1,6 +1,22 @@
 import type { McpServerTemplate } from '@/components/mcp/McpServerTemplates'
 import { resolveMcpTemplateUrl } from './mcp-template-url'
 
+/** Stands for the user's home directory in a template. */
+export const HOME_DIR_PLACEHOLDER = '{{HOME_DIR}}'
+
+/** The template with the user's home directory in its args and field defaults. */
+export function withHomeDir(template: McpServerTemplate, homeDir: string | null): McpServerTemplate {
+  if (!homeDir) return template
+  const resolve = (text: string) => text.replace(HOME_DIR_PLACEHOLDER, () => homeDir)
+  return {
+    ...template,
+    ...(template.args && { args: template.args.map(resolve) }),
+    ...(template.fields && {
+      fields: template.fields.map(field => ({ ...field, defaultValue: field.defaultValue && resolve(field.defaultValue) })),
+    }),
+  }
+}
+
 /** One argument as it must stand in a command line, which the server splits like a POSIX shell. */
 function quoteArg(arg: string): string {
   return /^[A-Za-z0-9_@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replace(/'/g, `'\\''`)}'`

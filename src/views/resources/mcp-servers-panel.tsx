@@ -23,7 +23,7 @@ import { Switch } from "@/components/ui/switch"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 
 import { buildMcpAuthUpdate, getMcpAuthMethod, retainedMcpTransportHeaders, type McpAuthMethod, type McpAuthConfig, type OAuthEndpoints } from "@/utils/mcp-auth-update"
-import { joinCommand, resolveMcpCreateTransport, resolveTemplateCommand } from "@/utils/mcp-create-transport"
+import { joinCommand, resolveMcpCreateTransport, resolveTemplateCommand, withHomeDir } from "@/utils/mcp-create-transport"
 import { listingTransport, parseAddRequest } from "@/utils/mcp-add-request"
 import { resolveMcpTemplateUrl } from "@/utils/mcp-template-url"
 import { Checkbox } from "@/components/ui/checkbox"
@@ -344,8 +344,10 @@ export function McpServersPanel({
     } else {
       const template = MCP_SERVER_TEMPLATES.find((t: McpServerTemplate) => t.id === request.templateId)
       if (template) {
-        handleSelectTemplate(template)
-        setShowCreateModal(true)
+        void invoke<string>("get_home_dir").catch(() => null).then((home) => {
+          handleSelectTemplate(withHomeDir(template, home))
+          setShowCreateModal(true)
+        })
       }
     }
     // The same can then be asked for again.
@@ -423,10 +425,7 @@ export function McpServersPanel({
     setTransportType(template.transport)
 
     if (template.transport === "Stdio" && template.command) {
-      const fullCommand = template.args
-        ? [template.command, ...template.args].join(" ")
-        : template.command
-      setCommand(fullCommand)
+      setCommand(resolveTemplateCommand(template, {}, { showPlaceholders: true }))
     } else if (template.transport === "Sse" && template.url) {
       setUrl(template.url)
     }
