@@ -25,7 +25,9 @@ await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
 const base = `http://127.0.0.1:${server.address().port}`
 let browser
 try {
-  browser = await chromium.launch({ channel: 'chromium' })
+  // As in tests/e2e: a browser that is installed already, if one is named.
+  const executablePath = process.env.PLAYWRIGHT_CHROME_EXECUTABLE
+  browser = await chromium.launch(executablePath ? { executablePath } : { channel: 'chromium' })
   const noJs = await browser.newContext({ javaScriptEnabled: false })
   const page = await noJs.newPage()
   for (const route of pages.filter((candidate) => candidate.indexable)) {
