@@ -1,6 +1,6 @@
 {
   "productName": "LocalRouter",
-  "version": "0.0.213",
+  "version": "0.0.214",
   "identifier": "ai.localrouter.app",
   "build": {
     "beforeDevCommand": "npm run dev",
