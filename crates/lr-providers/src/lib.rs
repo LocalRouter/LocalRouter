@@ -2052,7 +2052,7 @@ enum ReceivedResponseFormat {
     JsonSchema {
         json_schema: Option<JsonSchemaFormat>,
         #[serde(flatten)]
-        flat: JsonSchemaFormat,
+        flat: Box<JsonSchemaFormat>,
     },
 }
 
@@ -2065,7 +2065,7 @@ impl TryFrom<ReceivedResponseFormat> for ResponseFormat {
             ReceivedResponseFormat::JsonObject => Self::JsonObject,
             ReceivedResponseFormat::JsonSchema { json_schema, flat } => Self::JsonSchema {
                 json_schema: json_schema
-                    .or_else(|| flat.schema.is_some().then_some(flat))
+                    .or_else(|| flat.schema.is_some().then_some(*flat))
                     .ok_or("missing field `json_schema`")?,
             },
         })
