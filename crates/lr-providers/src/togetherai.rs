@@ -329,15 +329,10 @@ impl ModelProvider for TogetherAIProvider {
             .json(&body)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Together AI request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("Together AI request failed", e))?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "Together AI API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("TogetherAI", response).await);
         }
 
         let together_response: OpenAIChatResponse = response.json().await.map_err(|e| {
@@ -387,16 +382,11 @@ impl ModelProvider for TogetherAIProvider {
             .send()
             .await
             .map_err(|e| {
-                AppError::Provider(format!("Together AI streaming request failed: {}", e))
+                crate::http_client::transport_error("Together AI streaming request failed", e)
             })?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "Together AI streaming API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("TogetherAI", response).await);
         }
 
         let stream = crate::sse_lines::line_batches(response.bytes_stream());
@@ -418,7 +408,7 @@ impl ModelProvider for TogetherAIProvider {
                             break;
                         }
 
-                        match serde_json::from_str::<OpenAIStreamChunk>(data) {
+                        match crate::http_client::stream_payload::<OpenAIStreamChunk>(data) {
                             Ok(together_chunk) => {
                                 let chunk = CompletionChunk {
                                     id: together_chunk.id,
@@ -443,12 +433,7 @@ impl ModelProvider for TogetherAIProvider {
                                 };
                                 chunks.push(Ok(chunk));
                             }
-                            Err(e) => {
-                                chunks.push(Err(AppError::Provider(format!(
-                                    "Failed to parse stream chunk: {}",
-                                    e
-                                ))));
-                            }
+                            Err(e) => chunks.push(Err(e)),
                         }
                     }
 
@@ -502,8 +487,8 @@ impl ModelProvider for TogetherAIProvider {
         if let Some(prompt) = request.prompt {
             form = form.text("prompt", prompt);
         }
-        if let Some(response_format) = request.response_format {
-            form = form.text("response_format", response_format);
+        if let Some(response_format) = &request.response_format {
+            form = form.text("response_format", response_format.clone());
         }
         if let Some(temperature) = request.temperature {
             form = form.text("temperature", temperature.to_string());
@@ -521,30 +506,13 @@ impl ModelProvider for TogetherAIProvider {
             .multipart(form)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Together AI request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("Together AI request failed", e))?;
 
-        let status = response.status();
-        if !status.is_success() {
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            return Err(match status {
-                reqwest::StatusCode::UNAUTHORIZED => AppError::Unauthorized,
-                reqwest::StatusCode::TOO_MANY_REQUESTS => AppError::RateLimitExceeded,
-                _ => AppError::Provider(format!(
-                    "Together AI API error ({}): {}",
-                    status, error_text
-                )),
-            });
+        if !response.status().is_success() {
+            return Err(crate::http_client::provider_error("TogetherAI", response).await);
         }
 
-        let transcription: super::AudioTranscriptionResponse = response
-            .json()
-            .await
-            .map_err(|e| AppError::Provider(format!("Failed to parse response: {}", e)))?;
-
-        Ok(transcription)
+        crate::transcripts::read(response, request.response_format.as_deref()).await
     }
 
     async fn speech(&self, request: super::SpeechRequest) -> AppResult<super::SpeechResponse> {
@@ -556,22 +524,10 @@ impl ModelProvider for TogetherAIProvider {
             .json(&request)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Together AI request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("Together AI request failed", e))?;
 
-        let status = response.status();
-        if !status.is_success() {
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            return Err(match status {
-                reqwest::StatusCode::UNAUTHORIZED => AppError::Unauthorized,
-                reqwest::StatusCode::TOO_MANY_REQUESTS => AppError::RateLimitExceeded,
-                _ => AppError::Provider(format!(
-                    "Together AI API error ({}): {}",
-                    status, error_text
-                )),
-            });
+        if !response.status().is_success() {
+            return Err(crate::http_client::provider_error("TogetherAI", response).await);
         }
 
         // Determine content type from response headers or requested format
@@ -646,12 +602,8 @@ impl ModelProvider for TogetherAIProvider {
             "input": input,
         });
 
-        if let Some(fmt) = request.encoding_format {
-            let format_str = match fmt {
-                super::EncodingFormat::Float => "float",
-                super::EncodingFormat::Base64 => "base64",
-            };
-            embed_request["encoding_format"] = serde_json::json!(format_str);
+        if let Some(format) = request.encoding_format {
+            embed_request["encoding_format"] = serde_json::json!(format);
         }
 
         if let Some(dims) = request.dimensions {
@@ -666,19 +618,10 @@ impl ModelProvider for TogetherAIProvider {
             .json(&embed_request)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("TogetherAI request failed", e))?;
 
-        let status = response.status();
-        if !status.is_success() {
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-
-            return Err(AppError::Provider(format!(
-                "TogetherAI API error ({}): {}",
-                status, error_text
-            )));
+        if !response.status().is_success() {
+            return Err(crate::http_client::provider_error("TogetherAI", response).await);
         }
 
         let api_response: serde_json::Value = response
@@ -765,18 +708,10 @@ impl ModelProvider for TogetherAIProvider {
             .json(&body)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("TogetherAI request failed", e))?;
 
-        let status = response.status();
-        if !status.is_success() {
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            return Err(AppError::Provider(format!(
-                "API error ({}): {}",
-                status, error_text
-            )));
+        if !response.status().is_success() {
+            return Err(crate::http_client::provider_error("TogetherAI", response).await);
         }
 
         let api_response: serde_json::Value = response

@@ -7,6 +7,8 @@ export interface MessageMetadata {
   reasoningTokens?: number
   totalTokens?: number
   latencyMs?: number
+  /** Why the answer was cut off. */
+  stopNote?: string
 }
 
 export interface ImageAttachment {

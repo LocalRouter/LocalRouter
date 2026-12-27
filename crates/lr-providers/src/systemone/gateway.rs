@@ -129,12 +129,12 @@ impl SystemOneGateway {
         }
         Ok(Self {
             display_name,
+            client: crate::http_client::client_for(&systemone_url),
             systemone_url,
             wire,
             discovery,
             default_model: default_model.to_string(),
             headers,
-            client: crate::http_client::extended_client()?,
             cache: tokio::sync::Mutex::new(ListingCache::default()),
             gateway_preferences: Default::default(),
         })

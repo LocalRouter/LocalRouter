@@ -91,7 +91,7 @@ impl OpenAICompatibleProvider {
             api_key,
             base_url: base_url.trim().trim_end_matches('/').to_string(),
             extra_headers: HeaderMap::new(),
-            client: crate::http_client::default_client(),
+            client: crate::http_client::client_for(base_url.trim()),
             systemone_gateway: None,
             provider_type: None,
             model_discovery: true,
@@ -447,7 +447,7 @@ struct OpenAIEmbeddingRequest {
     model: String,
     input: OpenAIEmbeddingInput,
     #[serde(skip_serializing_if = "Option::is_none")]
-    encoding_format: Option<String>,
+    encoding_format: Option<super::EncodingFormat>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dimensions: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -509,7 +509,7 @@ impl ModelProvider for OpenAICompatibleProvider {
         let body = request.wire_body(crate::search::SearchProtocol::LlmGateway)?;
         let response = self
             .apply_headers(
-                crate::http_client::native_client()?
+                crate::http_client::native_client_for(&self.base_url)?
                     .post(format!("{}/search", self.base_url))
                     .json(&body),
             )
@@ -556,7 +556,9 @@ impl ModelProvider for OpenAICompatibleProvider {
             ));
         }
         let request = self
-            .apply_headers(crate::http_client::native_client()?.get(&self.base_url))
+            .apply_headers(
+                crate::http_client::native_client_for(&self.base_url)?.get(&self.base_url),
+            )
             .build()
             .map_err(|_| AppError::Config("Invalid video request headers".into()))?;
         crate::videos::VideoTransport::new(
@@ -588,7 +590,7 @@ impl ModelProvider for OpenAICompatibleProvider {
             ));
         }
         let body = request.wire_body(crate::rerank::RerankProtocol::LlmGateway)?;
-        let response=self.apply_headers(crate::http_client::native_client()?.post(format!("{}/rerank",self.base_url)).json(&body)).header("X-No-Fallback","true").send().await.map_err(|_|AppError::Provider("Rerank dispatch failed; remote charges may be unknown and the dispatch is not retried".into()))?;
+        let response=self.apply_headers(crate::http_client::native_client_for(&self.base_url)?.post(format!("{}/rerank",self.base_url)).json(&body)).header("X-No-Fallback","true").send().await.map_err(|_|AppError::Provider("Rerank dispatch failed; remote charges may be unknown and the dispatch is not retried".into()))?;
         request.read_response(response).await
     }
 
@@ -610,7 +612,7 @@ impl ModelProvider for OpenAICompatibleProvider {
             ));
         }
         let body = request.wire_body(crate::ocr::OcrProtocol::LlmGateway)?;
-        let response=self.apply_headers(crate::http_client::native_client()?.post(format!("{}/ocr",self.base_url)).json(&body)).header("X-No-Fallback","true").send().await.map_err(|_|AppError::Provider("OCR dispatch failed; remote outcome/charges may be unknown and the dispatch is not retried".into()))?;
+        let response=self.apply_headers(crate::http_client::native_client_for(&self.base_url)?.post(format!("{}/ocr",self.base_url)).json(&body)).header("X-No-Fallback","true").send().await.map_err(|_|AppError::Provider("OCR dispatch failed; remote outcome/charges may be unknown and the dispatch is not retried".into()))?;
         request.read_response(response).await
     }
 
@@ -873,7 +875,7 @@ impl ModelProvider for OpenAICompatibleProvider {
         let native_documents = crate::documents::native_input(self, &request)?;
         let native_tools = request.server_tools.clone();
         let transport = if native_tools.is_some() || native_documents {
-            crate::http_client::native_client()?
+            crate::http_client::native_client_for(&self.base_url)?
         } else {
             self.client.clone()
         };
@@ -954,7 +956,7 @@ impl ModelProvider for OpenAICompatibleProvider {
         let response = req
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("Request failed", e))?;
 
         let status = response.status();
         if !status.is_success() {
@@ -1019,7 +1021,7 @@ impl ModelProvider for OpenAICompatibleProvider {
         let native_documents = crate::documents::native_input(self, &request)?;
         let native_tools = request.server_tools.clone();
         let transport = if native_tools.is_some() || native_documents {
-            crate::http_client::native_client()?
+            crate::http_client::native_client_for(&self.base_url)?
         } else {
             self.client.clone()
         };
@@ -1103,7 +1105,7 @@ impl ModelProvider for OpenAICompatibleProvider {
         let response = req
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("Request failed", e))?;
 
         let status = response.status();
         if !status.is_success() {
@@ -1145,7 +1147,8 @@ impl ModelProvider for OpenAICompatibleProvider {
                             }
 
                             // Parse JSON chunk
-                            match serde_json::from_str::<OpenAIStreamChunk>(json_str) {
+                            match crate::http_client::stream_payload::<OpenAIStreamChunk>(json_str)
+                            {
                                 Ok(openai_chunk) => {
                                     let mut attribution = gateway_kind.and_then(|kind| {
                                         serde_json::from_str::<serde_json::Value>(json_str)
@@ -1194,12 +1197,7 @@ impl ModelProvider for OpenAICompatibleProvider {
                                         provider: None,
                                     }));
                                 }
-                                Err(e) => {
-                                    parsed_chunks.push(Err(AppError::Provider(format!(
-                                        "Failed to parse chunk: {}",
-                                        e
-                                    ))));
-                                }
+                                Err(e) => parsed_chunks.push(Err(e)),
                             }
                         }
                     }
@@ -1250,15 +1248,10 @@ impl ModelProvider for OpenAICompatibleProvider {
             }
         };
 
-        let encoding_format = request.encoding_format.map(|format| match format {
-            super::EncodingFormat::Float => "float".to_string(),
-            super::EncodingFormat::Base64 => "base64".to_string(),
-        });
-
         let openai_request = OpenAIEmbeddingRequest {
             model: request.model.clone(),
             input,
-            encoding_format,
+            encoding_format: request.encoding_format,
             dimensions: request.dimensions,
             user: request.user,
         };
@@ -1273,7 +1266,7 @@ impl ModelProvider for OpenAICompatibleProvider {
         let response = http_request
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("Request failed", e))?;
 
         let status = response.status();
         if !status.is_success() {

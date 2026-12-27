@@ -1144,7 +1144,8 @@ async fn test_auto_routing_strategy_rate_limits_checked_per_model() {
             // Also acceptable: wrapped in Router error
             println!("Rate limit error (expected): {}", msg);
         }
-        Err(AppError::RoutingExhausted { explanation, .. }) => {
+        Err(AppError::RoutingFailure { error, explanation }) => {
+            assert!(matches!(*error, AppError::RateLimitWithRetryAfter { .. }));
             let attempts = explanation["attempts"].as_array().unwrap();
             assert_eq!(attempts.len(), 2);
             assert!(attempts.iter().all(|attempt| {

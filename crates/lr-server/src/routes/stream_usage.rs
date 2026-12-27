@@ -173,10 +173,16 @@ impl StreamTracker {
         self.model.clone().unwrap_or_else(|| requested.to_string())
     }
 
-    /// A chunk that only carries usage (no choices) is bookkeeping for us,
-    /// not something to forward as a content chunk.
-    pub fn is_usage_only(chunk: &CompletionChunk) -> bool {
-        chunk.choices.is_empty() && chunk.reported_usage().is_some()
+    /// What a chat client gets of a provider's chunk. A chunk without
+    /// choices that only carries usage, or an upstream event without a chat
+    /// equivalent, is bookkeeping for us and not forwarded.
+    pub fn client_chunk(mut chunk: CompletionChunk) -> Option<CompletionChunk> {
+        let usage_reported = chunk.reported_usage().is_some();
+        chunk.extensions =
+            lr_providers::openai_responses::without_native_object(chunk.extensions.take());
+        let bookkeeping =
+            chunk.choices.is_empty() && (usage_reported || chunk.extensions.is_none());
+        (!bookkeeping).then_some(chunk)
     }
 
     pub fn finish_reason(&self) -> String {
@@ -550,14 +556,30 @@ mod tests {
         let mut tail = chunk(None, None);
         tail.choices.clear();
         tail.usage = Some(usage(1200, 34));
-        assert!(StreamTracker::is_usage_only(&tail));
         t.observe(&tail);
+        assert!(StreamTracker::client_chunk(tail).is_none());
         let totals = t.totals(5);
         assert_eq!((totals.prompt_tokens, totals.completion_tokens), (1200, 34));
         assert!(!totals.estimated);
         assert_eq!(t.content, "Hello");
         assert_eq!(t.finish_reason(), "stop");
         assert_eq!(t.client_usage(5).total_tokens, 1234);
+    }
+
+    #[test]
+    fn native_events_stay_out_of_a_chat_stream() {
+        let native = lr_providers::openai_responses::NATIVE_RESPONSES_SSE_EXT_KEY;
+        let event = || Some([(native.to_string(), serde_json::json!({"type": "x"}))].into());
+        let mut without_choices = chunk(None, None);
+        without_choices.choices.clear();
+        without_choices.extensions = event();
+        assert!(StreamTracker::client_chunk(without_choices).is_none());
+
+        let mut text = chunk(Some("Hi"), None);
+        text.extensions = event();
+        let text = StreamTracker::client_chunk(text).unwrap();
+        assert_eq!(text.choices[0].delta.content.as_deref(), Some("Hi"));
+        assert!(text.extensions.is_none());
     }
 
     #[test]

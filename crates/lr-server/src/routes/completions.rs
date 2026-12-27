@@ -776,7 +776,9 @@ async fn build_non_streaming_response(
     // finalize tail can still borrow `&response` for the generation
     // row.
     let api_response = CompletionResponse {
-        extensions: response.extensions.clone(),
+        extensions: lr_providers::openai_responses::without_native_object(
+            response.extensions.clone(),
+        ),
         id: generation_id.clone(),
         object: "text_completion".to_string(),
         created: created_at.timestamp(),
@@ -957,9 +959,9 @@ async fn handle_streaming(
         std::future::ready(match chunk_result {
             Ok(provider_chunk) => {
                 tracker_map.lock().observe(&provider_chunk);
-                if StreamTracker::is_usage_only(&provider_chunk) {
+                let Some(provider_chunk) = StreamTracker::client_chunk(provider_chunk) else {
                     return std::future::ready(None);
-                }
+                };
 
                 // Convert chat completion chunk to legacy completion chunk
                 let api_chunk = CompletionChunk {
@@ -1247,9 +1249,11 @@ async fn handle_streaming_parallel(
                                 // Keep reading past the finish reason: the
                                 // upstream's usage often follows it
                                 tracker.observe(&provider_chunk);
-                                if StreamTracker::is_usage_only(&provider_chunk) {
+                                let Some(provider_chunk) =
+                                    StreamTracker::client_chunk(provider_chunk)
+                                else {
                                     continue;
-                                }
+                                };
                                 let event = convert_chunk(provider_chunk, &gen_id, created_timestamp);
                                 if gate_resolved && gate_state == GuardrailGate::Passed {
                                     if event_tx.send(event).await.is_err() {

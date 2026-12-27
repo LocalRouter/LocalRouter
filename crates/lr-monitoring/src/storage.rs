@@ -106,24 +106,49 @@ pub struct UsageRow {
     pub timestamp: i64,
     pub granularity: Granularity,
     pub requests: i64,
-    /// Input plus output tokens.
-    pub tokens: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
     pub cost_usd: f64,
 }
 
-/// Requests / tokens / cost of `rows` over `[start, end]` (Unix seconds),
+/// What was recorded for one metric type in a window.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct UsageSums {
+    pub requests: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd: f64,
+}
+
+impl UsageSums {
+    /// Input plus output tokens.
+    pub fn tokens(&self) -> u64 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
+
+    fn from_columns(requests: i64, input_tokens: i64, output_tokens: i64, cost_usd: f64) -> Self {
+        Self {
+            requests: requests.max(0) as u64,
+            input_tokens: input_tokens.max(0) as u64,
+            output_tokens: output_tokens.max(0) as u64,
+            cost_usd,
+        }
+    }
+}
+
+/// The usage of `rows` over `[start, end]` (Unix seconds),
 /// counted exactly as [`MetricsDatabase::get_usage_for_type`] counts the
 /// same rows: a minute row is left out when an hourly or daily roll-up
 /// selected by the same window covers it, an hourly row when a daily one
 /// does.
-pub fn sum_usage_rows(rows: &[UsageRow], start: i64, end: i64) -> (u64, u64, f64) {
+pub fn sum_usage_rows(rows: &[UsageRow], start: i64, end: i64) -> UsageSums {
     let coarse: Vec<&UsageRow> = rows
         .iter()
         .filter(|row| {
             row.granularity != Granularity::Minute && row.timestamp >= start && row.timestamp <= end
         })
         .collect();
-    let (mut requests, mut tokens, mut cost) = (0i64, 0i64, 0.0f64);
+    let (mut requests, mut input, mut output, mut cost) = (0i64, 0i64, 0i64, 0.0f64);
     for row in rows {
         if row.timestamp < start || row.timestamp > end {
             continue;
@@ -141,11 +166,12 @@ pub fn sum_usage_rows(rows: &[UsageRow], start: i64, end: i64) -> (u64, u64, f64
         });
         if !suppressed {
             requests += row.requests;
-            tokens += row.tokens;
+            input += row.input_tokens;
+            output += row.output_tokens;
             cost += row.cost_usd;
         }
     }
-    (requests.max(0) as u64, tokens.max(0) as u64, cost)
+    UsageSums::from_columns(requests, input, output, cost)
 }
 
 fn is_damaged(error: &anyhow::Error) -> bool {
@@ -178,6 +204,31 @@ fn set_aside(db_path: &Path) -> std::io::Result<PathBuf> {
     Ok(kept)
 }
 
+/// Adds one successful request to the minute row of a metric type.
+const RECORD_SUCCESS: &str =
+    "INSERT INTO metrics (metric_type, timestamp, granularity, requests, successful_requests,
+        failed_requests, avg_latency_ms, input_tokens, output_tokens, cost_usd, method_counts,
+        p50_latency_ms, p95_latency_ms, p99_latency_ms)
+     VALUES (?1, ?2, 'minute', 1, 1, 0, ?3, ?4, ?5, ?6, NULL, ?3, ?3, ?3)
+     ON CONFLICT(metric_type, timestamp, granularity) DO UPDATE SET
+        requests = requests + 1,
+        successful_requests = successful_requests + 1,
+        avg_latency_ms = (avg_latency_ms * requests + ?3) / (requests + 1),
+        input_tokens = COALESCE(input_tokens, 0) + ?4,
+        output_tokens = COALESCE(output_tokens, 0) + ?5,
+        cost_usd = COALESCE(cost_usd, 0.0) + ?6";
+
+/// Adds one failed request to the minute row of a metric type.
+const RECORD_FAILURE: &str =
+    "INSERT INTO metrics (metric_type, timestamp, granularity, requests, successful_requests,
+        failed_requests, avg_latency_ms, input_tokens, output_tokens, cost_usd, method_counts,
+        p50_latency_ms, p95_latency_ms, p99_latency_ms)
+     VALUES (?1, ?2, 'minute', 1, 0, 1, ?3, NULL, NULL, NULL, NULL, ?3, ?3, ?3)
+     ON CONFLICT(metric_type, timestamp, granularity) DO UPDATE SET
+        requests = requests + 1,
+        failed_requests = failed_requests + 1,
+        avg_latency_ms = (avg_latency_ms * requests + ?3) / (requests + 1)";
+
 /// SQLite database for metrics storage
 pub struct MetricsDatabase {
     conn: Arc<Mutex<Connection>>,
@@ -187,6 +238,19 @@ impl MetricsDatabase {
     /// Create a new metrics database
     pub fn new(db_path: PathBuf) -> Result<Self> {
         let conn = Connection::open(db_path)?;
+        // With a write-ahead log, recording a request appends to one file
+        // instead of syncing the database and its journal; what a power loss
+        // can take is the last few requests. A file system that cannot do it
+        // keeps the default journal.
+        let journal: rusqlite::Result<String> =
+            conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0));
+        match journal {
+            Ok(mode) if mode.eq_ignore_ascii_case("wal") => {
+                conn.pragma_update(None, "synchronous", "NORMAL")?;
+            }
+            Ok(mode) => tracing::info!("Metrics database uses the {} journal", mode),
+            Err(e) => tracing::warn!("Metrics database cannot use a write-ahead log: {}", e),
+        }
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
         };
@@ -303,8 +367,7 @@ impl MetricsDatabase {
         Ok(())
     }
 
-    /// Atomically increment metrics for a success event
-    /// Uses SQL ON CONFLICT to avoid race conditions
+    /// Count one successful request for `metric_type`.
     pub fn atomic_record_success(
         &self,
         metric_type: &str,
@@ -314,55 +377,77 @@ impl MetricsDatabase {
         output_tokens: u64,
         cost_usd: f64,
     ) -> Result<()> {
-        let conn = self.conn.lock();
+        self.record_success_many(
+            &[metric_type],
+            timestamp,
+            latency_ms,
+            input_tokens,
+            output_tokens,
+            cost_usd,
+        )
+    }
 
-        conn.execute(
-            "INSERT INTO metrics (metric_type, timestamp, granularity, requests, successful_requests,
-                failed_requests, avg_latency_ms, input_tokens, output_tokens, cost_usd, method_counts,
-                p50_latency_ms, p95_latency_ms, p99_latency_ms)
-             VALUES (?1, ?2, 'minute', 1, 1, 0, ?3, ?4, ?5, ?6, NULL, ?3, ?3, ?3)
-             ON CONFLICT(metric_type, timestamp, granularity) DO UPDATE SET
-                requests = requests + 1,
-                successful_requests = successful_requests + 1,
-                avg_latency_ms = (avg_latency_ms * requests + ?3) / (requests + 1),
-                input_tokens = COALESCE(input_tokens, 0) + ?4,
-                output_tokens = COALESCE(output_tokens, 0) + ?5,
-                cost_usd = COALESCE(cost_usd, 0.0) + ?6",
-            params![
-                metric_type,
-                timestamp.timestamp(),
-                latency_ms as f64,
-                input_tokens as i64,
-                output_tokens as i64,
-                cost_usd,
-            ],
-        )?;
-
+    /// Count one successful request for every one of `metric_types`: all of
+    /// them or, on an error, none.
+    pub fn record_success_many<T: AsRef<str>>(
+        &self,
+        metric_types: &[T],
+        timestamp: DateTime<Utc>,
+        latency_ms: u64,
+        input_tokens: u64,
+        output_tokens: u64,
+        cost_usd: f64,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(RECORD_SUCCESS)?;
+            for metric_type in metric_types {
+                stmt.execute(params![
+                    metric_type.as_ref(),
+                    timestamp.timestamp(),
+                    latency_ms as f64,
+                    input_tokens as i64,
+                    output_tokens as i64,
+                    cost_usd,
+                ])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
-    /// Atomically increment metrics for a failure event
-    /// Uses SQL ON CONFLICT to avoid race conditions
+    /// Count one failed request for `metric_type`.
     pub fn atomic_record_failure(
         &self,
         metric_type: &str,
         timestamp: DateTime<Utc>,
         latency_ms: u64,
     ) -> Result<()> {
-        let conn = self.conn.lock();
+        self.record_failure_many(&[metric_type], timestamp, latency_ms)
+    }
 
-        conn.execute(
-            "INSERT INTO metrics (metric_type, timestamp, granularity, requests, successful_requests,
-                failed_requests, avg_latency_ms, input_tokens, output_tokens, cost_usd, method_counts,
-                p50_latency_ms, p95_latency_ms, p99_latency_ms)
-             VALUES (?1, ?2, 'minute', 1, 0, 1, ?3, NULL, NULL, NULL, NULL, ?3, ?3, ?3)
-             ON CONFLICT(metric_type, timestamp, granularity) DO UPDATE SET
-                requests = requests + 1,
-                failed_requests = failed_requests + 1,
-                avg_latency_ms = (avg_latency_ms * requests + ?3) / (requests + 1)",
-            params![metric_type, timestamp.timestamp(), latency_ms as f64,],
-        )?;
-
+    /// Count one failed request for every one of `metric_types`: all of them
+    /// or, on an error, none.
+    pub fn record_failure_many<T: AsRef<str>>(
+        &self,
+        metric_types: &[T],
+        timestamp: DateTime<Utc>,
+        latency_ms: u64,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(RECORD_FAILURE)?;
+            for metric_type in metric_types {
+                stmt.execute(params![
+                    metric_type.as_ref(),
+                    timestamp.timestamp(),
+                    latency_ms as f64,
+                ])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -458,7 +543,8 @@ impl MetricsDatabase {
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> Result<(u64, u64, f64)> {
-        self.get_usage_for_type(metric_type, start, end)
+        let usage = self.get_usage_for_type(metric_type, start, end)?;
+        Ok((usage.requests, usage.tokens(), usage.cost_usd))
     }
 
     /// Sum requests / tokens / cost for `metric_type` over `[start, end]`
@@ -468,14 +554,12 @@ impl MetricsDatabase {
     /// aggregation must not hide earlier fine-grained rows, and a daily row
     /// must suppress its minute rows even when no hourly rows remain.
     /// Only coarse rows selected by the same window suppress finer rows.
-    ///
-    /// Returns `(requests, total_tokens, cost_usd)`.
     pub fn get_usage_for_type(
         &self,
         metric_type: &str,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
-    ) -> Result<(u64, u64, f64)> {
+    ) -> Result<UsageSums> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT
@@ -504,14 +588,11 @@ impl MetricsDatabase {
         let result = stmt.query_row(
             params![metric_type, start.timestamp(), end.timestamp()],
             |row| {
-                let requests: i64 = row.get(0)?;
-                let input_tokens: i64 = row.get(1)?;
-                let output_tokens: i64 = row.get(2)?;
-                let cost: f64 = row.get(3)?;
-                Ok((
-                    requests.max(0) as u64,
-                    (input_tokens + output_tokens).max(0) as u64,
-                    cost,
+                Ok(UsageSums::from_columns(
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
                 ))
             },
         )?;
@@ -542,15 +623,13 @@ impl MetricsDatabase {
                 params![metric_type, start.timestamp(), end.timestamp()],
                 |row| {
                     let granularity: String = row.get(1)?;
-                    let requests: i64 = row.get(2)?;
-                    let input: i64 = row.get(3)?;
-                    let output: i64 = row.get(4)?;
                     Ok(UsageRow {
                         timestamp: row.get(0)?,
                         granularity: Granularity::from_str(&granularity)
                             .unwrap_or(Granularity::Minute),
-                        requests,
-                        tokens: input + output,
+                        requests: row.get(2)?,
+                        input_tokens: row.get(3)?,
+                        output_tokens: row.get(4)?,
                         cost_usd: row.get(5)?,
                     })
                 },
@@ -559,183 +638,163 @@ impl MetricsDatabase {
         Ok(rows)
     }
 
-    /// Cleanup old data based on retention policies
+    /// Delete rows past their retention:
     /// - Minute data: older than 24 hours
     /// - Hour data: older than [`HOUR_RETENTION_DAYS`]
     /// - Day data: older than 90 days
+    ///
+    /// Finer rows are the only record of a period that is not rolled up yet:
+    /// call [`Self::roll_up_finished`] first.
     pub fn cleanup_old_data(&self) -> Result<()> {
-        let now = Utc::now();
+        self.cleanup_old_data_at(Utc::now())
+    }
+
+    /// [`Self::cleanup_old_data`] as of `now`.
+    pub fn cleanup_old_data_at(&self, now: DateTime<Utc>) -> Result<()> {
+        // A minute row is stamped with the start of its minute, so the row
+        // the cutoff falls in still holds requests younger than the cutoff.
+        let now = now.timestamp().div_euclid(60) * 60;
+        let day = Granularity::Day.span_secs();
         let conn = self.conn.lock();
 
-        // Delete minute data older than 24 hours
-        let minute_cutoff = now - chrono::Duration::hours(24);
-        let minute_deleted = conn.execute(
-            "DELETE FROM metrics WHERE granularity = 'minute' AND timestamp < ?",
-            params![minute_cutoff.timestamp()],
-        )?;
+        for (granularity, days) in [
+            (Granularity::Minute, 1),
+            (Granularity::Hour, HOUR_RETENTION_DAYS),
+            (Granularity::Day, 90),
+        ] {
+            let deleted = conn.execute(
+                "DELETE FROM metrics WHERE granularity = ?1 AND timestamp < ?2",
+                params![granularity.as_str(), now - days * day],
+            )?;
+            tracing::debug!("Deleted {} old {} rows", deleted, granularity.as_str());
+        }
 
-        // Delete hour data older than the hourly retention
-        let hour_cutoff = now - chrono::Duration::days(HOUR_RETENTION_DAYS);
-        let hour_deleted = conn.execute(
-            "DELETE FROM metrics WHERE granularity = 'hour' AND timestamp < ?",
-            params![hour_cutoff.timestamp()],
-        )?;
-
-        // Delete day data older than 90 days
-        let day_cutoff = now - chrono::Duration::days(90);
-        let day_deleted = conn.execute(
-            "DELETE FROM metrics WHERE granularity = 'day' AND timestamp < ?",
-            params![day_cutoff.timestamp()],
-        )?;
-
-        tracing::debug!(
-            "Cleaned up old metrics: {} minutes, {} hours, {} days",
-            minute_deleted,
-            hour_deleted,
-            day_deleted
-        );
-
-        // Reclaim space
-        conn.execute("VACUUM", [])?;
+        // Free pages are used again by the next rows. Rewriting the file
+        // blocks everything that needs the database, so only do it when most
+        // of the file is empty.
+        let pages: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+        let free: i64 = conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+        if free * 2 > pages {
+            conn.execute("VACUUM", [])?;
+        }
+        // The log keeps the size of its largest write; a large cleanup would
+        // leave it as big as what was deleted.
+        if let Err(e) = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())) {
+            tracing::warn!("Failed to shorten the metrics database's log: {}", e);
+        }
 
         Ok(())
     }
 
-    /// Aggregate minute data into hourly data
-    /// Should be called hourly by the aggregation task
-    pub fn aggregate_to_hourly(&self, hour_start: DateTime<Utc>) -> Result<usize> {
-        let conn = self.conn.lock();
-
-        let hour_end = hour_start + chrono::Duration::hours(1);
-        let hour_timestamp = hour_start.timestamp();
-
-        // Get all unique metric types that have minute data in this hour
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT metric_type FROM metrics
-             WHERE granularity = 'minute'
-               AND timestamp >= ?
-               AND timestamp < ?",
-        )?;
-
-        let metric_types: Vec<String> = stmt
-            .query_map(
-                params![hour_start.timestamp(), hour_end.timestamp()],
-                |row| row.get(0),
-            )?
-            .collect::<Result<Vec<String>, _>>()?;
-
-        let mut aggregated_count = 0;
-
-        for metric_type in metric_types {
-            // Aggregate metrics for this type
-            let aggregated = conn.execute(
-                "INSERT OR REPLACE INTO metrics (metric_type, timestamp, granularity,
-                    requests, successful_requests, failed_requests, avg_latency_ms,
-                    input_tokens, output_tokens, cost_usd, method_counts,
-                    p50_latency_ms, p95_latency_ms, p99_latency_ms)
-                 SELECT
-                    ? as metric_type,
-                    ? as timestamp,
-                    'hour' as granularity,
-                    SUM(requests),
-                    SUM(successful_requests),
-                    SUM(failed_requests),
-                    AVG(avg_latency_ms),
-                    SUM(input_tokens),
-                    SUM(output_tokens),
-                    SUM(cost_usd),
-                    NULL,
-                    AVG(p50_latency_ms),
-                    AVG(p95_latency_ms),
-                    AVG(p99_latency_ms)
-                 FROM metrics
-                 WHERE metric_type = ?
-                   AND granularity = 'minute'
-                   AND timestamp >= ?
-                   AND timestamp < ?",
-                params![
-                    metric_type,
-                    hour_timestamp,
-                    metric_type,
-                    hour_start.timestamp(),
-                    hour_end.timestamp()
-                ],
-            )?;
-
-            if aggregated > 0 {
-                aggregated_count += 1;
+    /// Roll up every period that ended before `now`: minute rows into hourly
+    /// rows, then hourly rows into daily ones, however long ago the periods
+    /// were. Returns the number of rows written.
+    ///
+    /// The database is released between two periods, so catching up on a
+    /// long time does not hold up the requests being recorded.
+    pub fn roll_up_finished(&self, now: DateTime<Utc>) -> Result<usize> {
+        let mut written = 0;
+        for (fine, coarse) in [
+            (Granularity::Minute, Granularity::Hour),
+            (Granularity::Hour, Granularity::Day),
+        ] {
+            for start in self.periods_to_roll_up(fine, coarse, now)? {
+                written += self.roll_up(fine, coarse, start)?;
             }
         }
-
-        Ok(aggregated_count)
+        Ok(written)
     }
 
-    /// Aggregate hourly data into daily data
-    /// Should be called daily by the aggregation task
-    pub fn aggregate_to_daily(&self, day_start: DateTime<Utc>) -> Result<usize> {
+    /// Starts of the finished `coarse` periods whose `fine` rows hold more
+    /// requests than their roll-up, or have none, for some metric type.
+    fn periods_to_roll_up(
+        &self,
+        fine: Granularity,
+        coarse: Granularity,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<i64>> {
+        let span = coarse.span_secs();
+        let current = now.timestamp().div_euclid(span) * span;
         let conn = self.conn.lock();
-
-        let day_end = day_start + chrono::Duration::days(1);
-        let day_timestamp = day_start.timestamp();
-
-        // Get all unique metric types that have hour data in this day
         let mut stmt = conn.prepare(
-            "SELECT DISTINCT metric_type FROM metrics
-             WHERE granularity = 'hour'
-               AND timestamp >= ?
-               AND timestamp < ?",
+            "SELECT DISTINCT fine.start
+             FROM (
+               SELECT metric_type, timestamp / ?1 * ?1 AS start, SUM(requests) AS requests
+               FROM metrics
+               WHERE granularity = ?2 AND timestamp < ?3
+               GROUP BY 1, 2
+             ) AS fine
+             LEFT JOIN metrics AS coarse
+               ON coarse.metric_type = fine.metric_type
+              AND coarse.timestamp = fine.start
+              AND coarse.granularity = ?4
+             WHERE coarse.requests IS NULL OR coarse.requests < fine.requests
+             ORDER BY fine.start",
         )?;
+        let starts = stmt
+            .query_map(
+                params![span, fine.as_str(), current, coarse.as_str()],
+                |row| row.get(0),
+            )?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        Ok(starts)
+    }
 
-        let metric_types: Vec<String> = stmt
-            .query_map(params![day_start.timestamp(), day_end.timestamp()], |row| {
-                row.get(0)
-            })?
-            .collect::<Result<Vec<String>, _>>()?;
+    /// Sum the `fine` rows of the `coarse` period starting at `start` into
+    /// one `coarse` row per metric type. An existing roll-up is replaced only
+    /// by a larger one: when some of its finer rows are already deleted, it
+    /// is the better record. Returns the number of rows written.
+    fn roll_up(&self, fine: Granularity, coarse: Granularity, start: i64) -> Result<usize> {
+        let conn = self.conn.lock();
+        let written = conn.execute(
+            "INSERT INTO metrics (metric_type, timestamp, granularity,
+                requests, successful_requests, failed_requests, avg_latency_ms,
+                input_tokens, output_tokens, cost_usd, method_counts,
+                p50_latency_ms, p95_latency_ms, p99_latency_ms)
+             SELECT metric_type, ?1, ?2,
+                SUM(requests), SUM(successful_requests), SUM(failed_requests),
+                AVG(avg_latency_ms),
+                SUM(input_tokens), SUM(output_tokens), SUM(cost_usd), NULL,
+                AVG(p50_latency_ms), AVG(p95_latency_ms), AVG(p99_latency_ms)
+             FROM metrics
+             WHERE granularity = ?3 AND timestamp >= ?1 AND timestamp < ?4
+             GROUP BY metric_type
+             ON CONFLICT(metric_type, timestamp, granularity) DO UPDATE SET
+                requests = excluded.requests,
+                successful_requests = excluded.successful_requests,
+                failed_requests = excluded.failed_requests,
+                avg_latency_ms = excluded.avg_latency_ms,
+                input_tokens = excluded.input_tokens,
+                output_tokens = excluded.output_tokens,
+                cost_usd = excluded.cost_usd,
+                p50_latency_ms = excluded.p50_latency_ms,
+                p95_latency_ms = excluded.p95_latency_ms,
+                p99_latency_ms = excluded.p99_latency_ms
+             WHERE excluded.requests > metrics.requests",
+            params![
+                start,
+                coarse.as_str(),
+                fine.as_str(),
+                start + coarse.span_secs()
+            ],
+        )?;
+        Ok(written)
+    }
 
-        let mut aggregated_count = 0;
+    /// Roll the minute rows of the hour starting at `hour_start` up into
+    /// hourly rows. Returns the number of metric types written.
+    pub fn aggregate_to_hourly(&self, hour_start: DateTime<Utc>) -> Result<usize> {
+        self.roll_up(
+            Granularity::Minute,
+            Granularity::Hour,
+            hour_start.timestamp(),
+        )
+    }
 
-        for metric_type in metric_types {
-            // Aggregate metrics for this type
-            let aggregated = conn.execute(
-                "INSERT OR REPLACE INTO metrics (metric_type, timestamp, granularity,
-                    requests, successful_requests, failed_requests, avg_latency_ms,
-                    input_tokens, output_tokens, cost_usd, method_counts,
-                    p50_latency_ms, p95_latency_ms, p99_latency_ms)
-                 SELECT
-                    ? as metric_type,
-                    ? as timestamp,
-                    'day' as granularity,
-                    SUM(requests),
-                    SUM(successful_requests),
-                    SUM(failed_requests),
-                    AVG(avg_latency_ms),
-                    SUM(input_tokens),
-                    SUM(output_tokens),
-                    SUM(cost_usd),
-                    NULL,
-                    AVG(p50_latency_ms),
-                    AVG(p95_latency_ms),
-                    AVG(p99_latency_ms)
-                 FROM metrics
-                 WHERE metric_type = ?
-                   AND granularity = 'hour'
-                   AND timestamp >= ?
-                   AND timestamp < ?",
-                params![
-                    metric_type,
-                    day_timestamp,
-                    metric_type,
-                    day_start.timestamp(),
-                    day_end.timestamp()
-                ],
-            )?;
-
-            if aggregated > 0 {
-                aggregated_count += 1;
-            }
-        }
-
-        Ok(aggregated_count)
+    /// Roll the hourly rows of the day starting at `day_start` up into daily
+    /// rows. Returns the number of metric types written.
+    pub fn aggregate_to_daily(&self, day_start: DateTime<Utc>) -> Result<usize> {
+        self.roll_up(Granularity::Hour, Granularity::Day, day_start.timestamp())
     }
 }
 
@@ -819,10 +878,15 @@ mod tests {
         assert!(rows.iter().any(|r| r.granularity == Granularity::Hour));
         for offset in (0..3_600 * 60).step_by(1_777) {
             let start = day + chrono::Duration::seconds(offset);
-            let (requests, tokens, cost) = db.get_usage_for_type(metric, start, end).unwrap();
-            let (r, t, c) = sum_usage_rows(&rows, start.timestamp(), end.timestamp());
-            assert_eq!((r, t), (requests, tokens), "start {start}");
-            assert!((c - cost).abs() < 1e-6, "start {start}");
+            let queried = db.get_usage_for_type(metric, start, end).unwrap();
+            let summed = sum_usage_rows(&rows, start.timestamp(), end.timestamp());
+            assert_eq!(summed.requests, queried.requests, "start {start}");
+            assert_eq!(summed.input_tokens, queried.input_tokens, "start {start}");
+            assert_eq!(summed.output_tokens, queried.output_tokens, "start {start}");
+            assert!(
+                (summed.cost_usd - queried.cost_usd).abs() < 1e-6,
+                "start {start}"
+            );
         }
     }
 
@@ -862,19 +926,15 @@ mod tests {
         .unwrap();
 
         let start = now - chrono::Duration::days(1);
-        let (requests, tokens, cost) = db.get_usage_for_type("llm_key:c1", start, now).unwrap();
+        let (requests, tokens, cost) = db.get_aggregated_usage("llm_key:c1", start, now).unwrap();
         assert_eq!(requests, 4);
         assert_eq!(tokens, 600);
         assert!((cost - 0.04).abs() < 1e-9);
 
-        // All aggregate callers use the same non-overlapping totals.
-        let (aggregate_requests, _, _) = db.get_aggregated_usage("llm_key:c1", start, now).unwrap();
-        assert_eq!(aggregate_requests, 4);
-
         // Unknown types and empty windows are zero, not errors.
         assert_eq!(
             db.get_usage_for_type("llm_key:nope", start, now).unwrap(),
-            (0, 0, 0.0)
+            UsageSums::default()
         );
     }
 
@@ -900,7 +960,10 @@ mod tests {
         db.aggregate_to_hourly(day + chrono::Duration::hours(2))
             .unwrap();
         let end = day + chrono::Duration::hours(25);
-        assert_eq!(db.get_usage_for_type(type_name, day, end).unwrap().0, 3);
+        assert_eq!(
+            db.get_usage_for_type(type_name, day, end).unwrap().requests,
+            3
+        );
 
         // A daily rollup can outlive its hourly rows. Its covered minute rows
         // must still be excluded, while the following day stays visible.
@@ -910,14 +973,14 @@ mod tests {
             conn.execute("DELETE FROM metrics WHERE granularity = 'hour'", [])
                 .unwrap();
         }
-        let (requests, tokens, cost) = db.get_usage_for_type(type_name, day, end).unwrap();
+        let (requests, tokens, cost) = db.get_aggregated_usage(type_name, day, end).unwrap();
         assert_eq!((requests, tokens), (3, 45));
         assert!((cost - 0.3).abs() < 1e-9);
         // A daily row outside the requested window does not hide minute data.
         assert_eq!(
             db.get_usage_for_type(type_name, day + chrono::Duration::hours(1), end)
                 .unwrap()
-                .0,
+                .requests,
             2
         );
     }
@@ -1177,5 +1240,180 @@ mod tests {
             )
             .unwrap();
         assert_eq!(tables, 0);
+    }
+
+    fn at(time: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(time)
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    /// Counts per granularity: how many rows, and their requests.
+    fn rows_of(
+        db: &MetricsDatabase,
+        metric_type: &str,
+        granularity: Granularity,
+    ) -> Vec<(i64, i64)> {
+        let conn = db.conn.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT timestamp, requests FROM metrics
+                 WHERE metric_type = ?1 AND granularity = ?2 ORDER BY timestamp",
+            )
+            .unwrap();
+        stmt.query_map(params![metric_type, granularity.as_str()], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+    }
+
+    /// An hourly roll-up whose minute rows are partly deleted keeps its
+    /// totals; one that missed rows is corrected, and the day with it.
+    #[test]
+    fn a_roll_up_is_only_replaced_by_a_larger_one() {
+        let dir = tempdir().unwrap();
+        let db = MetricsDatabase::new(dir.path().join("test.db")).unwrap();
+        let day = at("2026-11-20T00:00:00Z");
+        let now = at("2026-11-21T14:20:00Z");
+        let hour = |h: i64| day + chrono::Duration::hours(h);
+        for (h, minutes) in [(10, 4), (13, 2)] {
+            for m in 0..minutes {
+                db.atomic_record_success(
+                    "t",
+                    hour(h) + chrono::Duration::minutes(m),
+                    1,
+                    10,
+                    5,
+                    0.1,
+                )
+                .unwrap();
+            }
+        }
+        // A database whose day row was built before the 10:00 hour was
+        // rolled up.
+        db.aggregate_to_hourly(hour(13)).unwrap();
+        db.aggregate_to_daily(day).unwrap();
+        assert_eq!(rows_of(&db, "t", Granularity::Day), [(day.timestamp(), 2)]);
+
+        db.roll_up_finished(now).unwrap();
+        assert_eq!(
+            rows_of(&db, "t", Granularity::Hour),
+            [(hour(10).timestamp(), 4), (hour(13).timestamp(), 2)]
+        );
+        assert_eq!(rows_of(&db, "t", Granularity::Day), [(day.timestamp(), 6)]);
+
+        db.conn
+            .lock()
+            .execute(
+                "DELETE FROM metrics WHERE granularity = 'minute' AND timestamp < ?1",
+                params![hour(10).timestamp() + 120],
+            )
+            .unwrap();
+        assert_eq!(db.roll_up_finished(now).unwrap(), 0);
+        assert_eq!(rows_of(&db, "t", Granularity::Hour)[0].1, 4);
+        assert_eq!(rows_of(&db, "t", Granularity::Day)[0].1, 6);
+    }
+
+    /// The hour and the day still running are not rolled up.
+    #[test]
+    fn running_periods_are_not_rolled_up() {
+        let dir = tempdir().unwrap();
+        let db = MetricsDatabase::new(dir.path().join("test.db")).unwrap();
+        for time in ["2026-11-21T12:59:00Z", "2026-11-21T13:00:00Z"] {
+            db.atomic_record_success("t", at(time), 1, 1, 1, 0.0)
+                .unwrap();
+        }
+        assert_eq!(db.roll_up_finished(at("2026-11-21T13:59:59Z")).unwrap(), 1);
+        assert_eq!(
+            rows_of(&db, "t", Granularity::Hour),
+            [(at("2026-11-21T12:00:00Z").timestamp(), 1)]
+        );
+        assert!(rows_of(&db, "t", Granularity::Day).is_empty());
+    }
+
+    /// The minute a 24-hour window starts in outlives a cleanup, since it
+    /// holds requests from inside the window.
+    #[test]
+    fn cleanup_keeps_the_minute_the_day_window_starts_in() {
+        let dir = tempdir().unwrap();
+        let db = MetricsDatabase::new(dir.path().join("test.db")).unwrap();
+        db.atomic_record_success("t", at("2026-11-20T14:20:00Z"), 1, 1, 1, 0.0)
+            .unwrap();
+        db.atomic_record_success("t", at("2026-11-20T14:19:00Z"), 1, 1, 1, 0.0)
+            .unwrap();
+        db.cleanup_old_data_at(at("2026-11-21T14:20:30Z")).unwrap();
+        assert_eq!(
+            rows_of(&db, "t", Granularity::Minute),
+            [(at("2026-11-20T14:20:00Z").timestamp(), 1)]
+        );
+    }
+
+    /// Deleting most of the rows gives the disk space back, that of the log
+    /// too.
+    #[test]
+    fn a_large_cleanup_shrinks_the_files() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let db = MetricsDatabase::new(path.clone()).unwrap();
+        let now = at("2026-11-21T14:20:00Z");
+        let types: Vec<String> = (0..5_000).map(|i| format!("type-{i}")).collect();
+        db.record_success_many(&types, now - chrono::Duration::days(2), 1, 1, 1, 0.1)
+            .unwrap();
+        db.record_success_many(&["t"], now, 1, 1, 1, 0.1).unwrap();
+        let size = || {
+            let log = dir.path().join("test.db-wal");
+            std::fs::metadata(&path).unwrap().len() + std::fs::metadata(log).unwrap().len()
+        };
+        let before = size();
+        db.cleanup_old_data_at(now).unwrap();
+        assert!(size() < before / 10, "{} of {before}", size());
+        assert_eq!(rows_of(&db, "t", Granularity::Minute).len(), 1);
+    }
+
+    #[test]
+    fn a_file_database_uses_a_write_ahead_log() {
+        let dir = tempdir().unwrap();
+        let db = MetricsDatabase::new(dir.path().join("test.db")).unwrap();
+        let conn = db.conn.lock();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        let synchronous: i64 = conn
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(synchronous, 1, "NORMAL");
+    }
+
+    /// The metric types of one request are counted together or not at all.
+    #[test]
+    fn a_request_is_recorded_for_all_metric_types_or_none() {
+        let dir = tempdir().unwrap();
+        let db = MetricsDatabase::new(dir.path().join("test.db")).unwrap();
+        db.conn
+            .lock()
+            .execute_batch(
+                "CREATE TRIGGER refuse BEFORE INSERT ON metrics WHEN NEW.metric_type = 'bad'
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .unwrap();
+        let now = at("2026-11-21T14:20:00Z");
+        assert!(db
+            .record_success_many(&["a", "bad"], now, 1, 1, 1, 0.1)
+            .is_err());
+        assert!(db.record_failure_many(&["a", "bad"], now, 1).is_err());
+        assert!(rows_of(&db, "a", Granularity::Minute).is_empty());
+
+        db.record_success_many(&["a", "b"], now, 1, 1, 1, 0.1)
+            .unwrap();
+        db.record_failure_many(&["a", "b"], now, 1).unwrap();
+        for metric_type in ["a", "b"] {
+            assert_eq!(
+                rows_of(&db, metric_type, Granularity::Minute),
+                [(now.timestamp(), 2)]
+            );
+        }
     }
 }

@@ -18,7 +18,7 @@ use parking_lot::RwLock;
 use serde_json::{json, Value};
 
 use lr_config::FreeTierKind;
-use lr_engines::{EngineCommand, EngineHandle, LaunchSpec, PortArg, RecipeId, Supervisor};
+use lr_engines::{EngineCommand, EngineHandle, LaunchSpec, Lease, PortArg, RecipeId, Supervisor};
 use lr_local_models::ImageModelLaunch;
 use lr_types::{AppError, AppResult};
 
@@ -274,7 +274,12 @@ impl SdCppEmbeddedProvider {
 
     /// Start (or reuse) the engine for `model`, stopping any other image
     /// model of this provider first (image models are large).
-    async fn ensure_engine(&self, model: &str) -> AppResult<(EngineHandle, ImageModelLaunch)> {
+    /// The lease marks the engine busy before the next start may look for one
+    /// to stop.
+    async fn ensure_engine(
+        &self,
+        model: &str,
+    ) -> AppResult<(EngineHandle, Lease, ImageModelLaunch)> {
         let launch = self.launch_for(model)?;
         let command = self.command().await?;
         let spec = self
@@ -297,7 +302,8 @@ impl SdCppEmbeddedProvider {
             .ensure(spec)
             .await
             .map_err(|e| engine_error(PROVIDER_TYPE, e))?;
-        Ok((handle, launch))
+        let lease = handle.lease();
+        Ok((handle, lease, launch))
     }
 }
 
@@ -458,8 +464,7 @@ impl ModelProvider for SdCppEmbeddedProvider {
         &self,
         request: ImageGenerationRequest,
     ) -> AppResult<ImageGenerationResponse> {
-        let (handle, launch) = self.ensure_engine(&request.model).await?;
-        let _lease = handle.lease();
+        let (handle, _lease, launch) = self.ensure_engine(&request.model).await?;
         let resp = self
             .client
             .post(format!("{}/v1/images/generations", handle.base_url()))
@@ -475,8 +480,7 @@ impl ModelProvider for SdCppEmbeddedProvider {
                 "An image edit needs at least one image".into(),
             ));
         }
-        let (handle, _launch) = self.ensure_engine(&request.model).await?;
-        let _lease = handle.lease();
+        let (handle, _lease, _launch) = self.ensure_engine(&request.model).await?;
         let resp = self
             .client
             .post(format!("{}/v1/images/edits", handle.base_url()))

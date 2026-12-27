@@ -7,22 +7,26 @@
 //! requests it has admitted but not finished are held as in-flight
 //! reservations ([`crate::rate_limit::RateLimiterManager::strategy_in_flight`]).
 //! A new request is projected at one request plus the strategy's average
-//! tokens and cost.
+//! tokens and cost. Nothing is known about how its tokens divide into input
+//! and output, so those two limits refuse once the recorded usage has
+//! reached them.
 
 use lr_config::{RateLimitTimeWindow, RateLimitType, Strategy};
 use lr_monitoring::metrics::MetricsCollector;
+use lr_monitoring::storage::UsageSums;
 use lr_types::AppError;
 
 use crate::rate_limit::ReservedUsage;
 
-/// A limit's projected usage from the (requests, tokens, cost) recorded in
-/// its window.
-type Projection = dyn Fn(u64, u64, f64) -> f64;
+/// Whether one more request fits a limit, given the usage recorded in its
+/// window.
+type Fits = dyn Fn(&UsageSums) -> bool;
 
 /// A strategy limit that refused a request.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StrategyLimitDenial {
-    /// What is limited: `requests`, `tokens` or `cost`.
+    /// What is limited: `requests`, `tokens`, `input tokens`,
+    /// `output tokens` or `cost`.
     pub limit: &'static str,
     pub window: RateLimitTimeWindow,
     /// When the request would fit, as far as recorded usage leaving the
@@ -52,6 +56,12 @@ impl StrategyLimitDenial {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Checks made on this thread, each of which queries the metrics.
+    pub(crate) static CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Whether one more request fits every enabled limit of `strategy`, given
 /// recorded metrics, the requests in flight, and the averages a new request
 /// is projected at. A refusal names the limit that frees last: the request
@@ -63,6 +73,8 @@ pub fn check(
     avg_cost: f64,
     in_flight: &ReservedUsage,
 ) -> Result<(), StrategyLimitDenial> {
+    #[cfg(test)]
+    CHECKS.with(|checks| checks.set(checks.get() + 1));
     let in_flight_requests = in_flight.requests as f64;
     let in_flight_tokens = in_flight
         .input_tokens
@@ -73,43 +85,41 @@ pub fn check(
         if !limit.enabled {
             continue;
         }
-        // The projected usage, with `recorded` = (requests, tokens, cost)
-        // recorded in the window.
-        let (label, projected): (&'static str, Box<Projection>) = match limit.limit_type {
+        let max = limit.value;
+        let (label, fits): (&'static str, Box<Fits>) = match limit.limit_type {
             RateLimitType::Requests => (
                 "requests",
-                Box::new(move |requests, _, _| requests as f64 + in_flight_requests + 1.0),
+                Box::new(move |used| used.requests as f64 + in_flight_requests + 1.0 <= max),
             ),
             RateLimitType::TotalTokens => (
                 "tokens",
-                Box::new(move |_, tokens, _| tokens as f64 + in_flight_tokens + avg_tokens),
+                Box::new(move |used| used.tokens() as f64 + in_flight_tokens + avg_tokens <= max),
             ),
-            // Free models (an average cost of 0) do not count against a
-            // cost limit.
-            RateLimitType::Cost if avg_cost == 0.0 => continue,
+            RateLimitType::InputTokens => (
+                "input tokens",
+                Box::new(move |used| (used.input_tokens as f64) < max),
+            ),
+            RateLimitType::OutputTokens => (
+                "output tokens",
+                Box::new(move |used| (used.output_tokens as f64) < max),
+            ),
+            // Free models add nothing, so they never fill a cost limit; once
+            // paid ones have, it holds for every request of the strategy.
             RateLimitType::Cost => (
                 "cost",
-                Box::new(move |_, _, cost| cost + in_flight_cost + avg_cost),
+                Box::new(move |used| used.cost_usd + in_flight_cost + avg_cost <= max),
             ),
-            // Input/output token limits are not checked before a request.
-            _ => continue,
         };
         let window_secs = limit.time_window.to_seconds();
-        let (requests, tokens, cost) =
-            metrics.get_recent_usage_for_strategy(&strategy.id, window_secs);
-        let usage = projected(requests, tokens, cost);
-        if usage <= limit.value {
+        let used = metrics.strategy_usage(&strategy.id, window_secs);
+        if fits(&used) {
             continue;
         }
         tracing::warn!(
-            "Strategy rate limit exceeded: {label} per {:?} (projected: {usage:.2}, limit: {:.2})",
+            "Strategy rate limit reached: {label} per {:?} (recorded: {used:?}, limit: {max:.2})",
             limit.time_window,
-            limit.value
         );
-        let retry_after_secs =
-            metrics.strategy_retry_after(&strategy.id, window_secs, |r, t, c| {
-                projected(r, t, c) <= limit.value
-            });
+        let retry_after_secs = metrics.strategy_retry_after(&strategy.id, window_secs, &fits);
         if denial
             .as_ref()
             .is_none_or(|d| retry_after_secs > d.retry_after_secs)
@@ -153,15 +163,26 @@ mod tests {
     }
 
     fn record(metrics: &MetricsCollector, strategy: &Strategy, ago_secs: i64) {
+        record_usage(metrics, strategy, ago_secs, (100, 0), 0.0);
+    }
+
+    /// Record a request that used `tokens` (input, output) and cost `cost`.
+    fn record_usage(
+        metrics: &MetricsCollector,
+        strategy: &Strategy,
+        ago_secs: i64,
+        tokens: (u64, u64),
+        cost_usd: f64,
+    ) {
         metrics.record_success_at(
             &RequestMetrics {
                 api_key_name: "client",
                 provider: "p",
                 model: "m",
                 strategy_id: &strategy.id,
-                input_tokens: 100,
-                output_tokens: 0,
-                cost_usd: 0.0,
+                input_tokens: tokens.0,
+                output_tokens: tokens.1,
+                cost_usd,
                 latency_ms: 1,
             },
             chrono::Utc::now() - chrono::Duration::seconds(ago_secs),
@@ -264,5 +285,70 @@ mod tests {
             check(&metrics, &disabled, 200.0, 0.0, &ReservedUsage::default()),
             Ok(())
         );
+    }
+
+    /// A cost limit that is spent holds, however long ago the last paid
+    /// request was: the average cost of recent requests is then 0.
+    #[test]
+    fn a_spent_cost_limit_holds_when_recent_requests_cost_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let metrics = collector(dir.path());
+        let strategy = strategy(&[(RateLimitType::Cost, 5.0, RateLimitTimeWindow::Day)]);
+        let check_now = || {
+            let (tokens, cost) = metrics.get_pre_estimate_for_strategy(&strategy.id, 10);
+            assert_eq!(cost, 0.0);
+            check(&metrics, &strategy, tokens, cost, &ReservedUsage::default())
+        };
+        assert_eq!(check_now(), Ok(()), "nothing is spent yet");
+
+        record_usage(&metrics, &strategy, 11 * 60, (100, 0), 6.0);
+        let denial = check_now().expect_err("$6 of $5 are spent");
+        assert_eq!(denial.limit, "cost");
+        let expected = 24 * 3_600 - 11 * 60;
+        assert!(
+            (expected - 60..=expected + 60).contains(&(denial.retry_after_secs as i64)),
+            "{}",
+            denial.retry_after_secs
+        );
+
+        // Nor does a free request in between open it again.
+        record_usage(&metrics, &strategy, 60, (100, 0), 0.0);
+        assert_eq!(check_now().unwrap_err().limit, "cost");
+    }
+
+    #[test]
+    fn input_and_output_token_limits_hold_once_reached() {
+        let dir = tempfile::tempdir().unwrap();
+        let metrics = collector(dir.path());
+        for (tokens, full, open, label) in [
+            (
+                (0, 100),
+                RateLimitType::OutputTokens,
+                RateLimitType::InputTokens,
+                "output tokens",
+            ),
+            (
+                (100, 0),
+                RateLimitType::InputTokens,
+                RateLimitType::OutputTokens,
+                "input tokens",
+            ),
+        ] {
+            let limited =
+                |limit_type, value| strategy(&[(limit_type, value, RateLimitTimeWindow::Day)]);
+            let mut strategy = limited(full, 100.0);
+            record_usage(&metrics, &strategy, 60, tokens, 0.0);
+            let check_now = |strategy: &Strategy| {
+                check(&metrics, strategy, 1000.0, 0.0, &ReservedUsage::default())
+            };
+            let denial = check_now(&strategy).unwrap_err();
+            assert_eq!(denial.limit, label);
+            assert!(denial.retry_after_secs > 23 * 3_600);
+
+            strategy.rate_limits = limited(full, 101.0).rate_limits;
+            assert_eq!(check_now(&strategy), Ok(()), "room is left");
+            strategy.rate_limits = limited(open, 100.0).rate_limits;
+            assert_eq!(check_now(&strategy), Ok(()), "the other kind is unused");
+        }
     }
 }

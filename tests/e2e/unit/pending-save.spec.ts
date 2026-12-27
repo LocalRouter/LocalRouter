@@ -74,3 +74,13 @@ test('the form of what was left is never saved for what is shown now', () => {
   expect(formChange(owner, null, 'name: A2')).toBeNull()
   expect(formChange(null, 'b', 'name: A2')).toBeNull()
 })
+
+test('a value that is being typed is saved once, when the field is left', async () => {
+  const { saved, pending } = recorder()
+  for (const url of ['h', 'htt', 'http://host']) pending.hold('a', { url })
+  await later(50)
+  expect(saved).toEqual([])
+  await pending.flush()
+  await pending.flush()
+  expect(saved).toEqual([['a', { url: 'http://host' }]])
+})

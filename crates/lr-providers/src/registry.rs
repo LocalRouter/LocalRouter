@@ -183,6 +183,10 @@ pub fn free_tier_description_texts(kind: &FreeTierKind) -> (String, String) {
 /// How long a failed model listing is kept before it is retried, at most.
 const FAILED_LISTING_TTL_SECS: u64 = 60;
 
+/// How long a provider may take to list its models. Large catalogs take tens
+/// of seconds.
+const LISTING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// Cached model list for a single provider
 #[derive(Clone)]
 struct ModelCache {
@@ -638,10 +642,9 @@ impl ProviderRegistry {
 
     /// Update a provider instance configuration
     ///
-    /// This method:
-    /// 1. Removes the old instance
-    /// 2. Creates a new instance with the updated config
-    /// 3. Preserves the enabled state and created_at timestamp
+    /// The new provider is made first and takes the old one's place only when
+    /// that succeeds: after an error the old one goes on answering. The
+    /// enabled state, creation time and model settings stay.
     ///
     /// Used by: UI provider management
     pub async fn update_provider(
@@ -656,52 +659,41 @@ impl ProviderRegistry {
             instance_name, provider_type
         );
 
-        // Get the old instance to preserve state
-        let (enabled, created_at, model_settings) = {
-            let instances = self.instances.read();
-            let instance = instances.get(&instance_name).ok_or_else(|| {
-                AppError::Config(format!("Provider instance '{}' not found", instance_name))
-            })?;
-            (
-                instance.enabled,
-                instance.created_at,
-                instance.model_settings.clone(),
-            )
-        };
+        let not_found =
+            || AppError::Config(format!("Provider instance '{}' not found", instance_name));
+        if !self.instances.read().contains_key(&instance_name) {
+            return Err(not_found());
+        }
 
-        // Remove the old instance
-        self.instances.write().remove(&instance_name);
-        self.routing_revision.fetch_add(1, Ordering::SeqCst);
-
-        // Get factory
         let factory = self
             .get_factory(&provider_type)
             .ok_or_else(|| AppError::Config(format!("Unknown provider type: {}", provider_type)))?;
-
-        // Create new provider with updated config
         let catalog_provider_id = factory.catalog_provider_id().map(|s| s.to_string());
         let provider = factory.create(instance_name.clone(), config.clone())?;
 
-        // Register with health check manager
         self.health_manager
             .register_provider(&instance_name, provider.clone())
             .await;
 
-        // Store updated instance
-        let instance = ProviderInstance {
-            instance_name: instance_name.clone(),
-            provider_type,
-            catalog_provider_id,
-            provider,
-            config,
-            created_at, // Preserve original creation time
-            enabled,    // Preserve enabled state
-            model_settings,
+        let replaced = match self.instances.write().get_mut(&instance_name) {
+            Some(instance) => {
+                instance.provider_type = provider_type;
+                instance.catalog_provider_id = catalog_provider_id;
+                instance.config = config;
+                Some(std::mem::replace(&mut instance.provider, provider.clone()))
+            }
+            None => None,
         };
-
-        self.instances
-            .write()
-            .insert(instance_name.clone(), instance);
+        // Dropping a provider that runs engines stops them, so it is done
+        // after the lock is released.
+        if replaced.is_none() {
+            // Removed in the meantime.
+            self.health_manager
+                .unregister_provider_if_same(&instance_name, &provider)
+                .await;
+            return Err(not_found());
+        }
+        drop(replaced);
         // A new base URL, key or discovery setting lists different models.
         self.model_cache.write().remove(&instance_name);
 
@@ -896,7 +888,7 @@ impl ProviderRegistry {
 
         let ttl = self.get_provider_ttl(instance_name);
         let (listing, discovery_error, ttl) =
-            match provider_instance.provider.list_model_listing().await {
+            match Self::fetch_listing(provider_instance.provider.as_ref()).await {
                 Ok(listing) => (listing, None, ttl),
                 Err(e) => {
                     warn!("Failed to fetch models from '{}': {}", instance_name, e);
@@ -927,6 +919,16 @@ impl ProviderRegistry {
         let cache =
             ModelCache::from_listing(listing, discovery_error, &settings, instance_name, ttl);
         let result = Self::offered_or_error(instance_name, &cache);
+        // The provider may have been replaced while its models were fetched:
+        // `update_provider` empties the cache for the new one's.
+        let current = self
+            .instances
+            .read()
+            .get(instance_name)
+            .is_some_and(|inst| Arc::ptr_eq(&inst.provider, &provider_instance.provider));
+        if !current {
+            return result;
+        }
         caches.insert(instance_name.to_string(), cache);
         drop(caches);
         debug!(
@@ -934,6 +936,17 @@ impl ProviderRegistry {
             instance_name, ttl
         );
         result
+    }
+
+    async fn fetch_listing(provider: &dyn ModelProvider) -> AppResult<ModelListing> {
+        tokio::time::timeout(LISTING_TIMEOUT, provider.list_model_listing())
+            .await
+            .unwrap_or_else(|_| {
+                Err(AppError::Provider(format!(
+                    "No model list after {} seconds",
+                    LISTING_TIMEOUT.as_secs()
+                )))
+            })
     }
 
     fn offered_or_error(instance_name: &str, cache: &ModelCache) -> AppResult<Vec<ModelInfo>> {
@@ -1302,6 +1315,20 @@ impl ProviderRegistry {
             .read()
             .get(instance_name)
             .map(|i| i.provider_type.clone())
+    }
+
+    /// Whether an instance is a server on the user's machine, or an engine
+    /// LocalRouter runs.
+    pub fn is_local_provider(&self, instance_name: &str) -> bool {
+        self.get_provider_type_for_instance(instance_name)
+            .and_then(|provider_type| self.get_factory(&provider_type))
+            .is_some_and(|factory| {
+                matches!(
+                    factory.category(),
+                    crate::factory::ProviderCategory::Local
+                        | crate::factory::ProviderCategory::Embedded
+                )
+            })
     }
 
     /// Look up a model's capabilities from cached model list, falling back to catalog.
@@ -2424,6 +2451,99 @@ mod tests {
                 f.registry.get_pricing("nope", "a").await.input_cost_per_1k,
                 0.0
             );
+        }
+
+        #[tokio::test]
+        async fn a_refused_update_leaves_the_provider_as_it_was() {
+            let registry = ProviderRegistry::new();
+            registry.register_factory(Arc::new(crate::factory::OpenAICompatibleProviderFactory));
+            let config =
+                |base_url: &str| HashMap::from([("base_url".to_string(), base_url.to_string())]);
+            let kind = "openai_compatible".to_string();
+            let good = config("http://127.0.0.1:9/v1");
+            registry
+                .create_provider("p".into(), kind.clone(), good.clone())
+                .await
+                .unwrap();
+            let s = settings(vec![entry("m")]);
+            registry.set_model_settings("p", s.clone()).unwrap();
+            let before = registry.get_provider("p").unwrap();
+            let revision = registry.routing_revision.load(Ordering::SeqCst);
+
+            for (kind, config) in [
+                (kind.clone(), config("")),
+                (kind.clone(), config("htt")),
+                ("nothing like it".to_string(), good.clone()),
+            ] {
+                registry
+                    .update_provider("p".into(), kind, config)
+                    .await
+                    .unwrap_err();
+                let after = registry.get_provider("p").expect("still there");
+                assert!(Arc::ptr_eq(&before, &after));
+                assert_eq!(registry.get_provider_config("p"), Some(good.clone()));
+            }
+            assert_eq!(registry.routing_revision.load(Ordering::SeqCst), revision);
+
+            registry.set_provider_enabled("p", false).unwrap();
+            let corrected = config("http://127.0.0.1:10/v1");
+            registry
+                .update_provider("p".into(), kind.clone(), corrected.clone())
+                .await
+                .unwrap();
+            let after = registry.get_provider_unchecked("p").unwrap();
+            assert!(!Arc::ptr_eq(&before, &after));
+            assert_eq!(registry.get_provider_config("p"), Some(corrected));
+            assert_eq!(registry.is_provider_enabled("p"), Some(false));
+            assert_eq!(registry.get_model_settings("p"), Some(s));
+
+            registry
+                .update_provider("gone".into(), kind, good)
+                .await
+                .unwrap_err();
+            assert!(registry.get_provider_unchecked("gone").is_none());
+        }
+
+        #[tokio::test]
+        async fn a_listing_of_the_replaced_provider_is_not_kept() {
+            use wiremock::{matchers, Mock, MockServer, ResponseTemplate};
+            async fn serving(model: &str, delay_ms: u64) -> MockServer {
+                let server = MockServer::start().await;
+                Mock::given(matchers::path("/models"))
+                    .respond_with(
+                        ResponseTemplate::new(200)
+                            .set_body_json(serde_json::json!({"object": "list",
+                                "data": [{"id": model, "object": "model"}]}))
+                            .set_delay(std::time::Duration::from_millis(delay_ms)),
+                    )
+                    .mount(&server)
+                    .await;
+                server
+            }
+            let slow = serving("old", 500).await;
+            let fast = serving("new", 0).await;
+            let registry = Arc::new(ProviderRegistry::new());
+            registry.register_factory(Arc::new(crate::factory::OpenAICompatibleProviderFactory));
+            let at = |server: &MockServer| HashMap::from([("base_url".to_string(), server.uri())]);
+            let kind = "openai_compatible".to_string();
+            registry
+                .create_provider("p".into(), kind.clone(), at(&slow))
+                .await
+                .unwrap();
+            let listing = tokio::spawn({
+                let registry = registry.clone();
+                async move { registry.list_provider_models_cached("p").await }
+            });
+            while slow.received_requests().await.unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            registry
+                .update_provider("p".into(), kind, at(&fast))
+                .await
+                .unwrap();
+            listing.await.unwrap().unwrap();
+            let models = registry.list_provider_models_cached("p").await.unwrap();
+            assert_eq!(models[0].id, "new");
         }
 
         #[tokio::test]

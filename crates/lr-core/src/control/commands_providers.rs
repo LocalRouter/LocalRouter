@@ -398,12 +398,8 @@ pub async fn rename_provider_instance(
         .get_model_settings(&instance_name)
         .unwrap_or_default();
 
-    // Remove old instance from registry
-    registry
-        .remove_provider(&instance_name)
-        .map_err(|e| e.to_string())?;
-
-    // Create new instance with new name
+    // Make the instance with the new name first: after an error the old one
+    // goes on answering.
     registry
         .create_provider(new_name.clone(), provider_type, config)
         .await
@@ -414,6 +410,9 @@ pub async fn rename_provider_instance(
         let _ = registry.set_provider_enabled(&new_name, false);
     }
     let _ = registry.set_model_settings(&new_name, model_settings);
+    registry
+        .remove_provider(&instance_name)
+        .map_err(|e| e.to_string())?;
 
     // Migrate keychain entries from old name to new name
     migrate_secret(&instance_name, &new_name, "API key");

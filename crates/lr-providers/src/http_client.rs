@@ -1,9 +1,10 @@
 //! Shared HTTP client builders for providers
 //!
 //! Centralizes reqwest client construction with consistent defaults.
-//! Uses a generous overall timeout (5 min) so streaming SSE responses
-//! are not cut short, plus a fast connect timeout (10 s) for quick
-//! failure when a provider is unreachable.
+//! A request fails when nothing arrives for [`IDLE_TIMEOUT`]; there is no
+//! limit on its whole duration, so an answer that is still being streamed is
+//! never cut short. A fast connect timeout (10 s) gives quick failure when a
+//! provider is unreachable.
 
 use lr_types::{current_outbound_trace, AppError, AppResult, TRACE_HEADER};
 use reqwest::Client;
@@ -145,6 +146,7 @@ pub async fn fetch_usage_json(
     use lr_usage::fetch::{json_body, FetchError};
     let resp = request
         .with_extension(UsagePoll)
+        .timeout(Duration::from_secs(20))
         .header("Accept", "application/json")
         .send()
         .await
@@ -161,43 +163,89 @@ pub fn with_middleware(client: Client) -> ClientWithMiddleware {
         .build()
 }
 
-/// Default client for standard API providers.
-///
-/// * connect_timeout 10 s – fail fast if the host is unreachable
-/// * overall timeout 300 s – safety net; long enough for streaming
-pub fn default_client() -> ClientWithMiddleware {
-    with_middleware(
-        Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(300))
-            .no_gzip()
-            .build()
-            .unwrap_or_default(),
-    )
-}
+/// How long an upstream may stay silent: before the response headers, and
+/// between two reads of the body.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Extended-timeout client for providers that may have slower responses.
-///
-/// Same as `default_client` — the previous 120 s limit was too short for
-/// streaming with tool-use payloads. Both now share the 300 s ceiling.
-pub fn extended_client() -> AppResult<ClientWithMiddleware> {
+/// [`IDLE_TIMEOUT`] for model servers on this machine. One that was not asked
+/// to stream sends nothing until its answer is complete, which
+/// takes long for a large model on a CPU; one that crashes closes the
+/// connection.
+const LOCAL_IDLE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+
+fn builder(idle_timeout: Duration) -> reqwest::ClientBuilder {
     Client::builder()
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(300))
+        .read_timeout(idle_timeout)
         .no_gzip()
+}
+
+/// Default client for API providers.
+pub fn default_client() -> ClientWithMiddleware {
+    with_middleware(builder(IDLE_TIMEOUT).build().unwrap_or_default())
+}
+
+/// [`default_client`], reporting a client that cannot be built.
+pub fn extended_client() -> AppResult<ClientWithMiddleware> {
+    builder(IDLE_TIMEOUT)
         .build()
         .map(with_middleware)
         .map_err(|e| AppError::Provider(format!("Failed to create HTTP client: {}", e)))
 }
 
+/// [`default_client`], or [`loopback_client`] for a server on this machine.
+pub fn client_for(base_url: &str) -> ClientWithMiddleware {
+    if is_loopback(base_url) {
+        loopback_client()
+    } else {
+        default_client()
+    }
+}
+
+fn is_loopback(url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+    let address = host.trim_start_matches('[').trim_end_matches(']');
+    host == "localhost"
+        || host.ends_with(".localhost")
+        // Connecting to the unspecified address (0.0.0.0) reaches this machine.
+        || address
+            .parse::<std::net::IpAddr>()
+            .map(|address| address.to_canonical())
+            .is_ok_and(|address| address.is_loopback() || address.is_unspecified())
+}
+
+/// Client for servers on this machine. The traffic stays on it: it never goes
+/// through an HTTP proxy, whatever the environment or the system says.
+pub fn loopback_client() -> ClientWithMiddleware {
+    with_middleware(
+        builder(LOCAL_IDLE_TIMEOUT)
+            .no_proxy()
+            .build()
+            .unwrap_or_default(),
+    )
+}
+
 /// Native gateway transports retain upstream statuses and never replay a
 /// credential-bearing request at a redirect target.
 pub fn native_client() -> AppResult<ClientWithMiddleware> {
-    Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(300))
+    native(builder(IDLE_TIMEOUT))
+}
+
+/// [`native_client`] for `base_url`, without a proxy like [`client_for`].
+pub fn native_client_for(base_url: &str) -> AppResult<ClientWithMiddleware> {
+    native(if is_loopback(base_url) {
+        builder(LOCAL_IDLE_TIMEOUT).no_proxy()
+    } else {
+        builder(IDLE_TIMEOUT)
+    })
+}
+
+fn native(client: reqwest::ClientBuilder) -> AppResult<ClientWithMiddleware> {
+    client
         .redirect(reqwest::redirect::Policy::none())
-        .no_gzip()
         .build()
         .map(with_middleware)
         .map_err(|e| AppError::Provider(format!("Failed to create native HTTP client: {e}")))
@@ -210,9 +258,13 @@ pub fn native_client() -> AppResult<ClientWithMiddleware> {
 /// This helper walks the source chain so the log/error message
 /// includes the real reason (timeout, connection reset, etc.).
 pub fn format_stream_error(e: &reqwest::Error) -> String {
-    use std::error::Error;
-    let mut msg = format!("Stream error: {}", e);
-    let mut source = e.source();
+    format!("Stream error: {}", error_chain(e))
+}
+
+/// An error's text followed by that of every underlying cause.
+fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut msg = error.to_string();
+    let mut source = error.source();
     while let Some(cause) = source {
         msg.push_str(&format!(": {}", cause));
         source = cause.source();
@@ -296,15 +348,76 @@ pub(crate) fn retry_after(
             .min(86_400),
     )
 }
+
+/// Turn a request that got no answer into an `AppError`.
+///
+/// A connection that could not be made, broke, or timed out is
+/// [`AppError::ProviderUnavailable`], so routing moves on to the next model.
+/// The message has the whole cause chain and never the URL, which can carry
+/// credentials.
+pub(crate) fn transport_error(context: &str, error: reqwest_middleware::Error) -> AppError {
+    let error = match error {
+        reqwest_middleware::Error::Reqwest(error) => error.without_url(),
+        reqwest_middleware::Error::Middleware(error) => {
+            return AppError::Provider(format!("{context}: {error}"))
+        }
+    };
+    let message = format!("{context}: {}", error_chain(&error));
+    if error.is_connect() || error.is_timeout() || error.is_request() {
+        AppError::ProviderUnavailable {
+            status: 503,
+            message,
+            retry_after_secs: None,
+        }
+    } else {
+        AppError::Provider(message)
+    }
+}
+
+/// [`response_error`] with the provider named in the message, including for
+/// a rejected key: a bare 401 would read as if LocalRouter had refused the
+/// caller.
+pub(crate) async fn provider_error(provider: &str, response: reqwest::Response) -> AppError {
+    let (error, body) = classified_response(response).await;
+    match error {
+        AppError::Unauthorized => AppError::ProviderStatus {
+            status: 401,
+            message: format!("{provider} rejected the API key: {body}"),
+        },
+        AppError::ProviderStatus { status, message } => AppError::ProviderStatus {
+            status,
+            message: format!("{provider} {message}"),
+        },
+        AppError::ProviderUnavailable {
+            status,
+            message,
+            retry_after_secs,
+        } => AppError::ProviderUnavailable {
+            status,
+            message: format!("{provider} {message}"),
+            retry_after_secs,
+        },
+        AppError::Provider(message) => AppError::Provider(format!("{provider} {message}")),
+        error => error,
+    }
+}
+
 /// Capture headers before consuming an error body; native transports share this path.
 pub async fn response_error(response: reqwest::Response) -> AppError {
+    classified_response(response).await.0
+}
+
+async fn classified_response(response: reqwest::Response) -> (AppError, String) {
     let status = response.status();
     let delay = retry_after(response.headers(), std::time::SystemTime::now());
     let body = response
         .text()
         .await
         .unwrap_or_else(|_| "Unknown error".into());
-    with_retry_after(classify_openai_error(status, &body), delay)
+    (
+        with_retry_after(classify_openai_error(status, &body), delay),
+        body,
+    )
 }
 pub(crate) fn with_retry_after(error: AppError, delay: Option<u64>) -> AppError {
     match error {
@@ -333,7 +446,12 @@ fn try_classify_openai_error(status: reqwest::StatusCode, body: &str) -> Option<
         .get("type")
         .and_then(|c| c.as_str())
         .map(str::to_ascii_lowercase);
-    let message = err.get("message").and_then(|m| m.as_str()).unwrap_or("");
+    // Ollama sends the text as `error` itself.
+    let message = err
+        .get("message")
+        .and_then(|m| m.as_str())
+        .or_else(|| err.as_str())
+        .unwrap_or("");
 
     let is = |s: &str| code.as_deref() == Some(s) || etype.as_deref() == Some(s);
 
@@ -342,8 +460,8 @@ fn try_classify_openai_error(status: reqwest::StatusCode, body: &str) -> Option<
         return Some(AppError::ContextLengthExceeded { max, requested });
     }
     if is("model_not_found") || status == reqwest::StatusCode::NOT_FOUND {
-        // Try to pull the model id out of the message; fall back to empty.
-        let model = extract_model_name(message).unwrap_or_default();
+        // The model id out of the message, else the whole message.
+        let model = extract_model_name(message).unwrap_or_else(|| message.to_string());
         return Some(AppError::ModelNotFound { model });
     }
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS || is("rate_limit_exceeded") {
@@ -353,6 +471,60 @@ fn try_classify_openai_error(status: reqwest::StatusCode, body: &str) -> Option<
         return Some(AppError::Unauthorized);
     }
     None
+}
+
+/// Decode one payload of an OpenAI-style event stream.
+///
+/// A failure after the stream has begun arrives in a payload of its own, or
+/// beside the last `choices` (OpenRouter), as `{"error": {...}}` while the
+/// HTTP status stays 200. It becomes the error, with the upstream's message.
+pub(crate) fn stream_payload<T: serde::de::DeserializeOwned>(payload: &str) -> AppResult<T> {
+    if payload.contains("\"error\"") {
+        if let Some(error) = stream_payload_error(payload) {
+            return Err(error);
+        }
+    }
+    serde_json::from_str(payload)
+        .map_err(|e| AppError::Provider(format!("Failed to parse stream chunk: {e}")))
+}
+
+fn stream_payload_error(payload: &str) -> Option<AppError> {
+    let value: serde_json::Value = serde_json::from_str(payload).ok()?;
+    let error = value.get("error").filter(|error| !error.is_null())?;
+    // Some upstreams put the status they would have sent in `code`.
+    let status = error
+        .get("code")
+        .and_then(|code| code.as_u64().or_else(|| code.as_str()?.parse().ok()))
+        .and_then(|code| reqwest::StatusCode::from_u16(u16::try_from(code).ok()?).ok())
+        .filter(|status| status.is_client_error() || status.is_server_error())
+        .unwrap_or(reqwest::StatusCode::BAD_GATEWAY);
+    Some(reported_error(status, error))
+}
+
+/// The error for an error object an upstream sent after it had answered 200,
+/// with `status` standing in for the HTTP status it could no longer send.
+pub(crate) fn reported_error(status: reqwest::StatusCode, error: &serde_json::Value) -> AppError {
+    let body = serde_json::json!({ "error": error }).to_string();
+    if let Some(typed) = try_classify_openai_error(status, &body) {
+        return typed;
+    }
+    let message = error
+        .get("message")
+        .and_then(|message| message.as_str())
+        .or_else(|| error.as_str())
+        .map_or_else(|| error.to_string(), str::to_string);
+    if status.is_client_error() {
+        AppError::ProviderStatus {
+            status: status.as_u16(),
+            message,
+        }
+    } else {
+        AppError::ProviderUnavailable {
+            status: status.as_u16(),
+            message,
+            retry_after_secs: None,
+        }
+    }
 }
 
 /// Parse `(max, requested)` token counts from OpenAI's context-length error
@@ -381,16 +553,19 @@ fn find_number_after(haystack: &str, needle: &str) -> Option<u64> {
 }
 
 /// Best-effort extraction of a model id from `"The model `foo-bar` does not
-/// exist..."`. Returns the string inside backticks, or the token after
-/// `"model "` if no backticks are present.
+/// exist..."` or `"model 'foo-bar' not found"`: the quoted string after the
+/// word "model", or anything in backticks.
 fn extract_model_name(message: &str) -> Option<String> {
-    if let Some(start) = message.find('`') {
-        let tail = &message[start + 1..];
-        if let Some(end) = tail.find('`') {
-            return Some(tail[..end].to_string());
-        }
-    }
-    None
+    let quoted = |text: &str, quote: char| {
+        let (_, tail) = text.split_once(quote)?;
+        let (name, _) = tail.split_once(quote)?;
+        (!name.is_empty()).then(|| name.to_string())
+    };
+    quoted(message, '`').or_else(|| {
+        let after = message.split_once("model ")?.1;
+        let quote = after.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+        quoted(after, quote)
+    })
 }
 
 #[cfg(test)]
@@ -706,6 +881,232 @@ mod retry_tests {
                 retry_after_secs: Some(11),
                 ..
             }
+        ));
+    }
+}
+
+#[cfg(test)]
+mod client_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A server that sends the response head and then `chunks` pieces, one
+    /// every 50 ms, and leaves the connection open.
+    async fn dripping(answers: bool, chunks: usize) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0u8; 4096]).await;
+            if answers {
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 20\r\n\r\n")
+                    .await;
+            }
+            for _ in 0..chunks {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let _ = socket.write_all(b"x").await;
+            }
+            std::future::pending::<()>().await;
+        });
+        format!("http://{address}/")
+    }
+
+    #[tokio::test]
+    async fn only_silence_ends_a_request() {
+        let client = builder(Duration::from_millis(500)).build().unwrap();
+        let get = |url: String| client.get(url).send();
+
+        // Twenty chunks take a second: twice the limit.
+        let whole = get(dripping(true, 20).await).await.unwrap().text().await;
+        assert_eq!(whole.unwrap(), "x".repeat(20));
+
+        let cut = get(dripping(true, 3).await).await.unwrap().text().await;
+        assert!(format_stream_error(&cut.unwrap_err()).contains("timed out"));
+
+        let unanswered = get(dripping(false, 0).await).await.unwrap_err();
+        assert!(unanswered.is_timeout());
+    }
+
+    #[test]
+    fn addresses_of_this_machine_are_recognized() {
+        for url in [
+            "http://localhost:11434",
+            "http://LOCALHOST/v1",
+            "http://127.0.0.1:8080/v1",
+            "http://127.8.0.1",
+            "http://[::1]:8080/v1",
+            "http://ollama.localhost",
+            "http://0.0.0.0:11434",
+            "http://[::ffff:127.0.0.1]:8080",
+        ] {
+            assert!(is_loopback(url), "{url}");
+        }
+        for url in [
+            "https://api.openai.com/v1",
+            "http://192.168.1.4:11434",
+            "http://localhost.example.com",
+            "localhost:11434",
+            "",
+        ] {
+            assert!(!is_loopback(url), "{url}");
+        }
+    }
+
+    /// The proxy variables are read by every client in the process, so the
+    /// test runs itself again in one of its own.
+    #[tokio::test]
+    async fn servers_on_this_machine_are_reached_without_the_proxy() {
+        const CHILD: &str = "LR_TEST_BEHIND_PROXY";
+        if std::env::var_os(CHILD).is_some() {
+            return talk_to_local_servers().await;
+        }
+        let proxy = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(204))
+            .mount(&proxy)
+            .await;
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "http_client::client_tests::servers_on_this_machine_are_reached_without_the_proxy",
+            ])
+            .env(CHILD, "1")
+            .env("HTTP_PROXY", proxy.uri())
+            .env("http_proxy", proxy.uri());
+        for name in ["NO_PROXY", "no_proxy", "REQUEST_METHOD"] {
+            child.env_remove(name);
+        }
+        let output = child.output().await.unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let proxied: Vec<String> = proxy
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|request| request.url.path().to_string())
+            .collect();
+        assert_eq!(proxied, ["/remote"]);
+    }
+
+    async fn talk_to_local_servers() {
+        use crate::ModelProvider;
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let base = server.uri();
+        let chat = || crate::CompletionRequest::new("m", vec![]);
+
+        crate::openai_compatible::OpenAICompatibleProvider::new(
+            "engine".into(),
+            format!("{base}/v1"),
+            None,
+        )
+        .complete(chat())
+        .await
+        .unwrap_err();
+        crate::ollama::OllamaProvider::with_base_url(base.clone())
+            .complete(chat())
+            .await
+            .unwrap_err();
+        let decision = serde_json::from_value(serde_json::json!({
+            "model": "m", "state": "s",
+            "questions": {"q": {"type": "noul", "instructions": "?"}}
+        }))
+        .unwrap();
+        crate::systemone::SystemOneProvider::new(
+            crate::systemone::SystemOneFlavor::Generic,
+            Some(base.clone()),
+            None,
+        )
+        .unwrap()
+        .systemone(decision)
+        .await
+        .unwrap_err();
+        crate::openrouter::OpenRouterProvider::with_base_url("key".into(), base.clone())
+            .complete(chat())
+            .await
+            .unwrap_err();
+        native_client_for(&base)
+            .unwrap()
+            .get(&base)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(server.received_requests().await.unwrap().len(), 5);
+
+        // Anything else goes through the proxy.
+        let remote = client_for("http://remote.invalid/v1")
+            .get("http://remote.invalid/remote")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(remote.status(), 204);
+    }
+}
+
+#[cfg(test)]
+mod stream_payload_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn error(payload: Value) -> AppError {
+        stream_payload::<Value>(&payload.to_string()).unwrap_err()
+    }
+
+    #[test]
+    fn an_error_payload_becomes_the_upstreams_error() {
+        assert!(matches!(
+            error(json!({"error": {"message": "The server had an error", "type": "server_error"}})),
+            AppError::ProviderUnavailable { status: 502, message, .. }
+                if message == "The server had an error"
+        ));
+        assert!(matches!(
+            error(json!({"error": "out of memory"})),
+            AppError::ProviderUnavailable { message, .. } if message == "out of memory"
+        ));
+        assert!(matches!(
+            error(json!({"error": {"message": "slow down", "code": 429}})),
+            AppError::RateLimitExceeded
+        ));
+        assert!(matches!(
+            error(json!({"error": {"message": "bad request", "code": "400"}})),
+            AppError::ProviderStatus { status: 400, message } if message == "bad request"
+        ));
+        assert!(matches!(
+            error(json!({"error": {"code": "context_length_exceeded",
+                "message": "This model's maximum context length is 10 tokens."}})),
+            AppError::ContextLengthExceeded { max: Some(10), .. }
+        ));
+        // OpenRouter sends the failure beside the last, empty choice.
+        assert!(matches!(
+            error(json!({"id": "g", "choices": [{"index": 0, "delta": {"content": ""},
+                "finish_reason": "error"}], "error": {"code": 503, "message": "gone"}})),
+            AppError::ProviderUnavailable { status: 503, message, .. } if message == "gone"
+        ));
+    }
+
+    #[test]
+    fn other_payloads_are_decoded() {
+        for payload in [
+            json!({"error": null, "id": "a"}),
+            json!({"choices": [{"delta": {"content": "an \"error\""}}]}),
+        ] {
+            assert_eq!(
+                stream_payload::<Value>(&payload.to_string()).unwrap(),
+                payload
+            );
+        }
+        assert!(matches!(
+            stream_payload::<Value>("{\"id\":"),
+            Err(AppError::Provider(_))
         ));
     }
 }

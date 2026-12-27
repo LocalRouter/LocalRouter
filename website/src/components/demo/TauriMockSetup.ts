@@ -888,7 +888,7 @@ const mockEngineRecipes: Record<string, MockEngineRecipe> = {
     display_name: 'Kev',
     requires: ['uv'],
     install: [
-      { id: 'prepare', label: 'Prepare Kev', command: `uv tool run --python 3.13 --from "kev[serve] @ git+https://github.com/jaredpalmer/kev@${KEV_GIT_REV}" python -c "import kev.serve"`, program: 'uv', needs_sudo: false, notes: 'Downloads Kev and PyTorch (several GB) into uv\'s cache so the first start is quick. Optional: the first start does this anyway.' },
+      { id: 'prepare', label: 'Prepare Kev', command: `uv tool run --python 3.13 --from "kev[serve] @ git+https://github.com/jaredpalmer/kev@${KEV_GIT_REV}" python -c "import kev.serve"`, program: 'uv', needs_sudo: false, notes: 'Downloads Kev and PyTorch (several GB) into uv\'s cache so the first model download is quick. Optional: that download does this anyway.' },
     ],
     docs_url: 'https://github.com/jaredpalmer/kev',
     // Kev runs through uv, so finding uv is enough
@@ -915,7 +915,7 @@ const mockEngineRecipes: Record<string, MockEngineRecipe> = {
     display_name: 'Decider',
     requires: ['uv'],
     install: [
-      { id: 'prepare', label: 'Prepare Decider', command: 'uv tool run --python 3.12 --from "decider-ai[serve,metal]" python -c "import decider.serve"', program: 'uv', needs_sudo: false, notes: 'Downloads Decider and PyTorch into uv\'s cache so the first start is quick. Optional: the first start does this anyway.' },
+      { id: 'prepare', label: 'Prepare Decider', command: 'uv tool run --python 3.12 --from "decider-ai[serve,metal]==1.10.0" python -c "import decider.serve"', program: 'uv', needs_sudo: false, notes: 'Downloads Decider and PyTorch into uv\'s cache so the first model download is quick. Optional: that download does this anyway.' },
     ],
     docs_url: 'https://github.com/Mapika/decider',
     // Decider runs through uv, so finding uv is enough
@@ -3860,13 +3860,13 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
         return nativeBatchAndRealtimeFor('anthropic')(e)
       }),
       model_features: openai.model_features.map(f => {
-        if (f.name === 'Extended Thinking') return { ...f, support: 'partial' as const, notes: 'Only Claude 4.5 Sonnet/Opus support extended thinking with configurable budget (1K\u201399K tokens); other Claude models do not' }
+        if (f.name === 'Extended Thinking') return { ...f, support: 'partial' as const, notes: 'Claude 3.7 to 4.6 take a thinking budget (1K\u2013100K tokens); newer models decide themselves and get the nearest effort level' }
         if (f.name === 'Prompt Caching') return { ...f, support: 'supported' as const, notes: 'Anthropic cache_control blocks reduce cost for repeated prefixes' }
         if (f.name === 'Reasoning Tokens') return { ...f, support: 'not_supported' as const, notes: 'Anthropic uses extended thinking instead of reasoning tokens' }
         if (f.name === 'Log Probabilities') return { ...f, support: 'not_supported' as const, notes: 'Anthropic API does not expose token log probabilities' }
         if (f.name === 'Function Calling') return { ...f, notes: 'All Claude 4.x and 3.5 models support tool use' }
         if (f.name === 'Vision') return { ...f, notes: 'All Claude 4.x and 3.5 models can process images' }
-        if (f.name === 'Structured Outputs') return { ...f, notes: 'Claude supports JSON schema enforcement via tool use' }
+        if (f.name === 'Structured Outputs') return { ...f, notes: 'Claude 4.5 and newer are held to the JSON schema; older models are instructed to follow it' }
         return f
       }),
     }
@@ -3903,7 +3903,7 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
         return nativeBatchAndRealtimeFor('ollama')(e)
       }),
       model_features: openai.model_features.map(f => {
-        if (f.name === 'Structured Outputs') return { ...f, support: 'not_supported' as const, notes: 'Ollama does not support strict JSON schema enforcement' }
+        if (f.name === 'Structured Outputs') return { ...f, notes: 'Enforce JSON schema compliance in model responses' }
         if (f.name === 'Log Probabilities') return { ...f, notes: 'Non-streaming chat returns token log probabilities' }
         if (f.name === 'Reasoning Tokens') return { ...f, support: 'not_supported' as const, notes: 'Ollama does not support reasoning token models' }
         if (f.name === 'Extended Thinking') return { ...f, support: 'not_supported' as const, notes: 'Ollama does not support extended thinking' }

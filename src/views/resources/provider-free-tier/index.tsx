@@ -18,6 +18,7 @@ import type {
 } from "@/types/tauri-commands"
 import { FreeModelRulesEditor } from "./FreeModelRulesEditor"
 import { FREE_TIER_DESCRIPTIONS, FREE_TIER_LABELS, asFreeModelsOnly } from "./rules"
+import { EMPTY_USAGE, changedUsage, usageFields, type UsageFields } from "./usage"
 
 interface ProviderFreeTierTabProps {
   instanceName: string
@@ -466,30 +467,21 @@ function SetUsageDialog({
   onSaved: () => void
 }) {
   const kind = status.free_tier?.kind
-  const [values, setValues] = useState({ creditUsedUsd: "", creditRemainingUsd: "", dailyRequests: "", monthlyRequests: "", monthlyTokens: "" })
+  const [shown, setShown] = useState<UsageFields>(EMPTY_USAGE)
+  const [values, setValues] = useState<UsageFields>(EMPTY_USAGE)
 
   useEffect(() => {
     if (!open) return
-    setValues({
-      creditUsedUsd: status.credit_used_usd != null ? String(status.credit_used_usd) : "",
-      creditRemainingUsd: status.credit_remaining_usd != null ? String(status.credit_remaining_usd) : "",
-      dailyRequests: status.rate_rpd_used != null ? String(status.rate_rpd_used) : "",
-      monthlyRequests: status.rate_monthly_calls_used != null ? String(status.rate_monthly_calls_used) : "",
-      monthlyTokens: "",
-    })
+    const current = usageFields(status)
+    setShown(current)
+    setValues(current)
   }, [open, status])
 
   const save = async () => {
-    const num = (v: string, parse: (s: string) => number) => (v ? parse(v) : null)
-    const credit = kind === "credit_based"
     try {
       await invoke("set_provider_free_tier_usage", {
         providerInstance: instanceName,
-        creditUsedUsd: credit ? num(values.creditUsedUsd, parseFloat) : null,
-        creditRemainingUsd: credit ? num(values.creditRemainingUsd, parseFloat) : null,
-        dailyRequests: credit ? null : num(values.dailyRequests, (s) => parseInt(s)),
-        monthlyRequests: credit ? null : num(values.monthlyRequests, (s) => parseInt(s)),
-        monthlyTokens: credit ? null : num(values.monthlyTokens, (s) => parseInt(s)),
+        ...changedUsage(shown, values),
       } satisfies SetProviderFreeTierUsageParams)
       toast.success("Usage updated")
       onOpenChange(false)

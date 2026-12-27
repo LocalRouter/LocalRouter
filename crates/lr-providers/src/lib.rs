@@ -122,8 +122,12 @@ pub struct PullProgress {
 }
 
 pub mod anthropic;
+mod anthropic_schema;
 pub mod batches;
 pub mod cerebras;
+mod chat_translate;
+#[cfg(test)]
+mod chat_translate_tests;
 pub mod cohere;
 pub mod deepinfra;
 pub mod documents;
@@ -166,6 +170,9 @@ pub mod server_tools;
 pub(crate) mod sse_lines;
 pub mod systemone;
 pub mod togetherai;
+pub mod transcripts;
+#[cfg(test)]
+mod upstream_error_tests;
 pub mod videos;
 pub mod xai;
 
@@ -334,6 +341,12 @@ pub trait ModelProvider: Send + Sync {
             "Provider '{}' does not support image edits",
             self.name()
         )))
+    }
+
+    /// Whether the provider translates `response_format` to a setting of its
+    /// own that holds answers to JSON or to a JSON Schema.
+    fn enforces_json(&self) -> bool {
+        false
     }
 
     /// Check if this provider supports a specific feature
@@ -1041,29 +1054,36 @@ pub fn default_feature_support(
         },
         FeatureSupport {
             name: "Structured Outputs".into(),
-            support: if provider.supports_feature("structured_outputs") {
+            support: if provider.supports_feature("structured_outputs") || provider.enforces_json()
+            {
                 SupportLevel::Supported
             } else {
                 SupportLevel::NotSupported
             },
-            notes: Some(if provider.supports_feature("structured_outputs") {
-                "Enforce JSON schema compliance in model responses".into()
-            } else {
-                "This provider does not support strict JSON schema enforcement".into()
-            }),
+            notes: Some(
+                if provider.supports_feature("structured_outputs") || provider.enforces_json() {
+                    "Enforce JSON schema compliance in model responses".into()
+                } else {
+                    "This provider does not support strict JSON schema enforcement".into()
+                },
+            ),
         },
         FeatureSupport {
             name: "JSON Mode".into(),
-            support: if provider.get_feature_adapter("json_mode").is_some() {
+            support: if provider.get_feature_adapter("json_mode").is_some()
+                || provider.enforces_json()
+            {
                 SupportLevel::Supported
             } else {
                 SupportLevel::NotSupported
             },
-            notes: Some(if provider.get_feature_adapter("json_mode").is_some() {
-                "Force model to output valid JSON".into()
-            } else {
-                "This provider does not support JSON-only output mode".into()
-            }),
+            notes: Some(
+                if provider.get_feature_adapter("json_mode").is_some() || provider.enforces_json() {
+                    "Force model to output valid JSON".into()
+                } else {
+                    "This provider does not support JSON-only output mode".into()
+                },
+            ),
         },
         FeatureSupport {
             name: "Log Probabilities".into(),
@@ -1972,22 +1992,84 @@ pub struct FunctionCall {
     pub arguments: String,
 }
 
-/// Response format specification for structured outputs
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-#[serde(untagged)]
+/// OpenAI's `response_format`: the form of the answer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    try_from = "ReceivedResponseFormat"
+)]
 pub enum ResponseFormat {
-    /// JSON object mode - response will be valid JSON
-    JsonObject {
-        #[serde(rename = "type")]
-        format_type: String,
-    },
-    /// JSON schema mode - response will conform to schema
+    /// Plain text, as without a `response_format`
+    Text,
+    /// Any valid JSON object
+    JsonObject,
+    /// JSON that conforms to a schema
+    JsonSchema { json_schema: JsonSchemaFormat },
+}
+
+/// The schema of a `json_schema` response format
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct JsonSchemaFormat {
+    /// Letters, digits, underscores and dashes, at most 64
+    #[serde(default = "JsonSchemaFormat::default_name")]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The JSON Schema
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub schema: Option<serde_json::Value>,
+    /// Whether the provider must hold the answer to the schema exactly
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict: Option<bool>,
+}
+
+impl JsonSchemaFormat {
+    /// The name sent for a schema that came without one: OpenAI requires it.
+    fn default_name() -> String {
+        "response".to_string()
+    }
+
+    /// The format for `schema`, with a stand-in name and `strict` left open.
+    pub fn of(schema: serde_json::Value) -> Self {
+        Self {
+            name: Self::default_name(),
+            description: None,
+            schema: Some(schema),
+            strict: None,
+        }
+    }
+}
+
+/// [`ResponseFormat`] as clients send it: the parts of a `json_schema` are
+/// also taken from beside `type`, where the Responses API has them.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ReceivedResponseFormat {
+    Text,
+    JsonObject,
     JsonSchema {
-        #[serde(rename = "type")]
-        format_type: String,
-        /// JSON schema definition
-        schema: serde_json::Value,
+        json_schema: Option<JsonSchemaFormat>,
+        #[serde(flatten)]
+        flat: Box<JsonSchemaFormat>,
     },
+}
+
+impl TryFrom<ReceivedResponseFormat> for ResponseFormat {
+    type Error = &'static str;
+
+    fn try_from(received: ReceivedResponseFormat) -> Result<Self, Self::Error> {
+        Ok(match received {
+            ReceivedResponseFormat::Text => Self::Text,
+            ReceivedResponseFormat::JsonObject => Self::JsonObject,
+            ReceivedResponseFormat::JsonSchema { json_schema, flat } => Self::JsonSchema {
+                json_schema: json_schema
+                    .or_else(|| flat.schema.is_some().then_some(*flat))
+                    .ok_or("missing field `json_schema`")?,
+            },
+        })
+    }
 }
 
 /// Image URL for multimodal messages
@@ -2600,14 +2682,14 @@ pub enum EmbeddingInput {
     Tokens(Vec<Vec<u32>>),
 }
 
-/// Encoding format for embeddings
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+/// Encoding format asked of a provider. Embeddings are floats everywhere in
+/// LocalRouter; the embeddings route encodes them for a client that wants
+/// base64.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum EncodingFormat {
     /// Floating point array
     Float,
-    /// Base64-encoded string
-    Base64,
 }
 
 /// Embedding response
@@ -2628,7 +2710,7 @@ pub struct EmbeddingResponse {
 pub struct Embedding {
     /// Object type ("embedding")
     pub object: String,
-    /// Embedding vector (float array or base64 string)
+    /// Embedding vector
     #[serde(skip_serializing_if = "Option::is_none")]
     pub embedding: Option<Vec<f32>>,
     /// Index in the input array

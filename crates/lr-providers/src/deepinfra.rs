@@ -283,15 +283,10 @@ impl ModelProvider for DeepInfraProvider {
             .json(&request)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("DeepInfra request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("DeepInfra request failed", e))?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "DeepInfra API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("DeepInfra", response).await);
         }
 
         let deepinfra_response: OpenAIChatResponse = response.json().await.map_err(|e| {
@@ -338,16 +333,11 @@ impl ModelProvider for DeepInfraProvider {
             .send()
             .await
             .map_err(|e| {
-                AppError::Provider(format!("DeepInfra streaming request failed: {}", e))
+                crate::http_client::transport_error("DeepInfra streaming request failed", e)
             })?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "DeepInfra streaming API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("DeepInfra", response).await);
         }
 
         let stream = crate::sse_lines::line_batches(response.bytes_stream());
@@ -369,7 +359,7 @@ impl ModelProvider for DeepInfraProvider {
                             break;
                         }
 
-                        match serde_json::from_str::<OpenAIStreamChunk>(data) {
+                        match crate::http_client::stream_payload::<OpenAIStreamChunk>(data) {
                             Ok(deepinfra_chunk) => {
                                 let chunk = CompletionChunk {
                                     id: deepinfra_chunk.id,
@@ -394,12 +384,7 @@ impl ModelProvider for DeepInfraProvider {
                                 };
                                 chunks.push(Ok(chunk));
                             }
-                            Err(e) => {
-                                chunks.push(Err(AppError::Provider(format!(
-                                    "Failed to parse stream chunk: {}",
-                                    e
-                                ))));
-                            }
+                            Err(e) => chunks.push(Err(e)),
                         }
                     }
 
@@ -448,8 +433,8 @@ impl ModelProvider for DeepInfraProvider {
         if let Some(prompt) = request.prompt {
             form = form.text("prompt", prompt);
         }
-        if let Some(response_format) = request.response_format {
-            form = form.text("response_format", response_format);
+        if let Some(response_format) = &request.response_format {
+            form = form.text("response_format", response_format.clone());
         }
         if let Some(temperature) = request.temperature {
             form = form.text("temperature", temperature.to_string());
@@ -467,29 +452,13 @@ impl ModelProvider for DeepInfraProvider {
             .multipart(form)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("DeepInfra request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("DeepInfra request failed", e))?;
 
-        let status = response.status();
-        if !status.is_success() {
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            return Err(match status {
-                reqwest::StatusCode::UNAUTHORIZED => AppError::Unauthorized,
-                reqwest::StatusCode::TOO_MANY_REQUESTS => AppError::RateLimitExceeded,
-                _ => {
-                    AppError::Provider(format!("DeepInfra API error ({}): {}", status, error_text))
-                }
-            });
+        if !response.status().is_success() {
+            return Err(crate::http_client::provider_error("DeepInfra", response).await);
         }
 
-        let transcription: super::AudioTranscriptionResponse = response
-            .json()
-            .await
-            .map_err(|e| AppError::Provider(format!("Failed to parse response: {}", e)))?;
-
-        Ok(transcription)
+        crate::transcripts::read(response, request.response_format.as_deref()).await
     }
 
     async fn translate_audio(
@@ -513,8 +482,8 @@ impl ModelProvider for DeepInfraProvider {
         if let Some(prompt) = request.prompt {
             form = form.text("prompt", prompt);
         }
-        if let Some(response_format) = request.response_format {
-            form = form.text("response_format", response_format);
+        if let Some(response_format) = &request.response_format {
+            form = form.text("response_format", response_format.clone());
         }
         if let Some(temperature) = request.temperature {
             form = form.text("temperature", temperature.to_string());
@@ -527,29 +496,13 @@ impl ModelProvider for DeepInfraProvider {
             .multipart(form)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("DeepInfra request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("DeepInfra request failed", e))?;
 
-        let status = response.status();
-        if !status.is_success() {
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            return Err(match status {
-                reqwest::StatusCode::UNAUTHORIZED => AppError::Unauthorized,
-                reqwest::StatusCode::TOO_MANY_REQUESTS => AppError::RateLimitExceeded,
-                _ => {
-                    AppError::Provider(format!("DeepInfra API error ({}): {}", status, error_text))
-                }
-            });
+        if !response.status().is_success() {
+            return Err(crate::http_client::provider_error("DeepInfra", response).await);
         }
 
-        let translation: super::AudioTranslationResponse = response
-            .json()
-            .await
-            .map_err(|e| AppError::Provider(format!("Failed to parse response: {}", e)))?;
-
-        Ok(translation)
+        crate::transcripts::read(response, request.response_format.as_deref()).await
     }
 
     fn get_feature_support(&self, instance_name: &str) -> super::ProviderFeatureSupport {
@@ -597,18 +550,10 @@ impl ModelProvider for DeepInfraProvider {
             .json(&body)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("DeepInfra request failed", e))?;
 
-        let status = response.status();
-        if !status.is_success() {
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            return Err(AppError::Provider(format!(
-                "API error ({}): {}",
-                status, error_text
-            )));
+        if !response.status().is_success() {
+            return Err(crate::http_client::provider_error("DeepInfra", response).await);
         }
 
         let api_response: serde_json::Value = response

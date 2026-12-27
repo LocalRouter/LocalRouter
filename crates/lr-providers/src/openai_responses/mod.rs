@@ -21,10 +21,21 @@ pub mod response;
 pub mod stream;
 pub mod types;
 
-pub use emit::{completion_to_response_object, ResponsesEmitter, ResponsesSseFrame};
+pub use emit::{completion_to_response_object, usage_object, ResponsesEmitter, ResponsesSseFrame};
 pub use http::{
     create_response, create_response_raw, stream_response, NATIVE_RESPONSES_API_EXT_KEY,
 };
 pub use request::{retain_for_upstream, translate_completion_request, INPUT_REASONING_EXTENSION};
 pub use response::response_to_completion;
 pub use stream::{responses_to_completion_chunks, NATIVE_RESPONSES_SSE_EXT_KEY};
+
+/// The extensions of a response or chunk without the Responses API object it
+/// was made from. Only the Responses route passes that object on.
+pub fn without_native_object(
+    extensions: Option<std::collections::HashMap<String, serde_json::Value>>,
+) -> Option<std::collections::HashMap<String, serde_json::Value>> {
+    let mut extensions = extensions?;
+    extensions.remove(NATIVE_RESPONSES_API_EXT_KEY);
+    extensions.remove(NATIVE_RESPONSES_SSE_EXT_KEY);
+    (!extensions.is_empty()).then_some(extensions)
+}

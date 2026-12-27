@@ -218,9 +218,7 @@ pub fn build_json_request(model: &str, req: &SystemOneRequest) -> CompletionRequ
         ],
     );
     chat.temperature = Some(0.0);
-    chat.response_format = Some(ResponseFormat::JsonObject {
-        format_type: "json_object".to_string(),
-    });
+    chat.response_format = Some(ResponseFormat::JsonObject);
     chat
 }
 
@@ -504,7 +502,7 @@ mod tests {
         let chat = build_json_request("m", &r);
         assert!(matches!(
             chat.response_format,
-            Some(ResponseFormat::JsonObject { .. })
+            Some(ResponseFormat::JsonObject)
         ));
         let task: Value = serde_json::from_str(&chat.messages[1].content.as_text()).unwrap();
         assert_eq!(task["questions"]["c"]["options"]["x"], "ex");

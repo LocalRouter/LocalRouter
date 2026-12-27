@@ -10,13 +10,14 @@ use reqwest_middleware::ClientWithMiddleware;
 use serde::{Deserialize, Serialize};
 use std::pin::Pin;
 use std::time::Instant;
-use tracing::debug;
+use tracing::{debug, trace};
 
 use super::{
     Capability, ChatMessage, ChunkChoice, ChunkDelta, CompletionChoice, CompletionChunk,
     CompletionRequest, CompletionResponse, HealthStatus, ModelInfo, ModelProvider, PricingInfo,
     ProviderHealth, PullProgress, TokenUsage, Tool, ToolCallDelta, ToolChoice,
 };
+use crate::chat_translate::JsonOutput;
 use crate::openai_compatible::stream_usage;
 use lr_types::{AppError, AppResult};
 
@@ -33,16 +34,16 @@ impl LMStudioProvider {
         Self {
             base_url: "http://localhost:1234/v1".to_string(),
             api_key: None,
-            client: crate::http_client::default_client(),
+            client: crate::http_client::loopback_client(),
         }
     }
 
     /// Creates a new LM Studio provider with custom base URL
     pub fn with_base_url(base_url: String) -> Self {
         Self {
+            client: crate::http_client::client_for(&base_url),
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key: None,
-            client: crate::http_client::default_client(),
         }
     }
 
@@ -104,6 +105,14 @@ struct LMStudioModelsResponse {
     data: Vec<LMStudioModel>,
 }
 
+/// LM Studio takes only JSON Schemas as `response_format`.
+fn response_format(output: JsonOutput<'_>) -> serde_json::Value {
+    match output {
+        JsonOutput::Object => JsonOutput::Schema(&serde_json::json!({ "type": "object" })).openai(),
+        schema => schema.openai(),
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct LMStudioChatRequest {
     model: String,
@@ -124,6 +133,8 @@ struct LMStudioChatRequest {
     tools: Option<Vec<Tool>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<ToolChoice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_format: Option<serde_json::Value>,
     #[serde(default)]
     stream: bool,
 }
@@ -277,7 +288,7 @@ impl ModelProvider for LMStudioProvider {
         })?;
 
         let models_response: LMStudioModelsResponse = serde_json::from_str(&body).map_err(|e| {
-            debug!("LM Studio raw response: {}", body);
+            trace!("LM Studio raw response: {}", body);
             AppError::Provider(format!("Failed to parse LM Studio models response: {}", e))
         })?;
 
@@ -308,9 +319,14 @@ impl ModelProvider for LMStudioProvider {
         Ok(PricingInfo::free())
     }
 
-    async fn complete(&self, request: CompletionRequest) -> AppResult<CompletionResponse> {
+    fn enforces_json(&self) -> bool {
+        true
+    }
+
+    async fn complete(&self, mut request: CompletionRequest) -> AppResult<CompletionResponse> {
         debug!("Sending completion request to LM Studio: {}", self.base_url);
 
+        let response_format = crate::chat_translate::json_setting(&mut request, response_format);
         let lmstudio_request = LMStudioChatRequest {
             model: request.model.clone(),
             messages: request.messages.clone(),
@@ -322,6 +338,7 @@ impl ModelProvider for LMStudioProvider {
             stop: request.stop.clone(),
             tools: request.tools.clone(),
             tool_choice: request.tool_choice.clone(),
+            response_format,
             stream: false,
         };
 
@@ -338,15 +355,10 @@ impl ModelProvider for LMStudioProvider {
         let response = req
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("LM Studio request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("LM Studio request failed", e))?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "LM Studio API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("LM Studio", response).await);
         }
 
         let lmstudio_response: LMStudioChatResponse = response.json().await.map_err(|e| {
@@ -515,13 +527,14 @@ impl ModelProvider for LMStudioProvider {
 
     async fn stream_complete(
         &self,
-        request: CompletionRequest,
+        mut request: CompletionRequest,
     ) -> AppResult<Pin<Box<dyn Stream<Item = AppResult<CompletionChunk>> + Send>>> {
         debug!(
             "Sending streaming completion request to LM Studio: {}",
             self.base_url
         );
 
+        let response_format = crate::chat_translate::json_setting(&mut request, response_format);
         let lmstudio_request = LMStudioChatRequest {
             model: request.model.clone(),
             messages: request.messages.clone(),
@@ -533,6 +546,7 @@ impl ModelProvider for LMStudioProvider {
             stop: request.stop,
             tools: request.tools,
             tool_choice: request.tool_choice,
+            response_format,
             stream: true,
         };
 
@@ -547,16 +561,11 @@ impl ModelProvider for LMStudioProvider {
         }
 
         let response = req.send().await.map_err(|e| {
-            AppError::Provider(format!("LM Studio streaming request failed: {}", e))
+            crate::http_client::transport_error("LM Studio streaming request failed", e)
         })?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "LM Studio streaming API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("LM Studio", response).await);
         }
 
         Ok(stream_usage::usage_once_at_end(parse_stream(
@@ -592,7 +601,7 @@ fn parse_line(line: &str) -> Option<AppResult<CompletionChunk>> {
         return None;
     }
     Some(
-        match serde_json::from_str::<LMStudioStreamChunk>(json_str) {
+        match crate::http_client::stream_payload::<LMStudioStreamChunk>(json_str) {
             Ok(chunk) => Ok(CompletionChunk {
                 id: chunk.id,
                 object: chunk.object,
@@ -620,10 +629,7 @@ fn parse_line(line: &str) -> Option<AppResult<CompletionChunk>> {
                     .and_then(stream_usage::parse_openai_usage),
                 provider: None,
             }),
-            Err(e) => Err(AppError::Provider(format!(
-                "Failed to parse LM Studio chunk: {}",
-                e
-            ))),
+            Err(e) => Err(e),
         },
     )
 }

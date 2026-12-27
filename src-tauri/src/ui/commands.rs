@@ -808,10 +808,20 @@ mod tests {
 
     #[test]
     fn only_web_and_mail_addresses_leave_the_app() {
-        for url in ["https://a.example/b?c=d", "http://a.example", "mailto:a@b.example"] {
+        for url in [
+            "https://a.example/b?c=d",
+            "http://a.example",
+            "mailto:a@b.example",
+        ] {
             assert!(is_outside_link(url), "{url}");
         }
-        for url in ["", "/etc/passwd", "file:///etc/passwd", "javascript:alert(1)", "--help"] {
+        for url in [
+            "",
+            "/etc/passwd",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "--help",
+        ] {
             assert!(!is_outside_link(url), "{url}");
         }
     }

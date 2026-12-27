@@ -88,10 +88,13 @@ pub struct TextControls {
 pub struct TextFormat {
     #[serde(rename = "type")]
     pub format_type: String,
-    pub strict: bool,
-    pub schema: Value,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict: Option<bool>,
 }
 
 /// A single item in the conversation. Typed enum to match the
@@ -179,9 +182,58 @@ pub struct ResponseObject {
     #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
+    pub incomplete_details: Option<IncompleteDetails>,
+    #[serde(default)]
+    pub error: Option<serde_json::Value>,
+    #[serde(default)]
     pub output: Vec<OutputItem>,
     #[serde(default)]
     pub usage: Option<ResponsesUsage>,
+}
+
+/// Why a response with status `incomplete` stopped early:
+/// `max_output_tokens` or `content_filter`.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct IncompleteDetails {
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// The chat-completions finish reason of a finished response. `incomplete`
+/// holds the details of one that was cut off, whose tool calls may be cut
+/// off too.
+pub fn finish_reason(incomplete: Option<&IncompleteDetails>, tool_calls: bool) -> &'static str {
+    match incomplete {
+        Some(details) if details.reason.as_deref() == Some("content_filter") => "content_filter",
+        Some(_) => "length",
+        None if tool_calls => "tool_calls",
+        None => "stop",
+    }
+}
+
+/// The error of a response that failed, from its `error` object. The upstream
+/// had answered 200 by then; the code says what went wrong.
+pub fn response_error(error: Option<&serde_json::Value>) -> lr_types::AppError {
+    use reqwest::StatusCode;
+    let Some(error) = error.filter(|error| !error.is_null()) else {
+        return lr_types::AppError::Provider(
+            "The provider reported that the response failed".into(),
+        );
+    };
+    let code = error
+        .get("code")
+        .and_then(|code| code.as_str())
+        .or_else(|| error.get("type")?.as_str())
+        .unwrap_or_default();
+    let status = match code {
+        "insufficient_quota" | "usage_limit_reached" | "usage_not_included" => {
+            StatusCode::TOO_MANY_REQUESTS
+        }
+        "server_is_overloaded" | "slow_down" => StatusCode::SERVICE_UNAVAILABLE,
+        code if code.starts_with("invalid_") => StatusCode::BAD_REQUEST,
+        _ => StatusCode::BAD_GATEWAY,
+    };
+    crate::http_client::reported_error(status, error)
 }
 
 /// One assistant-produced item in the response.
@@ -296,23 +348,9 @@ pub struct ResponsesSseEnvelope {
     #[serde(default)]
     pub item: Option<serde_json::Value>,
     #[serde(default)]
-    pub response: Option<serde_json::Value>,
-    #[serde(default)]
     pub item_id: Option<String>,
     #[serde(default)]
     pub output_index: Option<i64>,
-    #[serde(default)]
-    pub error: Option<ResponsesSseError>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct ResponsesSseError {
-    #[serde(default)]
-    pub message: Option<String>,
-    #[serde(default)]
-    pub code: Option<String>,
-    #[serde(rename = "type", default)]
-    pub error_type: Option<String>,
 }
 
 #[cfg(test)]

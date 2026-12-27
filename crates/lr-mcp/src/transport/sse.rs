@@ -1305,13 +1305,14 @@ impl Transport for SseTransport {
             let headers = post_response.headers().clone();
             let body = post_response.text().await.unwrap_or_default();
             tracing::error!(
-                "SSE POST request failed: status={}, server={}, method={}, header_names={:?}, body={}",
+                "SSE POST request failed: status={}, server={}, method={}, header_names={:?}, body of {} bytes",
                 status,
                 super::url_origin(&post_url),
                 request.method,
                 headers.keys().collect::<Vec<_>>(),
-                body
+                body.len()
             );
+            tracing::trace!("Body of the failed SSE POST: {body}");
             if let Ok(mut response) = serde_json::from_str::<JsonRpcResponse>(&body) {
                 if response.error.is_some() {
                     response.id = original_request_id.clone().unwrap_or(Value::Null);

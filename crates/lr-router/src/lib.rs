@@ -43,6 +43,10 @@ pub use rate_limit::{
     hand_off, AdmissionHandoff, AdmissionReservation, RateLimiterManager, UsageInfo,
 };
 
+/// `RouterError::EndpointNotSupported::endpoint` when the provider does not
+/// know the model at all.
+const MODEL_NOT_FOUND: &str = "model_not_found";
+
 /// Router error classification for auto-routing fallback decisions
 #[derive(Debug, Clone)]
 pub enum RouterError {
@@ -76,6 +80,13 @@ pub enum RouterError {
         model: String,
         endpoint: String,
     },
+    /// The model cannot take a part of the request, e.g. an image given by
+    /// URL - should retry with different model
+    InputNotSupported {
+        provider: String,
+        model: String,
+        reason: String,
+    },
     /// Other error - should not retry
     Other {
         provider: String,
@@ -94,6 +105,7 @@ impl RouterError {
                 | RouterError::ContextLengthExceeded { .. }
                 | RouterError::PolicyViolation { .. }
                 | RouterError::EndpointNotSupported { .. }
+                | RouterError::InputNotSupported { .. }
         )
     }
 
@@ -119,7 +131,7 @@ impl RouterError {
             AppError::ModelNotFound { .. } => RouterError::EndpointNotSupported {
                 provider: provider.to_string(),
                 model: model.to_string(),
-                endpoint: "model_not_found".to_string(),
+                endpoint: MODEL_NOT_FOUND.to_string(),
             },
             AppError::RateLimitWithRetryAfter { retry_after_secs }
             | AppError::StrategyRateLimited {
@@ -138,21 +150,27 @@ impl RouterError {
                 model: model.to_string(),
                 retry_after_secs: 60,
             },
-            AppError::Provider(msg) if msg.contains("policy") || msg.contains("content_policy") => {
+            AppError::UnsupportedInput(reason) => RouterError::InputNotSupported {
+                provider: provider.to_string(),
+                model: model.to_string(),
+                reason: reason.clone(),
+            },
+            // Upstream 4xx answers keep their own text, which is the only
+            // place where most providers say what was wrong.
+            AppError::Provider(msg) | AppError::ProviderStatus { message: msg, .. }
+                if msg.contains("policy") =>
+            {
                 RouterError::PolicyViolation {
                     provider: provider.to_string(),
                     model: model.to_string(),
                     reason: msg.clone(),
                 }
             }
-            // Backward-compat substring fallback: tightened to full phrases
-            // rather than individual words so unrelated errors mentioning
-            // "token" or "length" (e.g. "Bearer token invalid",
+            // Full phrases rather than individual words, so unrelated errors
+            // mentioning "token" or "length" (e.g. "Bearer token invalid",
             // "Content-Length") don't get mis-classified as context-length.
-            AppError::Provider(msg)
-                if msg.contains("maximum context length")
-                    || msg.contains("context_length_exceeded")
-                    || msg.contains("context length exceeded") =>
+            AppError::Provider(msg) | AppError::ProviderStatus { message: msg, .. }
+                if is_context_length_message(msg) =>
             {
                 RouterError::ContextLengthExceeded {
                     provider: provider.to_string(),
@@ -207,6 +225,7 @@ impl RouterError {
             RouterError::ContextLengthExceeded { .. } => "context_length",
             RouterError::Unreachable { .. } => "unreachable",
             RouterError::EndpointNotSupported { .. } => "endpoint_not_supported",
+            RouterError::InputNotSupported { .. } => "input_not_supported",
             RouterError::Other { .. } => "error",
         }
     }
@@ -262,6 +281,13 @@ impl RouterError {
                     provider, model, endpoint
                 )
             }
+            RouterError::InputNotSupported {
+                provider,
+                model,
+                reason,
+            } => {
+                format!("INPUT_NOT_SUPPORTED: {}/{} - {}", provider, model, reason)
+            }
             RouterError::Other {
                 provider,
                 model,
@@ -270,6 +296,78 @@ impl RouterError {
                 format!("ERROR: {}/{} - {}", provider, model, error)
             }
         }
+    }
+}
+
+/// Whether an upstream error text says the prompt does not fit the model.
+fn is_context_length_message(message: &str) -> bool {
+    [
+        // OpenAI and most compatible servers, Mistral
+        "maximum context length",
+        "context_length_exceeded",
+        "context length exceeded",
+        // Anthropic
+        "prompt is too long",
+        // Gemini
+        "exceeds the maximum number of tokens",
+        // llama.cpp
+        "exceeds the available context size",
+        "exceed_context_size_error",
+    ]
+    .iter()
+    .any(|phrase| message.contains(phrase))
+}
+
+/// An upstream answer about the request itself (too long, a refused input)
+/// that the caller can act on.
+fn is_request_error(error: &AppError) -> bool {
+    matches!(
+        error,
+        AppError::ProviderStatus { .. }
+            | AppError::ContextLengthExceeded { .. }
+            | AppError::UnsupportedInput(_)
+    )
+}
+
+/// The wait of a candidate that was passed over for a rate limit and nothing
+/// else.
+fn rate_limit_wait(assessment: &explanation::CandidateExplanation) -> Option<u64> {
+    assessment
+        .exclusions
+        .iter()
+        .all(|reason| matches!(reason.as_str(), "backoff" | "strategy_rate_limit"))
+        .then_some(assessment.retry_after_secs)
+        .flatten()
+}
+
+/// The shorter of two waits.
+fn sooner(wait: Option<u64>, other: u64) -> Option<u64> {
+    Some(wait.map_or(other, |wait| wait.min(other)))
+}
+
+/// The error of an auto-routed request no model answered. When the last
+/// answer was about the request itself, the caller gets it as it came, status
+/// and text included. Else, when a model would answer after `rate_limit_wait`
+/// seconds, it is a rate limit with that wait, and otherwise a summary without
+/// upstream details.
+fn exhausted_error(
+    request_error: Option<AppError>,
+    rate_limit_wait: Option<u64>,
+    message: String,
+    explanation: serde_json::Value,
+) -> AppError {
+    let explanation = Box::new(explanation);
+    let rate_limit = rate_limit_wait
+        .map(|retry_after_secs| AppError::RateLimitWithRetryAfter { retry_after_secs });
+    match request_error.or(rate_limit) {
+        Some(error) => AppError::RoutingFailure {
+            error: Box::new(error),
+            explanation,
+        },
+        None => AppError::RoutingExhausted {
+            message,
+            explanation,
+        },
     }
 }
 
@@ -454,20 +552,24 @@ impl StreamUsageRecorder {
             );
             // Cost watchdog: track whether this stream cost money
             if sink.free_tier_only {
-                if cost > 0.0 {
-                    sink.free_tier_manager.record_cost_trigger(&sink.provider);
-                } else {
-                    sink.free_tier_manager.record_cost_free(&sink.provider);
-                }
+                sink.free_tier_manager.record_reported_cost(
+                    &sink.provider,
+                    &sink.free_tier.kind,
+                    st.reported_cost,
+                );
             }
         }
     }
 }
 
-/// A request admitted by [`Router::admit_direct_request`].
+/// A request admitted by [`Router::admit_direct_request`] or
+/// [`Router::admit_direct_model_request`].
 #[must_use = "dropping the admission releases its reservation"]
 pub struct DirectAdmission {
     rate_limiter: Arc<RateLimiterManager>,
+    /// Set when the request goes to one known model: its provider's free
+    /// tier then counts the request.
+    free_tier: Option<(Arc<FreeTierManager>, String, FreeTierUsage)>,
     client_id: Option<String>,
     charge: bool,
     client: AdmissionReservation,
@@ -478,6 +580,7 @@ impl DirectAdmission {
     fn unlimited(rate_limiter: Arc<RateLimiterManager>) -> Self {
         Self {
             rate_limiter,
+            free_tier: None,
             client_id: None,
             charge: false,
             client: AdmissionReservation::unreserved(),
@@ -496,11 +599,16 @@ impl DirectAdmission {
     pub fn complete(self, handoff: Option<&AdmissionHandoff>) {
         let Self {
             rate_limiter,
+            free_tier,
             client_id,
             charge,
             client,
             strategy,
         } = self;
+        if let Some((manager, provider, usage)) = free_tier {
+            // Tokens and price of the request are not known here.
+            manager.record_usage(&provider, &usage.kind, usage.model_is_free, 0, 0.0);
+        }
         if let (Some(client_id), true) = (client_id, charge) {
             rate_limiter.charge_api_key(
                 &client_id,
@@ -771,6 +879,25 @@ impl Router {
         &self.free_tier_manager
     }
 
+    /// Remember that a model does not answer an endpoint, so later requests
+    /// skip it. A model missing on a local server is not remembered: it can be
+    /// installed at any moment.
+    fn remember_unsupported(&self, error: &RouterError, endpoint_type: lr_providers::EndpointType) {
+        let RouterError::EndpointNotSupported {
+            provider,
+            model,
+            endpoint,
+        } = error
+        else {
+            return;
+        };
+        if endpoint == MODEL_NOT_FOUND && self.provider_registry.is_local_provider(provider) {
+            return;
+        }
+        self.endpoint_cache
+            .record_unsupported(provider, model, endpoint_type);
+    }
+
     /// Check if a model should be skipped for a given endpoint type.
     ///
     /// Uses three layers of filtering:
@@ -936,6 +1063,46 @@ impl Router {
             )));
         }
         Ok(())
+    }
+
+    /// For a strategy that uses free tiers only: refuse a model that has no
+    /// free use left. Does nothing for other strategies.
+    pub(crate) async fn require_free_tier(
+        &self,
+        strategy: &lr_config::Strategy,
+        provider: &str,
+        model: &str,
+    ) -> AppResult<()> {
+        if !strategy.free_tier_only {
+            return Ok(());
+        }
+        let retry_after_secs =
+            if let Some(backoff) = self.free_tier_manager.is_in_backoff(provider, model) {
+                debug!("{}/{} is in backoff: {}", provider, model, backoff.reason);
+                backoff.retry_after_secs
+            } else if let Some(wait) = self.free_tier_manager.check_cost_backoff(provider) {
+                debug!(
+                    "{} charged for its free tier, pausing it {}s",
+                    provider, wait
+                );
+                wait
+            } else if matches!(
+                self.classify_for_free_tier(provider, model).await,
+                free_tier::ModelFreeStatus::NotFree
+            ) {
+                debug!(
+                    "{}/{} is not free, rejecting in free-tier-only mode",
+                    provider, model
+                );
+                0
+            } else {
+                return Ok(());
+            };
+        Err(Self::free_tier_exhausted_error(
+            strategy,
+            retry_after_secs,
+            vec![(provider.to_string(), model.to_string())],
+        ))
     }
 
     /// Build the appropriate error when free-tier models are exhausted.
@@ -1216,7 +1383,7 @@ impl Router {
     }
 
     /// Admit a request the server answers without routing it through the
-    /// router (image generation, moderations): one request against the
+    /// router (moderations): one request against the
     /// client's and the strategy's limits, reserved atomically like any
     /// routed request.
     ///
@@ -1233,11 +1400,40 @@ impl Router {
         let strategy = self.reserve_strategy_rate_limits_with(&strategy, Some(0))?;
         Ok(DirectAdmission {
             rate_limiter: self.rate_limiter.clone(),
+            free_tier: None,
             client_id: Some(client_id.to_string()),
             charge: !lr_types::is_duplicate_hop(),
             client,
             strategy,
         })
+    }
+
+    /// [`Self::admit_direct_request`] for a request to one model the client
+    /// chose (image generation, image edits), which a free-tier-only
+    /// strategy admits only while the model is free. `paid_fallback`: the
+    /// user agreed to pay.
+    pub async fn admit_direct_model_request(
+        &self,
+        client_id: &str,
+        provider: &str,
+        model: &str,
+        paid_fallback: bool,
+    ) -> AppResult<DirectAdmission> {
+        if !paid_fallback && !matches!(client_id, "internal-test" | "memory-service") {
+            let (_client, strategy) = self.validate_client_and_strategy(client_id)?;
+            self.require_free_tier(&strategy, provider, model).await?;
+        }
+        let mut admission = self.admit_direct_request(client_id).await?;
+        // Requests that stand for no client use up the provider's free tier
+        // like any other; a duplicate hop is counted by the first one.
+        if !lr_types::is_duplicate_hop() {
+            admission.free_tier = Some((
+                self.free_tier_manager.clone(),
+                provider.to_string(),
+                self.free_tier_usage(provider, model),
+            ));
+        }
+        Ok(admission)
     }
 
     /// What a chat request is expected to use, known before a model is
@@ -1396,12 +1592,7 @@ impl Router {
     ///
     /// Counts what the strategy's admitted requests hold in flight but
     /// reserves nothing: see [`Self::reserve_strategy_rate_limits`].
-    fn check_strategy_rate_limits(
-        &self,
-        strategy: &lr_config::Strategy,
-        _provider: &str,
-        _model: &str,
-    ) -> AppResult<()> {
+    fn check_strategy_rate_limits(&self, strategy: &lr_config::Strategy) -> AppResult<()> {
         if strategy.rate_limits.is_empty() {
             return Ok(());
         }
@@ -1551,18 +1742,21 @@ impl Router {
     /// Start accounting synchronously after a completed upstream response.
     /// Awaiting this task preserves ordinary ordering; dropping the await leaves
     /// the owned local accounting job running instead of losing known charges.
+    /// `reported_cost` is what the provider itself says the call cost, if it
+    /// does; `usage` falls back to the list price.
     fn completed_usage(
         &self,
         client_id: &str,
         provider: &str,
         model: &str,
         usage: UsageInfo,
+        reported_cost: Option<f64>,
         free_tier_only: bool,
     ) -> Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
         if lr_types::is_duplicate_hop() {
             return Box::pin(async {});
         }
-        self.record_free_tier_call(provider, model, &usage, free_tier_only);
+        self.record_free_tier_call(provider, model, &usage, reported_cost, free_tier_only);
         self.completed_client_usage(client_id, usage)
     }
 
@@ -1572,6 +1766,7 @@ impl Router {
         provider: &str,
         model: &str,
         usage: &UsageInfo,
+        reported_cost: Option<f64>,
         free_tier_only: bool,
     ) {
         if lr_types::is_duplicate_hop() {
@@ -1586,11 +1781,8 @@ impl Router {
             usage.cost_usd,
         );
         if free_tier_only {
-            if usage.cost_usd > 0.0 {
-                self.free_tier_manager.record_cost_trigger(provider);
-            } else {
-                self.free_tier_manager.record_cost_free(provider);
-            }
+            self.free_tier_manager
+                .record_reported_cost(provider, &free_tier.kind, reported_cost);
         }
     }
 
@@ -1810,14 +2002,17 @@ impl Router {
         let mut top_up_error = None;
         // Each call of an `n > 1` request is one request on the free tier,
         // recorded as it completes so the next call's check sees it.
-        let call_usage = |response: &CompletionResponse| UsageInfo {
-            input_tokens: response.usage.prompt_tokens as u64,
-            output_tokens: response.usage.completion_tokens as u64,
-            cost_usd: lr_providers::gateway::reported_cost(response.extensions.as_ref())
-                .unwrap_or_else(|| pricing.cost(&response.usage)),
+        let record_call = |response: &CompletionResponse| {
+            let reported_cost = lr_providers::gateway::reported_cost(response.extensions.as_ref());
+            let usage = UsageInfo {
+                input_tokens: response.usage.prompt_tokens as u64,
+                output_tokens: response.usage.completion_tokens as u64,
+                cost_usd: reported_cost.unwrap_or_else(|| pricing.cost(&response.usage)),
+            };
+            self.record_free_tier_call(provider, model, &usage, reported_cost, free_tier_only);
         };
         if single_choice.is_some() {
-            self.record_free_tier_call(provider, model, &call_usage(&response), free_tier_only);
+            record_call(&response);
         }
         if let Some(single_choice) = &single_choice {
             for _ in 0..n_choices::missing(requested_choices, &response) {
@@ -1851,12 +2046,7 @@ impl Router {
                         break;
                     }
                     Ok(extra) => {
-                        self.record_free_tier_call(
-                            provider,
-                            model,
-                            &call_usage(&extra),
-                            free_tier_only,
-                        );
+                        record_call(&extra);
                         n_choices::merge(&mut response, extra);
                     }
                     Err(e) => {
@@ -1891,7 +2081,14 @@ impl Router {
             // Its free-tier calls were recorded one by one above.
             self.completed_client_usage(client_id, usage)
         } else {
-            self.completed_usage(client_id, provider, model, usage, free_tier_only)
+            self.completed_usage(
+                client_id,
+                provider,
+                model,
+                usage,
+                reported_cost,
+                free_tier_only,
+            )
         };
         // Apply feature adapters to response if needed
         if let Some(ref extensions) = request.extensions {
@@ -2010,7 +2207,7 @@ impl Router {
         // The strategy's limits are the same for every candidate: a full
         // limit is answered at once (a 429 with its Retry-After) instead of
         // excluding every model.
-        self.check_strategy_rate_limits(strategy, "", "")?;
+        self.check_strategy_rate_limits(strategy)?;
 
         let mut budget = adaptive::RoutingBudget::new(&auto_config.adaptive_routing);
         if let Some(decision) = &request.pre_computed_routing {
@@ -2062,23 +2259,38 @@ impl Router {
         initial_metadata["explanation"]["routes"][0]["candidates"] =
             serde_json::json!(scored_candidates);
         let mut last_error = None;
-        let mut min_retry_after: u64 = u64::MAX;
+        let mut last_request_error = None;
+        let mut min_retry_after = None;
         let candidate_models: Vec<String> = selected_models
             .iter()
             .map(|(p, m)| format!("{}/{}", p, m))
             .collect();
         let mut attempts: Vec<serde_json::Value> = Vec::new();
 
+        let facts = explanation::RequestFacts::within_limits(&request);
         for (idx, (provider, model)) in selected_models.iter().enumerate() {
             if let Some(reason) = budget.exhausted() {
                 attempts
                     .push(serde_json::json!({"provider":provider,"model":model,"outcome":reason}));
+                // A model was left untried, so waiting is not what is needed.
+                min_retry_after = None;
                 break;
             }
-            let assessment = self.assess_chat_candidate(strategy, provider, model, &request, idx);
+            let assessment = self.assess_candidate_with(
+                strategy,
+                provider,
+                model,
+                &request,
+                idx,
+                request.endpoint_type(),
+                facts,
+            );
             if let Some(outcome) = assessment.exclusions.first() {
+                if let Some(wait) = rate_limit_wait(&assessment) {
+                    min_retry_after = sooner(min_retry_after, wait);
+                    last_request_error = None;
+                }
                 if let Some(seconds) = assessment.retry_after_secs {
-                    min_retry_after = min_retry_after.min(seconds);
                     last_error = Some(RouterError::RateLimited {
                         provider: provider.clone(),
                         model: model.clone(),
@@ -2091,7 +2303,8 @@ impl Router {
             // Check backoff state (skip providers with recent 429/402)
             if let Some(backoff) = self.free_tier_manager.is_in_backoff(provider, model) {
                 debug!("Skipping {}/{}: {}", provider, model, backoff.reason);
-                min_retry_after = min_retry_after.min(backoff.retry_after_secs);
+                min_retry_after = sooner(min_retry_after, backoff.retry_after_secs);
+                last_request_error = None;
                 last_error = Some(RouterError::RateLimited {
                     provider: provider.clone(),
                     model: model.clone(),
@@ -2221,13 +2434,7 @@ impl Router {
                     );
 
                     // Cache endpoint incompatibility for future requests
-                    if matches!(router_error, RouterError::EndpointNotSupported { .. }) {
-                        self.endpoint_cache.record_unsupported(
-                            provider,
-                            model,
-                            request.endpoint_type(),
-                        );
-                    }
+                    self.remember_unsupported(&router_error, request.endpoint_type());
 
                     // Record backoff for rate-limited errors
                     if router_error.should_retry() {
@@ -2235,6 +2442,7 @@ impl Router {
                             retry_after_secs, ..
                         } = &router_error
                         {
+                            min_retry_after = sooner(min_retry_after, *retry_after_secs);
                             self.free_tier_manager.record_rate_limit_error(
                                 provider,
                                 model,
@@ -2276,6 +2484,7 @@ impl Router {
                             explanation: Box::new(metadata),
                         });
                     }
+                    last_request_error = is_request_error(&e).then_some(e);
                 }
             }
         }
@@ -2332,10 +2541,12 @@ impl Router {
                 explanation: Box::new(metadata),
             });
         }
-        Err(AppError::RoutingExhausted {
-            message: format!("All auto-routing models failed. Last error: {detail}"),
-            explanation: Box::new(metadata),
-        })
+        Err(exhausted_error(
+            last_request_error,
+            min_retry_after,
+            format!("All auto-routing models failed. Last error: {detail}"),
+            metadata,
+        ))
     }
 
     /// Stream complete with auto-routing (localrouter/auto virtual model for streaming)
@@ -2363,7 +2574,7 @@ impl Router {
         // The strategy's limits are the same for every candidate: a full
         // limit is answered at once (a 429 with its Retry-After) instead of
         // excluding every model.
-        self.check_strategy_rate_limits(strategy, "", "")?;
+        self.check_strategy_rate_limits(strategy)?;
 
         let mut budget = adaptive::RoutingBudget::new(&auto_config.adaptive_routing);
         if let Some(decision) = &request.pre_computed_routing {
@@ -2415,20 +2626,37 @@ impl Router {
         initial_metadata["explanation"]["routes"][0]["candidates"] =
             serde_json::json!(scored_candidates);
         let mut last_error = None;
+        let mut last_request_error = None;
+        let mut min_retry_after = None;
         let candidate_models: Vec<String> = selected_models
             .iter()
             .map(|(p, m)| format!("{}/{}", p, m))
             .collect();
         let mut attempts: Vec<serde_json::Value> = Vec::new();
 
+        let facts = explanation::RequestFacts::within_limits(&request);
         for (idx, (provider, model)) in selected_models.iter().enumerate() {
             if let Some(reason) = budget.exhausted() {
                 attempts
                     .push(serde_json::json!({"provider":provider,"model":model,"outcome":reason}));
+                // A model was left untried, so waiting is not what is needed.
+                min_retry_after = None;
                 break;
             }
-            let assessment = self.assess_chat_candidate(strategy, provider, model, &request, idx);
+            let assessment = self.assess_candidate_with(
+                strategy,
+                provider,
+                model,
+                &request,
+                idx,
+                request.endpoint_type(),
+                facts,
+            );
             if let Some(outcome) = assessment.exclusions.first() {
+                if let Some(wait) = rate_limit_wait(&assessment) {
+                    min_retry_after = sooner(min_retry_after, wait);
+                    last_request_error = None;
+                }
                 if let Some(seconds) = assessment.retry_after_secs {
                     last_error = Some(RouterError::RateLimited {
                         provider: provider.clone(),
@@ -2442,6 +2670,8 @@ impl Router {
             // Check backoff state (skip providers with recent 429/402)
             if let Some(backoff) = self.free_tier_manager.is_in_backoff(provider, model) {
                 debug!("Skipping {}/{}: {}", provider, model, backoff.reason);
+                min_retry_after = sooner(min_retry_after, backoff.retry_after_secs);
+                last_request_error = None;
                 last_error = Some(RouterError::RateLimited {
                     provider: provider.clone(),
                     model: model.clone(),
@@ -2656,13 +2886,7 @@ impl Router {
                     }
 
                     // Cache endpoint incompatibility for future requests
-                    if matches!(router_error, RouterError::EndpointNotSupported { .. }) {
-                        self.endpoint_cache.record_unsupported(
-                            provider,
-                            model,
-                            request.endpoint_type(),
-                        );
-                    }
+                    self.remember_unsupported(&router_error, request.endpoint_type());
 
                     // Record backoff for rate-limited errors
                     if router_error.should_retry() {
@@ -2670,6 +2894,7 @@ impl Router {
                             retry_after_secs, ..
                         } = &router_error
                         {
+                            min_retry_after = sooner(min_retry_after, *retry_after_secs);
                             self.free_tier_manager.record_rate_limit_error(
                                 provider,
                                 model,
@@ -2711,6 +2936,7 @@ impl Router {
                             explanation: Box::new(metadata),
                         });
                     }
+                    last_request_error = is_request_error(&e).then_some(e);
                 }
             }
         }
@@ -2766,10 +2992,12 @@ impl Router {
                 explanation: Box::new(metadata),
             });
         }
-        Err(AppError::RoutingExhausted {
-            message: format!("All auto-routing streaming models failed. Last error: {detail}"),
-            explanation: Box::new(metadata),
-        })
+        Err(exhausted_error(
+            last_request_error,
+            min_retry_after,
+            format!("All auto-routing streaming models failed. Last error: {detail}"),
+            metadata,
+        ))
     }
 
     /// Route a completion request based on client configuration
@@ -2869,35 +3097,8 @@ impl Router {
         };
 
         // 6. Check free tier constraints for specific model requests
-        if strategy.free_tier_only {
-            let exhausted = vec![(final_provider.clone(), final_model.clone())];
-            // Check backoff first
-            if let Some(backoff) = self
-                .free_tier_manager
-                .is_in_backoff(&final_provider, &final_model)
-            {
-                debug!(
-                    "Specific model {}/{} is in backoff: {}",
-                    final_provider, final_model, backoff.reason
-                );
-                return Err(Self::free_tier_exhausted_error(
-                    &strategy,
-                    backoff.retry_after_secs,
-                    exhausted,
-                ));
-            }
-
-            let status = self
-                .classify_for_free_tier(&final_provider, &final_model)
-                .await;
-            if matches!(status, free_tier::ModelFreeStatus::NotFree) {
-                debug!(
-                    "Model {}/{} is not free, rejecting in free-tier-only mode",
-                    final_provider, final_model
-                );
-                return Err(Self::free_tier_exhausted_error(&strategy, 0, exhausted));
-            }
-        }
+        self.require_free_tier(&strategy, &final_provider, &final_model)
+            .await?;
 
         // 7. Execute the request
         debug!(
@@ -3105,34 +3306,8 @@ impl Router {
         };
 
         // 6. Check free tier constraints for specific model requests
-        if strategy.free_tier_only {
-            let exhausted = vec![(final_provider.clone(), final_model.clone())];
-            if let Some(backoff) = self
-                .free_tier_manager
-                .is_in_backoff(&final_provider, &final_model)
-            {
-                debug!(
-                    "Specific model {}/{} is in backoff: {}",
-                    final_provider, final_model, backoff.reason
-                );
-                return Err(Self::free_tier_exhausted_error(
-                    &strategy,
-                    backoff.retry_after_secs,
-                    exhausted,
-                ));
-            }
-
-            let status = self
-                .classify_for_free_tier(&final_provider, &final_model)
-                .await;
-            if matches!(status, free_tier::ModelFreeStatus::NotFree) {
-                debug!(
-                    "Model {}/{} is not free, rejecting in free-tier-only mode (streaming)",
-                    final_provider, final_model
-                );
-                return Err(Self::free_tier_exhausted_error(&strategy, 0, exhausted));
-            }
-        }
+        self.require_free_tier(&strategy, &final_provider, &final_model)
+            .await?;
 
         // 7. Execute streaming request
         self.require_enabled_model(&final_provider, &final_model)?;
@@ -3386,20 +3561,16 @@ impl Router {
             }
 
             // Check free tier constraints (when free_tier_only is enabled)
-            if strategy.free_tier_only {
-                let status = self.classify_for_free_tier(provider, model).await;
-                match status {
-                    free_tier::ModelFreeStatus::AlwaysFree
-                    | free_tier::ModelFreeStatus::FreeWithinLimits
-                    | free_tier::ModelFreeStatus::FreeModel => { /* allow */ }
-                    free_tier::ModelFreeStatus::NotFree => {
-                        debug!(
-                            "Skipping {}/{} in free-tier-only mode (embeddings)",
-                            provider, model
-                        );
-                        continue;
-                    }
-                }
+            if self
+                .require_free_tier(strategy, provider, model)
+                .await
+                .is_err()
+            {
+                debug!(
+                    "Skipping {}/{} in free-tier-only mode (embeddings)",
+                    provider, model
+                );
+                continue;
             }
 
             // Admit against strategy rate limits for this attempt; released
@@ -3442,13 +3613,7 @@ impl Router {
                     );
 
                     // Cache endpoint incompatibility for future requests
-                    if matches!(router_error, RouterError::EndpointNotSupported { .. }) {
-                        self.endpoint_cache.record_unsupported(
-                            provider,
-                            model,
-                            lr_providers::EndpointType::Embedding,
-                        );
-                    }
+                    self.remember_unsupported(&router_error, lr_providers::EndpointType::Embedding);
 
                     last_error = Some(router_error.clone());
 
@@ -3477,6 +3642,12 @@ impl Router {
             ));
         }
 
+        if let Some(RouterError::RateLimited {
+            retry_after_secs, ..
+        }) = last_error
+        {
+            return Err(AppError::RateLimitWithRetryAfter { retry_after_secs });
+        }
         Err(AppError::Router(format!(
             "All auto-routing embedding models failed. Last error: {}",
             last_error
@@ -3518,10 +3689,29 @@ impl Router {
                 .await;
         }
 
-        // 1. Validate client and get strategy
         let (_client, strategy) = self.validate_client_and_strategy(client_id)?;
+        self.route_embedding(client_id, strategy, request).await
+    }
 
-        // 2. Check client-level rate limits
+    /// [`Self::embed`] after the user agreed to pay once the free tier is
+    /// exhausted: the same routing without `free_tier_only`.
+    pub async fn embed_with_paid_fallback(
+        &self,
+        client_id: &str,
+        request: EmbeddingRequest,
+    ) -> AppResult<EmbeddingResponse> {
+        let (_client, mut strategy) = self.validate_client_and_strategy(client_id)?;
+        strategy.free_tier_only = false;
+        self.route_embedding(client_id, strategy, request).await
+    }
+
+    /// Route an embedding request under the client's `strategy`.
+    async fn route_embedding(
+        &self,
+        client_id: &str,
+        strategy: lr_config::Strategy,
+        request: EmbeddingRequest,
+    ) -> AppResult<EmbeddingResponse> {
         let _admission = self.check_client_rate_limits(client_id).await?;
 
         // 3. Route based on requested model
@@ -3555,35 +3745,8 @@ impl Router {
         };
 
         // 6. Check free tier constraints for specific model requests
-        if strategy.free_tier_only {
-            let exhausted = vec![(final_provider.clone(), final_model.clone())];
-            // Check backoff first
-            if let Some(backoff) = self
-                .free_tier_manager
-                .is_in_backoff(&final_provider, &final_model)
-            {
-                debug!(
-                    "Specific embedding model {}/{} is in backoff: {}",
-                    final_provider, final_model, backoff.reason
-                );
-                return Err(Self::free_tier_exhausted_error(
-                    &strategy,
-                    backoff.retry_after_secs,
-                    exhausted,
-                ));
-            }
-
-            let status = self
-                .classify_for_free_tier(&final_provider, &final_model)
-                .await;
-            if matches!(status, free_tier::ModelFreeStatus::NotFree) {
-                debug!(
-                    "Embedding model {}/{} is not free, rejecting in free-tier-only mode",
-                    final_provider, final_model
-                );
-                return Err(Self::free_tier_exhausted_error(&strategy, 0, exhausted));
-            }
-        }
+        self.require_free_tier(&strategy, &final_provider, &final_model)
+            .await?;
 
         // 7. Execute the request
         debug!(
@@ -3671,6 +3834,8 @@ impl Router {
         {
             warn!("Failed to record usage for client '{}': {}", client_id, e);
         }
+        // The price of audio is not known, so nothing is taken from credits.
+        self.record_free_tier_call(provider, model, &usage, None, false);
 
         Ok(response)
     }
@@ -3699,6 +3864,28 @@ impl Router {
         }
 
         let (_client, strategy) = self.validate_client_and_strategy(client_id)?;
+        self.route_transcription(client_id, strategy, request).await
+    }
+
+    /// [`Self::transcribe`] after the user agreed to pay once the free tier is
+    /// exhausted: the same routing without `free_tier_only`.
+    pub async fn transcribe_with_paid_fallback(
+        &self,
+        client_id: &str,
+        request: AudioTranscriptionRequest,
+    ) -> AppResult<AudioTranscriptionResponse> {
+        let (_client, mut strategy) = self.validate_client_and_strategy(client_id)?;
+        strategy.free_tier_only = false;
+        self.route_transcription(client_id, strategy, request).await
+    }
+
+    /// Route a transcription request under the client's `strategy`.
+    async fn route_transcription(
+        &self,
+        client_id: &str,
+        strategy: lr_config::Strategy,
+        request: AudioTranscriptionRequest,
+    ) -> AppResult<AudioTranscriptionResponse> {
         let _admission = self.check_client_rate_limits(client_id).await?;
 
         if request.model == "localrouter/auto" {
@@ -3728,6 +3915,9 @@ impl Router {
             }
             (provider, model)
         };
+
+        self.require_free_tier(&strategy, &final_provider, &final_model)
+            .await?;
 
         let result = self
             .execute_transcription_request(client_id, &final_provider, &final_model, request)
@@ -3788,6 +3978,8 @@ impl Router {
         {
             warn!("Failed to record usage for client '{}': {}", client_id, e);
         }
+        // The price of audio is not known, so nothing is taken from credits.
+        self.record_free_tier_call(provider, model, &usage, None, false);
 
         Ok(response)
     }
@@ -3816,6 +4008,28 @@ impl Router {
         }
 
         let (_client, strategy) = self.validate_client_and_strategy(client_id)?;
+        self.route_translation(client_id, strategy, request).await
+    }
+
+    /// [`Self::translate_audio`] after the user agreed to pay once the free tier is
+    /// exhausted: the same routing without `free_tier_only`.
+    pub async fn translate_audio_with_paid_fallback(
+        &self,
+        client_id: &str,
+        request: AudioTranslationRequest,
+    ) -> AppResult<AudioTranslationResponse> {
+        let (_client, mut strategy) = self.validate_client_and_strategy(client_id)?;
+        strategy.free_tier_only = false;
+        self.route_translation(client_id, strategy, request).await
+    }
+
+    /// Route an audio translation request under the client's `strategy`.
+    async fn route_translation(
+        &self,
+        client_id: &str,
+        strategy: lr_config::Strategy,
+        request: AudioTranslationRequest,
+    ) -> AppResult<AudioTranslationResponse> {
         let _admission = self.check_client_rate_limits(client_id).await?;
 
         if request.model == "localrouter/auto" {
@@ -3845,6 +4059,9 @@ impl Router {
             }
             (provider, model)
         };
+
+        self.require_free_tier(&strategy, &final_provider, &final_model)
+            .await?;
 
         let result = self
             .execute_translation_request(client_id, &final_provider, &final_model, request)
@@ -3908,6 +4125,8 @@ impl Router {
         {
             warn!("Failed to record usage for client '{}': {}", client_id, e);
         }
+        // The price of audio is not known, so nothing is taken from credits.
+        self.record_free_tier_call(provider, model, &usage, None, false);
 
         Ok(response)
     }
@@ -3936,6 +4155,28 @@ impl Router {
         }
 
         let (_client, strategy) = self.validate_client_and_strategy(client_id)?;
+        self.route_speech(client_id, strategy, request).await
+    }
+
+    /// [`Self::speech`] after the user agreed to pay once the free tier is
+    /// exhausted: the same routing without `free_tier_only`.
+    pub async fn speech_with_paid_fallback(
+        &self,
+        client_id: &str,
+        request: SpeechRequest,
+    ) -> AppResult<SpeechResponse> {
+        let (_client, mut strategy) = self.validate_client_and_strategy(client_id)?;
+        strategy.free_tier_only = false;
+        self.route_speech(client_id, strategy, request).await
+    }
+
+    /// Route a speech request under the client's `strategy`.
+    async fn route_speech(
+        &self,
+        client_id: &str,
+        strategy: lr_config::Strategy,
+        request: SpeechRequest,
+    ) -> AppResult<SpeechResponse> {
         let _admission = self.check_client_rate_limits(client_id).await?;
 
         if request.model == "localrouter/auto" {
@@ -3963,6 +4204,9 @@ impl Router {
             (provider, model)
         };
 
+        self.require_free_tier(&strategy, &final_provider, &final_model)
+            .await?;
+
         let result = self
             .execute_speech_request(client_id, &final_provider, &final_model, request)
             .await;
@@ -3970,69 +4214,17 @@ impl Router {
     }
 
     /// Auto-routing for audio transcription requests.
-    /// Tries prioritized models in order with fallback (decision policies apply to chat).
     async fn transcribe_with_auto_routing(
         &self,
         client_id: &str,
         strategy: &lr_config::Strategy,
-        mut request: AudioTranscriptionRequest,
+        request: AudioTranscriptionRequest,
     ) -> AppResult<AudioTranscriptionResponse> {
-        let auto_config = strategy.auto_config.as_ref().ok_or_else(|| {
-            AppError::Router("localrouter/auto not configured for this strategy".into())
-        })?;
-        if !auto_config.permission.is_enabled() {
-            return Err(AppError::Router("localrouter/auto is disabled".into()));
-        }
-        if auto_config.prioritized_models.is_empty() {
-            return Err(AppError::Router(
-                "No prioritized models configured for auto-routing".into(),
-            ));
-        }
-
-        let selected_models = &auto_config.prioritized_models;
-        let mut last_error = None;
-
-        for (provider, model) in selected_models {
-            if self.provider_registry.is_model_disabled(provider, model) {
-                continue;
-            }
-            if let Some(backoff) = self.free_tier_manager.is_in_backoff(provider, model) {
-                debug!("Skipping {}/{}: {}", provider, model, backoff.reason);
-                continue;
-            }
-            // Held for this attempt; released if it fails.
-            let strategy_admission = match self.reserve_strategy_rate_limits_with(
-                strategy,
-                Some(Self::audio_token_estimate(&request.file)),
-            ) {
-                Ok(admission) => admission,
-                Err(e) => {
-                    warn!("Rate limit for {}/{}: {}", provider, model, e);
-                    continue;
-                }
-            };
-
-            request.model = format!("{}/{}", provider, model);
-            match self
-                .execute_transcription_request(client_id, provider, model, request.clone())
-                .await
-            {
-                Ok(response) => {
-                    rate_limit::hand_off(strategy_admission, None);
-                    return Ok(response);
-                }
-                Err(e) => {
-                    warn!(
-                        "Auto-routing transcription {}/{} failed: {}",
-                        provider, model, e
-                    );
-                    last_error = Some(e);
-                }
-            }
-        }
-
-        Err(last_error
-            .unwrap_or_else(|| AppError::Router("All auto-routing audio models failed".into())))
+        let tokens = Self::audio_token_estimate(&request.file);
+        self.audio_with_auto_routing(strategy, "transcription", tokens, |provider, model| {
+            self.execute_transcription_request(client_id, provider, model, request.clone())
+        })
+        .await
     }
 
     /// Auto-routing for audio translation requests.
@@ -4040,64 +4232,13 @@ impl Router {
         &self,
         client_id: &str,
         strategy: &lr_config::Strategy,
-        mut request: AudioTranslationRequest,
+        request: AudioTranslationRequest,
     ) -> AppResult<AudioTranslationResponse> {
-        let auto_config = strategy.auto_config.as_ref().ok_or_else(|| {
-            AppError::Router("localrouter/auto not configured for this strategy".into())
-        })?;
-        if !auto_config.permission.is_enabled() {
-            return Err(AppError::Router("localrouter/auto is disabled".into()));
-        }
-        if auto_config.prioritized_models.is_empty() {
-            return Err(AppError::Router(
-                "No prioritized models configured for auto-routing".into(),
-            ));
-        }
-
-        let selected_models = &auto_config.prioritized_models;
-        let mut last_error = None;
-
-        for (provider, model) in selected_models {
-            if self.provider_registry.is_model_disabled(provider, model) {
-                continue;
-            }
-            if let Some(backoff) = self.free_tier_manager.is_in_backoff(provider, model) {
-                debug!("Skipping {}/{}: {}", provider, model, backoff.reason);
-                continue;
-            }
-            // Held for this attempt; released if it fails.
-            let strategy_admission = match self.reserve_strategy_rate_limits_with(
-                strategy,
-                Some(Self::audio_token_estimate(&request.file)),
-            ) {
-                Ok(admission) => admission,
-                Err(e) => {
-                    warn!("Rate limit for {}/{}: {}", provider, model, e);
-                    continue;
-                }
-            };
-
-            request.model = format!("{}/{}", provider, model);
-            match self
-                .execute_translation_request(client_id, provider, model, request.clone())
-                .await
-            {
-                Ok(response) => {
-                    rate_limit::hand_off(strategy_admission, None);
-                    return Ok(response);
-                }
-                Err(e) => {
-                    warn!(
-                        "Auto-routing translation {}/{} failed: {}",
-                        provider, model, e
-                    );
-                    last_error = Some(e);
-                }
-            }
-        }
-
-        Err(last_error
-            .unwrap_or_else(|| AppError::Router("All auto-routing audio models failed".into())))
+        let tokens = Self::audio_token_estimate(&request.file);
+        self.audio_with_auto_routing(strategy, "translation", tokens, |provider, model| {
+            self.execute_translation_request(client_id, provider, model, request.clone())
+        })
+        .await
     }
 
     /// Auto-routing for speech (TTS) requests.
@@ -4105,8 +4246,28 @@ impl Router {
         &self,
         client_id: &str,
         strategy: &lr_config::Strategy,
-        mut request: SpeechRequest,
+        request: SpeechRequest,
     ) -> AppResult<SpeechResponse> {
+        let tokens = (request.input.len() as u64 / 4).max(1);
+        self.audio_with_auto_routing(strategy, "speech", tokens, |provider, model| {
+            self.execute_speech_request(client_id, provider, model, request.clone())
+        })
+        .await
+    }
+
+    /// Try the strategy's prioritized models in order for an audio request
+    /// (decision policies apply to chat). `attempt` sends it to one of them;
+    /// `kind` names the endpoint in the log.
+    async fn audio_with_auto_routing<'a, T, F>(
+        &self,
+        strategy: &'a lr_config::Strategy,
+        kind: &str,
+        estimated_tokens: u64,
+        attempt: impl Fn(&'a str, &'a str) -> F,
+    ) -> AppResult<T>
+    where
+        F: std::future::Future<Output = AppResult<T>>,
+    {
         let auto_config = strategy.auto_config.as_ref().ok_or_else(|| {
             AppError::Router("localrouter/auto not configured for this strategy".into())
         })?;
@@ -4121,45 +4282,81 @@ impl Router {
 
         let selected_models = &auto_config.prioritized_models;
         let mut last_error = None;
+        // Whether the last error is about the request, not the model.
+        let mut refused = false;
+        let mut min_retry_after = None;
 
         for (provider, model) in selected_models {
-            if self.provider_registry.is_model_disabled(provider, model) {
+            if !strategy.is_model_allowed(provider, model)
+                || self.provider_registry.is_model_disabled(provider, model)
+            {
                 continue;
             }
             if let Some(backoff) = self.free_tier_manager.is_in_backoff(provider, model) {
                 debug!("Skipping {}/{}: {}", provider, model, backoff.reason);
+                min_retry_after = sooner(min_retry_after, backoff.retry_after_secs);
+                continue;
+            }
+            if self
+                .require_free_tier(strategy, provider, model)
+                .await
+                .is_err()
+            {
+                debug!(
+                    "Skipping {}/{} in free-tier-only mode ({})",
+                    provider, model, kind
+                );
                 continue;
             }
             // Held for this attempt; released if it fails.
-            let strategy_admission = match self.reserve_strategy_rate_limits_with(
-                strategy,
-                Some((request.input.len() as u64 / 4).max(1)),
-            ) {
-                Ok(admission) => admission,
-                Err(e) => {
-                    warn!("Rate limit for {}/{}: {}", provider, model, e);
-                    continue;
-                }
-            };
+            let strategy_admission =
+                match self.reserve_strategy_rate_limits_with(strategy, Some(estimated_tokens)) {
+                    Ok(admission) => admission,
+                    // The limit is the strategy's, the same for every
+                    // candidate: answer with it (a 429 with its Retry-After)
+                    // instead of trying the next model.
+                    Err(e) => {
+                        warn!(
+                            "Strategy rate limit exceeded for {}/{}: {}",
+                            provider, model, e
+                        );
+                        return Err(e);
+                    }
+                };
 
-            request.model = format!("{}/{}", provider, model);
-            match self
-                .execute_speech_request(client_id, provider, model, request.clone())
-                .await
-            {
+            match attempt(provider, model).await {
                 Ok(response) => {
                     rate_limit::hand_off(strategy_admission, None);
                     return Ok(response);
                 }
                 Err(e) => {
-                    warn!("Auto-routing speech {}/{} failed: {}", provider, model, e);
+                    warn!("Auto-routing {} {}/{} failed: {}", kind, provider, model, e);
+                    refused = !RouterError::classify(&e, provider, model).should_retry();
                     last_error = Some(e);
                 }
             }
         }
 
-        Err(last_error
-            .unwrap_or_else(|| AppError::Router("All auto-routing speech models failed".into())))
+        // Paying does not help a request that was refused for what it is.
+        if strategy.free_tier_only && !refused {
+            let retry_after = self
+                .free_tier_manager
+                .get_min_retry_after(selected_models)
+                .unwrap_or(60);
+            return Err(Self::free_tier_exhausted_error(
+                strategy,
+                retry_after,
+                selected_models.clone(),
+            ));
+        }
+        // An error a provider answered with says more than a wait.
+        Err(match (last_error, min_retry_after) {
+            (Some(error), _) => error,
+            (None, Some(retry_after_secs)) => {
+                AppError::RateLimitWithRetryAfter { retry_after_secs }
+            }
+            (None, None) => AppError::Router(format!("All auto-routing {kind} models failed")),
+        })
     }
 }
 

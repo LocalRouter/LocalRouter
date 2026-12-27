@@ -5940,7 +5940,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "tracing",
  "uuid",
 ]
 
@@ -5952,7 +5951,6 @@ dependencies = [
  "chrono",
  "dashmap",
  "dirs 5.0.1",
- "image",
  "lr-events",
  "lr-types",
  "parking_lot",
@@ -6002,7 +6000,6 @@ dependencies = [
  "futures-util",
  "http",
  "httpdate",
- "image",
  "indexmap 2.13.0",
  "jsonschema",
  "keyring",
@@ -6136,6 +6133,7 @@ dependencies = [
  "lr-monitoring",
  "lr-providers",
  "lr-types",
+ "lr-utils",
  "parking_lot",
  "serde",
  "serde_json",
@@ -6145,6 +6143,7 @@ dependencies = [
  "tracing",
  "utoipa",
  "uuid",
+ "wiremock",
 ]
 
 [[package]]
@@ -6231,6 +6230,7 @@ dependencies = [
  "tracing",
  "utoipa",
  "uuid",
+ "wiremock",
  "zeroize",
 ]
 

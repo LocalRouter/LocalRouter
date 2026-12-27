@@ -21,10 +21,15 @@ export class PendingSave<T> {
   }
 
   add(id: string, edits: T) {
+    this.hold(id, edits)
+    this.timer = setTimeout(() => this.flush().catch(() => {}), this.delay)
+  }
+
+  /** Like `add`, but for what is still being typed: it waits for `flush`. */
+  hold(id: string, edits: T) {
     if (this.waiting && this.waiting.id !== id) this.flush().catch(() => {})
     this.waiting = { id, edits: this.waiting ? this.merge(this.waiting.edits, edits) : edits }
     this.stopTimer()
-    this.timer = setTimeout(() => this.flush().catch(() => {}), this.delay)
   }
 
   /** Forget what waits. */

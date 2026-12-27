@@ -67,7 +67,7 @@ pub async fn create_response_raw(
         .json(&request)
         .send()
         .await
-        .map_err(|e| AppError::Provider(format!("Responses API request failed: {}", e)))?;
+        .map_err(|e| crate::http_client::transport_error("Responses API request failed", e))?;
 
     let status = response.status();
     if !status.is_success() {
@@ -80,6 +80,9 @@ pub async fn create_response_raw(
         .map_err(|e| AppError::Provider(format!("Failed to parse /responses body: {}", e)))?;
     let parsed: ResponseObject = serde_json::from_value(raw_value.clone())
         .map_err(|e| AppError::Provider(format!("Failed to decode /responses body: {}", e)))?;
+    if parsed.status.as_deref() == Some("failed") {
+        return Err(super::types::response_error(parsed.error.as_ref()));
+    }
     Ok((raw_value, parsed))
 }
 
@@ -108,7 +111,9 @@ pub async fn stream_response(
         .json(&request)
         .send()
         .await
-        .map_err(|e| AppError::Provider(format!("Responses API stream request failed: {}", e)))?;
+        .map_err(|e| {
+            crate::http_client::transport_error("Responses API stream request failed", e)
+        })?;
 
     let status = response.status();
     if !status.is_success() {
@@ -120,4 +125,39 @@ pub async fn stream_response(
         provider_name.to_string(),
         model,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_failed_response_is_an_error() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/responses"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "r", "status": "failed", "output": [],
+                    "error": {"code": "server_error", "message": "broke"},
+                })),
+            )
+            .mount(&server)
+            .await;
+        let request = super::super::translate_completion_request(
+            &crate::CompletionRequest::new("m", vec![]),
+            false,
+        );
+        let error = create_response_raw(
+            &crate::http_client::default_client(),
+            &server.uri(),
+            "token",
+            request,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            AppError::ProviderUnavailable { message, .. } if message == "broke"
+        ));
+    }
 }

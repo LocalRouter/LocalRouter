@@ -144,32 +144,13 @@ pub(crate) fn validate_request(request: &ChatCompletionRequest) -> ApiResult<()>
         ));
     }
 
-    // Validate response_format if present
-    if let Some(ref format) = request.response_format {
-        match format {
-            crate::types::ResponseFormat::JsonObject { r#type } => {
-                if r#type != "json_object" {
-                    return Err(ApiErrorResponse::bad_request(
-                        "response_format type must be 'json_object'",
-                    )
-                    .with_param("response_format"));
-                }
-            }
-            crate::types::ResponseFormat::JsonSchema { r#type, schema } => {
-                if r#type != "json_schema" {
-                    return Err(ApiErrorResponse::bad_request(
-                        "response_format type must be 'json_schema'",
-                    )
-                    .with_param("response_format"));
-                }
-                // Basic validation that schema is an object
-                if !schema.is_object() {
-                    return Err(ApiErrorResponse::bad_request(
-                        "response_format schema must be a JSON object",
-                    )
-                    .with_param("response_format"));
-                }
-            }
+    if let Some(crate::types::ResponseFormat::JsonSchema { json_schema }) = &request.response_format
+    {
+        if json_schema.schema.as_ref().is_some_and(|s| !s.is_object()) {
+            return Err(ApiErrorResponse::bad_request(
+                "response_format schema must be a JSON object",
+            )
+            .with_param("response_format"));
         }
     }
 
@@ -2431,21 +2412,6 @@ pub(crate) fn convert_to_provider_request(
         },
     });
 
-    // Convert response_format from server types to provider types (Bug #7 fix)
-    let response_format = request.response_format.as_ref().map(|format| match format {
-        crate::types::ResponseFormat::JsonObject { r#type } => {
-            lr_providers::ResponseFormat::JsonObject {
-                format_type: r#type.clone(),
-            }
-        }
-        crate::types::ResponseFormat::JsonSchema { r#type, schema } => {
-            lr_providers::ResponseFormat::JsonSchema {
-                format_type: r#type.clone(),
-                schema: schema.clone(),
-            }
-        }
-    });
-
     Ok(ProviderCompletionRequest {
         model: request.model.clone(),
         messages,
@@ -2476,7 +2442,7 @@ pub(crate) fn convert_to_provider_request(
         tools,
         tool_choice,
         // Response format (Bug #7 fix)
-        response_format,
+        response_format: request.response_format.clone(),
         // Log probabilities (Bug #6 fix)
         logprobs: request.logprobs,
         top_logprobs: request.top_logprobs,

@@ -477,13 +477,22 @@ export function ProvidersPanel({
     else renames.discard()
   }
 
-  const handleConfigFieldChange = (key: string, value: string) => {
+  const changeConfig = (key: string, value: string, typing: boolean) => {
     if (!selectedProvider || !configKnown) return
     const { instance_name, provider_type } = selectedProvider
     const config = { ...editConfig, [key]: value }
     setLoadedConfig({ provider: instance_name, config })
-    configEdits.add(instance_name, { type: provider_type, config })
+    configEdits[typing ? "hold" : "add"](instance_name, { type: provider_type, config })
   }
+  const handleConfigFieldChange = (key: string, value: string) => changeConfig(key, value, false)
+
+  // A typed value is saved when its field is left: a half-typed one ("htt",
+  // "X-Api-Vers") is refused, or would put a wrong key to use.
+  const typedConfigField = (key: string) => ({
+    value: editConfig[key] || "",
+    onChange: (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => changeConfig(key, e.target.value, true),
+    onBlur: () => { configEdits.flush().catch(() => {}) },
+  })
 
   const toggleFieldVisibility = (key: string) => {
     setVisibleFields((prev) => {
@@ -1026,16 +1035,9 @@ export function ProvidersPanel({
                                       return (
                                         <div key={param.key}>
                                           <label className="block text-sm font-medium mb-2">{label}</label>
-                                          {/* Saved on blur, not per keystroke: a
-                                              half-typed line ("X-Api-Vers") is
-                                              rejected by the backend parser, so
-                                              debounced saves would error while
-                                              the user is still typing. */}
                                           <Textarea
                                             placeholder={"X-Api-Version: 2024-01-01\nX-Tenant-Id: acme"}
-                                            value={editConfig[param.key] || ""}
-                                            onChange={(e) => setLoadedConfig({ provider: selectedProvider.instance_name, config: { ...editConfig, [param.key]: e.target.value } })}
-                                            onBlur={(e) => handleConfigFieldChange(param.key, e.target.value)}
+                                            {...typedConfigField(param.key)}
                                             rows={3}
                                             className="font-mono text-xs"
                                           />
@@ -1059,8 +1061,7 @@ export function ProvidersPanel({
                                           <Input
                                             type={fieldType}
                                             placeholder={param.default_value || ""}
-                                            value={editConfig[param.key] || ""}
-                                            onChange={(e) => handleConfigFieldChange(param.key, e.target.value)}
+                                            {...typedConfigField(param.key)}
                                           />
                                           {isSensitive && (
                                             <button

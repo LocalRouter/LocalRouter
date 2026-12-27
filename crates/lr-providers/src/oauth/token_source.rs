@@ -34,6 +34,20 @@ const REFRESH_SKEW_SECS: i64 = 60;
 /// otherwise turn that into a steady drum of requests at the provider.
 const REFRESH_RETRY_BACKOFF_SECS: i64 = 300;
 
+/// The same after a refresh that failed because the token endpoint was
+/// unreachable or busy: long enough to spare it a burst of requests.
+const UNAVAILABLE_RETRY_BACKOFF_SECS: i64 = 5;
+
+/// Why the last refresh failed.
+#[derive(Clone, Debug)]
+struct RefreshFailure {
+    /// Unix seconds.
+    at: i64,
+    reason: String,
+    /// The token endpoint could not be asked, so the grant may still be good.
+    unavailable: bool,
+}
+
 /// An access token plus what we know about how long it stays good.
 #[derive(Clone, Debug, PartialEq)]
 struct StoredToken {
@@ -61,9 +75,9 @@ pub struct OAuthTokenSource {
     /// Serializes refreshes: a burst of concurrent requests that all see an
     /// expired token must spend one refresh token, not one each.
     refresh_lock: tokio::sync::Mutex<()>,
-    /// When the last refresh failed (unix seconds) and why, so the same dead
-    /// grant isn't retried on every request.
-    last_failure: RwLock<Option<(i64, String)>>,
+    /// The last refresh, if it failed, so the same dead grant isn't retried
+    /// on every request.
+    last_failure: RwLock<Option<RefreshFailure>>,
     /// Test seam. When unset the process default keychain is used, re-opened
     /// per load so tokens written by another component are picked up.
     keychain: Option<CachedKeychain>,
@@ -149,7 +163,19 @@ impl OAuthTokenSource {
             }
         }
 
-        self.exchange_refresh_token(&keychain).await
+        match self.exchange_refresh_token(&keychain).await {
+            // A token is refreshed before it expires. While the sign-in server
+            // cannot be asked for the next one, this one still works.
+            // The recorded expiry is a few minutes early; the token's own is not.
+            Err(error @ AppError::ProviderUnavailable { .. }) if rejected.is_none() => stored
+                .filter(|token| {
+                    jwt_expiry(&token.access_token).or(token.expires_at)
+                        > Some(Utc::now().timestamp())
+                })
+                .map(|token| token.access_token)
+                .ok_or(error),
+            result => result,
+        }
     }
 
     /// Read the stored token (and its expiry) out of the keychain.
@@ -176,9 +202,14 @@ impl OAuthTokenSource {
     }
 
     async fn exchange_refresh_token(&self, keychain: &CachedKeychain) -> AppResult<String> {
-        if let Some((at, reason)) = self.last_failure.read().clone() {
-            if Utc::now().timestamp() - at < REFRESH_RETRY_BACKOFF_SECS {
-                return Err(self.reauth_error(&reason));
+        if let Some(failure) = self.last_failure.read().clone() {
+            let backoff = if failure.unavailable {
+                UNAVAILABLE_RETRY_BACKOFF_SECS
+            } else {
+                REFRESH_RETRY_BACKOFF_SECS
+            };
+            if Utc::now().timestamp() - failure.at < backoff {
+                return Err(self.refresh_error(&failure));
             }
         }
 
@@ -186,7 +217,7 @@ impl OAuthTokenSource {
             .get(&self.config.keychain_service, &self.key("refresh_token"))
             .ok()
             .flatten()
-            .ok_or_else(|| self.record_failure("no refresh token is stored"))?;
+            .ok_or_else(|| self.record_failure("no refresh token is stored".into(), false))?;
 
         // `refresh_tokens` writes the new access/refresh/expiry back to the
         // keychain, so a restart picks up where we leave off here.
@@ -198,7 +229,12 @@ impl OAuthTokenSource {
                     "OAuth token refresh failed for {}: {}",
                     self.config.account_id, e
                 );
-                self.record_failure(&e.to_string())
+                match e {
+                    AppError::ProviderUnavailable { message, .. } => {
+                        self.record_failure(message, true)
+                    }
+                    e => self.record_failure(e.to_string(), false),
+                }
             })?;
 
         info!(
@@ -267,16 +303,33 @@ impl OAuthTokenSource {
 
     /// Remember that the refresh failed (so it isn't retried in a hot loop)
     /// and build the error to hand back.
-    fn record_failure(&self, reason: &str) -> AppError {
-        *self.last_failure.write() = Some((Utc::now().timestamp(), reason.to_string()));
-        self.reauth_error(reason)
+    fn record_failure(&self, reason: String, unavailable: bool) -> AppError {
+        let failure = RefreshFailure {
+            at: Utc::now().timestamp(),
+            reason,
+            unavailable,
+        };
+        let error = self.refresh_error(&failure);
+        *self.last_failure.write() = Some(failure);
+        error
     }
 
-    fn reauth_error(&self, reason: &str) -> AppError {
+    fn refresh_error(&self, failure: &RefreshFailure) -> AppError {
+        let account = &self.config.account_id;
+        let reason = &failure.reason;
+        if failure.unavailable {
+            return AppError::ProviderUnavailable {
+                status: 503,
+                message: format!(
+                    "The sign-in server for '{account}' could not be reached to renew the \
+                     session ({reason}). Try again shortly."
+                ),
+                retry_after_secs: Some(UNAVAILABLE_RETRY_BACKOFF_SECS as u64),
+            };
+        }
         AppError::Provider(format!(
-            "OAuth session for '{}' has expired and could not be refreshed ({}). \
+            "OAuth session for '{account}' has expired and could not be refreshed ({reason}). \
              Reconnect the provider in Settings.",
-            self.config.account_id, reason
         ))
     }
 }
@@ -465,17 +518,112 @@ mod tests {
 
         let source = source_with(&keychain);
         assert!(source.access_token().await.is_err());
-        let failed_at = source.last_failure.read().clone().unwrap().0;
+        let failed_at = source.last_failure.read().clone().unwrap().at;
 
         // A second call inside the window reuses the recorded failure rather
         // than calling the token endpoint again — and does not push the
         // window out.
         assert!(source.access_token().await.is_err());
-        assert_eq!(source.last_failure.read().clone().unwrap().0, failed_at);
+        assert_eq!(source.last_failure.read().clone().unwrap().at, failed_at);
 
         // Reconnecting clears it so the new credentials get a real attempt.
         source.invalidate();
         assert!(source.last_failure.read().is_none());
+    }
+
+    /// A source whose token endpoint is `server`, holding a token that is due
+    /// and expires in `valid_for` seconds.
+    fn source_at(server: &wiremock::MockServer, valid_for: i64) -> OAuthTokenSource {
+        let keychain = keychain();
+        let expires = Utc::now().timestamp() + valid_for;
+        for (key, value) in [
+            ("access_token", "current-token".to_string()),
+            ("refresh_token", "refresh-token".to_string()),
+            ("expires_at", expires.to_string()),
+        ] {
+            keychain
+                .store(SERVICE, &format!("test-provider_{key}"), &value)
+                .unwrap();
+        }
+        let mut config = config();
+        config.token_url = format!("{}/token", server.uri());
+        OAuthTokenSource::with_keychain(config, keychain)
+    }
+
+    fn answer(status: u16, body: serde_json::Value) -> wiremock::Mock {
+        wiremock::Mock::given(wiremock::matchers::path("/token"))
+            .respond_with(wiremock::ResponseTemplate::new(status).set_body_json(body))
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_sign_in_server_does_not_end_the_session() {
+        let server = wiremock::MockServer::start().await;
+        answer(503, serde_json::json!({}))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        answer(
+            200,
+            serde_json::json!({"access_token": "next-token", "token_type": "Bearer",
+                "expires_in": 3600}),
+        )
+        .mount(&server)
+        .await;
+
+        let source = source_at(&server, -10);
+        let error = source.access_token().await.unwrap_err();
+        assert!(matches!(error, AppError::ProviderUnavailable { .. }));
+        assert!(!error.to_string().contains("Reconnect"), "{error}");
+        // The next request in a burst does not ask again.
+        assert!(source.access_token().await.is_err());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+        // Seconds later the refresh succeeds.
+        source.last_failure.write().as_mut().unwrap().at -= UNAVAILABLE_RETRY_BACKOFF_SECS;
+        assert_eq!(source.access_token().await.unwrap(), "next-token");
+    }
+
+    #[tokio::test]
+    async fn a_token_that_is_still_valid_is_used_while_the_sign_in_server_is_down() {
+        let server = wiremock::MockServer::start().await;
+        answer(503, serde_json::json!({})).mount(&server).await;
+        let source = source_at(&server, 30);
+        assert_eq!(source.access_token().await.unwrap(), "current-token");
+        // One the provider rejected is not handed out again.
+        assert!(source
+            .refresh_after_unauthorized("current-token")
+            .await
+            .is_err());
+    }
+
+    /// The recorded expiry lies minutes before the one in the token.
+    #[tokio::test]
+    async fn a_token_past_its_recorded_expiry_only_is_used_while_the_sign_in_server_is_down() {
+        for (left, works) in [(120, true), (-1, false)] {
+            let server = wiremock::MockServer::start().await;
+            answer(503, serde_json::json!({})).mount(&server).await;
+            let source = source_at(&server, -180);
+            let token = jwt_with_exp(Utc::now().timestamp() + left);
+            source
+                .keychain()
+                .store(SERVICE, "test-provider_access_token", &token)
+                .unwrap();
+            assert_eq!(source.access_token().await.ok(), works.then_some(token));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_revoked_grant_asks_for_a_reconnect() {
+        let server = wiremock::MockServer::start().await;
+        answer(400, serde_json::json!({"error": "invalid_grant"}))
+            .mount(&server)
+            .await;
+        let source = source_at(&server, 30);
+        let error = source.access_token().await.unwrap_err();
+        assert!(error.to_string().contains("Reconnect"), "{error}");
+        source.last_failure.write().as_mut().unwrap().at -= UNAVAILABLE_RETRY_BACKOFF_SECS;
+        assert!(source.access_token().await.is_err());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[tokio::test]

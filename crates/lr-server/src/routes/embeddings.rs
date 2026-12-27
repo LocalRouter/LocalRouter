@@ -7,6 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
     Extension, Json,
 };
+use base64::Engine;
 use std::time::Instant;
 use uuid::Uuid;
 
@@ -29,6 +30,7 @@ use crate::types::{
         (status = 200, description = "Successful response", body = crate::types::EmbeddingResponse),
         (status = 400, description = "Bad request", body = crate::types::ErrorResponse),
         (status = 401, description = "Unauthorized", body = crate::types::ErrorResponse),
+        (status = 402, description = "Free tier exhausted and the client may not pay", body = crate::types::ErrorResponse),
         (status = 501, description = "Not implemented yet", body = crate::types::ErrorResponse),
         (status = 500, description = "Internal server error", body = crate::types::ErrorResponse)
     ),
@@ -123,15 +125,7 @@ pub async fn embeddings(
     let request_id = format!("emb-{}", Uuid::new_v4());
     let started_at = Instant::now();
 
-    // Convert encoding_format from String to EncodingFormat
-    let encoding_format = request
-        .encoding_format
-        .as_ref()
-        .and_then(|fmt| match fmt.as_str() {
-            "float" => Some(lr_providers::EncodingFormat::Float),
-            "base64" => Some(lr_providers::EncodingFormat::Base64),
-            _ => None,
-        });
+    let wants_base64 = request.encoding_format.as_deref() == Some("base64");
 
     // Convert server EmbeddingInput to provider EmbeddingInput
     let provider_input = match request.input.clone() {
@@ -143,13 +137,40 @@ pub async fn embeddings(
     let provider_request = lr_providers::EmbeddingRequest {
         model: request.model.clone(),
         input: provider_input,
-        encoding_format,
+        // Floats are the default, and the answer is encoded below. Servers
+        // that do not know the field get it only from a client that sent it.
+        encoding_format: (request.encoding_format.as_deref() == Some("float"))
+            .then_some(lr_providers::EncodingFormat::Float),
         dimensions: request.dimensions,
         user: request.user.clone(),
     };
 
     // Call router to get embeddings
-    let response = match state.router.embed(&auth.api_key_id, provider_request).await {
+    let outcome = match state
+        .router
+        .embed(&auth.api_key_id, provider_request.clone())
+        .await
+    {
+        Err(lr_types::AppError::FreeTierFallbackAvailable {
+            retry_after_secs,
+            exhausted_models,
+        }) => {
+            super::chat::check_free_tier_fallback(
+                &state,
+                &auth.api_key_id,
+                &exhausted_models,
+                retry_after_secs,
+            )
+            .await
+            .map_err(|e| llm_guard.capture_err(e))?;
+            state
+                .router
+                .embed_with_paid_fallback(&auth.api_key_id, provider_request)
+                .await
+        }
+        other => other,
+    };
+    let response = match outcome {
         Ok(resp) => resp,
         Err(e) => {
             // Record failure metrics
@@ -265,11 +286,7 @@ pub async fn embeddings(
             .into_iter()
             .map(|emb| EmbeddingData {
                 object: emb.object,
-                embedding: if let Some(vec) = emb.embedding {
-                    EmbeddingVector::Float(vec)
-                } else {
-                    EmbeddingVector::Float(vec![]) // Default to empty if none
-                },
+                embedding: embedding_vector(emb.embedding.unwrap_or_default(), wants_base64),
                 index: emb.index as u32,
             })
             .collect(),
@@ -291,6 +308,16 @@ pub async fn embeddings(
 
     // Return JSON response
     Ok(Json(api_response).into_response())
+}
+
+/// The vector in the encoding the client asked for. Base64 holds the values as
+/// little-endian 32-bit floats, like OpenAI's.
+fn embedding_vector(values: Vec<f32>, as_base64: bool) -> EmbeddingVector {
+    if !as_base64 {
+        return EmbeddingVector::Float(values);
+    }
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    EmbeddingVector::Base64(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
 /// Validate embedding request
