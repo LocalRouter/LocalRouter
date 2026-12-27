@@ -1,4 +1,4 @@
-import { readSseData } from "@/lib/sse"
+import { readResponsesStream } from "@/lib/responses-stream"
 import * as React from "react"
 import { useState, useRef, useEffect, useCallback } from "react"
 import { invoke } from "@tauri-apps/api/core"
@@ -18,6 +18,8 @@ interface MessageMetadata {
   reasoningTokens?: number
   totalTokens?: number
   latencyMs?: number
+  /** Why the answer was cut off. */
+  stopNote?: string
 }
 
 interface ImageAttachment {
@@ -280,6 +282,7 @@ export function ChatPanel({
       let completionTokens = 0
       let promptTokens = 0
       let reasoningTokens: number | undefined
+      let stopNote: string | undefined
       let modelUsed = selectedModel
 
       if (endpoint === "chat") {
@@ -389,57 +392,24 @@ export function ChatPanel({
           throw new Error("Responses API returned empty body")
         }
 
-        for await (const data of readSseData(resp.body)) {
-          if (abortController.signal.aborted) break
-          let payload: Record<string, unknown>
-          try {
-            payload = JSON.parse(data)
-          } catch {
-            continue
-          }
-          switch (payload.type) {
-            case "response.created": {
-              const r = payload.response as Record<string, unknown> | undefined
-              if (r && typeof r.id === "string") {
-                lastResponseIdRef.current = r.id
-              }
-              if (r && typeof r.model === "string") {
-                modelUsed = r.model
-              }
-              break
-            }
-            case "response.output_text.delta": {
-              const delta = (payload.delta as string | undefined) ?? ""
-              if (delta) {
-                setMessages((prev) =>
-                  prev.map((m) =>
-                    m.id === assistantId
-                      ? { ...m, content: m.content + delta }
-                      : m
-                  )
-                )
-              }
-              break
-            }
-            case "response.completed": {
-              const r = payload.response as Record<string, unknown> | undefined
-              const usage = r?.usage as Record<string, number> | undefined
-              if (usage) {
-                promptTokens = usage.input_tokens ?? 0
-                completionTokens = usage.output_tokens ?? 0
-              }
-              break
-            }
-            case "response.failed":
-            case "response.incomplete": {
-              const err = payload.response as Record<string, unknown> | undefined
-              const msg = (err?.error as Record<string, unknown> | undefined)?.message
-              throw new Error(
-                typeof msg === "string" ? msg : "Responses API stream failed"
+        const result = await readResponsesStream(resp.body, {
+          signal: abortController.signal,
+          onCreated: (response) => {
+            if (response.id) lastResponseIdRef.current = response.id
+            if (response.model) modelUsed = response.model
+          },
+          onText: (delta) => {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === assistantId ? { ...m, content: m.content + delta } : m
               )
-            }
-          }
-        }
+            )
+          },
+        })
+        promptTokens = result.promptTokens
+        completionTokens = result.completionTokens
+        reasoningTokens = result.reasoningTokens
+        stopNote = result.stopNote
       } else {
         // Legacy /v1/completions — text-only, no chat framing.
         const prompt = apiMessages
@@ -491,6 +461,7 @@ export function ChatPanel({
                   reasoningTokens,
                   totalTokens: promptTokens + completionTokens,
                   latencyMs,
+                  stopNote,
                 },
               }
             : m
@@ -677,6 +648,9 @@ export function ChatPanel({
                             {" "}= {message.metadata.totalTokens} tokens
                           </span>
                         )}
+                      {message.metadata.stopNote && (
+                        <span>{message.metadata.stopNote}</span>
+                      )}
                       {message.metadata.latencyMs !== undefined && (
                         <span>
                           {(message.metadata.latencyMs / 1000).toFixed(2)}s
