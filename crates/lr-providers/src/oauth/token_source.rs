@@ -166,8 +166,12 @@ impl OAuthTokenSource {
         match self.exchange_refresh_token(&keychain).await {
             // A token is refreshed before it expires. While the sign-in server
             // cannot be asked for the next one, this one still works.
+            // The recorded expiry is a few minutes early; the token's own is not.
             Err(error @ AppError::ProviderUnavailable { .. }) if rejected.is_none() => stored
-                .filter(|token| token.expires_at > Some(Utc::now().timestamp()))
+                .filter(|token| {
+                    jwt_expiry(&token.access_token).or(token.expires_at)
+                        > Some(Utc::now().timestamp())
+                })
                 .map(|token| token.access_token)
                 .ok_or(error),
             result => result,
@@ -590,6 +594,22 @@ mod tests {
             .refresh_after_unauthorized("current-token")
             .await
             .is_err());
+    }
+
+    /// The recorded expiry lies minutes before the one in the token.
+    #[tokio::test]
+    async fn a_token_past_its_recorded_expiry_only_is_used_while_the_sign_in_server_is_down() {
+        for (left, works) in [(120, true), (-1, false)] {
+            let server = wiremock::MockServer::start().await;
+            answer(503, serde_json::json!({})).mount(&server).await;
+            let source = source_at(&server, -180);
+            let token = jwt_with_exp(Utc::now().timestamp() + left);
+            source
+                .keychain()
+                .store(SERVICE, "test-provider_access_token", &token)
+                .unwrap();
+            assert_eq!(source.access_token().await.ok(), works.then_some(token));
+        }
     }
 
     #[tokio::test]
