@@ -7,7 +7,10 @@
 use crate::control::commands_clients::{AppCapabilities, LaunchResult};
 use crate::launcher::backup;
 use crate::launcher::{AppIntegration, ConfigSyncContext};
+use serde_json::{json, Value};
 use std::path::PathBuf;
+
+use super::json_edits::{set_mcp_server, JsonEdits};
 
 pub struct DroidIntegration;
 
@@ -16,6 +19,23 @@ fn settings_path() -> PathBuf {
         .unwrap_or_default()
         .join(".factory")
         .join("settings.json")
+}
+
+/// Files the integration reads and writes.
+struct Paths {
+    settings: PathBuf,
+    mcp: PathBuf,
+    backups: PathBuf,
+}
+
+impl Paths {
+    fn user() -> Self {
+        Self {
+            settings: settings_path(),
+            mcp: mcp_path(),
+            backups: backup::default_backup_dir(),
+        }
+    }
 }
 
 fn mcp_path() -> PathBuf {
@@ -52,11 +72,12 @@ impl AppIntegration for DroidIntegration {
         client_secret: &str,
         _client_id: &str,
     ) -> Result<LaunchResult, String> {
-        self.write_config(base_url, client_secret, true, true)
+        write_config_at(&Paths::user(), base_url, client_secret, true, true)
     }
 
     fn sync_config(&self, ctx: &ConfigSyncContext) -> Result<LaunchResult, String> {
-        self.write_config(
+        write_config_at(
+            &Paths::user(),
             &ctx.base_url,
             &ctx.client_secret,
             ctx.should_sync_llm(),
@@ -65,152 +86,87 @@ impl AppIntegration for DroidIntegration {
     }
 }
 
-impl DroidIntegration {
-    fn write_config(
-        &self,
-        base_url: &str,
-        client_secret: &str,
-        sync_llm: bool,
-        sync_mcp: bool,
-    ) -> Result<LaunchResult, String> {
-        let mut modified_files = vec![];
-        let mut all_backup_files = vec![];
-        let mut parts = vec![];
+fn write_config_at(
+    paths: &Paths,
+    base_url: &str,
+    client_secret: &str,
+    sync_llm: bool,
+    sync_mcp: bool,
+) -> Result<LaunchResult, String> {
+    let mut edits = JsonEdits::new(paths.backups.clone());
 
-        // 1. LLM config in settings.json
-        {
-            let settings = settings_path();
-            if settings.exists() || sync_llm {
-                let mut config: serde_json::Value = if settings.exists() {
-                    let data = std::fs::read_to_string(&settings)
-                        .map_err(|e| format!("Failed to read config: {}", e))?;
-                    super::config_parse::json(&data, &settings)?
-                } else {
-                    serde_json::json!({})
-                };
-
-                let mut changed = false;
-                if sync_llm {
-                    let model_entry = serde_json::json!({
-                        "model": "localrouter",
-                        "baseUrl": base_url,
-                        "apiKey": client_secret,
-                        "provider": "generic-chat-completion-api"
-                    });
-
-                    if let Some(obj) = config.as_object_mut() {
-                        let models = obj
-                            .entry("customModels")
-                            .or_insert_with(|| serde_json::json!([]));
-                        if let Some(arr) = models.as_array_mut() {
-                            arr.retain(|m| {
-                                m.get("model").and_then(|v| v.as_str()) != Some("localrouter")
-                            });
-                            arr.push(model_entry);
-                            changed = true;
-                        }
-                    }
-                } else {
-                    // Remove stale LLM entry when mode no longer includes LLM
-                    if let Some(obj) = config.as_object_mut() {
-                        if let Some(models) = obj.get_mut("customModels") {
-                            if let Some(arr) = models.as_array_mut() {
-                                let before = arr.len();
-                                arr.retain(|m| {
-                                    m.get("model").and_then(|v| v.as_str()) != Some("localrouter")
-                                });
-                                changed = arr.len() != before;
-                            }
-                        }
-                    }
-                }
-
-                if changed {
-                    let data = serde_json::to_string_pretty(&config)
-                        .map_err(|e| format!("Failed to serialize settings: {}", e))?;
-                    let backup_path = backup::write_with_backup(&settings, data.as_bytes())?;
-                    modified_files.push(settings.to_string_lossy().to_string());
-                    if let Some(bp) = backup_path {
-                        all_backup_files.push(bp.to_string_lossy().to_string());
-                    }
-                    if sync_llm {
-                        parts.push(format!("LLM at {}", settings.display()));
-                    } else {
-                        parts.push(format!("removed LLM from {}", settings.display()));
-                    }
-                }
+    edits.edit(&paths.settings, sync_llm, "LLM", |settings| {
+        let is_ours =
+            |model: &Value| model.get("model").and_then(Value::as_str) == Some("localrouter");
+        if !sync_llm {
+            if let Some(models) = settings
+                .get_mut("customModels")
+                .and_then(Value::as_array_mut)
+            {
+                models.retain(|model| !is_ours(model));
             }
+            return Ok(());
         }
-
-        // 2. MCP config in mcp.json
-        {
-            let mcp = mcp_path();
-            if mcp.exists() || sync_mcp {
-                let mut mcp_config: serde_json::Value = if mcp.exists() {
-                    let data = std::fs::read_to_string(&mcp)
-                        .map_err(|e| format!("Failed to read MCP config: {}", e))?;
-                    super::config_parse::json(&data, &mcp)?
-                } else {
-                    serde_json::json!({})
-                };
-
-                let mut changed = false;
-                if sync_mcp {
-                    let mcp_entry = serde_json::json!({
-                        "type": "http",
-                        "url": base_url,
-                        "headers": {
-                            "Authorization": format!("Bearer {}", client_secret)
-                        }
-                    });
-
-                    if let Some(obj) = mcp_config.as_object_mut() {
-                        let servers = obj
-                            .entry("mcpServers")
-                            .or_insert_with(|| serde_json::json!({}));
-                        if let Some(servers_obj) = servers.as_object_mut() {
-                            servers_obj.insert("localrouter".to_string(), mcp_entry);
-                            changed = true;
-                        }
-                    }
-                } else {
-                    // Remove stale MCP entry when mode no longer includes MCP
-                    if let Some(obj) = mcp_config.as_object_mut() {
-                        if let Some(servers) = obj.get_mut("mcpServers") {
-                            if let Some(servers_obj) = servers.as_object_mut() {
-                                changed |= servers_obj.remove("localrouter").is_some();
-                            }
-                        }
-                    }
-                }
-
-                if changed {
-                    let mcp_data = serde_json::to_string_pretty(&mcp_config)
-                        .map_err(|e| format!("Failed to serialize MCP config: {}", e))?;
-                    let backup_path = backup::write_with_backup(&mcp, mcp_data.as_bytes())?;
-                    modified_files.push(mcp.to_string_lossy().to_string());
-                    if let Some(bp) = backup_path {
-                        all_backup_files.push(bp.to_string_lossy().to_string());
-                    }
-                    if sync_mcp {
-                        parts.push(format!("MCP at {}", mcp.display()));
-                    } else {
-                        parts.push(format!("removed MCP from {}", mcp.display()));
-                    }
-                }
-            }
+        let entry = json!({
+            "model": "localrouter",
+            "baseUrl": base_url,
+            "apiKey": client_secret,
+            "provider": "generic-chat-completion-api"
+        });
+        let models = settings
+            .entry("customModels")
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .ok_or("Expected \"customModels\" to be a list")?;
+        match models.iter_mut().find(|model| is_ours(model)) {
+            Some(existing) => *existing = entry,
+            None => models.push(entry),
         }
+        Ok(())
+    });
 
-        Ok(LaunchResult {
-            success: true,
-            message: if parts.is_empty() {
-                "No config changes needed".to_string()
-            } else {
-                format!("Configured Droid: {}", parts.join(", "))
-            },
-            modified_files,
-            backup_files: all_backup_files,
-            terminal_command: None,
-        })
+    edits.edit(&paths.mcp, sync_mcp, "MCP", |config| {
+        let entry = json!({
+            "type": "http",
+            "url": base_url,
+            "headers": { "Authorization": format!("Bearer {client_secret}") }
+        });
+        set_mcp_server(config, sync_mcp.then_some(entry))
+    });
+
+    edits.finish("Droid")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn unreadable_settings_do_not_hold_up_mcp() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            settings: dir.path().join("settings.json"),
+            mcp: dir.path().join("mcp.json"),
+            backups: dir.path().join("backups"),
+        };
+        let sync = |llm| write_config_at(&paths, "http://localhost:3625", "lr-secret", llm, true);
+        fs::write(&paths.settings, "{ broken").unwrap();
+        assert!(sync(false).is_err());
+        let mcp: Value = serde_json::from_str(&fs::read_to_string(&paths.mcp).unwrap()).unwrap();
+        assert_eq!(mcp["mcpServers"]["localrouter"]["type"], "http");
+
+        // The user's models keep their place around ours.
+        fs::write(
+            &paths.settings,
+            r#"{"customModels": [{"model": "a"}, {"model": "localrouter"}, {"model": "b"}]}"#,
+        )
+        .unwrap();
+        sync(true).unwrap();
+        let settings: Value =
+            serde_json::from_str(&fs::read_to_string(&paths.settings).unwrap()).unwrap();
+        assert_eq!(settings["customModels"][1]["apiKey"], "lr-secret");
+        assert_eq!(settings["customModels"][2]["model"], "b");
+        assert!(sync(true).unwrap().modified_files.is_empty());
     }
 }

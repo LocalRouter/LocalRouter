@@ -7,7 +7,10 @@
 use crate::control::commands_clients::{AppCapabilities, LaunchResult};
 use crate::launcher::backup;
 use crate::launcher::{AppIntegration, ConfigSyncContext};
+use serde_json::{json, Value};
 use std::path::PathBuf;
+
+use super::json_edits::{remove_key, set_mcp_server, JsonEdits};
 
 pub struct CursorIntegration;
 
@@ -29,6 +32,23 @@ fn settings_path() -> PathBuf {
         dirs::config_dir()
             .unwrap_or_default()
             .join("Cursor/User/settings.json")
+    }
+}
+
+/// Files the integration reads and writes.
+struct Paths {
+    settings: PathBuf,
+    mcp: PathBuf,
+    backups: PathBuf,
+}
+
+impl Paths {
+    fn user() -> Self {
+        Self {
+            settings: settings_path(),
+            mcp: mcp_path(),
+            backups: backup::default_backup_dir(),
+        }
     }
 }
 
@@ -78,11 +98,12 @@ impl AppIntegration for CursorIntegration {
         client_secret: &str,
         _client_id: &str,
     ) -> Result<LaunchResult, String> {
-        self.write_config(base_url, client_secret, true, true)
+        write_config_at(&Paths::user(), base_url, client_secret, true, true)
     }
 
     fn sync_config(&self, ctx: &ConfigSyncContext) -> Result<LaunchResult, String> {
-        self.write_config(
+        write_config_at(
+            &Paths::user(),
             &ctx.base_url,
             &ctx.client_secret,
             ctx.should_sync_llm(),
@@ -91,134 +112,129 @@ impl AppIntegration for CursorIntegration {
     }
 }
 
-impl CursorIntegration {
-    fn write_config(
-        &self,
-        base_url: &str,
-        client_secret: &str,
-        sync_llm: bool,
-        sync_mcp: bool,
-    ) -> Result<LaunchResult, String> {
-        let mut modified_files = vec![];
-        let mut all_backup_files = vec![];
-        let mut parts = vec![];
+fn write_config_at(
+    paths: &Paths,
+    base_url: &str,
+    client_secret: &str,
+    sync_llm: bool,
+    sync_mcp: bool,
+) -> Result<LaunchResult, String> {
+    let mut edits = JsonEdits::new(paths.backups.clone());
 
-        // 1. LLM config in settings.json
+    edits.edit(&paths.settings, sync_llm, "LLM", |settings| {
+        if sync_llm {
+            settings.insert("openai.apiBaseUrl".to_string(), json!(base_url));
+            settings.insert("openai.apiKey".to_string(), json!(client_secret));
+        } else if settings
+            .get("openai.apiKey")
+            .and_then(Value::as_str)
+            .is_some_and(super::is_client_key)
         {
-            let settings = settings_path();
-            if settings.exists() || sync_llm {
-                let mut config: serde_json::Value = if settings.exists() {
-                    let data = std::fs::read_to_string(&settings)
-                        .map_err(|e| format!("Failed to read config: {}", e))?;
-                    super::config_parse::json(&data, &settings)?
-                } else {
-                    serde_json::json!({})
-                };
-
-                let mut changed = false;
-                if let Some(obj) = config.as_object_mut() {
-                    if sync_llm {
-                        obj.insert("openai.apiBaseUrl".to_string(), serde_json::json!(base_url));
-                        obj.insert(
-                            "openai.apiKey".to_string(),
-                            serde_json::json!(client_secret),
-                        );
-                        changed = true;
-                    } else if obj
-                        .get("openai.apiKey")
-                        .and_then(|key| key.as_str())
-                        .is_some_and(super::is_client_key)
-                    {
-                        // Remove stale LLM entries when mode no longer includes LLM
-                        obj.remove("openai.apiBaseUrl");
-                        obj.remove("openai.apiKey");
-                        changed = true;
-                    }
-                }
-
-                if changed {
-                    let data = serde_json::to_string_pretty(&config)
-                        .map_err(|e| format!("Failed to serialize settings: {}", e))?;
-                    let backup_path = backup::write_with_backup(&settings, data.as_bytes())?;
-                    modified_files.push(settings.to_string_lossy().to_string());
-                    if let Some(bp) = backup_path {
-                        all_backup_files.push(bp.to_string_lossy().to_string());
-                    }
-                    if sync_llm {
-                        parts.push(format!("LLM at {}", settings.display()));
-                    } else {
-                        parts.push(format!("removed LLM from {}", settings.display()));
-                    }
-                }
-            }
+            remove_key(settings, "openai.apiBaseUrl");
+            remove_key(settings, "openai.apiKey");
         }
+        Ok(())
+    });
 
-        // 2. MCP config in ~/.cursor/mcp.json
-        {
-            let mcp = mcp_path();
-            if mcp.exists() || sync_mcp {
-                let mut mcp_config: serde_json::Value = if mcp.exists() {
-                    let data = std::fs::read_to_string(&mcp)
-                        .map_err(|e| format!("Failed to read MCP config: {}", e))?;
-                    super::config_parse::json(&data, &mcp)?
-                } else {
-                    serde_json::json!({})
-                };
+    edits.edit(&paths.mcp, sync_mcp, "MCP", |config| {
+        // Audit: Cursor uses "transport": "streamableHttp" for remote HTTP MCP servers.
+        let entry = json!({
+            "transport": "streamableHttp",
+            "url": base_url,
+            "headers": { "Authorization": format!("Bearer {client_secret}") }
+        });
+        set_mcp_server(config, sync_mcp.then_some(entry))
+    });
 
-                let mut changed = false;
-                if sync_mcp {
-                    // Audit: Cursor uses "transport": "streamableHttp" for remote HTTP MCP servers.
-                    let mcp_entry = serde_json::json!({
-                        "transport": "streamableHttp",
-                        "url": base_url,
-                        "headers": {
-                            "Authorization": format!("Bearer {}", client_secret)
-                        }
-                    });
+    edits.finish("Cursor")
+}
 
-                    if let Some(obj) = mcp_config.as_object_mut() {
-                        let servers = obj
-                            .entry("mcpServers")
-                            .or_insert_with(|| serde_json::json!({}));
-                        if let Some(servers_obj) = servers.as_object_mut() {
-                            servers_obj.insert("localrouter".to_string(), mcp_entry);
-                            changed = true;
-                        }
-                    }
-                } else {
-                    // Remove stale MCP entry when mode no longer includes MCP
-                    if let Some(obj) = mcp_config.as_object_mut() {
-                        if let Some(servers) = obj.get_mut("mcpServers") {
-                            if let Some(servers_obj) = servers.as_object_mut() {
-                                changed |= servers_obj.remove("localrouter").is_some();
-                            }
-                        }
-                    }
-                }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
 
-                if changed {
-                    let mcp_data = serde_json::to_string_pretty(&mcp_config)
-                        .map_err(|e| format!("Failed to serialize MCP config: {}", e))?;
-                    let backup_path = backup::write_with_backup(&mcp, mcp_data.as_bytes())?;
-                    modified_files.push(mcp.to_string_lossy().to_string());
-                    if let Some(bp) = backup_path {
-                        all_backup_files.push(bp.to_string_lossy().to_string());
-                    }
-                    if sync_mcp {
-                        parts.push(format!("MCP at {}", mcp.display()));
-                    } else {
-                        parts.push(format!("removed MCP from {}", mcp.display()));
-                    }
-                }
-            }
+    const COMMENTED: &str = "{\n  // mine\n  \"editor.fontSize\": 13,\n}\n";
+
+    fn paths(dir: &tempfile::TempDir) -> Paths {
+        Paths {
+            settings: dir.path().join("settings.json"),
+            mcp: dir.path().join("mcp.json"),
+            backups: dir.path().join("backups"),
         }
+    }
 
-        Ok(LaunchResult {
-            success: true,
-            message: format!("Configured Cursor: {}", parts.join(", ")),
-            modified_files,
-            backup_files: all_backup_files,
-            terminal_command: None,
-        })
+    fn sync(paths: &Paths, llm: bool, mcp: bool) -> Result<LaunchResult, String> {
+        write_config_at(paths, "http://localhost:3625", "lr-secret", llm, mcp)
+    }
+
+    fn read(path: &std::path::Path) -> Value {
+        serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn mcp_alone_leaves_commented_settings_as_they_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(&dir);
+        fs::write(&paths.settings, COMMENTED).unwrap();
+
+        let result = sync(&paths, false, true).unwrap();
+        assert_eq!(result.modified_files.len(), 1);
+        assert_eq!(fs::read_to_string(&paths.settings).unwrap(), COMMENTED);
+        assert_eq!(
+            read(&paths.mcp)["mcpServers"]["localrouter"]["url"],
+            "http://localhost:3625"
+        );
+    }
+
+    #[test]
+    fn llm_settings_are_added_to_a_commented_file_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(&dir);
+        fs::write(&paths.settings, COMMENTED).unwrap();
+
+        let result = sync(&paths, true, false).unwrap();
+        assert!(result.message.contains("Comments"), "{}", result.message);
+        let settings = read(&paths.settings);
+        assert_eq!(settings["editor.fontSize"], 13);
+        assert_eq!(settings["openai.apiBaseUrl"], "http://localhost:3625");
+        assert_eq!(settings["openai.apiKey"], "lr-secret");
+
+        // The user comments the file again: nothing to change, so it stays.
+        let commented = fs::read_to_string(&paths.settings)
+            .unwrap()
+            .replacen('{', "{ // again", 1);
+        fs::write(&paths.settings, &commented).unwrap();
+        let result = sync(&paths, true, false).unwrap();
+        assert!(result.modified_files.is_empty());
+        assert_eq!(fs::read_to_string(&paths.settings).unwrap(), commented);
+    }
+
+    #[test]
+    fn malformed_settings_are_reported_and_do_not_hold_up_mcp() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(&dir);
+        fs::write(&paths.settings, "{ \"open\": ").unwrap();
+
+        let error = sync(&paths, true, true).err().unwrap();
+        assert!(error.contains("settings.json"), "{error}");
+        assert!(error.contains("mcp.json"), "{error}");
+        assert_eq!(fs::read_to_string(&paths.settings).unwrap(), "{ \"open\": ");
+        assert!(read(&paths.mcp)["mcpServers"]["localrouter"].is_object());
+    }
+
+    #[test]
+    fn leaving_the_llm_mode_keeps_the_users_own_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(&dir);
+        sync(&paths, true, true).unwrap();
+        sync(&paths, false, false).unwrap();
+        assert_eq!(read(&paths.settings), json!({}));
+        assert_eq!(read(&paths.mcp), json!({ "mcpServers": {} }));
+
+        let own = "{\"openai.apiKey\": \"sk-own\"}";
+        fs::write(&paths.settings, own).unwrap();
+        sync(&paths, false, false).unwrap();
+        assert_eq!(fs::read_to_string(&paths.settings).unwrap(), own);
     }
 }

@@ -12,6 +12,7 @@ mod cursor;
 pub mod dotenv;
 mod droid;
 pub mod goose;
+mod json_edits;
 pub mod jsonc;
 pub mod openclaw;
 pub mod opencode;
