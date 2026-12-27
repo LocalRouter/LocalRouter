@@ -451,10 +451,15 @@ impl Library {
     }
 
     /// Remove an entry. With `delete_files`, files of downloaded entries that
-    /// live under the storage directory and are not used by another entry
-    /// are deleted (empty directories are pruned). Imported files are never
-    /// deleted.
-    pub fn remove(&self, id: &str, delete_files: bool) -> Result<(), LibraryError> {
+    /// live under the storage directory and are used neither by another entry
+    /// nor elsewhere (`also_in_use`) are deleted (empty directories are
+    /// pruned). Imported files are never deleted.
+    pub fn remove(
+        &self,
+        id: &str,
+        delete_files: bool,
+        also_in_use: &[PathBuf],
+    ) -> Result<(), LibraryError> {
         // Keep the index locked through deletion so a concurrent import/add
         // cannot start referencing a file after the sharing check.
         let mut entries = self.entries.lock();
@@ -472,29 +477,25 @@ impl Library {
         let in_use: HashSet<PathBuf> = entries
             .iter()
             .flat_map(entry_paths)
+            .chain(also_in_use.iter().cloned())
             .map(|path| util::canonicalize_lenient(&path))
             .collect();
-        let root = util::canonicalize_lenient(&self.storage_dir);
         for path in entry_paths(&removed) {
-            let canonical = util::canonicalize_lenient(&path);
-            if in_use.contains(&canonical) {
-                continue;
+            if !in_use.contains(&util::canonicalize_lenient(&path)) {
+                util::delete_stored_file(&path, &self.storage_dir)?;
             }
-            if !canonical.starts_with(&root) || canonical == root {
-                tracing::warn!(
-                    "not deleting {} (outside the model storage directory)",
-                    path.display()
-                );
-                continue;
-            }
-            match std::fs::remove_file(&canonical) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
-            prune_empty_dirs(canonical.parent(), &root);
         }
         Ok(())
+    }
+
+    /// Whether an entry uses the file at `path`.
+    pub fn uses_file(&self, path: &Path) -> bool {
+        let path = util::canonicalize_lenient(path);
+        self.entries
+            .lock()
+            .iter()
+            .flat_map(entry_paths)
+            .any(|p| util::canonicalize_lenient(&p) == path)
     }
 
     /// Change an entry's display name.
@@ -542,20 +543,6 @@ fn entry_paths(e: &LibraryEntry) -> Vec<PathBuf> {
     v.extend(e.extra_parts.iter().cloned());
     v.extend(e.projector_path.iter().cloned());
     v
-}
-
-/// Remove empty directories from `dir` upwards, stopping at `root`.
-fn prune_empty_dirs(dir: Option<&Path>, root: &Path) {
-    let mut current = dir.map(Path::to_path_buf);
-    while let Some(d) = current {
-        if d == root || !d.starts_with(root) {
-            break;
-        }
-        if std::fs::remove_dir(&d).is_err() {
-            break; // not empty (or not removable)
-        }
-        current = d.parent().map(Path::to_path_buf);
-    }
 }
 
 /// `Qwen3-8B-GGUF` → `Qwen3-8B`.
@@ -890,16 +877,16 @@ mod tests {
             "shared projector counted once"
         );
 
-        env.lib.remove(&added[0].id, true).unwrap();
+        env.lib.remove(&added[0].id, true, &[]).unwrap();
         assert!(!added[0].model_path.exists());
         assert!(proj.exists(), "still used by the other entry");
-        env.lib.remove(&added[1].id, true).unwrap();
+        env.lib.remove(&added[1].id, true, &[]).unwrap();
         assert!(!added[1].model_path.exists());
         assert!(!proj.exists());
         assert!(!env.dir.path().join("hf/org").exists(), "empty dirs pruned");
         assert!(env.dir.path().exists());
         assert!(matches!(
-            env.lib.remove("nope", true),
+            env.lib.remove("nope", true, &[]),
             Err(LibraryError::NotFound(_))
         ));
 
@@ -913,7 +900,7 @@ mod tests {
             0,
             "imported files are not library storage"
         );
-        env.lib.remove(&e.id, true).unwrap();
+        env.lib.remove(&e.id, true, &[]).unwrap();
         assert!(p.exists());
         assert!(env.lib.list().is_empty());
     }
@@ -933,7 +920,7 @@ mod tests {
             .join(".")
             .join(entry.model_path.file_name().unwrap());
         env.lib.entries.lock().push(alias);
-        env.lib.remove(&entry.id, true).unwrap();
+        env.lib.remove(&entry.id, true, &[]).unwrap();
         assert!(
             entry.model_path.exists(),
             "an imported entry still references this file"
@@ -942,11 +929,23 @@ mod tests {
     }
 
     #[test]
+    fn remove_keeps_files_in_use_elsewhere() {
+        let env = env();
+        let done = env.download("org/Enc-GGUF", &[("enc-Q4_0.gguf", chat_model())]);
+        let entry = env.lib.add_downloaded(&done).unwrap().remove(0);
+        assert!(env.lib.uses_file(&entry.model_path));
+        let elsewhere = [entry.model_path.clone()];
+        env.lib.remove(&entry.id, true, &elsewhere).unwrap();
+        assert!(entry.model_path.is_file());
+        assert!(!env.lib.uses_file(&entry.model_path));
+    }
+
+    #[test]
     fn remove_without_delete_keeps_files() {
         let env = env();
         let done = env.download("org/K-GGUF", &[("k-Q4_0.gguf", chat_model())]);
         let e = env.lib.add_downloaded(&done).unwrap().remove(0);
-        env.lib.remove(&e.id, false).unwrap();
+        env.lib.remove(&e.id, false, &[]).unwrap();
         assert!(e.model_path.exists());
     }
 

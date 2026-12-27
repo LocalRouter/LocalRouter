@@ -290,6 +290,19 @@ impl ImageModelStore {
             .cloned()
     }
 
+    /// Every bundle file on disk.
+    pub fn files(&self) -> Vec<PathBuf> {
+        self.state.lock().files.values().cloned().collect()
+    }
+
+    /// Whether the store uses the file at `path`.
+    pub fn uses_file(&self, path: &Path) -> bool {
+        let path = util::canonicalize_lenient(path);
+        self.files()
+            .iter()
+            .any(|p| util::canonicalize_lenient(p) == path)
+    }
+
     /// Library entries that can stand in for `bundle`'s diffusion file.
     fn derived_entries<'a>(
         bundle: &ImageBundle,
@@ -432,7 +445,7 @@ impl ImageModelStore {
     }
 
     /// Forget a model's files (optionally deleting them). Files another
-    /// downloaded model still uses are kept; library files are never touched.
+    /// downloaded model or a library entry still uses stay on disk.
     pub fn remove(&self, id: &str, library: &Library, delete_files: bool) -> bool {
         let Some((b, derived)) = self.resolve(id, library) else {
             return false;
@@ -454,19 +467,26 @@ impl ImageModelStore {
                 }
             }
         }
-        let mut state = self.state.lock();
-        for f in own {
-            let key = file_key(f.repo, f.path);
-            if keep.contains(&key) {
-                continue;
-            }
-            if let Some(path) = state.files.remove(&key) {
-                if delete_files {
-                    let _ = std::fs::remove_file(&path);
+        let forgotten: Vec<PathBuf> = {
+            let mut state = self.state.lock();
+            let forgotten = own
+                .into_iter()
+                .map(|f| file_key(f.repo, f.path))
+                .filter(|key| !keep.contains(key))
+                .filter_map(|key| state.files.remove(&key))
+                .collect();
+            self.persist(&state);
+            forgotten
+        };
+        let root = self.path.parent().unwrap_or(&self.path);
+        // A library download of the same file is the same file on disk.
+        for path in forgotten.iter().filter(|_| delete_files) {
+            if !library.uses_file(path) {
+                if let Err(e) = util::delete_stored_file(path, root) {
+                    tracing::warn!("could not delete {}: {e}", path.display());
                 }
             }
         }
-        self.persist(&state);
         true
     }
 }
@@ -622,6 +642,37 @@ mod tests {
         assert!(store.remove(&entry.id, &library, true));
         assert!(gguf.is_file());
         assert!(store.launch(&entry.id, &library).is_none());
+    }
+
+    #[test]
+    fn a_file_shared_with_a_library_model_survives_removing_either() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path().to_path_buf());
+        let store = ImageModelStore::open(dir.path());
+        let b = bundle("z-image-turbo").unwrap();
+        let encoder = b.files.iter().find(|f| f.role == ImageRole::Llm).unwrap();
+        let path = dir.path().join(encoder.repo).join(encoder.path);
+        let downloaded = || {
+            install(&store, dir.path(), b, &[]);
+            std::fs::write(&path, GgufBuilder::decoder("qwen3").build_file(400)).unwrap();
+            let chat = done(encoder.repo, &[(encoder.path, &path)], None);
+            library.add_downloaded(&chat).unwrap().remove(0)
+        };
+
+        let entry = downloaded();
+        assert!(store.remove(b.id, &library, true));
+        assert!(entry.model_path.is_file());
+        assert!(!store.uses_file(&path));
+        let vae = b.files.iter().find(|f| f.role == ImageRole::Vae).unwrap();
+        assert!(!dir.path().join(vae.repo).join(vae.path).exists());
+        library.remove(&entry.id, true, &store.files()).unwrap();
+        assert!(!path.exists(), "nothing uses it any more");
+
+        let entry = downloaded();
+        library.remove(&entry.id, true, &store.files()).unwrap();
+        assert!(store.launch(b.id, &library).is_some());
+        assert!(store.remove(b.id, &library, true));
+        assert!(!path.exists());
     }
 
     #[test]

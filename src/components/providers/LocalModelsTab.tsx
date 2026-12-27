@@ -472,7 +472,8 @@ function DownloadsSection({ jobs, onCleared }: { jobs: DownloadJobView[]; onClea
             <CardTitle className="text-base">Downloads</CardTitle>
             <CardDescription>
               Downloads are verified against Hugging Face's checksums. Paused downloads resume
-              where they stopped.
+              where they stopped. Clearing the list also deletes what cancelled and failed downloads
+              left on disk.
             </CardDescription>
           </div>
           {hasFinished && (
