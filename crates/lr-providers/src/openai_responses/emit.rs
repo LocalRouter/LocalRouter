@@ -374,12 +374,15 @@ impl ResponsesEmitter {
 
         if let Some(tool_calls) = choice.delta.tool_calls {
             for tc in tool_calls {
+                let Some(index) = tc.slot() else {
+                    continue;
+                };
                 // Output items follow one another: the message a call
                 // follows ends before the call's item is added.
-                if self.message_item_added && !self.tool_slot_added(tc.index) {
+                if self.message_item_added && !self.tool_slot_added(index) {
                     frames.extend(self.close_message_frames());
                 }
-                let slot = self.ensure_tool_slot(&tc);
+                let slot = self.ensure_tool_slot(index, &tc);
                 if !slot.added_emitted {
                     slot.added_emitted = true;
                     frames.push(ResponsesSseFrame {
@@ -419,19 +422,18 @@ impl ResponsesEmitter {
         self.sequence_frames(frames)
     }
 
-    fn tool_slot_added(&self, index: u32) -> bool {
+    fn tool_slot_added(&self, index: usize) -> bool {
         self.tool_slots
-            .get(index as usize)
+            .get(index)
             .is_some_and(|slot| slot.added_emitted)
     }
 
-    fn ensure_tool_slot(&mut self, tc: &crate::ToolCallDelta) -> &mut ToolSlot {
-        let needed = (tc.index as usize).saturating_add(1);
-        while self.tool_slots.len() < needed {
+    fn ensure_tool_slot(&mut self, index: usize, tc: &crate::ToolCallDelta) -> &mut ToolSlot {
+        while self.tool_slots.len() <= index {
             self.tool_slots.push(ToolSlot::default());
         }
         let custom_tools = &self.custom_tools;
-        let slot = &mut self.tool_slots[tc.index as usize];
+        let slot = &mut self.tool_slots[index];
         if slot.item_id.is_empty() {
             slot.item_id = format!("fc_{}_{}", self.response_id, tc.index);
         }

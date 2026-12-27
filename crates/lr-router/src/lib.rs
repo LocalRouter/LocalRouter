@@ -425,7 +425,7 @@ async fn wrap_stream_with_usage_tracking(
     });
 
     let recorder_map = recorder.clone();
-    let chunks = stream.map(move |chunk_result| {
+    let chunks = end_at_invalid_tool_call(stream).map(move |chunk_result| {
         chunk_result.map(|mut chunk| {
             chunk.model = resolved_model.clone();
             chunk.provider = Some(provider.clone());
@@ -455,6 +455,37 @@ async fn wrap_stream_with_usage_tracking(
             .chain(end)
             .filter_map(futures::future::ready),
     )
+}
+
+/// The stream up to the first tool call whose index is out of range, which
+/// becomes an error: whoever assembles the calls keeps a list up to the index.
+fn end_at_invalid_tool_call(
+    stream: Pin<Box<dyn Stream<Item = AppResult<CompletionChunk>> + Send>>,
+) -> impl Stream<Item = AppResult<CompletionChunk>> + Send {
+    stream.scan(false, |ended, item| {
+        if *ended {
+            return futures::future::ready(None);
+        }
+        let invalid = item.as_ref().ok().and_then(|chunk| {
+            chunk
+                .choices
+                .iter()
+                .flat_map(|choice| choice.delta.tool_calls.iter().flatten())
+                .find(|call| call.slot().is_none())
+        });
+        let item = match invalid {
+            Some(call) => {
+                *ended = true;
+                Err(AppError::Provider(format!(
+                    "The provider sent a tool call with index {}, more than the {} an answer may have",
+                    call.index,
+                    lr_providers::MAX_STREAMED_TOOL_CALLS
+                )))
+            }
+            None => item,
+        };
+        futures::future::ready(Some(item))
+    })
 }
 
 #[derive(Default)]

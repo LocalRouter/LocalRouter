@@ -1716,6 +1716,8 @@ fn build_stream_response(
         // the stream if the write fails).
         if store_flag {
             if let Some(store) = session_store.as_ref() {
+                // An index the upstream skipped leaves an entry without a call.
+                tool_calls.retain(|call| !call.id.is_empty() || !call.function.name.is_empty());
                 let mut merged_all = merged_messages;
                 merged_all.extend(assistant_messages.iter().map(|text| assistant_text_message(text)));
                 let assistant_msg = lr_providers::ChatMessage {
@@ -1802,7 +1804,9 @@ fn accumulate_tool_calls(
     deltas: &[lr_providers::ToolCallDelta],
 ) {
     for d in deltas {
-        let idx = d.index as usize;
+        let Some(idx) = d.slot() else {
+            continue;
+        };
         while sink.len() <= idx {
             sink.push(lr_providers::ToolCall {
                 id: String::new(),
