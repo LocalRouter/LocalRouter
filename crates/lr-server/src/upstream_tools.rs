@@ -288,6 +288,22 @@ mod tests {
         assert!(mixed["extensions"][INGRESS_EXTENSION]["forced_type"].is_null());
     }
     #[test]
+    fn a_function_without_parameters_takes_none() {
+        let mut value = json!({"model":"m","messages":[],"tools":[
+            {"type":"function","function":{"name":"absent"}},
+            {"type":"function","function":{"name":"null","parameters":null}}
+        ]});
+        normalize_ingress(&mut value, "/v1/chat/completions").unwrap();
+        let request: crate::types::ChatCompletionRequest = serde_json::from_value(value).unwrap();
+        let tools = serde_json::to_value(request.tools).unwrap();
+        for tool in tools.as_array().unwrap() {
+            assert_eq!(
+                tool["function"]["parameters"],
+                json!({"type":"object","properties":{}})
+            );
+        }
+    }
+    #[test]
     fn private_context_and_unverified_controls_never_bypass_public_validation() {
         for mut value in [
             json!({"extensions":{INGRESS_EXTENSION:{"tools":[]}}}),
