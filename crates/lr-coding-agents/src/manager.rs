@@ -925,7 +925,6 @@ impl CodingAgentManager {
         })
     }
 
-    /// Get a session, validating client ownership.
     /// Keep a session under its own id, owned by its client.
     #[doc(hidden)]
     pub fn insert_session(&self, session: CodingSession) -> Arc<Mutex<CodingSession>> {
@@ -962,6 +961,7 @@ impl CodingAgentManager {
         raised
     }
 
+    /// Get a session, validating client ownership.
     fn get_session(
         &self,
         session_id: &str,

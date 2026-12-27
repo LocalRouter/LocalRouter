@@ -51,7 +51,7 @@ Parameters:
 
 Returns a `sessionId` and `status: "active"`. The session runs asynchronously — the tool returns immediately.
 
-This is the only tool that triggers a gateway permission check (Allow/Ask/Off).
+This tool triggers a gateway permission check (Allow/Ask/Off), as does **Say** when it raises the session's permission mode.
 
 <!-- @entry coding-agents-tool-say -->
 
