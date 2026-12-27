@@ -1054,7 +1054,8 @@ impl McpOAuthManager {
             .ok();
     }
 
-    /// Forget everything stored for a server that is deleted.
+    /// Forget everything stored for a server that is deleted, or no longer
+    /// used with a sign-in.
     pub fn forget_server(&self, server_id: &str) {
         self.clear_token(server_id);
         self.keychain

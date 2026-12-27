@@ -362,6 +362,14 @@ fn delete_unused_secrets(
     }
 }
 
+/// Whether a server is used with tokens from an OAuth sign-in.
+fn signs_in(auth: Option<&McpAuthConfig>) -> bool {
+    matches!(
+        auth,
+        Some(McpAuthConfig::OAuth { .. } | McpAuthConfig::OAuthBrowser { .. })
+    )
+}
+
 /// MCP server information for display
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpServerInfo {
@@ -1053,6 +1061,9 @@ pub async fn update_mcp_server(
                 parsed_auth_config.as_ref(),
             ),
             Err(e) => tracing::warn!("Failed to access keychain: {e}"),
+        }
+        if signs_in(old_auth_config.as_ref()) && !signs_in(parsed_auth_config.as_ref()) {
+            mcp_manager.oauth_manager().forget_server(&server_id);
         }
     }
 

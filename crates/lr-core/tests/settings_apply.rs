@@ -336,8 +336,27 @@ fn an_mcp_server_ends_with_its_settings(core: &Core) {
     enable(true);
     assert_eq!(tools(), "second");
 
-    // Nothing it signed in with is left of a deleted server.
+    // Tokens of a sign-in end with it, and with the server.
     let keychain = lr_api_keys::CachedKeychain::auto().unwrap();
+    let sign_in = |present: bool| {
+        for account in ["access_token", "refresh_token", "issuer"] {
+            let (service, account) = ("LocalRouter-McpServerTokens", format!("{id}_{account}"));
+            if present {
+                keychain.store(service, &account, "signed-in").unwrap();
+            } else {
+                let keychain = lr_api_keys::CachedKeychain::auto().unwrap();
+                assert_eq!(keychain.get(service, &account).unwrap(), None, "{account}");
+            }
+        }
+    };
+    let browser = json!({ "type": "oauth_browser", "client_id": "c", "scopes": [] });
+    update(json!({ "auth_config": browser }));
+    sign_in(true);
+    update(json!({ "auth_config": bearer("token-1") }));
+    sign_in(false);
+    sign_in(true);
+
+    // Nothing it signed in with is left of a deleted server.
     let account = lr_config::mcp_bearer_token_account(id);
     let token = |account: &str| {
         let service = lr_config::MCP_KEYRING_SERVICE;
@@ -353,6 +372,7 @@ fn an_mcp_server_ends_with_its_settings(core: &Core) {
     call(core, "delete_mcp_server", json!({ "serverId": id }));
     assert!(!manager.is_running(id));
     assert_eq!(token(&account), None);
+    sign_in(false);
     assert_eq!(token("other").as_deref(), Some("kept"));
 }
 
