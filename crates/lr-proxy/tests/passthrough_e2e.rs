@@ -419,6 +419,52 @@ async fn a_plain_http_connection_carries_one_request() {
 }
 
 #[tokio::test]
+async fn an_http2_upgrade_is_not_offered_to_the_origin() {
+    let (proxy_port, _store, _shutdown) = spawn_proxy("no-h2c").await;
+    let (port, mut seen) = spawn_keep_alive_origin("origin").await;
+    let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+    let request = format!(
+        "GET http://127.0.0.1:{port}/one HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+         Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n{}\r\n",
+        auth_header()
+    );
+    client.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    client.read_to_string(&mut answer).await.unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let head = seen.recv().await.unwrap().to_lowercase();
+    assert!(!head.contains("h2c"), "{head}");
+    assert!(!head.contains("http2-settings"), "{head}");
+}
+
+#[tokio::test]
+async fn a_client_hanging_up_ends_the_plain_request() {
+    let (proxy_port, store, _shutdown) = spawn_proxy("hang-up").await;
+    let (port, origin) = spawn_echo().await;
+    let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+    client
+        .write_all(plain_request(port, "GET", "/slow", "").as_bytes())
+        .await
+        .unwrap();
+    let (mut origin, _) = origin.accept().await.unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(origin.read_u8().await.unwrap());
+    }
+    // The origin never answers; it is let go once the client left.
+    drop(client);
+    let mut rest = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        origin.read_to_end(&mut rest),
+    )
+    .await
+    .expect("the origin's connection is closed")
+    .unwrap();
+    wait_for_settled(&store, 1).await;
+}
+
+#[tokio::test]
 async fn plain_websockets_and_waiting_uploads_still_work() {
     let (proxy_port, store, _shutdown) = spawn_proxy("plain-upgrade").await;
     let (origin_port, origin) = spawn_echo().await;

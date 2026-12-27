@@ -184,6 +184,7 @@ impl ReverseProxyService {
                 self.recorder.clone() as Arc<dyn ReverseRecorder>,
             )
             .map_err(|e| AppError::Config(e.to_string()))?
+            .with_listen_host(&rp.listen_host)
             .with_dedupe_flag(self.dedupe.0.clone())
             .with_spill(self.spill.clone())
             .with_length_required(self.length_required.clone()),

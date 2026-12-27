@@ -341,8 +341,7 @@ async fn exchange(
     mut request: Request<Incoming>,
 ) -> (Response<BoxedBody>, Outcome) {
     let client_upgrade = hyper::upgrade::on(&mut request);
-    let upgrading = request.headers().contains_key(UPGRADE)
-        && header_lists(request.headers(), CONNECTION, "upgrade");
+    let upgrading = asks_to_upgrade(request.headers());
     if !upgrading {
         single_use(request.headers_mut());
     }
@@ -377,6 +376,15 @@ async fn exchange(
         response.map(|body| body.map_err(io_error).boxed_unsync()),
         Outcome::Answered,
     )
+}
+
+/// Whether a request asks to turn its connection into one of another
+/// protocol. HTTP/2 is not offered to the origin: its connection would carry
+/// further requests, each for any origin and with the proxy credentials.
+fn asks_to_upgrade(headers: &HeaderMap) -> bool {
+    headers.contains_key(UPGRADE)
+        && header_lists(headers, CONNECTION, "upgrade")
+        && !header_lists(headers, UPGRADE, "h2c")
 }
 
 /// Replace what a message says about its own connection: the next hop's

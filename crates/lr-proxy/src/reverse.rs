@@ -178,6 +178,8 @@ pub struct ReverseProxy {
     /// Whether the provider needs a `Content-Length` for a transformed body
     /// (learned when it refuses a chunked one).
     length_required: Arc<crate::framing::LengthRequiredHosts>,
+    /// The configured listening host, a name apps may address it by.
+    listen_host: Option<String>,
 }
 
 impl ReverseProxy {
@@ -197,7 +199,15 @@ impl ReverseProxy {
             dedupe_enabled: Arc::new(AtomicBool::new(true)),
             spill: None,
             length_required: Default::default(),
+            listen_host: None,
         })
+    }
+
+    /// The host the listener is configured with, which requests may name
+    /// besides the usual local names.
+    pub fn with_listen_host(mut self, host: &str) -> Self {
+        self.listen_host = Some(host.to_owned());
+        self
     }
 
     /// Share the app's live "duplicate request detection" flag (defaults to
@@ -243,7 +253,7 @@ impl ReverseProxy {
         let loopback = listener
             .local_addr()
             .map_or(true, |addr| addr.ip().to_canonical().is_loopback());
-        let hosts = loopback.then(|| Arc::new(LocalHosts::of_this_machine()));
+        let hosts = loopback.then(|| Arc::new(LocalHosts::new(self.listen_host.clone())));
         loop {
             tokio::select! {
                 _ = &mut shutdown => {
@@ -280,7 +290,8 @@ impl ReverseProxy {
                     if hosts.is_some_and(|hosts| !hosts.accept(&req)) {
                         tracing::warn!(
                             client_id = %this.client.client_id,
-                            "reverse proxy: refused a request with a foreign Host header"
+                            host = ?req.headers().get(hyper::header::HOST),
+                            "reverse proxy: refused a request addressed to a foreign host name"
                         );
                         return Ok::<_, Infallible>(error_response(
                             StatusCode::FORBIDDEN,
@@ -905,14 +916,15 @@ type UpstreamBody =
 /// The names a listener on loopback answers to. Same rule as Ollama's, plus
 /// every IP address: a rebinding attack needs a DNS name of its own.
 struct LocalHosts {
-    /// The machine's own name.
-    hostname: String,
+    /// The machine's own name, and the one the listener is configured with.
+    names: Vec<String>,
 }
 
 impl LocalHosts {
-    fn of_this_machine() -> Self {
+    fn new(listen_host: Option<String>) -> Self {
+        let hostname = gethostname::gethostname().to_string_lossy().into_owned();
         Self {
-            hostname: gethostname::gethostname().to_string_lossy().into_owned(),
+            names: std::iter::once(hostname).chain(listen_host).collect(),
         }
     }
 
@@ -959,7 +971,7 @@ impl LocalHosts {
             || [".localhost", ".local", ".internal"]
                 .iter()
                 .any(|suffix| name.ends_with(suffix))
-            || (!name.is_empty() && name.eq_ignore_ascii_case(&self.hostname))
+            || (!name.is_empty() && self.names.iter().any(|own| own.eq_ignore_ascii_case(&name)))
     }
 }
 
@@ -1097,7 +1109,7 @@ mod tests {
     #[test]
     fn loopback_listeners_answer_to_local_names_only() {
         let hosts = LocalHosts {
-            hostname: "Workstation".into(),
+            names: vec!["Workstation".into(), "models.example".into()],
         };
         for host in [
             "localhost",
@@ -1110,6 +1122,7 @@ mod tests {
             "host.docker.internal:11434",
             "studio.local",
             "workstation:11434",
+            "models.example:11434",
         ] {
             assert!(hosts.is_local(host), "{host}");
         }
@@ -1132,7 +1145,7 @@ mod tests {
     #[test]
     fn every_host_of_a_request_is_checked() {
         let hosts = LocalHosts {
-            hostname: "workstation".into(),
+            names: vec!["workstation".into()],
         };
         let accepted = |uri: &str, values: &[&str]| {
             let mut request = Request::builder().uri(uri);

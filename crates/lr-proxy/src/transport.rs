@@ -1393,15 +1393,17 @@ pub(crate) mod tests {
         });
 
         for sent in ["", "CONNECT example.com:443 HTTP/1.1\r\n"] {
+            let started = tokio::time::Instant::now();
             let mut client = TcpStream::connect(at).await.unwrap();
             client.write_all(sent.as_bytes()).await.unwrap();
-            let started = tokio::time::Instant::now();
             let mut answer = Vec::new();
             let _ = client.read_to_end(&mut answer).await;
             assert!(answer.is_empty());
-            assert!(started.elapsed() >= HEAD_TIMEOUT / 2, "{sent:?}");
+            assert!(started.elapsed() >= HEAD_TIMEOUT, "{sent:?}");
         }
 
+        // In real time, so the pause cannot skip ahead of the sockets.
+        tokio::time::resume();
         let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut client = TcpStream::connect(at).await.unwrap();
         let connect = format!(
@@ -1413,6 +1415,7 @@ pub(crate) mod tests {
         let mut head = [0u8; 39];
         client.read_exact(&mut head).await.unwrap();
         assert!(head.starts_with(b"HTTP/1.1 200"));
+        tokio::time::pause();
         tokio::time::sleep(10 * HEAD_TIMEOUT).await;
         client.write_all(b"late").await.unwrap();
         let mut late = [0u8; 4];
