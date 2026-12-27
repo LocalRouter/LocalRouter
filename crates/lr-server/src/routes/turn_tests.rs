@@ -815,6 +815,102 @@ impl Harness {
     }
 }
 
+/// Embedding input as token ids, one text or several, reaches the provider.
+#[tokio::test]
+async fn token_ids_are_embedded() {
+    use crate::routes::{embeddings::embeddings, gateway_json::TypedJson};
+    use axum::extract::FromRequest;
+    let h = harness(false, vec![], |_| {}).await;
+    let post = |input: Value| {
+        let (state, client_id) = (h.state.clone(), h.client_id.clone());
+        async move {
+            let request = axum::http::Request::post("/v1/embeddings")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    json!({"model": MODEL, "input": input}).to_string(),
+                ))
+                .unwrap();
+            let body = match TypedJson::from_request(request, &()).await {
+                Ok(body) => body,
+                Err(rejection) => return rejection.status(),
+            };
+            let auth = Extension(AuthContext {
+                api_key_id: client_id.clone(),
+                credential_scope: None,
+                model_selection: None,
+            });
+            let client = Some(Extension(ClientAuthContext { client_id }));
+            embeddings(State(state), auth, client, body)
+                .await
+                .unwrap_or_else(IntoResponse::into_response)
+                .status()
+        }
+    };
+    assert_eq!(post(json!([9906, 1917])).await, StatusCode::OK);
+    assert_eq!(post(json!([[9906, 1917], [1]])).await, StatusCode::OK);
+    let sent: Vec<String> = h
+        .native_calls()
+        .into_iter()
+        .map(|(_, input)| input)
+        .collect();
+    assert_eq!(sent, ["[[9906,1917]]", "[[9906,1917],[1]]"]);
+    for refused in [json!([]), json!([[]]), json!([[1], []]), json!([-1])] {
+        assert_eq!(
+            post(refused.clone()).await,
+            StatusCode::BAD_REQUEST,
+            "{refused}"
+        );
+    }
+}
+
+/// A client over its own limit is told when to try again, and the monitor
+/// records it.
+#[tokio::test]
+async fn a_client_over_its_limit_is_told_when_to_retry() {
+    for path in [CHAT, RESPONSES, MESSAGES] {
+        let h = harness(false, vec![text("One"), text("Two")], |_| {}).await;
+        h.state.rate_limiter.add_api_key_limiters(
+            h.client_id.clone(),
+            vec![lr_router::rate_limit::RateLimiter::new(
+                lr_router::rate_limit::RateLimitType::Requests,
+                1.0,
+                60,
+            )],
+        );
+        let turn = || {
+            send(
+                h.state.clone(),
+                h.client_id.clone(),
+                path,
+                turn_body(path, false),
+            )
+        };
+        assert_eq!(read(turn().await).await.0, StatusCode::OK, "{path}");
+        let refused = turn().await;
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS, "{path}");
+        let seconds: u64 = refused.headers()["retry-after"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((1..=60).contains(&seconds), "{path}: {seconds}");
+        let recorded = h
+            .state
+            .monitor_store
+            .list(0, 50, None)
+            .events
+            .iter()
+            .filter_map(|event| h.state.monitor_store.get(&event.id))
+            .find_map(|event| match event.data {
+                lr_monitor::MonitorEventData::RateLimitEvent {
+                    retry_after_secs, ..
+                } => Some(retry_after_secs),
+                _ => None,
+            });
+        assert_eq!(recorded, Some(Some(seconds)), "{path}");
+    }
+}
+
 /// Images, embeddings and audio wait for the same approval as a chat: for a
 /// model set to Ask, and for a client whose every request is to be asked.
 #[tokio::test]

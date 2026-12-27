@@ -289,12 +289,26 @@ pub struct FunctionDefinition {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 
+    /// JSON Schema of the arguments. Omitted for a function without any.
+    #[serde(default = "empty_parameters", deserialize_with = "parameters_or_empty")]
+    #[schema(required = false)]
     pub parameters: Value,
 
     /// Enforce the parameters schema exactly (every property required, no
     /// extra properties). Omitted means non-strict, as in Chat Completions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strict: Option<bool>,
+}
+
+/// The parameters of a function that takes none.
+pub(crate) fn empty_parameters() -> Value {
+    serde_json::json!({"type": "object", "properties": {}})
+}
+
+fn parameters_or_empty<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Value, D::Error> {
+    Ok(Option::<Value>::deserialize(deserializer)?.unwrap_or_else(empty_parameters))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -675,6 +689,10 @@ pub struct EmbeddingRequest {
 pub enum EmbeddingInput {
     Single(String),
     Multiple(Vec<String>),
+    /// One text as token ids. Token ids cannot be scanned for secrets.
+    Tokens(Vec<u32>),
+    /// Several texts as token ids
+    TokenBatches(Vec<Vec<u32>>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -1026,7 +1044,8 @@ pub struct ImageGenerationRequest {
     #[schema(example = "1024x1024")]
     pub size: Option<String>,
 
-    /// The quality of the image (dall-e-3 only)
+    /// The quality of the image: `auto`, `low`, `medium` or `high` for GPT
+    /// image models, `standard` or `hd` for dall-e-3
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(example = "standard")]
     pub quality: Option<String>,

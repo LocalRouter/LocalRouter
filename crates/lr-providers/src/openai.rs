@@ -580,6 +580,7 @@ struct OpenAIEmbeddingRequest {
 enum OpenAIEmbeddingInput {
     Single(String),
     Multiple(Vec<String>),
+    Tokens(Vec<Vec<u32>>),
 }
 
 #[derive(Debug, Deserialize)]
@@ -1307,11 +1308,7 @@ impl ModelProvider for OpenAIProvider {
         let input = match request.input {
             super::EmbeddingInput::Single(text) => OpenAIEmbeddingInput::Single(text),
             super::EmbeddingInput::Multiple(texts) => OpenAIEmbeddingInput::Multiple(texts),
-            super::EmbeddingInput::Tokens(_) => {
-                return Err(AppError::Provider(
-                    "OpenAI embeddings do not support pre-tokenized input".to_string(),
-                ));
-            }
+            super::EmbeddingInput::Tokens(tokens) => OpenAIEmbeddingInput::Tokens(tokens),
         };
 
         let encoding_format = request.encoding_format.map(|format| match format {

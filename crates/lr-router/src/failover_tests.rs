@@ -182,6 +182,14 @@ fn chunk(content: &str, usage: Option<TokenUsage>) -> CompletionChunk {
 
 #[async_trait]
 impl ModelProvider for MockProvider {
+    /// The provider named "responses" speaks the Responses API.
+    fn upstream_api(&self) -> lr_types::LlmApi {
+        if self.0.name == "responses" {
+            lr_types::LlmApi::Responses
+        } else {
+            lr_types::LlmApi::ChatCompletions
+        }
+    }
     fn name(&self) -> &str {
         "mock"
     }
@@ -1973,4 +1981,45 @@ async fn upstream_failures_are_still_written_as_failed_requests() {
         assert_eq!(h.script("a").calls(), 1);
         assert_eq!(strategy_requests(&h), 1);
     }
+}
+
+/// Custom tools exist only in the Responses API: auto routing passes over the
+/// models behind any other API, and one named explicitly is refused.
+#[tokio::test]
+async fn custom_tools_go_only_to_responses_upstreams() {
+    let h = harness(vec![ok("a"), ok("responses")]).await;
+    let with_tool = |model: &str| {
+        let mut request = request(model);
+        request.tools = Some(vec![lr_providers::Tool {
+            tool_type: "custom".into(),
+            function: lr_providers::FunctionDefinition {
+                name: "apply_patch".into(),
+                description: None,
+                parameters: serde_json::Value::Null,
+                strict: None,
+            },
+        }]);
+        request
+    };
+
+    let (response, metadata) = h
+        .router
+        .complete(&h.client_id, with_tool(AUTO))
+        .await
+        .unwrap();
+    assert_eq!(response.provider, "responses");
+    assert_eq!(
+        attempts(&metadata.unwrap()),
+        pairs(&[("a", "custom_tools_unsupported"), ("responses", "success")])
+    );
+    let (stream, _) = h
+        .router
+        .stream_complete(&h.client_id, with_tool(AUTO))
+        .await
+        .unwrap();
+    assert!(!collect(stream).await.is_empty());
+
+    let refused = h.router.complete(&h.client_id, with_tool("a/m")).await;
+    assert!(matches!(refused, Err(AppError::InvalidParams(_))));
+    assert_eq!(h.order(), ["responses", "responses"]);
 }

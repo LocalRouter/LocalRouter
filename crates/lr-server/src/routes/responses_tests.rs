@@ -57,6 +57,8 @@ enum Ending {
 }
 
 struct ScriptedProvider {
+    /// The upstream speaks the Responses API instead of Chat Completions.
+    speaks_responses: std::sync::atomic::AtomicBool,
     ending: Mutex<Ending>,
     /// Never answers a request once the scripted responses are used up.
     stalls_calls: std::sync::atomic::AtomicBool,
@@ -172,6 +174,17 @@ fn as_chunks(response: &CompletionResponse) -> Vec<CompletionChunk> {
 impl ModelProvider for ScriptedProvider {
     fn name(&self) -> &str {
         "mock"
+    }
+
+    fn upstream_api(&self) -> lr_types::LlmApi {
+        if self
+            .speaks_responses
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            lr_types::LlmApi::Responses
+        } else {
+            lr_types::LlmApi::ChatCompletions
+        }
     }
 
     async fn health_check(&self) -> ProviderHealth {
@@ -579,6 +592,7 @@ async fn harness(
     let config = Arc::new(ConfigManager::new(config, root.path().join("config.yaml")));
 
     let provider = Arc::new(ScriptedProvider {
+        speaks_responses: Default::default(),
         ending: Default::default(),
         stalls_calls: Default::default(),
         refuses: Default::default(),
@@ -634,23 +648,27 @@ async fn harness(
     }
 }
 
-/// Call the handler as the server would after authentication.
+/// Call the handler with the body as the server would after authentication.
 async fn post_as(state: AppState, client_id: String, body: Value) -> (StatusCode, String) {
-    let request = serde_json::from_value(body).expect("valid /v1/responses body");
-    let result = create_response(
-        State(state),
-        Extension(AuthContext {
-            api_key_id: client_id.clone(),
-            credential_scope: None,
-            model_selection: None,
-        }),
-        Some(Extension(ClientAuthContext { client_id })),
-        GatewayJson(request),
-    )
-    .await;
-    let response = match result {
-        Ok(response) => response,
-        Err(error) => error.into_response(),
+    use axum::extract::FromRequest;
+    let request = axum::http::Request::post("/v1/responses")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    let response = match GatewayJson::from_request(request, &()).await {
+        Ok(request) => create_response(
+            State(state),
+            Extension(AuthContext {
+                api_key_id: client_id.clone(),
+                credential_scope: None,
+                model_selection: None,
+            }),
+            Some(Extension(ClientAuthContext { client_id })),
+            request,
+        )
+        .await
+        .unwrap_or_else(IntoResponse::into_response),
+        Err(rejection) => rejection,
     };
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -1903,7 +1921,7 @@ async fn text_before_a_gateway_call_is_its_own_message_item() {
 
 /// Reasoning items are dropped for a chat upstream; custom tool items
 /// become a tool call and its result; an item type with no chat form is
-/// rejected.
+/// rejected, and so is declaring a custom tool.
 #[tokio::test]
 async fn input_items_are_translated_or_rejected() {
     let h = harness(false, vec![text("Patched")], |_| {}).await;
@@ -1911,8 +1929,6 @@ async fn input_items_are_translated_or_rejected() {
         .post_json(json!({
             "model": MODEL,
             "store": false,
-            "tools": [{"type": "custom", "name": "apply_patch", "description": "Apply a patch",
-                       "format": {"type": "grammar", "syntax": "lark", "definition": "start: /.+/"}}],
             "input": [
                 {"type": "message", "role": "user", "content": "Patch it"},
                 {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "opaque"},
@@ -1940,9 +1956,41 @@ async fn input_items_are_translated_or_rejected() {
         ),
         "a chat-completions upstream gets no reasoning items"
     );
-    let tools = sent.tools.as_ref().unwrap();
-    assert_eq!(tools[0].tool_type, "custom");
-    assert_eq!(tools[0].function.parameters["type"], "grammar");
+
+    let custom = json!({"type": "custom", "name": "apply_patch", "description": "Apply a patch",
+        "format": {"type": "grammar", "syntax": "lark", "definition": "start: /.+/"}});
+    for stream in [false, true] {
+        let (status, body) = h
+            .post(json!({"model": MODEL, "input": "Patch it", "tools": [custom], "stream": stream}))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("custom"), "{body}");
+    }
+    assert_eq!(
+        h.requests().len(),
+        1,
+        "a chat upstream is not sent custom tools"
+    );
+
+    // A Responses upstream is given them.
+    h.provider
+        .speaks_responses
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    h.provider.responses.lock().push_back(text("Patched"));
+    let (status, body) = h
+        .post(
+            json!({"model": MODEL, "input": "Patch it", "tools": [custom],
+                     "tool_choice": {"type": "custom", "name": "apply_patch"}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let sent =
+        lr_providers::openai_responses::translate_completion_request(&h.requests()[1], false);
+    assert_eq!(sent.tools, [custom]);
+    assert_eq!(
+        sent.tool_choice,
+        json!({"type": "custom", "name": "apply_patch"})
+    );
 
     let (status, body) = h
         .post(json!({
@@ -1952,6 +2000,164 @@ async fn input_items_are_translated_or_rejected() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(body.contains("web_search_call"), "{body}");
+}
+
+/// Parallel calls, an item each in the input, are one assistant message for
+/// the provider; calls answered one after the other stay apart.
+#[tokio::test]
+async fn parallel_calls_in_the_input_are_one_assistant_message() {
+    let call = |id: &str| json!({"type": "function_call", "call_id": id, "name": CLIENT_TOOL, "arguments": "{}"});
+    let output = |id: &str| json!({"type": "function_call_output", "call_id": id, "output": id});
+    let user = json!({"role": "user", "content": "Weather?"});
+    let h = harness(false, vec![text("Sunny"), text("Sunny")], |_| {}).await;
+    for input in [
+        json!([user, call("a"), call("b"), output("a"), output("b")]),
+        json!([user, call("a"), output("a"), call("b"), output("b")]),
+    ] {
+        let (status, body) = h
+            .post(json!({"model": MODEL, "store": false, "input": input}))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let requests = h.requests();
+    assert_eq!(
+        outline(&requests[0]),
+        [
+            row("user", "Weather?", &[], None),
+            row("assistant", "", &["a", "b"], None),
+            row("tool", "a", &[], Some("a")),
+            row("tool", "b", &[], Some("b")),
+        ]
+    );
+    assert_eq!(
+        outline(&requests[1]),
+        [
+            row("user", "Weather?", &[], None),
+            row("assistant", "", &["a"], None),
+            row("tool", "a", &[], Some("a")),
+            row("assistant", "", &["b"], None),
+            row("tool", "b", &[], Some("b")),
+        ]
+    );
+}
+
+/// Reasoning between two parallel calls goes back to its place.
+#[test]
+fn reasoning_between_parallel_calls_is_replayed_between_them() {
+    let req: super::CreateResponseRequest = serde_json::from_value(json!({
+        "model": MODEL,
+        "input": [
+            {"type": "function_call", "call_id": "a", "name": CLIENT_TOOL, "arguments": "{}"},
+            {"type": "reasoning", "summary": [], "encrypted_content": "r1"},
+            {"type": "function_call", "call_id": "b", "name": CLIENT_TOOL, "arguments": "{}"},
+        ],
+    }))
+    .unwrap();
+    let chat = super::build_chat_completion_request(&req, vec![], None, vec![]).unwrap();
+    assert_eq!(chat.messages.len(), 1);
+    let provider = crate::routes::pipeline::convert_to_provider_request(&chat).unwrap();
+    let sent = lr_providers::openai_responses::translate_completion_request(&provider, false);
+    let sent = serde_json::to_value(sent.input).unwrap();
+    assert_eq!(sent[0]["call_id"], "a");
+    assert_eq!(sent[1]["encrypted_content"], "r1");
+    assert_eq!(sent[2]["call_id"], "b");
+}
+
+/// The Responses form of a tool and of a forced tool, and the Chat
+/// Completions form of both, reach the provider; what cannot be honored is
+/// an error.
+#[tokio::test]
+async fn tools_and_a_forced_tool_reach_the_provider() {
+    let h = harness(false, vec![text("1"), text("2"), text("3")], |_| {}).await;
+    for (tool, choice, expected) in [
+        (
+            json!({"type": "function", "name": "extract"}),
+            json!({"type": "function", "name": "extract"}),
+            json!({"type": "function", "function": {"name": "extract"}}),
+        ),
+        (
+            json!({"type": "function", "function": {"name": "extract", "parameters": null}}),
+            json!({"type": "function", "function": {"name": "extract"}}),
+            json!({"type": "function", "function": {"name": "extract"}}),
+        ),
+        (
+            json!({"type": "function", "name": "extract", "parameters": {"type": "object", "properties": {}}}),
+            json!("required"),
+            json!("required"),
+        ),
+    ] {
+        let (status, body) = h
+            .post(json!({"model": MODEL, "input": "Hi", "tools": [tool], "tool_choice": choice}))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let sent = h.requests().pop().unwrap();
+        assert_eq!(serde_json::to_value(sent.tool_choice).unwrap(), expected);
+        let function = &sent.tools.unwrap()[0].function;
+        assert_eq!(function.name, "extract");
+        assert_eq!(
+            function.parameters,
+            json!({"type": "object", "properties": {}})
+        );
+    }
+    for (body, param) in [
+        (
+            json!({"tool_choice": {"type": "allowed_tools", "mode": "auto", "tools": []}}),
+            "tool_choice",
+        ),
+        (json!({"tools": [{"type": "function"}]}), "tools"),
+    ] {
+        let mut request = json!({"model": MODEL, "input": "Hi"});
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(body.as_object().unwrap().clone());
+        let (status, body) = h.post_json(request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["param"], param);
+    }
+    assert_eq!(h.requests().len(), 3);
+}
+
+/// A session store that cannot be opened is tried again by the next request,
+/// and opening it drops the conversations past their retention.
+#[tokio::test]
+async fn the_session_store_is_opened_again_and_swept() {
+    let h = harness(false, vec![text("One"), text("Two"), text("Three")], |_| {}).await;
+    let path = super::responses_sessions_db_path(&h.state.config_manager);
+    std::fs::create_dir_all(&path).unwrap();
+    let body = json!({"model": MODEL, "input": "Hi"});
+    assert_eq!(h.post(body.clone()).await.0, StatusCode::OK);
+    assert!(super::responses_session_store(&h.state).is_none());
+
+    std::fs::remove_dir(&path).unwrap();
+    let day = 86_400;
+    let row = |id: &str, age: i64| lr_responses_sessions::ResponsesSession {
+        id: id.into(),
+        client_id: h.client_id.clone(),
+        previous_response_id: None,
+        model: MODEL.into(),
+        created_at: 0,
+        last_activity: chrono::Utc::now().timestamp() - age,
+        store: true,
+        metadata_json: None,
+        messages_json: "[]".into(),
+        tools_json: None,
+        replay_json: None,
+    };
+    {
+        let store = lr_responses_sessions::ResponsesSessionStore::open(&path).unwrap();
+        store.insert(&row("old", 31 * day)).unwrap();
+        store.insert(&row("recent", 2 * day)).unwrap();
+    }
+    let first = h.turn(body, false).await;
+    let store = super::responses_session_store(&h.state).expect("opened");
+    wait_for(|| store.len().unwrap() == 2).await; // `recent` and this turn
+    h.turn(
+        json!({"model": MODEL, "input": "More", "previous_response_id": response_id_of(&first)}),
+        false,
+    )
+    .await;
+    assert_eq!(outline(&h.requests()[2]).len(), 3, "continued from history");
 }
 
 #[test]

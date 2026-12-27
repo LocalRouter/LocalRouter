@@ -1047,7 +1047,7 @@ impl Router {
             lr_providers::openai_responses::retain_for_upstream(
                 &mut modified_request,
                 provider_instance.upstream_api(),
-            );
+            )?;
             modified_request.model = final_model.clone();
             let prompt_estimate = lr_providers::usage_estimate::prompt_tokens(
                 &modified_request.messages,
@@ -1684,7 +1684,7 @@ impl Router {
         lr_providers::openai_responses::retain_for_upstream(
             &mut modified_request,
             provider_instance.upstream_api(),
-        );
+        )?;
         modified_request.model = model.to_string();
 
         // Apply feature adapters if extensions are present
@@ -2544,7 +2544,7 @@ impl Router {
             lr_providers::openai_responses::retain_for_upstream(
                 &mut modified_request,
                 provider_instance.upstream_api(),
-            );
+            )?;
             modified_request.model = model.clone();
 
             let prompt_estimate = lr_providers::usage_estimate::prompt_tokens(
@@ -2992,7 +2992,7 @@ impl Router {
             lr_providers::openai_responses::retain_for_upstream(
                 &mut modified_request,
                 provider_instance.upstream_api(),
-            );
+            )?;
             modified_request.model = model.clone();
             let prompt_estimate = lr_providers::usage_estimate::prompt_tokens(
                 &modified_request.messages,
@@ -3167,7 +3167,7 @@ impl Router {
         lr_providers::openai_responses::retain_for_upstream(
             &mut modified_request,
             provider_instance.upstream_api(),
-        );
+        )?;
         modified_request.model = final_model.clone();
         let prompt_estimate = lr_providers::usage_estimate::prompt_tokens(
             &modified_request.messages,

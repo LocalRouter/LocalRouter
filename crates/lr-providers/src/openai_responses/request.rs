@@ -30,6 +30,7 @@ use super::types::{
     ContentItem, Reasoning, ResponseItem, ResponsesApiRequest, TextControls, TextFormat,
 };
 use crate::{ChatMessageContent, CompletionRequest, ContentPart, ResponseFormat};
+use lr_types::{AppError, AppResult};
 use serde_json::json;
 
 /// Translate a chat-completions request into a Responses API request.
@@ -196,11 +197,23 @@ pub fn translate_completion_request(req: &CompletionRequest, store: bool) -> Res
 /// for any other provider the router drops them.
 pub const INPUT_REASONING_EXTENSION: &str = "localrouter.responses.reasoning_items";
 
-/// Drop the carried `reasoning` input items unless the provider speaks the
-/// Responses API (structured: the provider's `upstream_api()`).
-pub fn retain_for_upstream(request: &mut CompletionRequest, upstream: lr_types::LlmApi) {
+/// Fit a request to an upstream that does not speak the Responses API
+/// (structured: the provider's `upstream_api()`): the carried `reasoning`
+/// input items are dropped, and custom tools, which it cannot call, are an
+/// error.
+pub fn retain_for_upstream(
+    request: &mut CompletionRequest,
+    upstream: lr_types::LlmApi,
+) -> AppResult<()> {
+    if !takes_custom_tools(request, upstream) {
+        return Err(AppError::InvalidParams(
+            "Tools of type `custom` need a provider that speaks the Responses API; \
+             declare them as `function` tools for this model"
+                .into(),
+        ));
+    }
     if upstream == lr_types::LlmApi::Responses {
-        return;
+        return Ok(());
     }
     if let Some(extensions) = request.extensions.as_mut() {
         extensions.remove(INPUT_REASONING_EXTENSION);
@@ -208,6 +221,18 @@ pub fn retain_for_upstream(request: &mut CompletionRequest, upstream: lr_types::
             request.extensions = None;
         }
     }
+    Ok(())
+}
+
+/// Whether the upstream can be given the request's tools: tools of type
+/// `custom` exist only in the Responses API.
+pub fn takes_custom_tools(request: &CompletionRequest, upstream: lr_types::LlmApi) -> bool {
+    upstream == lr_types::LlmApi::Responses
+        || !request
+            .tools
+            .iter()
+            .flatten()
+            .any(|tool| tool.tool_type == "custom")
 }
 
 /// Reasoning items to replay, by the output they preceded.
@@ -494,13 +519,15 @@ mod tests {
         );
         assert!(out.tools[0].get("parameters").is_none());
 
-        // A chat-completions upstream gets no reasoning items; a Responses
-        // upstream keeps them.
+        // A chat-completions upstream gets no reasoning items, and takes no
+        // custom tools; a Responses upstream keeps both.
         let mut chat = req.clone();
-        retain_for_upstream(&mut chat, lr_types::LlmApi::ChatCompletions);
+        assert!(retain_for_upstream(&mut chat, lr_types::LlmApi::ChatCompletions).is_err());
+        chat.tools = None;
+        retain_for_upstream(&mut chat, lr_types::LlmApi::ChatCompletions).unwrap();
         assert!(chat.extensions.is_none());
         let mut responses = req;
-        retain_for_upstream(&mut responses, lr_types::LlmApi::Responses);
+        retain_for_upstream(&mut responses, lr_types::LlmApi::Responses).unwrap();
         assert!(responses.extensions.is_some());
     }
 

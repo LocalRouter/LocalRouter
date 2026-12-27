@@ -241,6 +241,10 @@ impl Router {
                     .exclusions
                     .push("messages_transport_unsupported".into());
             }
+            if !lr_providers::openai_responses::takes_custom_tools(request, instance.upstream_api())
+            {
+                result.exclusions.push("custom_tools_unsupported".into());
+            }
         }
         if instance.is_none() {
             result.exclusions.push(

@@ -776,6 +776,8 @@ impl AutoRouterApprovalTracker {
 pub struct AppState {
     /// Private owned files and durable native batch state; lazy, no startup IO.
     pub batch_store: Arc<lr_batches::BatchStore>,
+    /// Stored `/v1/responses` conversations; opened by the first request.
+    pub responses_store: Arc<parking_lot::Mutex<crate::routes::responses::ResponsesStoreSlot>>,
     pub realtime_tickets: Arc<crate::realtime::tickets::Tickets>,
     pub video_io: Arc<tokio::sync::Semaphore>,
     pub batch_runtime: Arc<crate::batch_jobs::BatchRuntime>,
@@ -1005,6 +1007,7 @@ impl AppState {
         rate_limiter.set_batch_store(batch_store.clone());
         let result = Self {
             batch_store,
+            responses_store: Default::default(),
             realtime_tickets: Arc::new(crate::realtime::tickets::Tickets::default()),
             video_io: Arc::new(tokio::sync::Semaphore::new(4)),
             batch_runtime: Arc::new(crate::batch_jobs::BatchRuntime::default()),

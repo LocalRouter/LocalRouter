@@ -2965,7 +2965,7 @@ pub(crate) async fn run_turn_pipeline(
             endpoint,
             &e.error.error.message,
             429,
-            None,
+            e.retry_after_secs,
         );
         return Err(llm_guard.capture_err(e));
     }

@@ -1017,7 +1017,7 @@ impl ModelProvider for CohereProvider {
             super::EmbeddingInput::Single(text) => vec![text],
             super::EmbeddingInput::Multiple(texts) => texts,
             super::EmbeddingInput::Tokens(_) => {
-                return Err(AppError::Provider(
+                return Err(AppError::InvalidParams(
                     "Cohere embeddings do not support pre-tokenized input".to_string(),
                 ));
             }

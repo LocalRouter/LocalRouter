@@ -59,11 +59,13 @@
 //!
 //! `input` items:
 //! - `message`, `function_call`, `function_call_output` become chat
-//!   messages.
+//!   messages; calls that follow each other are one assistant message.
 //! - `custom_tool_call` / `custom_tool_call_output` become a tool call
 //!   (its `input` as the arguments) and its tool message; a provider whose
 //!   upstream speaks the Responses API gets them back as custom tool items
-//!   when the request declares the tool as `type: "custom"`.
+//!   when the request declares the tool as `type: "custom"`. Declaring such
+//!   a tool for any other provider is an error: auto routing passes those
+//!   over, and a model named explicitly is refused with 400.
 //! - `reasoning` items are carried with the request
 //!   (`INPUT_REASONING_EXTENSION`, anchored to the call or message that
 //!   followed them) and replayed only to providers whose upstream API is
@@ -265,13 +267,7 @@ pub async fn create_response(
     } else {
         responses_session_store(&state)
     };
-    let retention = {
-        let cfg = state.config_manager.get();
-        RetentionConfig {
-            retention_days: cfg.responses.retention_days as i64,
-            active_window_hours: cfg.responses.active_window_hours as i64,
-        }
-    };
+    let retention = retention(&state.config_manager);
 
     // If continuing a prior turn, reload its messages + tools, and what it
     // stored for replay.
@@ -619,7 +615,6 @@ pub async fn create_response(
                     .and_then(|v| serde_json::to_string(v).ok()),
                 messages_json,
                 tools_json,
-                final_response_json: serde_json::to_string(&response_object).ok(),
                 replay_json: replay.to_json(),
             };
             if let Err(e) = store.insert(&session) {
@@ -917,14 +912,20 @@ fn build_chat_completion_request(
 
     // Tools: prefer caller's `tools` over any prior ones.
     let tools: Option<Vec<ServerTool>> = match req.tools.as_ref() {
-        Some(list) => Some(list.iter().filter_map(value_to_server_tool).collect()),
+        Some(list) => Some(
+            list.iter()
+                .map(value_to_server_tool)
+                .collect::<ApiResult<_>>()?,
+        ),
         None => prior_tools.map(|ts| ts.iter().map(provider_tool_to_server).collect::<Vec<_>>()),
     };
 
     let tool_choice = req
         .tool_choice
         .as_ref()
-        .and_then(value_to_server_tool_choice);
+        .filter(|choice| !choice.is_null())
+        .map(value_to_server_tool_choice)
+        .transpose()?;
 
     let response_format = req
         .response_format
@@ -1037,9 +1038,26 @@ fn translate_input_items(
                 }
             }
         }
-        messages.push(message);
+        push_input_message(&mut messages, message);
     }
     Ok(messages)
+}
+
+/// Add a translated item. Each parallel call of one turn is an item of its
+/// own, while a chat upstream expects the calls in one assistant message with
+/// their results after it: a call that follows another joins its message.
+fn push_input_message(messages: &mut Vec<ServerChatMessage>, message: ServerChatMessage) {
+    if message.role == "assistant" && message.content.is_none() {
+        let previous = messages
+            .last_mut()
+            .filter(|previous| previous.role == "assistant")
+            .and_then(|previous| previous.tool_calls.as_mut());
+        if let (Some(previous), Some(calls)) = (previous, &message.tool_calls) {
+            previous.extend(calls.iter().cloned());
+            return;
+        }
+    }
+    messages.push(message);
 }
 
 fn item_kind(item: &Value) -> &str {
@@ -1277,53 +1295,69 @@ fn content_from_response_parts(content: &Value) -> ServerMessageContent {
     }
 }
 
-fn value_to_server_tool(v: &Value) -> Option<ServerTool> {
-    let obj = v.as_object()?;
-    let tool_type = obj
-        .get("type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("function")
-        .to_string();
-    let name = obj.get("name").and_then(|v| v.as_str())?.to_string();
-    let description = obj
-        .get("description")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
+/// A declared tool: the Responses form, with the definition beside `type`, or
+/// the Chat Completions form, with it under `function`.
+fn value_to_server_tool(v: &Value) -> ApiResult<ServerTool> {
+    let tool_type = v.get("type").and_then(Value::as_str).unwrap_or("function");
+    let definition = if v.get("name").is_some() {
+        v
+    } else {
+        v.get("function").unwrap_or(v)
+    };
+    let Some(name) = definition.get("name").and_then(Value::as_str) else {
+        return Err(
+            ApiErrorResponse::bad_request(format!("A `{tool_type}` tool needs a `name`"))
+                .with_param("tools"),
+        );
+    };
     // A custom tool has no JSON schema; its optional input grammar
     // (`format`) travels in `parameters` so a Responses upstream gets it
     // back.
     let parameters = if tool_type == "custom" {
-        obj.get("format").cloned().unwrap_or(Value::Null)
+        definition.get("format").cloned().unwrap_or(Value::Null)
     } else {
-        obj.get("parameters").cloned().unwrap_or(Value::Null)
+        definition
+            .get("parameters")
+            .filter(|parameters| !parameters.is_null())
+            .cloned()
+            .unwrap_or_else(crate::types::empty_parameters)
     };
-    Some(ServerTool {
-        tool_type,
+    Ok(ServerTool {
+        tool_type: tool_type.to_string(),
         function: ServerFunctionDefinition {
-            name,
-            description,
+            name: name.to_string(),
+            description: definition
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::to_string),
             parameters,
-            strict: obj.get("strict").and_then(Value::as_bool),
+            strict: definition.get("strict").and_then(Value::as_bool),
         },
     })
 }
 
-fn value_to_server_tool_choice(v: &Value) -> Option<ServerToolChoice> {
-    if let Some(s) = v.as_str() {
-        return Some(ServerToolChoice::Auto(s.to_string()));
+/// A tool choice: a mode, or one tool by name, in the Responses form
+/// (`{"type": "function", "name": ...}`) or the Chat Completions form (the
+/// name under `function`). Any other choice cannot be honored and is an
+/// error.
+fn value_to_server_tool_choice(v: &Value) -> ApiResult<ServerToolChoice> {
+    if let Some(mode) = v.as_str() {
+        return Ok(ServerToolChoice::Auto(mode.to_string()));
     }
-    let obj = v.as_object()?;
-    let tool_type = obj
-        .get("type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("function")
-        .to_string();
-    let name = obj
-        .get("function")
-        .and_then(|f| f.get("name"))
-        .and_then(|v| v.as_str())?;
-    Some(ServerToolChoice::Specific {
-        tool_type,
+    let tool_type = v.get("type").and_then(Value::as_str).unwrap_or("function");
+    let name = v
+        .get("name")
+        .or_else(|| v.get("function").and_then(|f| f.get("name")))
+        .and_then(Value::as_str)
+        .filter(|_| matches!(tool_type, "function" | "custom"));
+    let Some(name) = name else {
+        return Err(ApiErrorResponse::bad_request(
+            "`tool_choice` must be a mode or name a declared `function` or `custom` tool",
+        )
+        .with_param("tool_choice"));
+    };
+    Ok(ServerToolChoice::Specific {
+        tool_type: tool_type.to_string(),
         function: ServerFunctionName {
             name: name.to_string(),
         },
@@ -1697,7 +1731,6 @@ fn build_stream_response(
                     request_reasoning,
                     native_completed_envelope.as_ref(),
                 );
-                let status = ResponsesEmitter::status_for(finish_reason.as_deref());
                 let session = ResponsesSession {
                     id: response_id.clone(),
                     client_id: api_key_id,
@@ -1709,10 +1742,6 @@ fn build_stream_response(
                     metadata_json,
                     messages_json,
                     tools_json,
-                    final_response_json: serde_json::to_string(
-                        &emitter.final_response_object(status),
-                    )
-                    .ok(),
                     replay_json: replay.to_json(),
                 };
                 if let Err(e) = store.insert(&session) {
@@ -1805,79 +1834,77 @@ fn accumulate_tool_calls(
 // Session store accessor
 // ============================================================================
 
-/// Lazily open the SQLite session DB on first use and spin up the
-/// background retention sweeper at the same time. Wiring the store
-/// into `AppState::new()` would cascade through every call site —
-/// this preserves the same single-instance semantics without the
-/// churn, and degrades to `None` on IO errors so the route still
-/// functions (just without persistence).
+/// The session DB of one `AppState`, opened by the first request that needs
+/// it.
+#[derive(Default)]
+pub struct ResponsesStoreSlot {
+    store: Option<ResponsesSessionStore>,
+    /// Why the last attempt to open it failed, so that a lasting problem is
+    /// logged once.
+    open_error: Option<String>,
+}
+
+/// The session DB, opened on first use. A failure to open it leaves the
+/// route working without persistence, and the next request tries again.
 fn responses_session_store(state: &AppState) -> Option<ResponsesSessionStore> {
-    use std::sync::OnceLock;
-    static STORE: OnceLock<Option<ResponsesSessionStore>> = OnceLock::new();
-    STORE
-        .get_or_init(|| {
-            let path = responses_sessions_db_path()?;
-            match ResponsesSessionStore::open(&path) {
-                Ok(s) => {
-                    // Periodic retention sweep: every hour, drop rows
-                    // older than `retention_days`. The sweeper lives
-                    // for the app lifetime; when the store handle is
-                    // dropped the task exits naturally.
-                    let swept = s.clone();
-                    let cfg_manager = state.config_manager.clone();
-                    lr_types::spawn_traced(async move {
-                        let mut interval =
-                            tokio::time::interval(std::time::Duration::from_secs(3600));
-                        // Skip the first tick — it fires immediately
-                        // and we just opened the DB.
-                        interval.tick().await;
-                        loop {
-                            interval.tick().await;
-                            let cfg = cfg_manager.get();
-                            let retention = RetentionConfig {
-                                retention_days: cfg.responses.retention_days as i64,
-                                active_window_hours: cfg.responses.active_window_hours as i64,
-                            };
-                            if let Err(e) = swept.sweep_expired(&retention) {
-                                warn!("Responses sessions sweep failed: {}", e);
-                            }
-                        }
-                    });
-                    Some(s)
-                }
-                Err(e) => {
+    let mut slot = state.responses_store.lock();
+    if slot.store.is_none() {
+        let path = responses_sessions_db_path(&state.config_manager);
+        match ResponsesSessionStore::open(&path) {
+            Ok(store) => {
+                slot.store = Some(store);
+                slot.open_error = None;
+                spawn_retention_sweeps(state);
+            }
+            Err(e) => {
+                let error = e.to_string();
+                if slot.open_error.as_ref() != Some(&error) {
                     warn!(
                         "Failed to open responses sessions DB at {}: {}",
                         path.display(),
-                        e
+                        error
                     );
-                    None
+                    slot.open_error = Some(error);
                 }
             }
-        })
-        .clone()
+        }
+    }
+    slot.store.clone()
 }
 
-/// In the app's data directory: the dev build's for a dev build, and the
-/// `LOCALROUTER_ENV` instance's for one.
-#[cfg(not(test))]
-fn responses_sessions_db_path() -> Option<std::path::PathBuf> {
-    lr_utils::paths::config_dir()
-        .ok()
-        .map(|dir| sessions_db_in(&dir))
+/// Drop rows older than `retention_days`: now, for processes that never run
+/// for long, and every hour until the state is gone.
+fn spawn_retention_sweeps(state: &AppState) {
+    let slot = std::sync::Arc::downgrade(&state.responses_store);
+    let config = state.config_manager.clone();
+    lr_types::spawn_traced(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
+        loop {
+            interval.tick().await;
+            let Some(store) = slot.upgrade().and_then(|slot| slot.lock().store.clone()) else {
+                return;
+            };
+            if let Err(e) = store.sweep_expired(&retention(&config)) {
+                warn!("Responses sessions sweep failed: {}", e);
+            }
+        }
+    });
 }
 
-fn sessions_db_in(config_dir: &std::path::Path) -> std::path::PathBuf {
-    config_dir.join("responses-sessions").join("sessions.db")
+fn retention(config: &lr_config::ConfigManager) -> RetentionConfig {
+    let config = config.get();
+    RetentionConfig {
+        retention_days: config.responses.retention_days as i64,
+        active_window_hours: config.responses.active_window_hours as i64,
+    }
 }
 
-/// Tests keep their sessions out of the user's data directory.
-#[cfg(test)]
-fn responses_sessions_db_path() -> Option<std::path::PathBuf> {
-    Some(sessions_db_in(&std::env::temp_dir().join(format!(
-        "lr-responses-sessions-test-{}",
-        Uuid::new_v4()
-    ))))
+/// Beside the settings, in a folder of its own.
+fn responses_sessions_db_path(config: &lr_config::ConfigManager) -> std::path::PathBuf {
+    config
+        .config_path()
+        .with_file_name("responses-sessions")
+        .join("sessions.db")
 }
 
 // ============================================================================
