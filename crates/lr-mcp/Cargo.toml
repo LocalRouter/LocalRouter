@@ -51,6 +51,9 @@ async-stream = { workspace = true }
 regex = "1"
 jsonschema = { workspace = true }
 
+[dev-dependencies]
+tempfile = "3.8"
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
