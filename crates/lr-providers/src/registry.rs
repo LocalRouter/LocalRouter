@@ -919,6 +919,16 @@ impl ProviderRegistry {
         let cache =
             ModelCache::from_listing(listing, discovery_error, &settings, instance_name, ttl);
         let result = Self::offered_or_error(instance_name, &cache);
+        // The provider may have been replaced while its models were fetched:
+        // `update_provider` empties the cache for the new one's.
+        let current = self
+            .instances
+            .read()
+            .get(instance_name)
+            .is_some_and(|inst| Arc::ptr_eq(&inst.provider, &provider_instance.provider));
+        if !current {
+            return result;
+        }
         caches.insert(instance_name.to_string(), cache);
         drop(caches);
         debug!(
@@ -2492,6 +2502,48 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(registry.get_provider_unchecked("gone").is_none());
+        }
+
+        #[tokio::test]
+        async fn a_listing_of_the_replaced_provider_is_not_kept() {
+            use wiremock::{matchers, Mock, MockServer, ResponseTemplate};
+            async fn serving(model: &str, delay_ms: u64) -> MockServer {
+                let server = MockServer::start().await;
+                Mock::given(matchers::path("/models"))
+                    .respond_with(
+                        ResponseTemplate::new(200)
+                            .set_body_json(serde_json::json!({"object": "list",
+                                "data": [{"id": model, "object": "model"}]}))
+                            .set_delay(std::time::Duration::from_millis(delay_ms)),
+                    )
+                    .mount(&server)
+                    .await;
+                server
+            }
+            let slow = serving("old", 500).await;
+            let fast = serving("new", 0).await;
+            let registry = Arc::new(ProviderRegistry::new());
+            registry.register_factory(Arc::new(crate::factory::OpenAICompatibleProviderFactory));
+            let at = |server: &MockServer| HashMap::from([("base_url".to_string(), server.uri())]);
+            let kind = "openai_compatible".to_string();
+            registry
+                .create_provider("p".into(), kind.clone(), at(&slow))
+                .await
+                .unwrap();
+            let listing = tokio::spawn({
+                let registry = registry.clone();
+                async move { registry.list_provider_models_cached("p").await }
+            });
+            while slow.received_requests().await.unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            registry
+                .update_provider("p".into(), kind, at(&fast))
+                .await
+                .unwrap();
+            listing.await.unwrap().unwrap();
+            let models = registry.list_provider_models_cached("p").await.unwrap();
+            assert_eq!(models[0].id, "new");
         }
 
         #[tokio::test]
