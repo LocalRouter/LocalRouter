@@ -258,15 +258,13 @@ impl GraniteGuardianModel {
         let trimmed = text.trim().to_lowercase();
 
         // Check for <score>Yes</score> format
-        if let Some(start) = trimmed.find("<score>") {
-            if let Some(end) = trimmed.find("</score>") {
-                let score_text = &trimmed[start + 7..end].trim().to_lowercase();
-                return score_text == "yes";
-            }
-        }
+        let score = trimmed
+            .split_once("<score>")
+            .and_then(|(_, rest)| rest.split_once("</score>"))
+            .map(|(score, _)| score);
 
-        // Fallback to simple Yes/No — default to unsafe (fail-closed)
-        match executor::parse_yes_no_text(text) {
+        // Otherwise a simple Yes/No — default to unsafe (fail-closed)
+        match executor::parse_yes_no_text(score.unwrap_or(&trimmed)) {
             Some(v) => v,
             None => {
                 warn!(
@@ -387,6 +385,9 @@ mod tests {
 
         assert!(model.parse_granite_text("<score>Yes</score>"));
         assert!(!model.parse_granite_text("<score>No</score>"));
+        for no_score in ["<score></score>", "<score>?</score>", "</score><score>"] {
+            assert!(model.parse_granite_text(no_score), "{no_score}");
+        }
         assert!(model.parse_granite_text("Yes"));
         assert!(!model.parse_granite_text("No"));
     }

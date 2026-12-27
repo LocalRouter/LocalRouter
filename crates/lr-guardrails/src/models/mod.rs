@@ -20,7 +20,8 @@ const UNPARSEABLE_ANSWER: &str = "unparseable guard answer";
 /// into the flagged categories and a summary of all answers.
 ///
 /// Fails if a check failed and no other one flagged the content: it is not
-/// cleared then.
+/// cleared then. A flag next to a failed check counts whatever its confidence,
+/// so that one below the threshold does not hide the failure.
 fn combine_category_checks<'a>(
     results: impl IntoIterator<Item = (&'a str, Result<Option<FlaggedCategory>, String>)>,
 ) -> Result<(Vec<FlaggedCategory>, String), String> {
@@ -47,6 +48,35 @@ fn combine_category_checks<'a>(
             errors.len(),
             summary.len()
         )),
-        _ => Ok((flagged, summary.join("\n"))),
+        failed => {
+            if failed.is_some() {
+                for category in &mut flagged {
+                    category.confidence = None;
+                }
+            }
+            Ok((flagged, summary.join("\n")))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::safety_model::SafetyCategory;
+
+    #[test]
+    fn a_weak_flag_does_not_hide_a_failed_check() {
+        let flag = || {
+            Ok(Some(FlaggedCategory {
+                category: SafetyCategory::Hate,
+                confidence: Some(0.51),
+                native_label: "hate".into(),
+            }))
+        };
+        let (flagged, _) = combine_category_checks([("a", flag()), ("b", Ok(None))]).unwrap();
+        assert_eq!(flagged[0].confidence, Some(0.51));
+        let failed = Err("down".to_string());
+        let (flagged, _) = combine_category_checks([("a", flag()), ("b", failed)]).unwrap();
+        assert_eq!(flagged[0].confidence, None);
     }
 }
