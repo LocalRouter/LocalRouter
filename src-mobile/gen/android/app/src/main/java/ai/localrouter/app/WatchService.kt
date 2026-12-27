@@ -463,6 +463,11 @@ class WatchService : Service() {
     val details = card.getString("details")
     val more = listOf(note, text, details).filter { !it.isNullOrBlank() }.joinToString("\n")
     val look = lookOf(if (card.isNull("topic")) null else card.getString("topic"))
+    val dialog =
+      open(server, request) {
+        putExtra(EXTRA_KIND, card.getString("kind"))
+        putExtra(EXTRA_REQUEST, card.getString("request_id"))
+      }
     val builder =
       NotificationCompat.Builder(this, APPROVAL_CHANNEL)
         .setSmallIcon(look.icon)
@@ -472,11 +477,7 @@ class WatchService : Service() {
         .setContentText(note ?: text)
         .setSubText(card.getString("server_name"))
         .setStyle(NotificationCompat.BigTextStyle().bigText(more))
-        .setContentIntent(
-          open(server, request) {
-            putExtra(EXTRA_KIND, card.getString("kind"))
-            putExtra(EXTRA_REQUEST, card.getString("request_id"))
-          })
+        .setContentIntent(dialog)
         .setDeleteIntent(send(ACTION_SWIPED, server, request) { putExtra(EXTRA_TAGS, arrayOf(request)) })
         .setOnlyAlertOnce(true)
         .setPriority(NotificationCompat.PRIORITY_HIGH)
@@ -496,15 +497,20 @@ class WatchService : Service() {
     for (i in 0 until actions.length()) {
       val action = actions.getJSONObject(i)
       val answer = action.getString("id")
+      val unlock = action.getBoolean("unlock")
+      // Android before 12 ignores setAuthenticationRequired and would send the
+      // answer from the lock screen. An activity it only opens once unlocked.
       val intent =
-        send(ACTION_ANSWER, server, "$request/$answer") {
-          putExtra(EXTRA_KIND, card.getString("kind"))
-          putExtra(EXTRA_REQUEST, card.getString("request_id"))
-          putExtra(EXTRA_ANSWER, answer)
-        }
+        if (unlock && Build.VERSION.SDK_INT < Build.VERSION_CODES.S) dialog
+        else
+          send(ACTION_ANSWER, server, "$request/$answer") {
+            putExtra(EXTRA_KIND, card.getString("kind"))
+            putExtra(EXTRA_REQUEST, card.getString("request_id"))
+            putExtra(EXTRA_ANSWER, answer)
+          }
       builder.addAction(
         NotificationCompat.Action.Builder(0, action.getString("label"), intent)
-          .setAuthenticationRequired(action.getBoolean("unlock"))
+          .setAuthenticationRequired(unlock)
           .build())
     }
     return builder.build()
