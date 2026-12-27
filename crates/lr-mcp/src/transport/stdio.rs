@@ -162,8 +162,8 @@ impl StdioTransport {
 
         // MCP servers (`npx`, `uvx`, …) live on the host. Inside a Flatpak
         // sandbox they are not on our filesystem at all, so this rewrites the
-        // invocation to proxy through `flatpak-spawn --host`. Outside a
-        // sandbox it is a pass-through.
+        // invocation to proxy through `flatpak-spawn --host`. From a Snap or
+        // AppImage they run without the package's libraries.
         let invocation = sandbox::host_invocation(&command, env, cwd.as_deref());
 
         // Spawn the child process

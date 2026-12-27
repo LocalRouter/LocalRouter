@@ -5,6 +5,7 @@ import { useState, useEffect, useCallback, useRef } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { open } from "@tauri-apps/plugin-shell"
 import { isValidHttpUrl } from "@/utils/url"
+import { usePendingSave } from "@/hooks/use-pending-save"
 import { listenSafe } from "@/hooks/useTauriListener"
 import { GatewayRoutingSettings, GATEWAY_CONFIG_KEY } from "@/components/providers/GatewayRoutingSettings"
 import { EmbeddedEngineTab, isEmbeddedProviderType } from "@/components/providers/EmbeddedEngineTab"
@@ -335,6 +336,8 @@ export function ProvidersPanel({
       await invoke("remove_provider_instance", {
         instanceName: providerToDelete.instance_name,
       })
+      renames.discard()
+      configEdits.discard()
       forgetResourceIcon(`provider:${providerToDelete.instance_name}`)
       toast.success("Provider deleted")
       if (selectedId === providerToDelete.instance_name) {
@@ -397,87 +400,84 @@ export function ProvidersPanel({
 
   // --- Inline edit state for settings tab ---
   const [editName, setEditName] = useState("")
-  const [editConfig, setEditConfig] = useState<Record<string, string>>({})
-  const [configLoading, setConfigLoading] = useState(false)
+  // The whole configuration of a provider: saving replaces it, so a field can
+  // only be changed once the others are known.
+  const [loadedConfig, setLoadedConfig] = useState<{ provider: string; config: Record<string, string> } | null>(null)
+  const [configError, setConfigError] = useState<string | null>(null)
+  const [configAttempt, setConfigAttempt] = useState(0)
+  const configKnown = loadedConfig !== null && loadedConfig.provider === selectedId
+  const editConfig: Record<string, string> = configKnown ? loadedConfig.config : {}
+  // Null once this page is left
+  const selectedIdRef = useRef<string | null>(null)
   const [visibleFields, setVisibleFields] = useState<Set<string>>(new Set())
 
-  // Debounce refs
-  const renameTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const configTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const pendingConfigRef = useRef<Record<string, string> | null>(null)
-
-  // Cleanup debounce timeouts on unmount
-  useEffect(() => {
-    return () => {
-      if (renameTimeoutRef.current) clearTimeout(renameTimeoutRef.current)
-      if (configTimeoutRef.current) clearTimeout(configTimeoutRef.current)
+  // Edits by the name of the provider they were made to
+  const configEdits = usePendingSave<{ type: string; config: Record<string, string> }>(500, async (instanceName, { type, config }) => {
+    try {
+      await invoke("update_provider_instance", { instanceName, providerType: type, config })
+      void discoverResourceIcon(`provider:${instanceName}`, config.base_url)
+      toast.success("Provider updated")
+      loadProvidersOnly()
+    } catch (error) {
+      toast.error(`Failed to update provider: ${error}`)
+      throw error
     }
-  }, [])
+  })
+  const renames = usePendingSave<string>(500, async (instanceName, newName) => {
+    try {
+      // A change under the old name comes first.
+      await configEdits.flush().catch(() => {})
+      await invoke("rename_provider_instance", { instanceName, newName })
+      renameResourceIcon(`provider:${instanceName}`, `provider:${newName}`)
+      toast.success("Provider renamed")
+      await loadProvidersOnly()
+      if (selectedIdRef.current !== instanceName) return
+      skipTabResetRef.current = true
+      onSelect(newName)
+    } catch (error) {
+      toast.error(`Failed to rename: ${error}`)
+      throw error
+    }
+  })
+
+  // Leaving a provider, or this page
+  useEffect(() => {
+    selectedIdRef.current = selectedId
+    return () => {
+      selectedIdRef.current = null
+      renames.flush().catch(() => {})
+      configEdits.flush().catch(() => {})
+    }
+  }, [selectedId, renames, configEdits])
 
   // Load config when switching to settings tab or selecting a different provider
   useEffect(() => {
-    if ((detailTab === "settings" || detailTab === "engine" || detailTab === "models") && selectedId) {
-      setConfigLoading(true)
-      setVisibleFields(new Set())
-      setEditName(selectedId)
-      invoke<Record<string, string>>("get_provider_config", { instanceName: selectedId })
-        .then((config) => setEditConfig(config))
-        .catch(() => setEditConfig({}))
-        .finally(() => setConfigLoading(false))
-    }
-  }, [detailTab, selectedId])
+    if (!(detailTab === "settings" || detailTab === "engine" || detailTab === "models") || !selectedId) return
+    let cancelled = false
+    setLoadedConfig(null)
+    setConfigError(null)
+    setVisibleFields(new Set())
+    setEditName(selectedId)
+    configEdits.flush().catch(() => {})
+      .then(() => invoke<Record<string, string>>("get_provider_config", { instanceName: selectedId }))
+      .then((config) => { if (!cancelled) setLoadedConfig({ provider: selectedId, config }) })
+      .catch((error) => { if (!cancelled) setConfigError(String(error)) })
+    return () => { cancelled = true }
+  }, [detailTab, selectedId, configAttempt, configEdits])
 
-  // Debounced rename
-  const debouncedRename = useCallback((newName: string) => {
+  const debouncedRename = (newName: string) => {
     if (!selectedProvider) return
-    if (renameTimeoutRef.current) clearTimeout(renameTimeoutRef.current)
-    renameTimeoutRef.current = setTimeout(async () => {
-      const trimmed = newName.trim()
-      if (!trimmed || trimmed === selectedProvider.instance_name) return
-      try {
-        await invoke("rename_provider_instance", {
-          instanceName: selectedProvider.instance_name,
-          newName: trimmed,
-        })
-        renameResourceIcon(`provider:${selectedProvider.instance_name}`, `provider:${trimmed}`)
-        toast.success("Provider renamed")
-        await loadProvidersOnly()
-        skipTabResetRef.current = true
-        onSelect(trimmed)
-      } catch (error) {
-        toast.error(`Failed to rename: ${error}`)
-      }
-    }, 500)
-  }, [selectedProvider, onSelect])
-
-  // Debounced config update
-  const debouncedConfigUpdate = useCallback((updatedConfig: Record<string, string>) => {
-    if (!selectedProvider) return
-    pendingConfigRef.current = updatedConfig
-    if (configTimeoutRef.current) clearTimeout(configTimeoutRef.current)
-    configTimeoutRef.current = setTimeout(async () => {
-      const config = pendingConfigRef.current
-      pendingConfigRef.current = null
-      if (!config) return
-      try {
-        await invoke("update_provider_instance", {
-          instanceName: selectedProvider.instance_name,
-          providerType: selectedProvider.provider_type,
-          config,
-        })
-        void discoverResourceIcon(`provider:${selectedProvider.instance_name}`, config.base_url)
-        toast.success("Provider updated")
-        loadProvidersOnly()
-      } catch (error) {
-        toast.error(`Failed to update provider: ${error}`)
-      }
-    }, 500)
-  }, [selectedProvider])
+    const trimmed = newName.trim()
+    if (trimmed && trimmed !== selectedProvider.instance_name) renames.add(selectedProvider.instance_name, trimmed)
+    else renames.discard()
+  }
 
   const handleConfigFieldChange = (key: string, value: string) => {
-    const updated = { ...editConfig, [key]: value }
-    setEditConfig(updated)
-    debouncedConfigUpdate(updated)
+    if (!selectedProvider || !configKnown) return
+    const { instance_name, provider_type } = selectedProvider
+    const config = { ...editConfig, [key]: value }
+    setLoadedConfig({ provider: instance_name, config })
+    configEdits.add(instance_name, { type: provider_type, config })
   }
 
   const toggleFieldVisibility = (key: string) => {
@@ -573,6 +573,7 @@ export function ProvidersPanel({
                         discoveryValue={editConfig[MODEL_DISCOVERY_KEY]}
                         initialSearch={initialModelSearch ?? undefined}
                         onDiscoveryChange={(on) => handleConfigFieldChange(MODEL_DISCOVERY_KEY, on ? "true" : "false")}
+                        discoveryDisabled={!configKnown}
                       />
                     </TabsContent>
                   )}
@@ -948,7 +949,7 @@ export function ProvidersPanel({
 
                   <TabsContent value="settings">
                     <div className="space-y-6">
-                      <ProviderPrivacySettings instanceName={selectedId ?? ""} key={selectedId} value={editConfig[PRIVACY_ATTESTATION_KEY] || ""} disabled={configLoading} onChange={value => handleConfigFieldChange(PRIVACY_ATTESTATION_KEY,value)} />
+                      <ProviderPrivacySettings instanceName={selectedId ?? ""} key={selectedId} value={editConfig[PRIVACY_ATTESTATION_KEY] || ""} disabled={!configKnown} onChange={value => handleConfigFieldChange(PRIVACY_ATTESTATION_KEY,value)} />
                       {/* Inline Edit Fields */}
                       {selectedTypeForEdit && (
                         <Card>
@@ -959,7 +960,7 @@ export function ProvidersPanel({
                             </CardDescription>
                           </CardHeader>
                           <CardContent className="space-y-4">
-                            {configLoading ? (
+                            {!configKnown && !configError ? (
                               <div className="flex items-center gap-2 text-muted-foreground">
                                 <Loader2 className="h-4 w-4 animate-spin" />
                                 <span>Loading configuration...</span>
@@ -979,8 +980,16 @@ export function ProvidersPanel({
                                   />
                                 </div>
 
+                                {!configKnown && (
+                                  <div role="alert" className="space-y-2 rounded-md border border-destructive/40 p-3 text-sm">
+                                    <p>The configuration cannot be read, so it cannot be changed here.</p>
+                                    <p className="break-words text-xs text-muted-foreground">{configError}</p>
+                                    <Button variant="outline" size="sm" onClick={() => setConfigAttempt((n) => n + 1)}>Try again</Button>
+                                  </div>
+                                )}
+
                                 {/* Dynamic Parameter Fields */}
-                                {selectedTypeForEdit.setup_parameters
+                                {configKnown && selectedTypeForEdit.setup_parameters
                                   .filter((param) => param.param_type !== "oauth" && param.key !== MODEL_DISCOVERY_KEY)
                                   .map((param) => {
                                     if (param.key === GATEWAY_CONFIG_KEY) {
@@ -1020,7 +1029,7 @@ export function ProvidersPanel({
                                           <Textarea
                                             placeholder={"X-Api-Version: 2024-01-01\nX-Tenant-Id: acme"}
                                             value={editConfig[param.key] || ""}
-                                            onChange={(e) => setEditConfig({ ...editConfig, [param.key]: e.target.value })}
+                                            onChange={(e) => setLoadedConfig({ provider: selectedProvider.instance_name, config: { ...editConfig, [param.key]: e.target.value } })}
                                             onBlur={(e) => handleConfigFieldChange(param.key, e.target.value)}
                                             rows={3}
                                             className="font-mono text-xs"

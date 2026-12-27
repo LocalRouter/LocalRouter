@@ -104,7 +104,7 @@ tokens**. **Create token** offers **Full control**, **Read-only** (`read` and
 | `read` | See settings and status, without credentials or traffic. Every token has it. |
 | `monitor` | See recorded traffic, logs, metrics and usage. |
 | `configuration` | Change clients, routing, MCP servers, skills and settings. |
-| `providers` | Change providers, their credentials and models. Credentials can be written, not read, so changing where a stored key is sent also needs `secrets`. Choosing the program of a local engine needs `manage`. |
+| `providers` | Change providers, their credentials and models. Credentials can be written, not read, so changing where a stored key is sent also needs `secrets`. The settings form of an existing provider needs `secrets` too, because it saves the whole configuration. Choosing the program of a local engine needs `manage`. |
 | `intercept` | Answer approval requests. |
 | `manage` | Run programs on the server's machine, change the machine, and manage remote control. Adding or enabling MCP servers, skills and coding agents, installing local engines, and setting up a client's proxy need it. |
 | `secrets` | Reveal API keys and other credentials in plain text. |

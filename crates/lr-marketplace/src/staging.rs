@@ -399,6 +399,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_files_of_a_listed_skill_are_previewed() {
+        let data = tempfile::tempdir().unwrap();
+        let long = "x".repeat(300 * 1024);
+        let base = serve(&[
+            ("/SKILL.md", 200, MANIFEST_V1),
+            ("/scripts/run.sh", 200, "run"),
+            ("/long.txt", 200, &long),
+            ("/tool.bin", 200, "a\0b"),
+            ("/secret", 200, "not listed"),
+        ])
+        .await;
+        let mut service = service(data.path(), &base);
+        service
+            .skill_sources_client
+            .set_sources(vec![lr_config::MarketplaceSkillSource {
+                repo_url: "https://github.com/example/skills".to_string(),
+                branch: "main".to_string(),
+                path: String::new(),
+                label: "Source".to_string(),
+            }]);
+        service.cache.get_mut().cache_skills(
+            "https://github.com/example/skills".to_string(),
+            vec![SkillListing {
+                files: ["scripts/run.sh", "long.txt", "tool.bin"]
+                    .map(|path| crate::types::SkillFileInfo {
+                        path: path.to_string(),
+                        url: format!("{base}/{path}"),
+                    })
+                    .to_vec(),
+                ..listing(&base)
+            }],
+        );
+        let url = format!("{base}/SKILL.md");
+        let preview = |path: &'static str| service.preview_skill_file("example", &url, path);
+
+        assert_eq!(preview("SKILL.md").await.unwrap().content, MANIFEST_V1);
+        assert_eq!(
+            preview("scripts/run.sh").await.unwrap(),
+            crate::types::SkillFilePreview {
+                content: "run".to_string(),
+                truncated: false
+            }
+        );
+        let long = preview("long.txt").await.unwrap();
+        assert!(long.truncated);
+        assert_eq!(long.content.len(), 256 * 1024);
+
+        assert!(preview("tool.bin").await.is_err());
+        assert!(preview("secret").await.is_err());
+        assert!(preview("../secret").await.is_err());
+        for (name, url) in [
+            ("other", url.clone()),
+            ("example", format!("{base}/secret")),
+        ] {
+            assert!(service
+                .preview_skill_file(name, &url, "SKILL.md")
+                .await
+                .is_err());
+        }
+    }
+
+    #[tokio::test]
     async fn install_is_promoted_and_staging_is_emptied() {
         let data = tempfile::tempdir().unwrap();
         let base = serve(&[

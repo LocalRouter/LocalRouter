@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useEffect, useState, useSyncExternalStore } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { open } from "@tauri-apps/plugin-shell"
 import { toast } from "sonner"
@@ -9,6 +9,7 @@ import { Badge } from "@/components/ui/Badge"
 import { Button } from "@/components/ui/Button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/Card"
 import { Input } from "@/components/ui/Input"
+import { createHfAccountStore, SIGNED_OUT } from "@/utils/hf-account"
 import type {
   HfAccount,
   HfSignInStart,
@@ -18,35 +19,28 @@ import type {
 } from "@/types/tauri-commands"
 
 const TOKENS_URL = "https://huggingface.co/settings/tokens"
-const POLL_MS = 1500
 
-/**
- * The account is shared by every Local Embedded provider. It is fetched once
- * per session (the backend asks Hugging Face who the token belongs to) and
- * refreshed only after the user changes it.
- */
-let cachedAccount: HfAccount | null = null
-const subscribers = new Set<(a: HfAccount) => void>()
+const store = createHfAccountStore(
+  {
+    account: () => invoke<HfAccount>("local_models_hf_account"),
+    startSignIn: () => invoke<HfSignInStart>("local_models_hf_sign_in"),
+    pollSignIn: (flowId) =>
+      invoke<HfSignInStatus>("local_models_hf_sign_in_poll", { flowId } satisfies LocalModelsHfSignInFlowParams),
+    cancelSignIn: (flowId) =>
+      invoke("local_models_hf_sign_in_cancel", { flowId } satisfies LocalModelsHfSignInFlowParams),
+    openBrowser: open,
+  },
+  {
+    onSignedIn: (account) =>
+      toast.success(account.username ? `Signed in to Hugging Face as ${account.username}` : "Signed in to Hugging Face"),
+    onError: (message) => toast.error(message),
+  },
+)
 
-function publish(account: HfAccount) {
-  cachedAccount = account
-  subscribers.forEach((fn) => fn(account))
-}
-
+/** The account may change elsewhere: each card that opens asks for it again. */
 function useHfAccount() {
-  const [account, setAccount] = useState<HfAccount | null>(cachedAccount)
-  useEffect(() => {
-    subscribers.add(setAccount)
-    if (!cachedAccount) {
-      invoke<HfAccount>("local_models_hf_account")
-        .then(publish)
-        .catch(() => publish({ signed_in: false, method: null, username: null, expires_at: null }))
-    }
-    return () => {
-      subscribers.delete(setAccount)
-    }
-  }, [])
-  return account
+  useEffect(() => void store.check(), [])
+  return useSyncExternalStore(store.subscribe, store.get, store.get)
 }
 
 function formatExpiry(unixSecs: number): string {
@@ -60,70 +54,17 @@ interface HuggingFaceAccountCardProps {
 
 /** Hugging Face sign-in: browser OAuth or a pasted access token. */
 export function HuggingFaceAccountCard({ description }: HuggingFaceAccountCardProps) {
-  const account = useHfAccount()
-  const [flowId, setFlowId] = useState<string | null>(null)
-  const [authUrl, setAuthUrl] = useState<string | null>(null)
+  const { account, checkFailed, signIn } = useHfAccount()
   const [showToken, setShowToken] = useState(false)
   const [tokenVisible, setTokenVisible] = useState(false)
   const [token, setToken] = useState("")
   const [saving, setSaving] = useState(false)
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const [checking, setChecking] = useState(false)
 
-  const stopPolling = useCallback(() => {
-    if (pollRef.current) clearInterval(pollRef.current)
-    pollRef.current = null
-  }, [])
-
-  useEffect(() => stopPolling, [stopPolling])
-
-  const signIn = async () => {
-    try {
-      const start = await invoke<HfSignInStart>("local_models_hf_sign_in")
-      setFlowId(start.flow_id)
-      setAuthUrl(start.auth_url)
-      await open(start.auth_url)
-      stopPolling()
-      pollRef.current = setInterval(async () => {
-        try {
-          const status = await invoke<HfSignInStatus>("local_models_hf_sign_in_poll", {
-            flowId: start.flow_id,
-          } satisfies LocalModelsHfSignInFlowParams)
-          if (status.state === "pending") return
-          stopPolling()
-          setFlowId(null)
-          if (status.state === "success" && status.account) {
-            publish(status.account)
-            toast.success(
-              status.account.username
-                ? `Signed in to Hugging Face as ${status.account.username}`
-                : "Signed in to Hugging Face",
-            )
-          } else if (status.state === "error") {
-            toast.error(`Hugging Face sign-in failed: ${status.message ?? "unknown error"}`)
-          } else if (status.state === "timeout") {
-            toast.error("Hugging Face sign-in timed out")
-          }
-        } catch (err) {
-          stopPolling()
-          setFlowId(null)
-          toast.error(`Hugging Face sign-in failed: ${err}`)
-        }
-      }, POLL_MS)
-    } catch (err) {
-      setFlowId(null)
-      toast.error(`Could not start Hugging Face sign-in: ${err}`)
-    }
-  }
-
-  const cancelSignIn = async () => {
-    stopPolling()
-    const id = flowId
-    setFlowId(null)
-    if (id) {
-      await invoke("local_models_hf_sign_in_cancel", {
-        flowId: id,
-      } satisfies LocalModelsHfSignInFlowParams).catch(() => {})
-    }
+  const checkAgain = async () => {
+    setChecking(true)
+    await store.check()
+    setChecking(false)
   }
 
   const saveToken = async () => {
@@ -132,7 +73,7 @@ export function HuggingFaceAccountCard({ description }: HuggingFaceAccountCardPr
       const acct = await invoke<HfAccount>("local_models_hf_set_token", {
         token: token.trim(),
       } satisfies LocalModelsHfSetTokenParams)
-      publish(acct)
+      store.publish(acct)
       setToken("")
       setShowToken(false)
       toast.success(acct.username ? `Token saved for ${acct.username}` : "Token saved")
@@ -146,7 +87,7 @@ export function HuggingFaceAccountCard({ description }: HuggingFaceAccountCardPr
   const signOut = async () => {
     try {
       await invoke("local_models_hf_sign_out")
-      publish({ signed_in: false, method: null, username: null, expires_at: null })
+      store.publish(SIGNED_OUT)
       toast.success("Signed out of Hugging Face")
     } catch (err) {
       toast.error(`Could not sign out: ${err}`)
@@ -163,7 +104,16 @@ export function HuggingFaceAccountCard({ description }: HuggingFaceAccountCardPr
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-3">
-        {account === null ? (
+        {checkFailed && (
+          <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-destructive">
+            <span>Could not check the account.</span>
+            <Button variant="outline" size="sm" onClick={checkAgain} disabled={checking}>
+              {checking && <Loader2 className="mr-1 h-4 w-4 animate-spin" />}
+              Try again
+            </Button>
+          </div>
+        )}
+        {account === null ? !checkFailed && (
           <div className="flex items-center gap-2 text-sm text-muted-foreground">
             <Loader2 className="h-4 w-4 animate-spin" /> Checking…
           </div>
@@ -189,19 +139,19 @@ export function HuggingFaceAccountCard({ description }: HuggingFaceAccountCardPr
         ) : (
           <div className="space-y-3">
             <div className="flex flex-wrap items-center gap-2">
-              {flowId ? (
+              {signIn ? (
                 <>
                   <span className="flex items-center gap-2 text-sm text-muted-foreground">
                     <Loader2 className="h-4 w-4 animate-spin" />
                     Finish signing in in your browser…
                   </span>
-                  <Button variant="outline" size="sm" onClick={cancelSignIn}>
+                  <Button variant="outline" size="sm" onClick={() => void store.cancelSignIn()}>
                     Cancel
                   </Button>
                 </>
               ) : (
                 <>
-                  <Button size="sm" onClick={signIn}>
+                  <Button size="sm" onClick={() => void store.signIn()}>
                     <LogIn className="mr-1 h-4 w-4" />
                     Sign in with Hugging Face
                   </Button>
@@ -212,8 +162,8 @@ export function HuggingFaceAccountCard({ description }: HuggingFaceAccountCardPr
                 </>
               )}
             </div>
-            {flowId && <SignInReturn authUrl={authUrl} />}
-            {showToken && !flowId && (
+            {signIn && <SignInReturn authUrl={signIn.auth_url} />}
+            {showToken && !signIn && (
               <div className="space-y-2">
                 <div className="flex items-center gap-2">
                   <div className="relative flex-1">

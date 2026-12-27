@@ -169,6 +169,47 @@ impl ConfigManager {
         Ok(manager)
     }
 
+    /// Read the configuration at the default location without owning it; see
+    /// [`Self::open_path`].
+    pub async fn open() -> AppResult<Self> {
+        Self::open_path(lr_utils::paths::config_file()?).await
+    }
+
+    /// Read the configuration for a process that does not run the server.
+    ///
+    /// Reading never changes a file: where [`Self::load_from_path`] restores
+    /// a backup over content it cannot use, this returns the error, because
+    /// the user may be editing the file and the server that owns it still
+    /// runs on its settings. A missing file means the defaults. Changes can
+    /// be made and saved as usual.
+    pub async fn open_path(path: PathBuf) -> AppResult<Self> {
+        let bytes = match tokio::fs::read(&path).await {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::new(AppConfig::default(), path));
+            }
+            Err(e) => {
+                return Err(AppError::Config(format!(
+                    "Failed to read configuration file: {}",
+                    e
+                )))
+            }
+        };
+        // Caught while an editor rewrites it, not every setting at its default.
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            return Err(AppError::Config(format!(
+                "Configuration file {:?} is empty",
+                path
+            )));
+        }
+        let manager = Self::new(storage::parse_config_bytes(&bytes)?, path);
+        manager
+            .reload_gate
+            .lock()
+            .record_synced(content_hash(&bytes));
+        Ok(manager)
+    }
+
     /// Record the file's current content as the one the running configuration
     /// corresponds to, unless something already is. Without this, the first
     /// file event after startup would look like an outside edit.

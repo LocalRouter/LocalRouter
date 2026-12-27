@@ -2,6 +2,8 @@ import { useState, useEffect, useMemo, useCallback, useRef } from "react"
 // DEPRECATED: Route unused - Strategy mode hidden
 import { RefreshCw, Users, /* Route, */ Zap, Settings2, ChevronDown, ChevronRight, MessageSquare, ImageIcon, Hash, Volume2, Mic, Scale, Loader2, ChevronsUpDown, Check, Search, AlertTriangle } from "lucide-react"
 import { invoke } from "@tauri-apps/api/core"
+import { listenSafe } from "@/hooks/useTauriListener"
+import { requestedClient } from "../initial-selection"
 import { useIncrementalModels } from "@/hooks/useIncrementalModels"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/Card"
@@ -327,6 +329,7 @@ export function LlmTab({ initialReplay, initialMode, initialProvider, initialCli
 
   // Client mode state
   const [clients, setClients] = useState<Client[]>([])
+  const [clientsLoaded, setClientsLoaded] = useState(false)
   const [selectedClientId, setSelectedClientId] = useState<string>("")
   const [clientCredential, setClientCredential] = useState<{ clientId: string; secret: string } | null>(null)
   // Never reuse the previous client's credential while the next lookup is pending.
@@ -380,6 +383,7 @@ export function LlmTab({ initialReplay, initialMode, initialProvider, initialCli
         ])
 
         setClients(clientsList.filter(c => c.enabled))
+        setClientsLoaded(true)
         // DEPRECATED: setStrategies(strategiesList)
         setProviders(providersList.filter(p => p.enabled))
 
@@ -401,18 +405,20 @@ export function LlmTab({ initialReplay, initialMode, initialProvider, initialCli
       }
     }
     init()
+
+    // Follow which clients are enabled
+    const lClients = listenSafe("clients-changed", () => {
+      invoke<Client[]>("list_clients").then(list => setClients(list.filter(c => c.enabled))).catch(() => {})
+    })
+    return () => lClients.cleanup()
   }, [])
 
-  // Apply initial client ID once clients are loaded (needs id lookup from client_id)
+  // Never keep another client than the one asked for
+  const requestedClientId = requestedClient(clients, initialClientId)
   useEffect(() => {
-    if (initialClientId && clients.length > 0) {
-      const match = clients.find(c => c.client_id === initialClientId)
-      if (match) {
-        setSelectedClientId(match.id)
-      }
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initialClientId, clients.length])
+    if (requestedClientId !== null) setSelectedClientId(requestedClientId)
+  }, [requestedClientId, initialClientId])
+  const clientUnavailable = clientsLoaded && mode === "client" && !baseUrlOverride && requestedClientId === "" && !selectedClientId
 
   // Fetch client API key when client changes
   useEffect(() => {
@@ -784,8 +790,15 @@ export function LlmTab({ initialReplay, initialMode, initialProvider, initialCli
                 </div>
               )}
 
+              {clientUnavailable && (
+                <p role="status" className="flex items-center gap-1.5 text-sm text-muted-foreground">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+                  This client is disabled or no longer exists. Enable it to try it out.
+                </p>
+              )}
+
               {/* Model selector */}
-              {activeSubtab !== "search" && activeSubtab !== "documents" && activeSubtab !== "ocr" && activeSubtab !== "rerank" && activeSubtab !== "videos" && activeSubtab !== "realtime" && (<div className="space-y-1.5">
+              {!clientUnavailable && activeSubtab !== "search" && activeSubtab !== "documents" && activeSubtab !== "ocr" && activeSubtab !== "rerank" && activeSubtab !== "videos" && activeSubtab !== "realtime" && (<div className="space-y-1.5">
                 <Label className="text-sm">Model</Label>
                 <div className="flex items-center gap-2">
                   <ModelCombobox

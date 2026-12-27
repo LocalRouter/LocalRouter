@@ -11,8 +11,8 @@ use lr_core_macros::command;
 use lr_marketplace::{
     install_popup::{InstallAction, PendingInstallInfo},
     types::{
-        InstalledServer, InstalledSkill, McpInstallConfig, McpServerListing, SkillListing,
-        MCP_REGISTRY_SOURCE_ID,
+        InstalledServer, InstalledSkill, McpInstallConfig, McpServerListing, SkillFilePreview,
+        SkillListing, MCP_REGISTRY_SOURCE_ID,
     },
     MarketplaceService,
 };
@@ -358,6 +358,29 @@ pub async fn marketplace_search_skills(
         .map_err(|e| e.to_string())
 }
 
+/// Read one file of a listed skill before installing it
+#[command]
+pub async fn marketplace_preview_skill_file(
+    source_url: String,
+    skill_name: String,
+    path: String,
+    marketplace_service: State<'_, Option<Arc<MarketplaceService>>>,
+) -> Result<SkillFilePreview, String> {
+    let service = marketplace_service
+        .inner()
+        .as_ref()
+        .ok_or_else(|| "Marketplace service not initialized".to_string())?;
+
+    if !service.is_skills_enabled() {
+        return Err("Skills marketplace is not enabled".to_string());
+    }
+
+    service
+        .preview_skill_file(&skill_name, &source_url, &path)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 // ============================================================================
 // Install Commands (Direct - for UI, not AI)
 // ============================================================================
@@ -450,16 +473,10 @@ pub async fn marketplace_install_skill_direct(
         .as_ref()
         .ok_or_else(|| "Marketplace service not initialized".to_string())?;
 
-    // Search for the skill to get full listing
-    let results = service
-        .search_skills(Some(&skill_name), None)
+    let listing = service
+        .find_skill(&skill_name, &source_url)
         .await
         .map_err(|e| e.to_string())?;
-
-    let listing = results
-        .into_iter()
-        .find(|s| s.name == skill_name && s.skill_md_url == source_url)
-        .ok_or_else(|| format!("Skill '{}' not found", skill_name))?;
 
     // Reuse the same confinement, HTTP status checks, and download limits as
     // AI-triggered installs instead of writing untrusted listing paths here.

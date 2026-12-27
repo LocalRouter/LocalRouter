@@ -1,5 +1,5 @@
 
-import { useState, useEffect, useRef, useCallback } from "react"
+import { useState, useEffect } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { toast } from "sonner"
 import { Loader2, Unlink } from "lucide-react"
@@ -18,6 +18,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog"
+import { usePendingSave } from "@/hooks/use-pending-save"
 import { CLIENT_TEMPLATES } from "@/components/client/ClientTemplates"
 import ServiceIcon from "@/components/ServiceIcon"
 import type { SetClientTemplateParams } from "@/types/tauri-commands"
@@ -44,63 +45,39 @@ export function ClientSettingsTab({ client, onUpdate, onDelete }: SettingsTabPro
   const [showRotateDialog, setShowRotateDialog] = useState(false)
   const [rotating, setRotating] = useState(false)
 
-  // Debounce ref for name updates
-  const nameTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // Typed names, by the client they are for
+  const names = usePendingSave<string>(500, async (clientId, newName) => {
+    setSaving(true)
+    try {
+      await invoke("update_client_name", { clientId, name: newName })
+      toast.success("Client name updated")
+      onUpdate()
+    } catch (error) {
+      console.error("Failed to update client:", error)
+      toast.error("Failed to update client")
+      throw error
+    } finally {
+      setSaving(false)
+    }
+  })
 
   const template = client.template_id
     ? CLIENT_TEMPLATES.find(t => t.id === client.template_id) || null
     : null
 
-  // Sync name state when the selected client changes — and drop any pending
-  // debounced save from the previous client so its timer can't fire and
-  // clobber the freshly-loaded name.
-  useEffect(() => {
-    if (nameTimeoutRef.current) {
-      clearTimeout(nameTimeoutRef.current)
-      nameTimeoutRef.current = null
-    }
-    setName(client.name)
-    setSaving(false)
-  }, [client.client_id, client.name])
+  // The name of a client that is left is saved at once.
+  useEffect(() => () => { names.flush().catch(() => {}) }, [client.client_id, names])
 
-  // Cleanup timeout on unmount
+  // Show the saved name, unless a newer one is being typed.
   useEffect(() => {
-    return () => {
-      if (nameTimeoutRef.current) {
-        clearTimeout(nameTimeoutRef.current)
-      }
-    }
-  }, [])
+    setName(names.pending(client.client_id) ?? client.name)
+  }, [client.client_id, client.name, names])
 
-  // Debounced name save
-  const handleNameChange = useCallback((newName: string) => {
+  const handleNameChange = (newName: string) => {
     setName(newName)
-
-    // Clear existing timeout
-    if (nameTimeoutRef.current) {
-      clearTimeout(nameTimeoutRef.current)
-    }
-
-    // Debounce the save
-    nameTimeoutRef.current = setTimeout(async () => {
-      if (newName === client.name || !newName.trim()) return
-
-      try {
-        setSaving(true)
-        await invoke("update_client_name", {
-          clientId: client.client_id,
-          name: newName,
-        })
-        toast.success("Client name updated")
-        onUpdate()
-      } catch (error) {
-        console.error("Failed to update client:", error)
-        toast.error("Failed to update client")
-      } finally {
-        setSaving(false)
-      }
-    }, 500)
-  }, [client.name, client.client_id, onUpdate])
+    if (newName.trim() && newName !== client.name) names.add(client.client_id, newName)
+    else names.discard()
+  }
 
   const handleToggleEnabled = async () => {
     try {
@@ -148,6 +125,7 @@ export function ClientSettingsTab({ client, onUpdate, onDelete }: SettingsTabPro
   const handleDeleteConfirm = async () => {
     try {
       await invoke("delete_client", { clientId: client.client_id })
+      names.discard()
       toast.success("Client deleted")
       onDelete()
     } catch (error) {

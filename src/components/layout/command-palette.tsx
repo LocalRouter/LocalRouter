@@ -6,7 +6,6 @@ import {
   LayoutDashboard,
   Users,
   Settings,
-
   Cpu,
   RefreshCw,
   Plus,
@@ -14,6 +13,7 @@ import {
   ScrollText,
   Info,
   ServerCog,
+  Zap,
 } from "lucide-react"
 import { ProvidersIcon, McpIcon, SkillsIcon, CodingAgentsIcon } from "@/components/icons/category-icons"
 import { FEATURES } from "@/constants/features"
@@ -31,6 +31,7 @@ import { serverConnection, useServerConnection } from "@/hooks/useServerConnecti
 import { isDesktopApp } from "@/lib/host"
 import { ServerKindIcon, serverSubtitle } from "@/components/servers/server-status"
 import type { View } from "./sidebar"
+import { shortcutLabel } from "./view-shortcuts"
 import { MCP_SERVER_TEMPLATES } from "@/components/mcp/McpServerTemplates"
 import { CLIENT_TEMPLATES } from "@/components/client/ClientTemplates"
 
@@ -108,62 +109,66 @@ export function CommandPalette({
           >
             <LayoutDashboard className="mr-2 h-4 w-4" />
             <span>Dashboard</span>
-            <CommandShortcut>⌘1</CommandShortcut>
+            <CommandShortcut>{shortcutLabel('dashboard')}</CommandShortcut>
           </CommandItem>
           <CommandItem
             onSelect={() => runCommand(() => onViewChange('clients'))}
           >
             <Users className="mr-2 h-4 w-4" />
             <span>Clients</span>
-            <CommandShortcut>⌘2</CommandShortcut>
+            <CommandShortcut>{shortcutLabel('clients')}</CommandShortcut>
           </CommandItem>
           <CommandItem
             onSelect={() => runCommand(() => onViewChange('resources'))}
           >
             <ProvidersIcon className="mr-2 h-4 w-4" />
             <span>LLM Provider</span>
-            <CommandShortcut>⌘3</CommandShortcut>
+            <CommandShortcut>{shortcutLabel('resources')}</CommandShortcut>
           </CommandItem>
           <CommandItem
             onSelect={() => runCommand(() => onViewChange('mcp-servers'))}
           >
             <McpIcon className="mr-2 h-4 w-4" />
             <span>MCP Servers</span>
-            <CommandShortcut>⌘4</CommandShortcut>
+            <CommandShortcut>{shortcutLabel('mcp-servers')}</CommandShortcut>
           </CommandItem>
           <CommandItem
             onSelect={() => runCommand(() => onViewChange('skills'))}
           >
             <SkillsIcon className="mr-2 h-4 w-4" />
             <span>Skills</span>
-            <CommandShortcut>⌘5</CommandShortcut>
           </CommandItem>
           {!serverOnPhone && <CommandItem
             onSelect={() => runCommand(() => onViewChange('coding-agents'))}
           >
             <CodingAgentsIcon className="mr-2 h-4 w-4" />
             <span>Coding Agents</span>
-            <CommandShortcut>⌘6</CommandShortcut>
           </CommandItem>}
+          <CommandItem
+            onSelect={() => runCommand(() => onViewChange('optimize-overview'))}
+          >
+            <Zap className="mr-2 h-4 w-4" />
+            <span>Optimize</span>
+            <CommandShortcut>{shortcutLabel('optimize-overview')}</CommandShortcut>
+          </CommandItem>
           <CommandItem
             onSelect={() => runCommand(() => onViewChange('guardrails'))}
           >
             <FEATURES.guardrails.icon className="mr-2 h-4 w-4" />
             <span>GuardRails</span>
-            <CommandShortcut>⌘7</CommandShortcut>
           </CommandItem>
           <CommandItem
             onSelect={() => runCommand(() => onViewChange('decision-routing'))}
           >
             <FEATURES.routing.icon className="mr-2 h-4 w-4" />
             <span>Decision Routing</span>
-            <CommandShortcut>⌘8</CommandShortcut>
           </CommandItem>
           <CommandItem
             onSelect={() => runCommand(() => onViewChange('settings'))}
           >
             <Settings className="mr-2 h-4 w-4" />
             <span>Settings</span>
+            <CommandShortcut>{shortcutLabel('settings')}</CommandShortcut>
           </CommandItem>
         </CommandGroup>
 

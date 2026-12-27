@@ -23,71 +23,10 @@ import { APPROVAL_TYPES } from "@/constants/approval-types"
 import { FEATURES } from "@/constants/features"
 import { isValidHttpUrl } from "@/utils/url"
 import { categoryActionLabel } from "@/components/permissions/CategoryActionButton"
+import { getRequestType, isLongValue, isToolRequest, parseArguments, rawArguments, type RequestType } from "@/utils/approval-request"
 import type { DecodedSecretJwt, SafetyVerdict, CategoryActionRequired, SecretFindingSummary, PushEventApprovalDetails, RequestPreview } from "@/types/tauri-commands"
 
 export type ApprovalAction = "deny" | "deny_session" | "deny_always" | "block_categories" | "allow_once" | "redact_once" | "replace_secrets" | "allow_session" | "allow_1_minute" | "allow_1_hour" | "allow_permanent" | "allow_categories" | "deny_1_hour" | "disable_client"
-
-export type RequestType = "marketplace" | "skill" | "model" | "tool" | "guardrail" | "free_tier_fallback" | "auto_router" | "secret_scan" | "push_event"
-
-/** Determine request type from server/tool names */
-export function getRequestType(details: {
-  server_name: string
-  tool_name: string
-  is_model_request?: boolean
-  is_guardrail_request?: boolean
-  is_free_tier_fallback?: boolean
-  is_auto_router_request?: boolean
-  is_secret_scan_request?: boolean
-  is_push_event_request?: boolean
-}): RequestType {
-  if (details.is_push_event_request) {
-    return "push_event"
-  }
-  if (details.is_secret_scan_request) {
-    return "secret_scan"
-  }
-  if (details.is_auto_router_request) {
-    return "auto_router"
-  }
-  if (details.is_free_tier_fallback) {
-    return "free_tier_fallback"
-  }
-  if (details.is_guardrail_request) {
-    return "guardrail"
-  }
-  if (
-    details.server_name.toLowerCase().includes("marketplace") ||
-    details.tool_name.toLowerCase().includes("marketplace")
-  ) {
-    return "marketplace"
-  }
-  if (
-    details.tool_name.startsWith("skill_") ||
-    details.tool_name.startsWith("Skill") ||
-    details.server_name.toLowerCase().includes("skill")
-  ) {
-    return "skill"
-  }
-  if (details.is_model_request) {
-    return "model"
-  }
-  return "tool"
-}
-
-/** Parse JSON arguments into key-value pairs for display */
-export function parseArguments(jsonStr: string): { key: string; value: string }[] {
-  if (!jsonStr || jsonStr === "{}") return []
-  try {
-    const obj = JSON.parse(jsonStr)
-    if (typeof obj !== "object" || obj === null) return []
-    return Object.entries(obj).map(([key, value]) => ({
-      key,
-      value: typeof value === "string" ? value : JSON.stringify(value),
-    }))
-  } catch {
-    return []
-  }
-}
 
 const TYPE_ICONS: Record<RequestType, ReactNode> = {
   marketplace: <StoreIcon className="h-5 w-5 text-pink-500" />,
@@ -138,7 +77,10 @@ export interface MarketplaceListingInfo {
 export interface FirewallApprovalCardProps {
   clientName: string
   toolName: string
+  /** Decides on the kind of request, as `server_name` does in `getRequestType`. */
   serverName: string
+  /** Shown instead of `serverName`. */
+  serverLabel?: string | null
   argumentsPreview?: string
   /** Decisions apply to the current request only. */
   oneShotOnly?: boolean
@@ -219,6 +161,7 @@ export function FirewallApprovalCard({
   clientName,
   toolName,
   serverName,
+  serverLabel,
   argumentsPreview,
   oneShotOnly,
   codingAgentInput,
@@ -272,6 +215,7 @@ export function FirewallApprovalCard({
       clientName={clientName}
       toolName={toolName}
       serverName={serverName}
+      serverLabel={serverLabel}
       argumentsPreview={argumentsPreview}
       oneShotOnly={oneShotOnly}
       codingAgentInput={codingAgentInput}
@@ -510,6 +454,7 @@ function StandardApprovalCard({
   clientName,
   toolName,
   serverName,
+  serverLabel,
   argumentsPreview,
   oneShotOnly,
   codingAgentInput,
@@ -599,7 +544,6 @@ function StandardApprovalCard({
   const isCodingAgentTool = codingAgentInput !== undefined
   const requestType = isCodingAgentTool ? "tool" : getRequestType({
     server_name: serverName,
-    tool_name: toolName,
     is_model_request: isModelRequest,
     is_guardrail_request: isGuardrailRequest,
     is_free_tier_fallback: isFreeTierFallback,
@@ -608,6 +552,8 @@ function StandardApprovalCard({
   })
   const parsedArgs = isCodingAgentTool ? [] : parseArguments(argumentsPreview || "")
   const parsedInput = parseArguments(codingAgentInput || "")
+  const rawArgs = isToolRequest(requestType) && !isCodingAgentTool ? rawArguments(argumentsPreview || "") : null
+  const skillName = parsedArgs.find(({ key }) => key === "name" || key === "skill")?.value
   // One-shot approvals, and requests shown as a read-only preview (too large to edit here),
   // cannot be modified.
   const canEdit = !oneShotOnly && !requestPreview && requestType !== "marketplace" && requestType !== "guardrail" && requestType !== "free_tier_fallback" && requestType !== "secret_scan"
@@ -665,22 +611,19 @@ function StandardApprovalCard({
                     </>
                   )}
                 </>
-              ) : (
-                <>
-                  <span className="text-muted-foreground">Tool:</span>
-                  <code className="font-mono bg-muted px-1 py-0.5 rounded truncate">
-                    {toolName}
-                  </code>
-                </>
-              )}
+              ) : null}
+              <span className="text-muted-foreground">Tool:</span>
+              <code className="font-mono bg-muted px-1 py-0.5 rounded truncate">
+                {toolName}
+              </code>
             </>
           ) : requestType === "skill" ? (
             <>
               <span className="text-muted-foreground">Skill:</span>
-              <span className="truncate">{serverName}</span>
-              <span className="text-muted-foreground">Action:</span>
+              <span className="truncate">{skillName ?? "Not named"}</span>
+              <span className="text-muted-foreground">Tool:</span>
               <code className="font-mono bg-muted px-1 py-0.5 rounded truncate">
-                {toolName.replace(/^skill_/, "").replace(/_/g, " ")}
+                {toolName}
               </code>
             </>
           ) : requestType === "model" ? (
@@ -717,7 +660,7 @@ function StandardApprovalCard({
               {!isCodingAgentTool && (
                 <>
                   <span className="text-muted-foreground">Server:</span>
-                  <span className="truncate">{serverName}</span>
+                  <span className="truncate" title={serverName}>{serverLabel ?? serverName}</span>
                 </>
               )}
             </>
@@ -740,10 +683,14 @@ function StandardApprovalCard({
           {/* Arguments inline (non-guardrail, non-marketplace with listing) */}
           {requestType !== "guardrail" && requestType !== "secret_scan" && !(requestType === "marketplace" && marketplaceListing) && <PagedItems items={parsedArgs} label="Arguments">{({ key, value }) => (
             <span key={key} className="contents">
-              <span className="text-muted-foreground">{key}:</span>
-              <span className="font-mono truncate" title={value.slice(0, 16_000)}>
-                {value.length > 60 ? `${value.slice(0, 60)}...` : value}
-              </span>
+              <span className={isLongValue(value) ? "col-span-2 text-muted-foreground" : "text-muted-foreground"}>{key}:</span>
+              {isLongValue(value) ? (
+                <div className="col-span-2 min-w-0">
+                  <SectionedText text={value} label={key} className="max-h-24 text-[11px] break-all bg-muted/50 rounded px-2 py-1" />
+                </div>
+              ) : (
+                <span className="font-mono break-all">{value}</span>
+              )}
             </span>
           )}</PagedItems>}
         </div>
@@ -760,6 +707,18 @@ function StandardApprovalCard({
                 <SectionedText label={key} className="mt-0.5 max-h-40 bg-muted/50 rounded px-2 py-1.5 text-[11px]" text={value} />
               </div>
             )}</PagedItems>
+          </div>
+        )}
+
+        {rawArgs && !(requestType === "marketplace" && marketplaceListing) && (
+          <div className="mt-2 text-xs">
+            <span className="text-muted-foreground">Arguments:</span>
+            <SectionedText text={rawArgs.text} label="Arguments" className="mt-0.5 max-h-40 text-[11px] break-all bg-muted/50 rounded px-2 py-1" />
+            {rawArgs.shortened && (
+              <p className="mt-1 text-amber-600 dark:text-amber-400">
+                Shortened: this is only the beginning of the arguments.
+              </p>
+            )}
           </div>
         )}
 

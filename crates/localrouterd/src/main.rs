@@ -181,7 +181,7 @@ fn announce(core: &Core) {
 
 /// Tokens are part of the configuration. A running server notices the edit.
 async fn token(command: TokenCommand) -> anyhow::Result<()> {
-    let config = ConfigManager::load().await?;
+    let config = ConfigManager::open().await?;
     match command {
         TokenCommand::Create { name, grants } => {
             let grants = if grants.is_empty() {

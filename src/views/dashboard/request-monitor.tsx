@@ -13,8 +13,9 @@ import { EventList } from '@/views/monitor/event-list'
 import { EventDetail } from '@/views/monitor/event-detail'
 import { EventFilters } from '@/views/monitor/event-filters'
 import { TryItOutPanel } from '@/views/monitor/try-it-out-panel'
-import type { ReplayInput, ReplayDataset, ReplayImportParams, ReplayEndpoint, MonitorEventFilter, InterceptRule } from '@/types/tauri-commands'
+import type { ReplayInput, ReplayDataset, ReplayImportParams, ReplayEndpoint, MonitorEventFilter } from '@/types/tauri-commands'
 import { readUiState, writeUiState } from '@/hooks/usePersistentUiState'
+import { useMonitorIntercept } from './use-monitor-intercept'
 import { DetailDockControls, DockDropPreview, useDetailDock } from './detail-dock'
 
 // Persists the deliberate filter dimensions across app restarts. We do NOT
@@ -57,7 +58,7 @@ export const RequestMonitor = memo(function RequestMonitor({ className }: Reques
   const [replayDraft, setReplayDraft] = useState<{ input: ReplayInput; clientId?: string } | null>(null)
   const [replayError, setReplayError] = useState('')
   const [tryItOutOpen, setTryItOutOpen] = useState(false)
-  const [interceptRule, setInterceptRule] = useState<InterceptRule | null>(null)
+  const [interceptRule, setInterceptRule] = useMonitorIntercept()
 
   // Persist the deliberate filter dimensions whenever they change so the
   // dashboard restores the user's last filter on the next launch.
@@ -68,18 +69,6 @@ export const RequestMonitor = memo(function RequestMonitor({ className }: Reques
       search: filter.search,
     })
   }, [filter.event_types, filter.status, filter.search])
-
-  // Sync intercept rule to backend
-  useEffect(() => {
-    invoke('set_monitor_intercept_rule', { rule: interceptRule }).catch(console.error)
-  }, [interceptRule])
-
-  // Clear intercept rule on unmount (navigating away from the dashboard)
-  useEffect(() => {
-    return () => {
-      invoke('set_monitor_intercept_rule', { rule: null }).catch(console.error)
-    }
-  }, [])
 
   // Only pass filter to backend if it has actual values
   const activeFilter = useMemo(() => {

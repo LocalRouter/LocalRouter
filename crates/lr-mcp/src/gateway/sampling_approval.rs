@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use tracing::{debug, error, info, warn};
 
+use super::pending_guard::PendingGuard;
 use crate::protocol::{JsonRpcNotification, SamplingRequest};
 use lr_types::{AppError, AppResult};
 
@@ -116,6 +117,12 @@ impl SamplingApprovalManager {
 
         // Store session
         self.pending.insert(request_id.clone(), session);
+        let _pending_guard = PendingGuard {
+            pending: self.pending.clone(),
+            id: request_id.clone(),
+            broadcast: self.notification_broadcast.clone(),
+            resolved: ("_sampling_approval", "sampling/approvalResolved"),
+        };
 
         info!(
             "Sampling approval request {} created for server {}",
@@ -151,13 +158,11 @@ impl SamplingApprovalManager {
                     "Received approval decision for request {}: {:?}",
                     request_id, action
                 );
-                self.pending.remove(&request_id);
                 Ok(action)
             }
             Ok(Err(_)) => {
                 // Channel closed without response (cancelled)
                 warn!("Sampling approval request {} was cancelled", request_id);
-                self.pending.remove(&request_id);
                 Err(AppError::Internal(
                     "Sampling approval request was cancelled".to_string(),
                 ))
@@ -165,7 +170,6 @@ impl SamplingApprovalManager {
             Err(_) => {
                 // Timeout
                 warn!("Sampling approval request {} timed out", request_id);
-                self.pending.remove(&request_id);
                 Err(AppError::Internal(format!(
                     "Sampling approval request timed out after {} seconds",
                     timeout
@@ -497,5 +501,43 @@ mod tests {
 
         let result = handle.await.unwrap();
         assert!(result.is_err());
+    }
+
+    /// Methods announced so far, each for request `id`.
+    fn announced(
+        rx: &mut tokio::sync::broadcast::Receiver<(String, JsonRpcNotification)>,
+        id: &str,
+    ) -> Vec<String> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|(channel, notification)| {
+                assert_eq!(channel, "_sampling_approval");
+                assert_eq!(notification.params.unwrap()["request_id"], id);
+                notification.method
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_request_that_ends_without_an_answer_is_announced() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(10);
+        let manager = SamplingApprovalManager::new_with_broadcast(120, Arc::new(tx));
+        let ask = |id: &str, timeout| {
+            manager.request_approval(
+                id.to_string(),
+                "server-1".to_string(),
+                make_test_request(),
+                Some(timeout),
+            )
+        };
+        let expected = ["sampling/approvalRequired", "sampling/approvalResolved"];
+
+        assert!(ask("late", 0).await.is_err());
+        assert_eq!(announced(&mut rx, "late"), expected);
+
+        // The request that waited was dropped, as when its client goes away.
+        let waiting = tokio::time::timeout(Duration::from_millis(20), ask("gone", 60)).await;
+        assert!(waiting.is_err());
+        assert_eq!(announced(&mut rx, "gone"), expected);
+        assert_eq!(manager.pending_count(), 0);
     }
 }

@@ -127,6 +127,7 @@ fn run_gui_mode() -> anyhow::Result<()> {
                         if let Err(e) = window.hide() {
                             error!("Failed to hide window: {}", e);
                         }
+                        ui::popups::hidden(window.label());
                         if tray_present {
                             info!("Window close intercepted - app minimized to system tray");
                         }

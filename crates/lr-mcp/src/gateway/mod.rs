@@ -15,6 +15,7 @@ mod gateway_prompts;
 mod gateway_resources;
 mod gateway_tools;
 mod merger;
+mod pending_guard;
 pub mod push_relay;
 mod resource_routing;
 pub mod router;

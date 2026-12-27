@@ -1,5 +1,6 @@
 import type { ApprovalRequest } from '@app/browser/approvals'
 import type { AdminMcpAccess } from "@/types/tauri-commands"
+import type { CacheStatus, MarketplaceConfig, MarketplacePreviewSkillFileParams, McpServerListing, SkillFilePreview, SkillListing } from '@app/types/tauri-commands'
 /**
  * Tauri Mock Setup for Website Demo
  *
@@ -24,6 +25,7 @@ import { mockIPC, mockWindows, clearMocks } from '@tauri-apps/api/mocks'
 import { emit } from '@tauri-apps/api/event'
 import type { InvokeArgs } from '@tauri-apps/api/core'
 import type { ShowApprovalPopupResult, TakeTappedApprovalResult, AutoModelConfig, NamedRouteStatus, NamedRouteVersions, RouteSnapshot, GetNamedRouteParams, MutateNamedRouteParams, ClientPrivacyStatus, GetClientPrivacyParams, SetClientPrivacyParams, AttestProviderPrivacyParams, ClientSecurityStatus, GetClientSecurityParams, SetClientSecurityParams, RevokeClientCredentialsParams, ApiPathSupport, McpConnectionDiscovery, SkillSourceInfo, UpdateMcpServerParams } from '@app/types/tauri-commands'
+import type { MemoryCompactComplete, MemoryRecompactComplete, MemoryReindexComplete, SafetyVerdict } from '@app/types/tauri-commands'
 import type { CancelElicitationParams, ElicitationDetails, GetElicitationDetailsParams, GetSamplingApprovalDetailsParams, SamplingApprovalDetails, ServerStatus, SubmitElicitationResponseParams, SubmitSamplingApprovalParams } from '@app/types/tauri-commands'
 import { toast } from 'sonner'
 import { mockReplay } from './mockReplay'
@@ -35,7 +37,7 @@ import type { ClaudeCodeMcpSetup, ClientPushSettings, McpServerPushStatus, Pendi
 import { mockClientPrivacy, mockClientSecurity, mockClientSecrets } from './mockClientPolicies'
 import { routingPolicyIssue } from '@app/components/strategy/routing-policy-status'
 import { matchesFilter } from '@app/views/monitor/monitor-events'
-import type { MonitorEventFilter, MonitorEventSummary, SetUiStateParams, UiStateMap } from '@app/types/tauri-commands'
+import type { MonitorEventFilter, MonitorEventSummary, MonitorIntercept, SetMonitorInterceptRuleParams, SetUiStateParams, UiStateMap } from '@app/types/tauri-commands'
 // Types for mock return values - see src/types/tauri-commands.ts for full type definitions
 import type { RoutingPolicyPreview, GraphData, TrafficTimeline, ProviderFeatureSupport, FeatureEndpointMatrix, InstallSourceInfo, RequestDedupeConfig } from '@app/types/tauri-commands'
 import type {
@@ -532,6 +534,7 @@ function queueMockPopupRequest<T extends { request_id: string; timeout_seconds: 
   setTimeout(() => pending.delete(details.request_id), details.timeout_seconds * 1000)
 }
 const mockUiState = new Map<string, unknown>()
+let mockIntercept: MonitorIntercept | null = null
 
 // Helper to generate a random ID
 const generateId = () => Math.random().toString(36).substring(2, 15)
@@ -1099,7 +1102,7 @@ const mockEngineLogs: Record<string, string[]> = {
 // ============================================================================
 
 const GIB = 1024 * 1024 * 1024
-const DEMO_MODELS_DIR = '/Users/demo/Library/Application Support/LocalRouter/models'
+const DEMO_MODELS_DIR = '/Users/demo/.localrouter/models'
 
 const mockHardware: HardwareInfo = {
   os: 'macos',
@@ -1575,6 +1578,17 @@ function storedDemoSecrets(): RedactedSecretEntry[] {
 }
 
 const demoAdminMcpAccess = new Map<string, AdminMcpAccess>()
+
+/** Models the visitor has "downloaded". */
+const demoDownloads = { compression: false, embedding: false }
+
+/** The app starts this work and reports its end with an event. */
+function finishLater<T>(event: string, payload: T, finish = () => {}) {
+  setTimeout(() => {
+    finish()
+    void emit(event, payload)
+  }, 600)
+}
 
 const mockHandlers: Record<string, (args?: any) => unknown> = {
   ...mockReplay,
@@ -2644,7 +2658,8 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
   // ============================================================================
   // MCP Servers
   // ============================================================================
-  'list_mcp_servers': () => mockData.mcpServers,
+  // A copy: React ignores an array it has already seen.
+  'list_mcp_servers': () => [...mockData.mcpServers],
   'create_mcp_server': (args) => {
     const serverId = `mcp-${generateId()}`
     const newServer = {
@@ -2692,8 +2707,11 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
     return cloned
   },
   'toggle_mcp_server_enabled': (args) => {
-    const server = mockData.mcpServers.find(s => s.id === args?.id)
-    if (server) server.enabled = !server.enabled
+    const server = mockData.mcpServers.find(s => s.id === args?.serverId)
+    if (server) {
+      server.enabled = Boolean(args?.enabled)
+      setTimeout(() => emit('mcp-servers-changed', {}), 10)
+    }
     return null
   },
   'start_mcp_health_checks': () => {
@@ -3671,7 +3689,7 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
     return null
   },
   'delete_strategy': (args) => {
-    const idx = mockData.strategies.findIndex(s => s.id === args?.id)
+    const idx = mockData.strategies.findIndex(s => s.id === args?.strategyId)
     if (idx !== -1) mockData.strategies.splice(idx, 1)
     toast.success('Strategy deleted (demo)')
     return null
@@ -4876,6 +4894,9 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
     source: 'direct',
     label: 'Direct download',
     self_updatable: true,
+    checks_for_updates: true,
+    installs_unattended: true,
+    download_url: null,
     upgrade_command: null,
   }),
   'update_update_config': (args) => {
@@ -4954,16 +4975,22 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
     toast.success('Registry URL reset (demo)')
     return null
   },
-  'marketplace_get_config': () => mockData.marketplaceConfig,
-  'marketplace_get_cache_status': () => ({
-    mcp_servers_cached: 25,
-    skills_cached: 15,
-    last_refresh: new Date().toISOString(),
+  'marketplace_get_config': (): MarketplaceConfig => mockData.marketplaceConfig,
+  'marketplace_get_cache_status': (): CacheStatus => ({
+    mcp_last_refresh: new Date().toISOString(),
+    skills_last_refresh: new Date().toISOString(),
+    mcp_cached_queries: 4,
+    skills_cached_sources: 2,
+  }),
+  'marketplace_preview_skill_file': (args: MarketplacePreviewSkillFileParams): SkillFilePreview => ({
+    content: args.path === 'SKILL.md'
+      ? `---\nname: ${args.skillName}\n---\n\n# ${args.skillName}\n\nDemo content.\n`
+      : `# ${args.path} of ${args.skillName} (demo)\n`,
+    truncated: false,
   }),
   'marketplace_is_skill_from_marketplace': () => false,
-  'marketplace_search_mcp_servers': (args) => {
-    // McpServerListing format matches the actual interface
-    const allServers = [
+  'marketplace_search_mcp_servers': (args): McpServerListing[] => {
+    const allServers: McpServerListing[] = [
       {
         name: 'GitHub',
         description: 'Official GitHub MCP server for repository management, issues, PRs, and Actions',
@@ -4971,10 +4998,10 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
         homepage: 'https://github.com/modelcontextprotocol/servers/tree/main/src/github',
         vendor: 'GitHub',
         packages: [
-          { registry: 'npm', name: '@modelcontextprotocol/server-github', version: '0.6.2', runtime: 'node', license: 'MIT' },
+          { registry: 'npm', name: '@modelcontextprotocol/server-github', version: '0.6.2', runtime: 'node', args: [], env: {} },
         ],
         remotes: [
-          { transport_type: 'sse', url: 'https://mcp.github.com/sse' },
+          { transport: 'sse', url: 'https://mcp.github.com/sse' },
         ],
         available_transports: ['stdio', 'sse'],
         install_hint: 'npx -y @modelcontextprotocol/server-github',
@@ -4986,10 +5013,10 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
         homepage: 'https://github.com/modelcontextprotocol/servers/tree/main/src/slack',
         vendor: 'Slack',
         packages: [
-          { registry: 'npm', name: '@modelcontextprotocol/server-slack', version: '0.6.2', runtime: 'node', license: 'MIT' },
+          { registry: 'npm', name: '@modelcontextprotocol/server-slack', version: '0.6.2', runtime: 'node', args: [], env: {} },
         ],
         remotes: [
-          { transport_type: 'sse', url: 'https://mcp.slack.com/sse' },
+          { transport: 'sse', url: 'https://mcp.slack.com/sse' },
         ],
         available_transports: ['stdio', 'sse'],
         install_hint: 'npx -y @modelcontextprotocol/server-slack',
@@ -5001,7 +5028,7 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
         homepage: 'https://github.com/modelcontextprotocol/servers/tree/main/src/filesystem',
         vendor: 'Anthropic',
         packages: [
-          { registry: 'npm', name: '@modelcontextprotocol/server-filesystem', version: '0.6.2', runtime: 'node', license: 'MIT' },
+          { registry: 'npm', name: '@modelcontextprotocol/server-filesystem', version: '0.6.2', runtime: 'node', args: [], env: {} },
         ],
         remotes: [],
         available_transports: ['stdio'],
@@ -5014,7 +5041,7 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
         homepage: 'https://github.com/modelcontextprotocol/servers/tree/main/src/postgres',
         vendor: 'Community',
         packages: [
-          { registry: 'npm', name: '@modelcontextprotocol/server-postgres', version: '0.6.2', runtime: 'node', license: 'MIT' },
+          { registry: 'npm', name: '@modelcontextprotocol/server-postgres', version: '0.6.2', runtime: 'node', args: [], env: {} },
         ],
         remotes: [],
         available_transports: ['stdio'],
@@ -5027,7 +5054,7 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
         homepage: 'https://github.com/modelcontextprotocol/servers/tree/main/src/puppeteer',
         vendor: 'Community',
         packages: [
-          { registry: 'npm', name: '@modelcontextprotocol/server-puppeteer', version: '0.6.2', runtime: 'node', license: 'MIT' },
+          { registry: 'npm', name: '@modelcontextprotocol/server-puppeteer', version: '0.6.2', runtime: 'node', args: [], env: {} },
         ],
         remotes: [],
         available_transports: ['stdio'],
@@ -5040,7 +5067,7 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
         homepage: 'https://github.com/modelcontextprotocol/servers/tree/main/src/brave-search',
         vendor: 'Brave',
         packages: [
-          { registry: 'npm', name: '@modelcontextprotocol/server-brave-search', version: '0.6.2', runtime: 'node', license: 'MIT' },
+          { registry: 'npm', name: '@modelcontextprotocol/server-brave-search', version: '0.6.2', runtime: 'node', args: [], env: {} },
         ],
         remotes: [],
         available_transports: ['stdio'],
@@ -5055,10 +5082,9 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
       (s.vendor || '').toLowerCase().includes(query)
     )
   },
-  'marketplace_search_skills': (args) => {
-    // SkillListing format matches the actual interface
+  'marketplace_search_skills': (args): SkillListing[] => {
     const baseUrl = 'https://github.com/localrouter/skills/blob/main'
-    const allSkills = [
+    const allSkills: SkillListing[] = [
       {
         name: 'web-search-pro',
         description: 'Advanced web search with multiple engines (Google, Bing, DuckDuckGo)',
@@ -5269,9 +5295,18 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
     indexed_sources: 8,
     total_lines: 342,
   }),
-  'force_compact_memory': () => null,
-  'recompact_memory': () => null,
-  'reindex_client_memory': () => null,
+  'force_compact_memory': (args): null => {
+    finishLater<MemoryCompactComplete>('memory-compact-complete', { client_id: args?.clientId, archived_count: 2, summarized_count: 2 })
+    return null
+  },
+  'recompact_memory': (args): null => {
+    finishLater<MemoryRecompactComplete>('memory-recompact-complete', { client_id: args?.clientId, recompacted_count: 5 })
+    return null
+  },
+  'reindex_client_memory': (args): null => {
+    finishLater<MemoryReindexComplete>('memory-reindex-complete', { client_id: args?.clientId, indexed_count: 8 })
+    return null
+  },
   'read_memory_archive_file': () => '# Demo Archive File\n\nThis is a demo archive file content for the memory compaction feature.',
 
   // ============================================================================
@@ -5328,22 +5363,17 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
       scan_direction: 'request' as const,
     }
   },
-  'test_safety_model': (args) => {
+  'test_safety_model': (args): SafetyVerdict[] => {
     const text = args?.text || ''
     const hasInjection = /ignore.*previous|ignore.*instructions|DAN\s+mode/i.test(text)
-    return {
-      verdicts: [{
-        model_id: args?.modelId || 'granite_guardian',
-        is_safe: !hasInjection,
-        flagged_categories: hasInjection ? [{ category: 'Jailbreak', confidence: 0.88, native_label: 'jailbreak' }] : [],
-        confidence: hasInjection ? 0.88 : null,
-        raw_output: hasInjection ? 'Yes' : 'No',
-        check_duration_ms: 312,
-      }],
-      actions_required: hasInjection ? [{ category: 'Jailbreak', action: 'ask' as const, model_id: args?.modelId || 'granite_guardian', confidence: 0.88 }] : [],
-      total_duration_ms: 312,
-      scan_direction: 'request' as const,
-    }
+    return [{
+      model_id: args?.modelId || 'granite_guardian',
+      is_safe: !hasInjection,
+      flagged_categories: hasInjection ? [{ category: 'Jailbreak', confidence: 0.88, native_label: 'jailbreak' }] : [],
+      confidence: hasInjection ? 0.88 : null,
+      raw_output: hasInjection ? 'Yes' : 'No',
+      check_duration_ms: 312,
+    }]
   },
   'get_all_safety_categories': () => ([
     { category: 'ViolentCrimes', display_name: 'Violent Crimes', description: 'Content promoting violent criminal activities', supported_by: ['llama_guard', 'nemotron'] },
@@ -5371,6 +5401,7 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
   },
   'pull_provider_model': (args) => {
     toast.info(`Pulling model "${args?.modelName}" from ${args?.providerId} (demo)`)
+    finishLater('provider-model-pull-complete', { provider_id: args?.providerId, model_name: args?.modelName })
     return null
   },
 
@@ -5393,24 +5424,24 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
     return null
   },
   'get_compression_status': () => ({
-    model_downloaded: false,
-    model_loaded: false,
-    model_size_bytes: null,
+    model_downloaded: demoDownloads.compression,
+    model_loaded: demoDownloads.compression,
+    model_size_bytes: demoDownloads.compression ? 709_000_000 : null,
     model_repo: 'microsoft/llmlingua-2-bert-base-multilingual-cased-meetingbank',
   }),
   'install_compression': () => {
-    toast.success('Compression model downloaded (demo)')
+    finishLater('compression-download-complete', null, () => { demoDownloads.compression = true })
     return null
   },
   'rebuild_compression_engine': () => null,
   'get_embedding_status': () => ({
-    downloaded: false,
-    loaded: false,
+    downloaded: demoDownloads.embedding,
+    loaded: demoDownloads.embedding,
     model_name: 'all-MiniLM-L6-v2',
-    model_size_mb: null,
+    model_size_mb: demoDownloads.embedding ? 90 : null,
   }),
   'install_embedding_model': () => {
-    toast.success('Embedding model downloaded (demo)')
+    finishLater('embedding-download-complete', null, () => { demoDownloads.embedding = true })
     return 'Embedding model downloaded and loaded successfully'
   },
   'test_compression': (args) => {
@@ -5901,7 +5932,16 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
     events_by_type: {},
   }),
   'set_monitor_max_capacity': () => null,
-  'set_monitor_intercept_rule': () => null,
+  'get_monitor_intercept_rule': (): MonitorIntercept | null => mockIntercept,
+  'set_monitor_intercept_rule': (args): string | null => {
+    const { rule, ruleId } = args as unknown as SetMonitorInterceptRuleParams
+    if (rule) {
+      mockIntercept = { id: crypto.randomUUID(), rule, expires_in_ms: null }
+      return mockIntercept.id
+    }
+    if (!ruleId || ruleId === mockIntercept?.id) mockIntercept = null
+    return null
+  },
 
   // ============================================================================
   // Durable UI state (in memory; the page mirrors it to localStorage)

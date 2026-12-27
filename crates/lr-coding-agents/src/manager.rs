@@ -1173,6 +1173,15 @@ async fn spawn_via_executor(
         String::new(),
     );
 
+    // Agents are programs of the host. `ExecutionEnv` cannot remove variables;
+    // empty ones have no effect. PATH stays: a package's own directory on it
+    // does no harm, and `spawn_direct` takes a PATH set here for the user's.
+    for (name, value) in lr_utils::sandbox::host_env_fixes() {
+        if name != "PATH" {
+            env.insert(name, value.unwrap_or_default());
+        }
+    }
+
     // Merge session-specific environment variables
     env.merge(&config.env);
 

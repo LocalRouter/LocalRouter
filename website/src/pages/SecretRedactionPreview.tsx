@@ -221,7 +221,7 @@ function LargePopupPreview({ kind }: { kind: string }) {
   const content = kind === 'editor' ? <FirewallApproval /> : kind === 'sampling' ? <SamplingApproval /> : kind === 'elicitation' ? <ElicitationForm />
     : kind === 'json' ? <JsonTree data={Array.from({ length: 20_000 }, (_, i) => ({ index: i, value: i === 0 ? payload : 'small' }))} />
     : kind === 'monitor' ? <EventDetail event={{ id: 'large', event_type: 'mcp_tool_call', status: 'complete', timestamp: new Date().toISOString(), data: { type: 'mcp_tool_call', server_name: 'fixture', tool_name: 'large', arguments: { message: payload }, response_preview: payload } } as unknown as MonitorEvent} />
-    : <FirewallApprovalCard className="flex h-full flex-col p-4 overflow-hidden" clientName="Fixture" toolName={kind === 'marketplace' ? 'MarketplaceInstall' : kind === 'skill' ? 'SkillRead' : 'large'} serverName="fixture"
+    : <FirewallApprovalCard className="flex h-full flex-col p-4 overflow-hidden" clientName="Fixture" toolName={kind === 'marketplace' ? 'MarketplaceInstall' : kind === 'skill' ? 'SkillRead' : 'large'} serverName={kind === 'marketplace' ? '_marketplace' : kind === 'skill' ? '_skills' : 'fixture'}
       argumentsPreview={JSON.stringify(Object.fromEntries(Array.from({ length: 2000 }, (_, i) => [`argument${i}`, i === 0 ? payload : 'small'])))}
       isGuardrailRequest={kind === 'guardrail'} isModelRequest={kind === 'model'} isAutoRouterRequest={kind === 'auto_router'} isFreeTierFallback={kind === 'free_tier'} marketplaceListing={kind === 'marketplace' ? { name: 'Fixture', description: payload, install_type: 'mcp_server' } : null}
       guardrailFlaggedText={payload} guardrailVerdicts={[]} guardrailActions={[]}

@@ -134,11 +134,10 @@ pub async fn get_coding_agent_version(
         None => return Ok(None),
     };
 
-    let mut command = tokio::process::Command::new(&binary);
+    let path = lr_utils::binary::shell_path().map(|path| ("PATH".to_string(), path));
+    let invocation = lr_utils::sandbox::host_invocation(&binary.to_string_lossy(), path, None);
+    let mut command = tokio::process::Command::from(invocation.into_command());
     command.arg(flag);
-    if let Some(path) = lr_utils::binary::shell_path() {
-        command.env("PATH", path);
-    }
 
     let output = match command.output().await {
         Ok(o) => o,

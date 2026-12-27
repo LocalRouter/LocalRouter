@@ -202,7 +202,10 @@ export function createBridge(client: ControlClient, first: ServerInfo): Bridge {
     },
     get_update_config: (): UpdateConfig => ({ mode: 'manual', check_interval_days: 7, auto_install: false }),
     update_update_config: unavailable,
-    get_install_source: () => ({ source: 'unknown', label: '', self_updatable: false, upgrade_command: null }),
+    get_install_source: () => ({
+      source: 'unknown', label: '', self_updatable: false, checks_for_updates: false,
+      installs_unattended: false, download_url: null, upgrade_command: null,
+    }),
     mark_update_check_performed: () => null,
     skip_update_version: () => null,
     set_update_notification: () => null,

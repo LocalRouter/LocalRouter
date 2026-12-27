@@ -15,7 +15,7 @@ export function MarketplaceInstallDemo() {
         className="flex flex-col p-4"
         clientName="Claude Code"
         toolName="MarketplaceInstall"
-        serverName="Marketplace"
+        serverName="_marketplace"
         marketplaceListing={{
           name: "@modelcontextprotocol/server-filesystem",
           description: "Node.js server implementing Model Context Protocol for filesystem operations",

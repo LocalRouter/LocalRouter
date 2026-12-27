@@ -11,6 +11,10 @@
 //! So: whenever an external package manager owns the install, the self-updater
 //! must stand down and the UI must tell the user which command to run instead.
 //!
+//! A `.deb`, `.rpm`, Flatpak or Snap comes from the release page, and no
+//! repository offers a newer one. Such an install only looks for new versions
+//! and points to the download ([`InstallSource::is_notify_only`]).
+//!
 //! Detection precedence, highest first:
 //!
 //! 1. `LOCALROUTER_INSTALL_SOURCE` — an explicit packager override
@@ -51,9 +55,9 @@ pub enum InstallSource {
     WinGet,
     /// Arch User Repository (`localrouter-bin`).
     Aur,
-    /// A `.deb` installed through apt/dpkg.
+    /// A downloaded `.deb` package.
     Debian,
-    /// An `.rpm` installed through dnf/yum/zypper.
+    /// A downloaded `.rpm` package.
     Rpm,
     /// A Linux system package whose exact manager could not be determined.
     SystemPackage,
@@ -73,7 +77,34 @@ impl InstallSource {
         matches!(self, InstallSource::Direct | InstallSource::AppImage)
     }
 
-    /// Human-readable name of the owning package manager, for the UI.
+    /// Whether this installation can only tell the user about a new version:
+    /// a package manager tracks its files, so the updater must not replace
+    /// them, but no repository offers that package manager a newer one.
+    ///
+    /// A source leaves this list, and gets an [`Self::upgrade_command`], once
+    /// its repository is published (see packaging/README.md).
+    pub fn is_notify_only(self) -> bool {
+        matches!(
+            self,
+            InstallSource::Debian
+                | InstallSource::Rpm
+                | InstallSource::Flatpak
+                | InstallSource::Snap
+        )
+    }
+
+    /// Whether the app itself looks for new versions.
+    pub fn checks_for_updates(self) -> bool {
+        self.is_self_updatable() || self.is_notify_only()
+    }
+
+    /// Where the user gets a new version, for [`Self::is_notify_only`].
+    pub fn download_url(self) -> Option<&'static str> {
+        self.is_notify_only()
+            .then_some("https://github.com/LocalRouter/LocalRouter/releases/latest")
+    }
+
+    /// Human-readable name of how it was installed, for the UI.
     pub fn label(self) -> &'static str {
         match self {
             InstallSource::Direct => "Direct download",
@@ -82,8 +113,8 @@ impl InstallSource {
             InstallSource::Scoop => "Scoop",
             InstallSource::WinGet => "WinGet",
             InstallSource::Aur => "AUR",
-            InstallSource::Debian => "APT",
-            InstallSource::Rpm => "DNF",
+            InstallSource::Debian => ".deb package",
+            InstallSource::Rpm => ".rpm package",
             InstallSource::SystemPackage => "System package manager",
             InstallSource::Flatpak => "Flatpak",
             InstallSource::Snap => "Snap",
@@ -94,22 +125,22 @@ impl InstallSource {
 
     /// The command the user should run to upgrade, when one exists.
     ///
-    /// `None` means either the app updates itself, or we know a package
-    /// manager owns it but cannot name the command (see
-    /// [`InstallSource::SystemPackage`]).
+    /// `None` means either the app updates itself, or the user downloads new
+    /// versions ([`Self::is_notify_only`]), or we know a package manager owns
+    /// it but cannot name the command (see [`InstallSource::SystemPackage`]).
     pub fn upgrade_command(self) -> Option<&'static str> {
         match self {
-            InstallSource::Direct | InstallSource::AppImage | InstallSource::SystemPackage => None,
+            InstallSource::Direct
+            | InstallSource::AppImage
+            | InstallSource::SystemPackage
+            | InstallSource::Debian
+            | InstallSource::Rpm
+            | InstallSource::Flatpak
+            | InstallSource::Snap => None,
             InstallSource::Homebrew => Some("brew upgrade --cask localrouter"),
             InstallSource::Scoop => Some("scoop update localrouter"),
             InstallSource::WinGet => Some("winget upgrade LocalRouter.LocalRouter"),
             InstallSource::Aur => Some("yay -S localrouter-bin"),
-            InstallSource::Debian => {
-                Some("sudo apt update && sudo apt install --only-upgrade localrouter")
-            }
-            InstallSource::Rpm => Some("sudo dnf upgrade localrouter"),
-            InstallSource::Flatpak => Some("flatpak update ai.localrouter.app"),
-            InstallSource::Snap => Some("sudo snap refresh localrouter"),
             InstallSource::Docker => Some("docker pull ghcr.io/localrouter/localrouter:latest"),
             // `nix profile install github:LocalRouter/LocalRouter` names the
             // profile element after the repository. NixOS / home-manager users
@@ -603,7 +634,7 @@ mod tests {
     }
 
     #[test]
-    fn every_managed_source_names_its_upgrade_command() {
+    fn every_managed_source_leads_to_the_new_version() {
         // SystemPackage is the deliberate exception: we know a package manager
         // owns it but not which one.
         for source in [
@@ -611,10 +642,6 @@ mod tests {
             InstallSource::Scoop,
             InstallSource::WinGet,
             InstallSource::Aur,
-            InstallSource::Debian,
-            InstallSource::Rpm,
-            InstallSource::Flatpak,
-            InstallSource::Snap,
             InstallSource::Docker,
             InstallSource::Nix,
         ] {
@@ -622,9 +649,31 @@ mod tests {
                 source.upgrade_command().is_some(),
                 "{source:?} needs an upgrade command"
             );
+            assert!(!source.checks_for_updates(), "{source:?}");
+            assert!(source.download_url().is_none(), "{source:?}");
         }
         assert!(InstallSource::SystemPackage.upgrade_command().is_none());
         assert!(InstallSource::Direct.upgrade_command().is_none());
+    }
+
+    #[test]
+    fn packages_without_a_repository_announce_new_versions() {
+        for source in [
+            InstallSource::Debian,
+            InstallSource::Rpm,
+            InstallSource::Flatpak,
+            InstallSource::Snap,
+        ] {
+            assert!(source.checks_for_updates(), "{source:?}");
+            assert!(!source.is_self_updatable(), "{source:?}");
+            assert!(source.download_url().is_some(), "{source:?}");
+            assert!(
+                source.upgrade_command().is_none(),
+                "{source:?}: its package manager would find nothing"
+            );
+        }
+        assert!(InstallSource::Direct.checks_for_updates());
+        assert!(InstallSource::Direct.download_url().is_none());
     }
 
     #[test]

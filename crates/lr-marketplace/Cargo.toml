@@ -26,6 +26,7 @@ reqwest = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 urlencoding = { workspace = true }
+shell-words = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3.8"

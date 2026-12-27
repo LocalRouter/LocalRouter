@@ -42,7 +42,7 @@ pub fn create_mcp_server_config(
             let full_command = if config.args.is_empty() {
                 command
             } else {
-                format!("{} {}", command, config.args.join(" "))
+                format!("{} {}", command, shell_words::join(&config.args))
             };
 
             McpTransportConfig::Stdio {
@@ -224,6 +224,34 @@ mod tests {
             }
             _ => panic!("Expected Stdio transport config"),
         }
+    }
+
+    #[test]
+    fn each_install_argument_reaches_the_server_unchanged() {
+        let args: Vec<String> = ["-y", "/Users/me/My Documents", r"C:\Users\me", "it's", ""]
+            .map(String::from)
+            .to_vec();
+        let listing = McpServerListing {
+            name: "test-server".to_string(),
+            description: String::new(),
+            source_id: MCP_REGISTRY_SOURCE_ID.to_string(),
+            homepage: None,
+            vendor: None,
+            packages: vec![],
+            remotes: vec![],
+            available_transports: vec![],
+            install_hint: None,
+        };
+        let config = McpInstallConfig {
+            command: Some("npx".to_string()),
+            args: args.clone(),
+            ..generate_default_mcp_config(&listing)
+        };
+
+        let server = create_mcp_server_config(&listing, &config).unwrap();
+        let (program, parsed, _) = server.transport_config.parse_stdio_command().unwrap();
+        assert_eq!(program, "npx");
+        assert_eq!(parsed, args);
     }
 
     #[test]

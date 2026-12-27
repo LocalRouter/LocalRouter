@@ -10,6 +10,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use super::{AdminMcp, Tool, ID};
+use crate::control::commands_monitor::INTERCEPT_CHANGED;
 use crate::control::{
     commands, commands_clients, commands_decision_routing, commands_local_models, commands_mcp,
     commands_providers, commands_routing_profiles, commands_usage,
@@ -791,6 +792,7 @@ impl AdminMcp {
                     .firewall_manager
                     .start_owned_intercept(actor, rule, seconds)
                     .map_err(display)?;
+                let _ = self.app.emit(INTERCEPT_CHANGED, ());
                 Ok(
                     json!({"rule_id": id, "expires_in_seconds": seconds, "event": "_localrouter_admin__intercept.changed"}),
                 )
@@ -801,6 +803,7 @@ impl AdminMcp {
                     .firewall_manager
                     .stop_owned_intercept(actor, string(&args, "rule_id")?)
                     .map_err(display)?;
+                let _ = self.app.emit(INTERCEPT_CHANGED, ());
                 Ok(json!({"stopped": true}))
             }
             "lr_intercept_list_pending" | "lr_intercept_get_pending" => {

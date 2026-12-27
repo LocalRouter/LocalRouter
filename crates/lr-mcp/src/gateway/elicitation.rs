@@ -11,6 +11,7 @@ use tokio::sync::oneshot;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
+use super::pending_guard::PendingGuard;
 use crate::protocol::{ElicitationRequest, ElicitationResponse, JsonRpcNotification};
 use lr_types::{AppError, AppResult};
 
@@ -134,6 +135,12 @@ impl ElicitationManager {
 
         // Store session
         self.pending.insert(request_id.clone(), session);
+        let _pending_guard = PendingGuard {
+            pending: self.pending.clone(),
+            id: request_id.clone(),
+            broadcast: self.notification_broadcast.clone(),
+            resolved: ("_elicitation", "elicitation/resolved"),
+        };
 
         info!(
             "Elicitation request {} created for server {}",
@@ -176,13 +183,11 @@ impl ElicitationManager {
         match tokio::time::timeout(Duration::from_secs(timeout), rx).await {
             Ok(Ok(response)) => {
                 debug!("Received response for elicitation request {}", request_id);
-                self.pending.remove(&request_id);
                 Ok(response)
             }
             Ok(Err(_)) => {
                 // Channel closed without response (cancelled)
                 warn!("Elicitation request {} was cancelled", request_id);
-                self.pending.remove(&request_id);
                 Err(AppError::Internal(
                     "Elicitation request was cancelled".to_string(),
                 ))
@@ -190,7 +195,6 @@ impl ElicitationManager {
             Err(_) => {
                 // Timeout
                 warn!("Elicitation request {} timed out", request_id);
-                self.pending.remove(&request_id);
                 Err(AppError::Internal(format!(
                     "Elicitation request timed out after {} seconds",
                     timeout
@@ -691,5 +695,35 @@ mod tests {
 
         // Wait for handle to finish
         let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn a_request_that_ends_without_an_answer_is_announced() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(10);
+        let manager = ElicitationManager::new_with_broadcast(120, Arc::new(tx));
+        let ask = |timeout| {
+            let request = ElicitationRequest {
+                message: "Name?".to_string(),
+                schema: json!({}),
+            };
+            manager.request_input("server-1".to_string(), request, Some(timeout))
+        };
+
+        assert!(ask(0).await.is_err());
+        // The request that waited was dropped, as when its client goes away.
+        let waiting = tokio::time::timeout(Duration::from_millis(20), ask(60)).await;
+        assert!(waiting.is_err());
+
+        for _ in 0..2 {
+            let (_, asked) = rx.try_recv().unwrap();
+            let (channel, ended) = rx.try_recv().unwrap();
+            assert_eq!(channel, "_elicitation");
+            assert_eq!(ended.method, "elicitation/resolved");
+            assert_eq!(
+                ended.params.unwrap()["request_id"],
+                asked.params.unwrap()["request_id"]
+            );
+        }
+        assert_eq!(manager.pending_count(), 0);
     }
 }

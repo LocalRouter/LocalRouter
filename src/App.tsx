@@ -37,22 +37,6 @@ const DebugView = import.meta.env.DEV
   ? lazy(() => import('./views/debug').then(m => ({ default: m.DebugView })))
   : () => null
 
-import type { McpPermissions, SkillsPermissions, ModelPermissions, PermissionState } from '@/components/permissions'
-
-interface Client {
-  id: string
-  name: string
-  client_id: string
-  enabled: boolean
-  strategy_id: string
-  created_at: string
-  last_used: string | null
-  mcp_permissions: McpPermissions
-  skills_permissions: SkillsPermissions
-  model_permissions: ModelPermissions
-  marketplace_permission: PermissionState
-}
-
 interface Location {
   view: View
   subTab: string | null
@@ -157,28 +141,6 @@ function App() {
         console.log('Clients changed event received')
       }),
 
-      // Subscribe to open-prioritized-list event from tray
-      listenSafe<string>('open-prioritized-list', async (event) => {
-        const clientId = event.payload
-        console.log('Opening prioritized list for client:', clientId)
-
-        try {
-          // Find the client by ID
-          const clients = await invoke<Client[]>('list_clients')
-          const client = clients.find((c) => c.id === clientId || c.client_id === clientId)
-
-          if (client) {
-            // Navigate to clients view with this client
-            setActiveView('clients')
-            setActiveSubTab(`${client.id}/models`)
-          } else {
-            console.warn('Client not found:', clientId)
-          }
-        } catch (err) {
-          console.error('Failed to load client:', err)
-        }
-      }),
-
       // Subscribe to open-updates-tab event from tray menu
       listenSafe('open-updates-tab', () => {
         console.log('Opening Updates tab from tray menu')
@@ -232,19 +194,6 @@ function App() {
         console.log('Opening Skills page from tray menu')
         setActiveView('skills')
         setActiveSubTab(null)
-      }),
-
-      // Subscribe to guardrail streaming response notification
-      listenSafe<string>('guardrail-response-flagged', (event) => {
-        try {
-          const data = typeof event.payload === 'string' ? JSON.parse(event.payload) : event.payload
-          const matchCount = data?.matches?.length || 0
-          toast.error(`GuardRail: ${matchCount} rule${matchCount !== 1 ? 's' : ''} triggered — stream aborted`, {
-            duration: 8000,
-          })
-        } catch {
-          toast.error('GuardRail: Response flagged — stream aborted', { duration: 8000 })
-        }
       }),
 
       // Subscribe to check-for-updates event from background timer

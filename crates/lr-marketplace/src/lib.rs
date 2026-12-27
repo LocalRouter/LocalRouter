@@ -420,6 +420,30 @@ impl MarketplaceService {
             .await
     }
 
+    /// The skill of a configured source with this name and SKILL.md address
+    pub async fn find_skill(
+        &self,
+        name: &str,
+        skill_md_url: &str,
+    ) -> Result<SkillListing, MarketplaceError> {
+        self.search_skills(Some(name), None)
+            .await?
+            .into_iter()
+            .find(|skill| skill.name == name && skill.skill_md_url == skill_md_url)
+            .ok_or_else(|| MarketplaceError::SkillSourceError(format!("Skill '{name}' not found")))
+    }
+
+    /// The start of one file of a skill, to read before installing it
+    pub async fn preview_skill_file(
+        &self,
+        name: &str,
+        skill_md_url: &str,
+        path: &str,
+    ) -> Result<SkillFilePreview, MarketplaceError> {
+        let listing = self.find_skill(name, skill_md_url).await?;
+        self.skill_sources_client.preview_file(&listing, path).await
+    }
+
     /// Search skills bypassing cache (force refresh)
     pub async fn search_skills_fresh(
         &self,

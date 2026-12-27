@@ -87,11 +87,11 @@ fi
 RANGE="${PREV_TAG:+${PREV_TAG}..}${TIP}"
 echo "# notes for $TAG (range: $RANGE, repo: $REPO)" >&2
 
-# Load commits. Skip merge commits and the automated version-bump commit
-# so the log stays signal-only.
+# Load commits. Skip merge commits and the two that the release workflow makes
+# itself (version bump, Nix pin) so the log stays signal-only.
 mapfile -t LINES < <(
   git log --no-merges --pretty=format:'%H|%s' "$RANGE" \
-    | grep -vE '^[a-f0-9]+\|chore\(release\): bump version' \
+    | grep -vE '^[a-f0-9]+\|chore(\(release\))?: bump version to |^[a-f0-9]+\|chore\(nix\): pin the flake to v' \
     || true
 )
 
