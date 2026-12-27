@@ -165,43 +165,53 @@ impl StreamingRepair {
         })
     }
 
-    /// Repair the content of a chunk's choices in place. A choice carrying a
-    /// finish reason flushes the repairer and records any repairs made.
+    /// Repair the content of a chunk's choices in place and record the repairs
+    /// of those that end with it.
     pub(crate) fn apply(&mut self, choices: &mut [crate::types::ChatCompletionChunkChoice]) {
         for choice in choices {
-            let repairer = self.repairers.entry(choice.index).or_insert_with(|| {
-                lr_json_repair::StreamingJsonRepairer::new(
+            let actions = repair_choice(&mut self.repairers, choice);
+            if !actions.is_empty() {
+                super::monitor_helpers::record_json_repair(
+                    &self.state,
+                    &self.llm_event_id,
+                    &self.model,
+                    true,
+                    &actions,
                     None,
-                    lr_json_repair::RepairOptions::default(),
-                )
-            });
-            if let Some(text) = choice.delta.content.take() {
-                let repaired = repairer.push_content(&text);
-                if !repaired.is_empty() {
-                    choice.delta.content = Some(repaired);
-                }
-            }
-            if choice.finish_reason.is_some() {
-                let flushed = repairer.finish();
-                if !flushed.is_empty() {
-                    let existing = choice.delta.content.take().unwrap_or_default();
-                    choice.delta.content = Some(format!("{}{}", existing, flushed));
-                }
-                let actions = repairer.take_actions();
-                if !actions.is_empty() {
-                    super::monitor_helpers::record_json_repair(
-                        &self.state,
-                        &self.llm_event_id,
-                        &self.model,
-                        true,
-                        &actions,
-                        None,
-                        None,
-                    );
-                }
+                    None,
+                );
             }
         }
     }
+}
+
+/// Repair the content of one choice of a chunk in place. A finish reason
+/// flushes its repairer; the repairs made are returned then.
+fn repair_choice(
+    repairers: &mut HashMap<u32, lr_json_repair::StreamingJsonRepairer>,
+    choice: &mut crate::types::ChatCompletionChunkChoice,
+) -> Vec<lr_json_repair::RepairAction> {
+    let repairer = repairers.entry(choice.index).or_insert_with(|| {
+        lr_json_repair::StreamingJsonRepairer::new(None, lr_json_repair::RepairOptions::default())
+    });
+    if let Some(text) = choice.delta.content.take() {
+        let repaired = repairer.push_content(&text);
+        if !repaired.is_empty() {
+            choice.delta.content = Some(repaired);
+        }
+    }
+    if choice.finish_reason.is_none() {
+        return Vec::new();
+    }
+    let flushed = repairer.finish();
+    if !flushed.is_empty() {
+        choice
+            .delta
+            .content
+            .get_or_insert_default()
+            .push_str(&flushed);
+    }
+    repairer.take_actions()
 }
 
 /// The usage a turn is charged for: the upstream's, with `prompt_tokens`
@@ -667,6 +677,34 @@ fn upstream_ledger_entry(
         cache_write_tokens: cache_write,
         cost_usd: cost,
     })
+}
+#[cfg(test)]
+mod streaming_repair_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_choices_of_a_stream_are_repaired_apart() {
+        let mut repairers = HashMap::new();
+        let mut texts = [String::new(), String::new()];
+        for (index, content, finish_reason) in [
+            (0, "{\"a\": ", None),
+            (1, "I can't help ", None),
+            (0, "\"x\ny", None),
+            (1, "with that.", Some("stop")),
+            (0, "\",", Some("stop")),
+        ] {
+            let mut choice = serde_json::from_value(json!({
+                "index": index, "delta": {"content": content}, "finish_reason": finish_reason
+            }))
+            .unwrap();
+            let actions = repair_choice(&mut repairers, &mut choice);
+            let repaired = index == 0 && finish_reason.is_some();
+            assert_eq!(!actions.is_empty(), repaired, "{index} {content}");
+            texts[index].push_str(&choice.delta.content.unwrap_or_default());
+        }
+        assert_eq!(texts, [r#"{"a": "x\ny"}"#, "I can't help with that."]);
+    }
 }
 #[cfg(test)]
 mod response_cache_ledger_tests {
