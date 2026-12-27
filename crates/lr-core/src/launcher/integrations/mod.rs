@@ -30,6 +30,12 @@ pub(crate) fn find_binary(name: &str) -> Option<PathBuf> {
     lr_utils::binary::find_binary(name)
 }
 
+/// Whether the one OpenAI key an app has was issued by LocalRouter. Any other
+/// is the user's own, and is not removed with a client.
+fn is_client_key(key: &str) -> bool {
+    key.starts_with("lr-")
+}
+
 /// All known template IDs that have backend integrations
 #[cfg(test)]
 pub const KNOWN_TEMPLATE_IDS: &[&str] = &[

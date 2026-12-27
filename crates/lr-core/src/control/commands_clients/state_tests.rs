@@ -302,24 +302,43 @@ async fn the_tray_ticks_what_the_client_may_use() {
         );
     }
     bench.app.manage(servers);
+    let root = tempfile::tempdir().unwrap();
+    let sources = ["pdf", "docx"].map(|name| {
+        let source = root.path().join(name);
+        std::fs::create_dir(&source).unwrap();
+        let text = format!("---\nname: {name}\ndescription: d\n---\n");
+        std::fs::write(source.join("SKILL.md"), text).unwrap();
+        source.to_string_lossy().into_owned()
+    });
+    let skills = lr_skills::SkillManager::with_extraction_root(root.path().join("extracted"));
+    skills.initial_scan(&sources, &[]);
+    bench.app.manage(Arc::new(skills));
     let ticked = || {
         let menu = crate::control::tray_menu::build_tray_menu(&bench.app, false);
         let menu = serde_json::to_string(&menu).unwrap();
-        ["one", "two"].map(|id| menu.contains(&format!("✓  {id}")))
+        ["one", "two", "pdf", "docx"].map(|name| menu.contains(&format!("✓  {name}")))
     };
     bench.edit(|config| {
         let permissions = &mut config.clients[0].mcp_permissions;
         permissions.global = PermissionState::Ask;
         permissions.servers = [("two".to_string(), PermissionState::Off)].into();
+        let permissions = &mut config.clients[0].skills_permissions;
+        permissions.global = PermissionState::Off;
+        permissions.sources = [(sources[0].clone(), PermissionState::Ask)].into();
     });
-    assert_eq!(ticked(), [true, false]);
-    for id in ["toggle_mcp_a_one", "toggle_mcp_a_two"] {
+    assert_eq!(ticked(), [true, false, true, false]);
+    for id in [
+        "toggle_mcp_a_one",
+        "toggle_mcp_a_two",
+        "toggle_skill_a_pdf",
+        "toggle_skill_a_docx",
+    ] {
         bench
             .run("tray_menu_action", json!({ "id": id }))
             .await
             .unwrap();
     }
-    assert_eq!(ticked(), [false, true]);
+    assert_eq!(ticked(), [false, true, false, true]);
 }
 
 // ---- Pending approvals ----

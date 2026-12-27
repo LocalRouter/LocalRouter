@@ -124,10 +124,15 @@ impl CursorIntegration {
                             serde_json::json!(client_secret),
                         );
                         changed = true;
-                    } else {
+                    } else if obj
+                        .get("openai.apiKey")
+                        .and_then(|key| key.as_str())
+                        .is_some_and(super::is_client_key)
+                    {
                         // Remove stale LLM entries when mode no longer includes LLM
-                        changed |= obj.remove("openai.apiBaseUrl").is_some();
-                        changed |= obj.remove("openai.apiKey").is_some();
+                        obj.remove("openai.apiBaseUrl");
+                        obj.remove("openai.apiKey");
+                        changed = true;
                     }
                 }
 

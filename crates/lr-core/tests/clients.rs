@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use common::{call, new_home};
 use lr_core::Core;
-use lr_mcp::gateway::firewall::FirewallApprovalAction;
+use lr_mcp::gateway::firewall::{FirewallApprovalAction, FirewallApprovalResponse};
 use lr_server::state::AppState;
 use serde_json::{json, Value};
 
@@ -87,16 +87,77 @@ fn an_app_is_not_left_with_a_dead_key(core: &Core) {
     assert_eq!(key_in_pi().as_deref(), Some("by-hand"));
 }
 
+/// Aider has one OpenAI key. LocalRouter's goes with its client, one the
+/// user entered since does not.
+fn only_its_own_key_is_removed(core: &Core) {
+    let file = dirs::home_dir().unwrap().join(".aider.conf.yml");
+    let read =
+        || -> Value { serde_yaml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap() };
+    for own_key in [None, Some("sk-mine")] {
+        std::fs::write(&file, "dark-mode: true\n").unwrap();
+        let client = json!({ "name": "Aider", "templateId": "aider" });
+        let id = call(core, "create_client", client)[1]["id"].clone();
+        call(
+            core,
+            "toggle_client_sync_config",
+            json!({ "clientId": id, "enabled": true }),
+        );
+        let mut config = read();
+        assert!(config["openai-api-key"]
+            .as_str()
+            .unwrap()
+            .starts_with("lr-"));
+        if let Some(key) = own_key {
+            config["openai-api-key"] = json!(key);
+            config["openai-api-base"] = json!("http://127.0.0.1:9");
+            std::fs::write(&file, serde_yaml::to_string(&config).unwrap()).unwrap();
+        }
+        call(core, "delete_client", json!({ "clientId": id }));
+        let left = read();
+        assert_eq!(left["dark-mode"], true);
+        assert_eq!(left["openai-api-key"].as_str(), own_key);
+        assert_eq!(left["openai-api-base"].is_string(), own_key.is_some());
+    }
+}
+
 /// "Allow always" answers the request it was given for, with the arguments
-/// the user edited, and is remembered for the next one.
-fn an_answer_for_always_reaches_its_own_request(core: &Core) {
+/// the user edited, and is remembered for the next one. "Disable client"
+/// denies it and ends the client's tokens.
+fn an_answer_reaches_its_own_request(core: &Core) {
     let app = core.handle();
-    let state = app.state::<Arc<AppState>>().inner().clone();
     let created = call(core, "create_client", json!({ "name": "Asking" }));
     let id = created[1]["id"].as_str().unwrap().to_string();
+    let answer = answered(
+        core,
+        &id,
+        json!({ "action": "allow_permanent", "editedArguments": r#"{"path":"/b"}"# }),
+    );
+    assert_eq!(answer.action, FirewallApprovalAction::AllowPermanent);
+    assert_eq!(answer.edited_arguments, Some(json!({ "path": "/b" })));
+    let config = app.state::<lr_config::ConfigManager>().get();
+    let client = config.clients.iter().find(|c| c.id == id).unwrap();
+    assert_eq!(
+        client.mcp_permissions.resolve_tool("files-id", "read"),
+        lr_config::PermissionState::Allow
+    );
+
+    let tokens = app.state::<Arc<lr_clients::TokenStore>>();
+    let (token, _) = tokens.generate_token(id.clone()).unwrap();
+    let answer = answered(core, &id, json!({ "action": "disable_client" }));
+    assert_eq!(answer.action, FirewallApprovalAction::Deny);
+    let config = app.state::<lr_config::ConfigManager>().get();
+    assert!(!config.clients.iter().find(|c| c.id == id).unwrap().enabled);
+    assert_eq!(tokens.verify_token(&token), None);
+}
+
+/// What a waiting tool call of the client gets when the user answers it so.
+fn answered(core: &Core, id: &str, mut args: Value) -> FirewallApprovalResponse {
+    let app = core.handle();
+    let state = app.state::<Arc<AppState>>().inner().clone();
+    let id = id.to_string();
     let firewall = state.mcp_gateway.firewall_manager.clone();
     let request = {
-        let (id, firewall) = (id.clone(), firewall.clone());
+        let firewall = firewall.clone();
         app.runtime().spawn(async move {
             firewall
                 .request_approval(
@@ -112,24 +173,9 @@ fn an_answer_for_always_reaches_its_own_request(core: &Core) {
         })
     };
     wait_until("the request", || !firewall.list_pending().is_empty());
-    let request_id = firewall.list_pending()[0].request_id.clone();
-    call(
-        core,
-        "submit_firewall_approval",
-        json!({
-            "requestId": request_id, "action": "allow_permanent",
-            "editedArguments": r#"{"path":"/b"}"#,
-        }),
-    );
-    let answer = app.runtime().block_on(request).unwrap().unwrap();
-    assert_eq!(answer.action, FirewallApprovalAction::AllowPermanent);
-    assert_eq!(answer.edited_arguments, Some(json!({ "path": "/b" })));
-    let config = app.state::<lr_config::ConfigManager>().get();
-    let client = config.clients.iter().find(|c| c.id == id).unwrap();
-    assert_eq!(
-        client.mcp_permissions.resolve_tool("files-id", "read"),
-        lr_config::PermissionState::Allow
-    );
+    args["requestId"] = json!(firewall.list_pending()[0].request_id);
+    call(core, "submit_firewall_approval", args);
+    app.runtime().block_on(request).unwrap().unwrap()
 }
 
 #[test]
@@ -138,6 +184,7 @@ fn changing_a_client_reaches_its_app_and_its_waiting_requests() {
     let _home = new_home(|_| {});
     let core = Core::start(Default::default()).unwrap();
     an_app_is_not_left_with_a_dead_key(&core);
-    an_answer_for_always_reaches_its_own_request(&core);
+    only_its_own_key_is_removed(&core);
+    an_answer_reaches_its_own_request(&core);
     core.shutdown();
 }

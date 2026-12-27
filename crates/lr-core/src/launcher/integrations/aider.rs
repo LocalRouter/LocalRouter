@@ -163,12 +163,15 @@ impl AppIntegration for AiderIntegration {
 
                 let mut removed = false;
                 if let serde_yaml::Value::Mapping(ref mut map) = config {
-                    removed |= map
-                        .remove(serde_yaml::Value::String("openai-api-base".to_string()))
-                        .is_some();
-                    removed |= map
-                        .remove(serde_yaml::Value::String("openai-api-key".to_string()))
-                        .is_some();
+                    let ours = map
+                        .get("openai-api-key")
+                        .and_then(|key| key.as_str())
+                        .is_some_and(super::is_client_key);
+                    if ours {
+                        map.remove("openai-api-base");
+                        map.remove("openai-api-key");
+                        removed = true;
+                    }
                 }
 
                 if removed {
