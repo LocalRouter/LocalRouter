@@ -496,15 +496,22 @@ fn stream_payload_error(payload: &str) -> Option<AppError> {
         .and_then(|code| reqwest::StatusCode::from_u16(u16::try_from(code).ok()?).ok())
         .filter(|status| status.is_client_error() || status.is_server_error())
         .unwrap_or(reqwest::StatusCode::BAD_GATEWAY);
-    if let Some(typed) = try_classify_openai_error(status, payload) {
-        return Some(typed);
+    Some(reported_error(status, error))
+}
+
+/// The error for an error object an upstream sent after it had answered 200,
+/// with `status` standing in for the HTTP status it could no longer send.
+pub(crate) fn reported_error(status: reqwest::StatusCode, error: &serde_json::Value) -> AppError {
+    let body = serde_json::json!({ "error": error }).to_string();
+    if let Some(typed) = try_classify_openai_error(status, &body) {
+        return typed;
     }
     let message = error
         .get("message")
         .and_then(|message| message.as_str())
         .or_else(|| error.as_str())
         .map_or_else(|| error.to_string(), str::to_string);
-    Some(if status.is_client_error() {
+    if status.is_client_error() {
         AppError::ProviderStatus {
             status: status.as_u16(),
             message,
@@ -515,7 +522,7 @@ fn stream_payload_error(payload: &str) -> Option<AppError> {
             message,
             retry_after_secs: None,
         }
-    })
+    }
 }
 
 /// Parse `(max, requested)` token counts from OpenAI's context-length error

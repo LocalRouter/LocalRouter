@@ -17,9 +17,13 @@ use std::pin::Pin;
 
 use futures::stream::{Stream, StreamExt};
 use serde::Deserialize;
-use tracing::warn;
+use serde_json::Value;
+use tracing::{trace, warn};
 
-use super::types::{ContentItem, OutputItem, ResponsesSseEnvelope, ResponsesUsage};
+use super::types::{
+    response_error, ContentItem, IncompleteDetails, OutputItem, ResponsesSseEnvelope,
+    ResponsesUsage,
+};
 use crate::{ChunkChoice, ChunkDelta, CompletionChunk, FunctionCallDelta, ToolCallDelta};
 use lr_types::{AppError, AppResult};
 
@@ -96,33 +100,41 @@ fn drain_frames(buf: &mut String, state: &mut StreamState) -> Vec<AppResult<Comp
             continue;
         }
 
-        match serde_json::from_str::<ResponsesSseEnvelope>(&data_payload) {
-            Ok(env) => {
-                // Parse the raw frame JSON once so we can attach it to
-                // every chunk the state machine emits for this event.
-                // Adapters that speak native Responses SSE (today:
-                // `routes/responses.rs`) pass these envelopes through
-                // verbatim instead of re-synthesizing them from the
-                // lossy ChunkDelta view.
-                let raw_value = serde_json::from_str::<serde_json::Value>(&data_payload).ok();
-                for out in state.on_event(env, &data_payload) {
-                    let out = match (out, raw_value.clone()) {
-                        (Ok(mut chunk), Some(raw)) => {
-                            let mut ext = chunk.extensions.unwrap_or_default();
-                            ext.insert(NATIVE_RESPONSES_SSE_EXT_KEY.to_string(), raw);
-                            chunk.extensions = Some(ext);
-                            Ok(chunk)
-                        }
-                        (out, _) => out,
-                    };
-                    emitted.push(out);
-                }
-            }
-            Err(e) => warn!(
-                "Failed to parse /responses SSE frame ({}): {}",
-                e, data_payload
-            ),
+        if data_payload == "[DONE]" {
+            continue;
         }
+        let raw: Value = match serde_json::from_str(&data_payload) {
+            Ok(raw) => raw,
+            Err(e) => {
+                warn!(
+                    "Failed to parse /responses SSE frame of {} bytes: {}",
+                    data_payload.len(),
+                    lr_types::errors::json_error_place(&e)
+                );
+                trace!("Unparsed /responses SSE frame: {data_payload}");
+                continue;
+            }
+        };
+        let mut out = match ResponsesSseEnvelope::deserialize(&raw) {
+            Ok(env) => state.on_event(env, &raw),
+            // Not an event the chat view knows; it is passed on as it is.
+            Err(_) => vec![],
+        };
+        // An event without a chat equivalent travels in a chunk without
+        // choices, so a native Responses client still gets it.
+        if out.is_empty() && raw.get("type").is_some_and(Value::is_string) {
+            out.push(Ok(state.base_chunk()));
+        }
+        // Every chunk carries the event it came from. Adapters that speak
+        // native Responses SSE (`routes/responses.rs`) pass these envelopes
+        // on verbatim instead of rebuilding them from the chat view.
+        for chunk in out.iter_mut().flatten() {
+            chunk
+                .extensions
+                .get_or_insert_with(Default::default)
+                .insert(NATIVE_RESPONSES_SSE_EXT_KEY.to_string(), raw.clone());
+        }
+        emitted.extend(out);
     }
 
     emitted
@@ -204,7 +216,7 @@ impl StreamState {
     fn on_event(
         &mut self,
         env: ResponsesSseEnvelope,
-        raw: &str,
+        raw: &Value,
     ) -> Vec<AppResult<CompletionChunk>> {
         // Map event by `type` discriminator. The long match below is
         // intentional — every branch matches one Responses-API event
@@ -224,20 +236,25 @@ impl StreamState {
             "response.reasoning_text.delta" | "response.reasoning_summary_text.delta" => {
                 self.on_reasoning_delta(env)
             }
-            "response.completed" => self.on_completed(raw),
-            "response.failed" | "response.incomplete" => self.on_failed(env),
+            "response.completed" => self.on_completed(raw, false),
+            "response.incomplete" => self.on_completed(raw, true),
+            "response.failed" => vec![Err(response_error(
+                raw["response"].get("error").or_else(|| raw.get("error")),
+            ))],
+            // Sent when no response could be finished: `code` and `message`
+            // in the event itself, or in an `error` object.
+            "error" => vec![Err(response_error(raw.get("error").or(Some(raw))))],
             // `response.created`'s sibling events (`in_progress`,
-            // `content_part.added/done`, etc.) are informational — we
-            // skip them rather than noisily emit empty chunks.
+            // `content_part.added/done`, etc.) have no chat equivalent.
             _ => vec![],
         }
     }
 
-    fn on_created(&mut self, raw: &str) -> Vec<AppResult<CompletionChunk>> {
+    fn on_created(&mut self, raw: &Value) -> Vec<AppResult<CompletionChunk>> {
         // Extract `response.id`, `response.model`, `response.created_at`
         // if present. We tolerate missing fields; if any is absent we
         // fall back to the constructor defaults.
-        if let Ok(CreatedPayload { response }) = serde_json::from_str::<CreatedPayload>(raw) {
+        if let Ok(CreatedPayload { response }) = CreatedPayload::deserialize(raw) {
             if !response.id.is_empty() {
                 self.response_id = response.id;
             }
@@ -518,8 +535,8 @@ impl StreamState {
         })]
     }
 
-    fn on_completed(&mut self, raw: &str) -> Vec<AppResult<CompletionChunk>> {
-        let payload = serde_json::from_str::<CompletedPayload>(raw).ok();
+    fn on_completed(&mut self, raw: &Value, cut_off: bool) -> Vec<AppResult<CompletionChunk>> {
+        let payload = CompletedPayload::deserialize(raw).ok();
         let mut calls = Vec::new();
         if let Some(payload) = &payload {
             for (index, item) in payload.response.output.iter().enumerate() {
@@ -542,17 +559,20 @@ impl StreamState {
                 }
             }
         }
-        let finish_reason = if payload.as_ref().is_some_and(|payload| {
+        let has_tool_calls = payload.as_ref().is_some_and(|payload| {
             payload
                 .response
                 .output
                 .iter()
                 .any(|item| matches!(item, OutputItem::FunctionCall { .. }))
-        }) {
-            "tool_calls"
-        } else {
-            "stop"
-        };
+        });
+        let incomplete = cut_off.then(|| {
+            payload
+                .as_ref()
+                .and_then(|payload| payload.response.incomplete_details.clone())
+                .unwrap_or_default()
+        });
+        let finish_reason = super::types::finish_reason(incomplete.as_ref(), has_tool_calls);
         let usage = payload.and_then(|payload| payload.response.usage);
 
         let extensions = usage.as_ref().map(|u| {
@@ -589,27 +609,6 @@ impl StreamState {
             ..self.base_chunk()
         })]
     }
-
-    fn on_failed(&mut self, env: ResponsesSseEnvelope) -> Vec<AppResult<CompletionChunk>> {
-        let msg = env
-            .error
-            .as_ref()
-            .and_then(|e| e.message.clone())
-            .unwrap_or_else(|| "Responses API stream failed".to_string());
-        let code = env
-            .error
-            .as_ref()
-            .and_then(|e| e.code.clone())
-            .unwrap_or_default();
-        if code == "context_length_exceeded" || msg.contains("maximum context length") {
-            vec![Err(AppError::ContextLengthExceeded {
-                max: None,
-                requested: None,
-            })]
-        } else {
-            vec![Err(AppError::Provider(msg))]
-        }
-    }
 }
 
 // Payloads for event-specific decoding that needs more than the
@@ -642,6 +641,8 @@ struct CompletedResponse {
     output: Vec<OutputItem>,
     #[serde(default)]
     usage: Option<ResponsesUsage>,
+    #[serde(default)]
+    incomplete_details: Option<IncompleteDetails>,
 }
 
 // The `ContentItem` import is re-exported so the fixture tests can
@@ -1048,7 +1049,13 @@ data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_u\",\"output\
             serde_json::json!({"type":"response.completed","response":{"output":[tool_item("fc","call",arguments)]}}),
         ]).into_iter().collect::<Result<_,_>>().unwrap();
         assert_eq!(projected_tools(&chunks)[&0].2, arguments);
-        assert_eq!(chunks.len(), 2);
+        assert_eq!(
+            chunks
+                .iter()
+                .filter(|chunk| !chunk.choices.is_empty())
+                .count(),
+            2
+        );
     }
 
     #[test]
@@ -1116,5 +1123,133 @@ data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"output\":[]}
             .unwrap();
         assert_eq!(chunks.len(), 1);
         assert!(chunks[0].usage.is_none());
+    }
+
+    #[test]
+    fn every_event_of_the_upstream_is_carried_in_order() {
+        let types = [
+            "response.created",
+            "response.in_progress",
+            "response.output_item.added",
+            "response.reasoning_summary_part.added",
+            "response.reasoning_summary_text.delta",
+            "response.reasoning_summary_text.done",
+            "response.output_item.done",
+            "response.output_item.added",
+            "response.content_part.added",
+            "response.output_text.delta",
+            "response.output_text.annotation.added",
+            "response.output_text.done",
+            "response.content_part.done",
+            "response.output_item.done",
+            "response.web_search_call.searching",
+            "response.completed",
+        ];
+        let events: Vec<_> = types
+            .iter()
+            .enumerate()
+            .map(|(number, kind)| {
+                let mut event = serde_json::json!({"type": kind, "sequence_number": number});
+                match *kind {
+                    "response.created" | "response.in_progress" | "response.completed" => {
+                        event["response"] = serde_json::json!({"id": "resp_1", "output": []});
+                    }
+                    "response.output_item.added" | "response.output_item.done" => {
+                        event["item"] = serde_json::json!({"type": "message"});
+                    }
+                    kind if kind.ends_with(".delta") => event["delta"] = "x".into(),
+                    // A shape the chat view does not know.
+                    "response.web_search_call.searching" => {
+                        event["delta"] = serde_json::json!({"n": 1});
+                    }
+                    _ => {}
+                }
+                event
+            })
+            .collect();
+        let carried: Vec<_> = translate_events(events.clone())
+            .into_iter()
+            .map(|chunk| {
+                chunk
+                    .unwrap()
+                    .extensions
+                    .unwrap()
+                    .remove(NATIVE_RESPONSES_SSE_EXT_KEY)
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(carried, events);
+    }
+
+    #[test]
+    fn a_response_that_is_cut_off_keeps_its_text_and_usage() {
+        for (details, expected) in [
+            (serde_json::json!({"reason": "max_output_tokens"}), "length"),
+            (
+                serde_json::json!({"reason": "content_filter"}),
+                "content_filter",
+            ),
+            (Value::Null, "length"),
+        ] {
+            let chunks: Vec<_> = translate_events(vec![
+                serde_json::json!({"type": "response.output_text.delta", "delta": "Half"}),
+                serde_json::json!({"type": "response.incomplete", "response": {
+                    "id": "r", "status": "incomplete", "incomplete_details": details,
+                    "output": [], "usage": {"input_tokens": 5, "output_tokens": 9}}}),
+            ])
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+            assert_eq!(chunks[0].choices[0].delta.content.as_deref(), Some("Half"));
+            let last = chunks.last().unwrap();
+            assert_eq!(last.choices[0].finish_reason.as_deref(), Some(expected));
+            assert_eq!(last.usage.as_ref().unwrap().completion_tokens, 9);
+        }
+    }
+
+    #[test]
+    fn a_failure_carries_the_upstreams_code_and_message() {
+        let failed = |error: Value| {
+            translate_events(vec![serde_json::json!({"type": "response.failed",
+                "response": {"id": "r", "status": "failed", "error": error}})])
+            .pop()
+            .unwrap()
+            .unwrap_err()
+        };
+        assert!(matches!(
+            failed(serde_json::json!({"code": "context_length_exceeded", "message": "too long"})),
+            AppError::ContextLengthExceeded { .. }
+        ));
+        assert!(matches!(
+            failed(serde_json::json!({"code": "rate_limit_exceeded", "message": "slower"})),
+            AppError::RateLimitExceeded
+        ));
+        assert!(matches!(
+            failed(serde_json::json!({"code": "server_is_overloaded", "message": "busy"})),
+            AppError::ProviderUnavailable { status: 503, message, .. } if message == "busy"
+        ));
+        assert!(matches!(
+            failed(serde_json::json!({"code": "invalid_prompt", "message": "refused"})),
+            AppError::ProviderStatus { status: 400, message } if message == "refused"
+        ));
+        assert!(matches!(
+            failed(serde_json::json!({"code": "server_error", "message": "broke"})),
+            AppError::ProviderUnavailable { status: 502, message, .. } if message == "broke"
+        ));
+        assert!(matches!(failed(Value::Null), AppError::Provider(_)));
+        // The `error` event, in both shapes it is sent in.
+        for event in [
+            serde_json::json!({"type": "error", "code": "rate_limit_exceeded",
+                "message": "slower", "param": null}),
+            serde_json::json!({"type": "error",
+                "error": {"code": "rate_limit_exceeded", "message": "slower"}}),
+        ] {
+            let mut out = translate_events(vec![event]);
+            assert_eq!(out.len(), 1);
+            assert!(matches!(
+                out.pop().unwrap(),
+                Err(AppError::RateLimitExceeded)
+            ));
+        }
     }
 }

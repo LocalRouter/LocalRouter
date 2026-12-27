@@ -35,6 +35,9 @@ use crate::middleware::client_auth::ClientAuthContext;
 use crate::routes::gateway_json::GatewayJson;
 use crate::state::{AppState, AuthContext};
 
+#[path = "upstream_tests.rs"]
+mod upstream;
+
 const MODEL: &str = "mock/test-model";
 const MCP_TOOL: &str = "fs__read";
 const CLIENT_TOOL: &str = "get_weather";
@@ -51,6 +54,9 @@ struct ScriptedProvider {
     /// With `stream_usage`: the usage goes in `extensions.usage` (OpenAI
     /// shape) instead of `usage`, as some providers report it.
     usage_in_extensions: std::sync::atomic::AtomicBool,
+    /// Events of a Responses API upstream: when there are any, a stream
+    /// consists of them instead of the next scripted response.
+    native_events: Mutex<Vec<Value>>,
 }
 
 fn chunk(delta: ChunkDelta, finish_reason: Option<String>) -> CompletionChunk {
@@ -189,6 +195,19 @@ impl ModelProvider for ScriptedProvider {
         request: CompletionRequest,
     ) -> AppResult<std::pin::Pin<Box<dyn futures::Stream<Item = AppResult<CompletionChunk>> + Send>>>
     {
+        let native = self.native_events.lock().clone();
+        if !native.is_empty() {
+            let frames = native
+                .into_iter()
+                .map(|event| Ok::<_, reqwest::Error>(format!("data: {event}\n\n")));
+            return Ok(
+                lr_providers::openai_responses::responses_to_completion_chunks(
+                    futures::stream::iter(frames.collect::<Vec<_>>()),
+                    "mock".into(),
+                    "test-model".into(),
+                ),
+            );
+        }
         let response = self.complete(request).await?;
         let mut chunks = as_chunks(&response);
         if self.stream_usage.load(std::sync::atomic::Ordering::Relaxed) {
@@ -445,6 +464,7 @@ async fn harness(
         requests: Mutex::new(Vec::new()),
         stream_usage: Default::default(),
         usage_in_extensions: Default::default(),
+        native_events: Default::default(),
     });
     let providers = Arc::new(lr_providers::registry::ProviderRegistry::new());
     providers.register_factory(Arc::new(ScriptedFactory(provider.clone())));
@@ -729,7 +749,13 @@ async fn plain_request_returns_the_message_without_any_approval() {
                 "status": "completed",
                 "content": [{"type": "output_text", "text": "Hello there", "annotations": []}],
             }],
-            "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+            "usage": {
+                "input_tokens": 10,
+                "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens": 5,
+                "output_tokens_details": {"reasoning_tokens": 0},
+                "total_tokens": 15,
+            },
         })
     );
 

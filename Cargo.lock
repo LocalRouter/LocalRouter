@@ -6221,6 +6221,7 @@ dependencies = [
  "tracing",
  "utoipa",
  "uuid",
+ "wiremock",
  "zeroize",
 ]
 

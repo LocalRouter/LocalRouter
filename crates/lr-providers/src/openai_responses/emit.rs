@@ -524,6 +524,26 @@ impl ResponsesEmitter {
 // Non-streaming: CompletionResponse → ResponseObject JSON
 // ============================================================================
 
+/// Token usage as the Responses API reports it. Its detail fields are
+/// required there, so what the provider did not report is 0.
+pub fn usage_object(usage: &crate::TokenUsage) -> Value {
+    let cached = usage
+        .prompt_tokens_details
+        .as_ref()
+        .and_then(|details| details.cache_read_tokens.or(details.cached_tokens));
+    let reasoning = usage
+        .completion_tokens_details
+        .as_ref()
+        .and_then(|details| details.reasoning_tokens.or(details.thinking_tokens));
+    json!({
+        "input_tokens": usage.prompt_tokens,
+        "input_tokens_details": {"cached_tokens": cached.unwrap_or(0)},
+        "output_tokens": usage.completion_tokens,
+        "output_tokens_details": {"reasoning_tokens": reasoning.unwrap_or(0)},
+        "total_tokens": usage.total_tokens,
+    })
+}
+
 /// Translate a non-streaming `CompletionResponse` (chat-completions
 /// shape) into a `ResponseObject` JSON value suitable for serving on
 /// `POST /v1/responses` when `stream=false`.
@@ -579,11 +599,7 @@ pub fn completion_to_response_object(
         "status": status,
         "model": resp.model,
         "output": output,
-        "usage": {
-            "input_tokens": resp.usage.prompt_tokens,
-            "output_tokens": resp.usage.completion_tokens,
-            "total_tokens": resp.usage.total_tokens,
-        },
+        "usage": usage_object(&resp.usage),
     });
     if let Some(details) = ResponsesEmitter::incomplete_details(finish_reason.as_deref()) {
         response["incomplete_details"] = details;

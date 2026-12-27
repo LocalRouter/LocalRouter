@@ -776,7 +776,9 @@ async fn build_non_streaming_response(
     // finalize tail can still borrow `&response` for the generation
     // row.
     let api_response = CompletionResponse {
-        extensions: response.extensions.clone(),
+        extensions: lr_providers::openai_responses::without_native_object(
+            response.extensions.clone(),
+        ),
         id: generation_id.clone(),
         object: "text_completion".to_string(),
         created: created_at.timestamp(),
@@ -957,9 +959,9 @@ async fn handle_streaming(
         std::future::ready(match chunk_result {
             Ok(provider_chunk) => {
                 tracker_map.lock().observe(&provider_chunk);
-                if StreamTracker::is_usage_only(&provider_chunk) {
+                let Some(provider_chunk) = StreamTracker::client_chunk(provider_chunk) else {
                     return std::future::ready(None);
-                }
+                };
 
                 // Convert chat completion chunk to legacy completion chunk
                 let api_chunk = CompletionChunk {
@@ -1233,85 +1235,85 @@ async fn handle_streaming_parallel(
 
             loop {
                 tokio::select! {
-                    // The client is gone — disconnect, or server Stop dropped
-                    // the response body via the kill-switch. Stop consuming the
-                    // provider stream so it is dropped and the upstream
-                    // connection closes, cancelling generation (local
-                    // providers like Ollama otherwise keep generating).
-                    _ = event_tx.closed() => {
-                        break;
-                    }
-                    chunk = stream.next() => {
-                        match chunk {
-                            Some(Ok(provider_chunk)) => {
-                                // Keep reading past the finish reason: the
-                                // upstream's usage often follows it
-                                tracker.observe(&provider_chunk);
-                                if StreamTracker::is_usage_only(&provider_chunk) {
-                                    continue;
-                                }
-                                let event = convert_chunk(provider_chunk, &gen_id, created_timestamp);
-                                if gate_resolved && gate_state == GuardrailGate::Passed {
-                                    if event_tx.send(event).await.is_err() {
+                                    // The client is gone — disconnect, or server Stop dropped
+                                    // the response body via the kill-switch. Stop consuming the
+                                    // provider stream so it is dropped and the upstream
+                                    // connection closes, cancelling generation (local
+                                    // providers like Ollama otherwise keep generating).
+                                    _ = event_tx.closed() => {
                                         break;
                                     }
-                                } else if !gate_resolved {
-                                    buffer.push(event);
-                                }
-                            }
-                            Some(Err(e)) => {
-                                tracing::error!("Error in streaming: {}", e);
-                                let error_response = super::monitor_helpers::streaming_error_body(e,"Streaming error");
-                                let event = Ok(Event::default().data(
-                                    serde_json::to_string(&error_response)
-                                        .unwrap_or_else(|_| "[ERROR]".to_string()),
-                                ));
-                                if gate_resolved && gate_state == GuardrailGate::Passed {
-                                    let _ = event_tx.send(event).await;
-                                } else if !gate_resolved {
-                                    buffer.push(event);
-                                }
-                                break;
-                            }
-                            None => {
-                                break;
-                            }
-                        }
-                    }
-                    result = gate_rx.changed(), if !gate_resolved => {
-                        if result.is_ok() {
-                            gate_resolved = true;
-                            gate_state = *gate_rx.borrow();
-                            match gate_state {
-                                GuardrailGate::Passed => {
-                                    for event in buffer.drain(..) {
-                                        if event_tx.send(event).await.is_err() {
-                                            break;
+                                    chunk = stream.next() => {
+                                        match chunk {
+                                            Some(Ok(provider_chunk)) => {
+                                                // Keep reading past the finish reason: the
+                                                // upstream's usage often follows it
+                                                tracker.observe(&provider_chunk);
+                                                let Some(provider_chunk) = StreamTracker::client_chunk(provider_chunk) else {
+                                                    continue;
+                };
+                                                let event = convert_chunk(provider_chunk, &gen_id, created_timestamp);
+                                                if gate_resolved && gate_state == GuardrailGate::Passed {
+                                                    if event_tx.send(event).await.is_err() {
+                                                        break;
+                                                    }
+                                                } else if !gate_resolved {
+                                                    buffer.push(event);
+                                                }
+                                            }
+                                            Some(Err(e)) => {
+                                                tracing::error!("Error in streaming: {}", e);
+                                                let error_response = super::monitor_helpers::streaming_error_body(e,"Streaming error");
+                                                let event = Ok(Event::default().data(
+                                                    serde_json::to_string(&error_response)
+                                                        .unwrap_or_else(|_| "[ERROR]".to_string()),
+                                                ));
+                                                if gate_resolved && gate_state == GuardrailGate::Passed {
+                                                    let _ = event_tx.send(event).await;
+                                                } else if !gate_resolved {
+                                                    buffer.push(event);
+                                                }
+                                                break;
+                                            }
+                                            None => {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    result = gate_rx.changed(), if !gate_resolved => {
+                                        if result.is_ok() {
+                                            gate_resolved = true;
+                                            gate_state = *gate_rx.borrow();
+                                            match gate_state {
+                                                GuardrailGate::Passed => {
+                                                    for event in buffer.drain(..) {
+                                                        if event_tx.send(event).await.is_err() {
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                                GuardrailGate::Denied => {
+                                                    let error_response = serde_json::json!({
+                                                        "error": {
+                                                            "message": "Request blocked by safety guardrails",
+                                                            "type": "permission_error",
+                                                            "code": "guardrails_denied"
+                                                        }
+                                                    });
+                                                    let _ = event_tx.send(Ok(Event::default().data(
+                                                        serde_json::to_string(&error_response)
+                                                            .unwrap_or_else(|_| "[ERROR]".to_string()),
+                                                    ))).await;
+                                                    // Drop the provider stream immediately —
+                                                    // no point letting the model keep
+                                                    // generating a response nobody will see.
+                                                    break;
+                                                }
+                                                GuardrailGate::Pending => unreachable!(),
+                                            }
                                         }
                                     }
                                 }
-                                GuardrailGate::Denied => {
-                                    let error_response = serde_json::json!({
-                                        "error": {
-                                            "message": "Request blocked by safety guardrails",
-                                            "type": "permission_error",
-                                            "code": "guardrails_denied"
-                                        }
-                                    });
-                                    let _ = event_tx.send(Ok(Event::default().data(
-                                        serde_json::to_string(&error_response)
-                                            .unwrap_or_else(|_| "[ERROR]".to_string()),
-                                    ))).await;
-                                    // Drop the provider stream immediately —
-                                    // no point letting the model keep
-                                    // generating a response nobody will see.
-                                    break;
-                                }
-                                GuardrailGate::Pending => unreachable!(),
-                            }
-                        }
-                    }
-                }
             }
 
             // Stream done, gate may still be pending

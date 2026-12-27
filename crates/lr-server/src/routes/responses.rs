@@ -1502,7 +1502,8 @@ fn build_stream_response(
     // not emit the emitter's synthesized finish frames (upstream
     // already sent `response.completed`).
     let mut saw_native_envelope = false;
-    // Captures the last `response.completed` envelope when in native
+    // Captures the last `response.completed` (or `response.incomplete`)
+    // envelope when in native
     // pass-through mode. Used as the wire_body for telemetry so the
     // monitor UI shows the upstream's canonical response object —
     // including reasoning items the emitter's synthesized
@@ -1635,7 +1636,7 @@ fn build_stream_response(
                 // body for monitor telemetry below so the UI sees the
                 // upstream's full response (including reasoning items)
                 // rather than the emitter's synthesized stand-in.
-                if native && frame.event == "response.completed" {
+                if native && matches!(frame.event.as_str(), "response.completed" | "response.incomplete") {
                     if let Some(resp) = frame.data.get("response") {
                         native_completed_envelope = Some(resp.clone());
                     }
@@ -1656,12 +1657,15 @@ fn build_stream_response(
                         frame.data["response"]["extensions"][lr_mcp_via_llm::MCP_VIA_LLM_EXTENSION] = meta.clone();
                     }
                     // The same usage the non-streaming response reports
-                    let totals = tracked.totals(prompt_estimate);
-                    frame.data["response"]["usage"] = serde_json::json!({
-                        "input_tokens": totals.prompt_tokens,
-                        "output_tokens": totals.completion_tokens,
-                        "total_tokens": totals.prompt_tokens + totals.completion_tokens,
-                    });
+                    let usage = tracked.client_usage(prompt_estimate);
+                    frame.data["response"]["usage"] =
+                        lr_providers::openai_responses::usage_object(&lr_providers::TokenUsage {
+                            prompt_tokens: usage.prompt_tokens,
+                            completion_tokens: usage.completion_tokens,
+                            total_tokens: usage.total_tokens,
+                            prompt_tokens_details: usage.prompt_tokens_details,
+                            completion_tokens_details: usage.completion_tokens_details,
+                        });
                 }
                 yield sse_event(frame);
             }

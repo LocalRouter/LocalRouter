@@ -80,6 +80,9 @@ pub async fn create_response_raw(
         .map_err(|e| AppError::Provider(format!("Failed to parse /responses body: {}", e)))?;
     let parsed: ResponseObject = serde_json::from_value(raw_value.clone())
         .map_err(|e| AppError::Provider(format!("Failed to decode /responses body: {}", e)))?;
+    if parsed.status.as_deref() == Some("failed") {
+        return Err(super::types::response_error(parsed.error.as_ref()));
+    }
     Ok((raw_value, parsed))
 }
 
