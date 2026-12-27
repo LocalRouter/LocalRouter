@@ -60,6 +60,14 @@ fn token_error_detail(body: &str) -> &'static str {
     }
 }
 
+fn refresh_unavailable(status: u16, message: String) -> AppError {
+    AppError::ProviderUnavailable {
+        status,
+        message,
+        retry_after_secs: None,
+    }
+}
+
 /// Token exchanger for OAuth flows
 pub struct TokenExchanger {
     client: Client,
@@ -204,6 +212,10 @@ impl TokenExchanger {
 
     /// Fetch a refreshed grant without committing it. Consumers with concurrent
     /// revocation can validate ownership under their credential lock before saving.
+    ///
+    /// `AppError::ProviderUnavailable` means the server could not be asked and
+    /// the refresh token may still be good; `AppError::OAuthBrowser` that it
+    /// was refused.
     pub async fn refresh_tokens_unstored(
         &self,
         config: &OAuthFlowConfig,
@@ -239,10 +251,10 @@ impl TokenExchanger {
             .send()
             .await
             .map_err(|e| {
-                AppError::OAuthBrowser(format!(
-                    "Failed to send refresh request: {}",
-                    e.without_url()
-                ))
+                refresh_unavailable(
+                    503,
+                    format!("Failed to send refresh request: {}", e.without_url()),
+                )
             })?;
 
         if !response.status().is_success() {
@@ -250,18 +262,23 @@ impl TokenExchanger {
             let body = response.text().await.unwrap_or_default();
             let detail = token_error_detail(&body);
             error!("Token refresh failed with status {}: {}", status, detail);
-            return Err(AppError::OAuthBrowser(format!(
-                "Token refresh failed with status {}: {}",
-                status, detail
-            )));
+            let message = format!("Token refresh failed with status {status}: {detail}");
+            // Only another answer says anything about the grant.
+            return Err(
+                if status.is_server_error() || matches!(status.as_u16(), 408 | 429) {
+                    refresh_unavailable(status.as_u16(), message)
+                } else {
+                    AppError::OAuthBrowser(message)
+                },
+            );
         }
 
         // Parse token response
         let token_response: TokenResponse = response.json().await.map_err(|e| {
-            AppError::OAuthBrowser(format!(
-                "Failed to parse refresh response: {}",
-                e.without_url()
-            ))
+            refresh_unavailable(
+                502,
+                format!("Failed to parse refresh response: {}", e.without_url()),
+            )
         })?;
 
         // Calculate expiration time (with 5-minute buffer)

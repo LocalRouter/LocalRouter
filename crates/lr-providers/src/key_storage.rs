@@ -12,24 +12,37 @@
 use lr_api_keys::keychain_trait::{CachedKeychain, KeychainStorage};
 use lr_config::PROVIDER_KEYRING_SERVICE;
 use lr_types::errors::AppResult;
-use std::sync::OnceLock;
+use parking_lot::RwLock;
 use tracing::{debug, warn};
 
 /// Global cached keychain instance for provider keys
 /// This ensures all provider key access goes through a single cached instance
-static PROVIDER_KEYCHAIN: OnceLock<CachedKeychain> = OnceLock::new();
+static PROVIDER_KEYCHAIN: RwLock<Option<CachedKeychain>> = RwLock::new(None);
 
 /// Get the global provider keychain instance (with caching)
-fn get_keychain() -> &'static CachedKeychain {
-    PROVIDER_KEYCHAIN.get_or_init(|| {
-        CachedKeychain::auto().unwrap_or_else(|e| {
-            warn!(
-                "Failed to create auto keychain: {}, falling back to system",
-                e
-            );
-            CachedKeychain::system()
+fn get_keychain() -> CachedKeychain {
+    if let Some(keychain) = &*PROVIDER_KEYCHAIN.read() {
+        return keychain.clone();
+    }
+    PROVIDER_KEYCHAIN
+        .write()
+        .get_or_insert_with(|| {
+            CachedKeychain::auto().unwrap_or_else(|e| {
+                warn!(
+                    "Failed to create auto keychain: {}, falling back to system",
+                    e
+                );
+                CachedKeychain::system()
+            })
         })
-    })
+        .clone()
+}
+
+/// Read keys from the store again from now on: another process (the
+/// background service) may have changed them, or moved them to another store,
+/// while no server ran in this one.
+pub fn reload() {
+    *PROVIDER_KEYCHAIN.write() = None;
 }
 
 /// Keyring account name holding a provider instance's custom HTTP headers.
@@ -170,6 +183,29 @@ mod tests {
         assert!(retrieved.is_some(), "Key was stored but could not be retrieved - this may indicate keyring access issues on your system");
         assert_eq!(retrieved.unwrap(), TEST_API_KEY);
 
+        cleanup_test_key();
+    }
+
+    /// A key another process replaced is read after `reload`.
+    #[test]
+    #[serial]
+    fn a_key_changed_by_another_process_is_read_after_a_reload() {
+        cleanup_test_key();
+        store_provider_key(TEST_PROVIDER, "old").unwrap();
+        // Another process has a keychain of its own on the same store.
+        CachedKeychain::auto()
+            .unwrap()
+            .store(PROVIDER_KEYRING_SERVICE, TEST_PROVIDER, "new")
+            .unwrap();
+        assert_eq!(
+            get_provider_key(TEST_PROVIDER).unwrap().as_deref(),
+            Some("old")
+        );
+        reload();
+        assert_eq!(
+            get_provider_key(TEST_PROVIDER).unwrap().as_deref(),
+            Some("new")
+        );
         cleanup_test_key();
     }
 

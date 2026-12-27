@@ -55,6 +55,8 @@ impl Core {
             .map_err(|_| StartError::AlreadyRunning(dir.display().to_string()))?;
         // The background service may have run since this process last read them.
         lr_api_keys::keychain_trait::redacted_secret_storage().forget_clean();
+        lr_providers::key_storage::reload();
+        lr_providers::oauth::notify_tokens_updated(lr_providers::oauth::openai_codex::PROVIDER_ID);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .thread_name("core")
