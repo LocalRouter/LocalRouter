@@ -62,7 +62,7 @@ fn definition() -> Result<Definition, String> {
     let dir = lr_utils::paths::config_dir().map_err(|e| e.to_string())?;
     let exe = std::env::current_exe().map_err(|e| format!("This program has no path: {e}"))?;
     let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
-    let program = program(install_source::current(), &exe, appimage);
+    let program = program(install_source::current_for(&exe), &exe, appimage);
     let unavailable = lr_service::unsupported()
         .map(String::from)
         .or_else(|| program.as_ref().err().cloned());

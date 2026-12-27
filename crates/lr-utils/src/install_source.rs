@@ -171,16 +171,30 @@ pub fn current() -> InstallSource {
 /// is updated or moved, for the configuration of other programs.
 pub fn lasting_exe() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("This program has no path: {e}"))?;
-    let variable = |name| std::env::var_os(name).map(PathBuf::from);
-    // A program started from another AppImage, such as a terminal in an
-    // editor, inherits its variables.
-    let source = match current() {
-        InstallSource::AppImage if !variable("APPDIR").is_some_and(|dir| exe.starts_with(dir)) => {
-            InstallSource::Direct
-        }
+    let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
+    lasting_path(current_for(&exe), &exe, appimage)
+}
+
+/// [`current`] for the path of this program: an AppImage only when it runs
+/// from that image. A program started from another one, such as a terminal in
+/// an editor, inherits its variables.
+pub fn current_for(exe: &Path) -> InstallSource {
+    let mount = std::env::var_os("APPDIR").map(PathBuf::from);
+    match current() {
+        InstallSource::AppImage if !is_in_image(exe, mount.as_deref()) => InstallSource::Direct,
         source => source,
+    }
+}
+
+/// Whether `exe`, a path without links, is in the AppImage mounted at `mount`.
+fn is_in_image(exe: &Path, mount: Option<&Path>) -> bool {
+    let Some(mount) = mount.filter(|mount| !mount.as_os_str().is_empty()) else {
+        return false;
     };
-    lasting_path(source, &exe, variable("APPIMAGE"))
+    exe.starts_with(mount)
+        || mount
+            .canonicalize()
+            .is_ok_and(|mount| exe.starts_with(mount))
 }
 
 /// [`lasting_exe`] for the program at `exe`.
@@ -357,6 +371,32 @@ mod tests {
             Ok(image)
         );
         assert!(lasting_path(InstallSource::AppImage, mounted, None).is_err());
+    }
+
+    #[test]
+    fn the_variables_of_another_appimage_do_not_count() {
+        let mounted = Path::new("/tmp/.mount_LocalRXX/usr/bin/localrouter");
+        assert!(is_in_image(
+            mounted,
+            Some(Path::new("/tmp/.mount_LocalRXX"))
+        ));
+        for other in [None, Some(""), Some("/tmp/.mount_Editor")] {
+            assert!(!is_in_image(mounted, other.map(Path::new)), "{other:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_image_mounted_behind_a_link_is_recognized() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().canonicalize().unwrap().join("real");
+        std::fs::create_dir_all(real.join("mount")).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(is_in_image(
+            &real.join("mount/usr/bin/localrouter"),
+            Some(&link.join("mount"))
+        ));
     }
 
     #[test]
