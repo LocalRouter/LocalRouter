@@ -91,60 +91,15 @@ mod session_tests {
             mcp_handles: vec![handle],
             client_tool_call_ids: vec!["client-1".to_string()],
             messages_before_mixed: vec![],
-            started_at: std::time::Instant::now(),
+            waiting_since: std::time::Instant::now(),
             prior: Default::default(),
             session_id: String::new(),
+            client_message_hashes: vec![],
         };
 
         drop(pending);
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!completed.load(Ordering::SeqCst));
-    }
-
-    #[tokio::test]
-    async fn pending_drop_replaces_old_on_insert() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::Arc;
-
-        let first_completed = Arc::new(AtomicBool::new(false));
-        let first_clone = first_completed.clone();
-
-        let first_handle = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            first_clone.store(true, Ordering::SeqCst);
-            ("call-1".to_string(), Ok("result".to_string()))
-        });
-
-        let map = dashmap::DashMap::new();
-        let make_pending = |handles: Vec<tokio::task::JoinHandle<_>>| PendingMixedExecution {
-            full_assistant_message: ChatMessage {
-                annotations: None,
-                role: "assistant".to_string(),
-                content: ChatMessageContent::Text(String::new()),
-                tool_calls: None,
-                tool_call_id: None,
-                name: None,
-                reasoning_content: None,
-            },
-            mcp_handles: handles,
-            client_tool_call_ids: vec![],
-            messages_before_mixed: vec![],
-            started_at: std::time::Instant::now(),
-            prior: Default::default(),
-            session_id: String::new(),
-        };
-
-        // Insert first pending
-        map.insert("client-1".to_string(), make_pending(vec![first_handle]));
-
-        // Replace with second pending — first should be dropped & aborted
-        map.insert("client-1".to_string(), make_pending(vec![]));
-
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(
-            !first_completed.load(Ordering::SeqCst),
-            "First handle should have been aborted on replace"
-        );
     }
 }
 
@@ -152,8 +107,9 @@ mod session_tests {
 mod tool_injection_tests {
     use crate::gateway_client::{McpPrompt, McpPromptArgument, McpTool};
     use crate::orchestrator::{
-        content_to_string, inject_mcp_tools, inject_prompt_read_tool, inject_resource_read_tool,
-        inject_server_instructions, PROMPT_READ_TOOL_NAME, RESOURCE_READ_TOOL_NAME,
+        content_to_string, gateway_tool_names, inject_mcp_tools, inject_prompt_read_tool,
+        inject_resource_read_tool, inject_server_instructions, refresh_mcp_tools_in_request,
+        PROMPT_READ_TOOL_NAME, RESOURCE_READ_TOOL_NAME,
     };
     use lr_providers::{ChatMessage, ChatMessageContent, CompletionRequest};
     use serde_json::json;
@@ -201,6 +157,44 @@ mod tool_injection_tests {
             description: Some(format!("Description for {}", name)),
             input_schema: json!({"type": "object", "properties": {}}),
         }
+    }
+
+    /// A changed tool set replaces the gateway's tools; the client's own, and
+    /// the tools that read resources and prompts, are offered as before.
+    #[test]
+    fn a_refresh_keeps_everything_but_the_servers_tools() {
+        let prompts = [McpPrompt {
+            name: "library__greet".to_string(),
+            description: None,
+            arguments: vec![],
+        }];
+        let mut request = make_request(vec![]);
+        inject_mcp_tools(&mut request, &[make_mcp_tool("get_weather")]);
+        let old = [make_mcp_tool("a__one"), make_mcp_tool("a__two")];
+        inject_mcp_tools(&mut request, &old);
+        inject_resource_read_tool(&mut request);
+        inject_prompt_read_tool(&mut request, &prompts);
+
+        let new = [make_mcp_tool("a__one"), make_mcp_tool("b__new")];
+        let old_names = gateway_tool_names(&old, &prompts);
+        refresh_mcp_tools_in_request(&mut request, &old_names, &new, &prompts);
+        let mut offered: Vec<_> = request
+            .tools
+            .iter()
+            .flatten()
+            .map(|t| t.function.name.as_str())
+            .collect();
+        offered.sort_unstable();
+        assert_eq!(
+            offered,
+            [
+                PROMPT_READ_TOOL_NAME,
+                RESOURCE_READ_TOOL_NAME,
+                "a__one",
+                "b__new",
+                "get_weather"
+            ]
+        );
     }
 
     fn msg(role: &str, text: &str) -> ChatMessage {
@@ -535,7 +529,7 @@ mod tool_classification_tests {
 
 #[cfg(test)]
 mod manager_tests {
-    use crate::manager::McpViaLlmManager;
+    use crate::manager::{McpViaLlmManager, TurnOptions};
     use crate::session::PendingMixedExecution;
     use lr_config::McpViaLlmConfig;
     use lr_providers::{ChatMessage, ChatMessageContent, CompletionRequest};
@@ -620,9 +614,10 @@ mod manager_tests {
             mcp_handles: vec![],
             client_tool_call_ids: client_ids.iter().map(|s| s.to_string()).collect(),
             messages_before_mixed: vec![],
-            started_at: std::time::Instant::now(),
+            waiting_since: std::time::Instant::now(),
             prior: Default::default(),
             session_id: String::new(),
+            client_message_hashes: vec![],
         }
     }
 
@@ -630,44 +625,47 @@ mod manager_tests {
     fn pending_match_succeeds() {
         let mgr = McpViaLlmManager::new(cfg());
         mgr.pending_executions
-            .insert("c1".to_string(), make_pending(&["tc-1", "tc-2"]));
+            .insert("c1", make_pending(&["tc-1", "tc-2"]));
 
         let req = make_request(&["tc-1", "tc-2"]);
-        let result = mgr.take_pending_if_matching("c1", &req);
+        let result = mgr.take_pending_if_matching("c1", &req, &TurnOptions::default());
 
         assert!(result.is_some());
         let (pending, results) = result.unwrap();
         assert_eq!(results.len(), 2);
         assert_eq!(pending.client_tool_call_ids.len(), 2);
-        assert!(mgr.pending_executions.get("c1").is_none());
+        assert_eq!(mgr.pending_executions.count("c1"), 0);
     }
 
     #[test]
     fn pending_no_match_different_ids() {
         let mgr = McpViaLlmManager::new(cfg());
-        mgr.pending_executions
-            .insert("c1".to_string(), make_pending(&["tc-1"]));
+        mgr.pending_executions.insert("c1", make_pending(&["tc-1"]));
 
         let req = make_request(&["tc-99"]);
-        assert!(mgr.take_pending_if_matching("c1", &req).is_none());
-        assert!(mgr.pending_executions.get("c1").is_some());
+        assert!(mgr
+            .take_pending_if_matching("c1", &req, &TurnOptions::default())
+            .is_none());
+        assert_eq!(mgr.pending_executions.count("c1"), 1);
     }
 
     #[test]
     fn pending_no_match_no_pending() {
         let mgr = McpViaLlmManager::new(cfg());
         let req = make_request(&["tc-1"]);
-        assert!(mgr.take_pending_if_matching("c1", &req).is_none());
+        assert!(mgr
+            .take_pending_if_matching("c1", &req, &TurnOptions::default())
+            .is_none());
     }
 
     #[test]
     fn pending_partial_match_succeeds() {
         let mgr = McpViaLlmManager::new(cfg());
         mgr.pending_executions
-            .insert("c1".to_string(), make_pending(&["tc-1", "tc-2"]));
+            .insert("c1", make_pending(&["tc-1", "tc-2"]));
 
         let req = make_request(&["tc-1"]); // Only one of two
-        let result = mgr.take_pending_if_matching("c1", &req);
+        let result = mgr.take_pending_if_matching("c1", &req, &TurnOptions::default());
         assert!(result.is_some());
         assert_eq!(result.unwrap().1.len(), 1);
     }
@@ -675,16 +673,19 @@ mod manager_tests {
     #[test]
     fn pending_execution_can_only_be_resumed_once_concurrently() {
         let mgr = McpViaLlmManager::new(cfg());
-        mgr.pending_executions
-            .insert("c1".to_string(), make_pending(&["tc-1"]));
+        mgr.pending_executions.insert("c1", make_pending(&["tc-1"]));
         let barrier = std::sync::Barrier::new(16);
         let matches = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..16)
                 .map(|_| {
                     scope.spawn(|| {
                         barrier.wait();
-                        mgr.take_pending_if_matching("c1", &make_request(&["tc-1"]))
-                            .is_some()
+                        mgr.take_pending_if_matching(
+                            "c1",
+                            &make_request(&["tc-1"]),
+                            &TurnOptions::default(),
+                        )
+                        .is_some()
                     })
                 })
                 .collect();
@@ -694,7 +695,7 @@ mod manager_tests {
                 .sum::<usize>()
         });
         assert_eq!(matches, 1);
-        assert!(mgr.pending_executions.is_empty());
+        assert_eq!(mgr.pending_executions.count("c1"), 0);
     }
 
     #[test]
@@ -717,20 +718,138 @@ mod manager_tests {
         assert!(entry.is_none() || entry.unwrap().is_empty());
     }
 
+    /// A mixed tool call waits for its client as long as the session lives,
+    /// not only as long as a tool loop may run.
     #[test]
-    fn cleanup_timed_out_pending() {
-        let config = McpViaLlmConfig {
-            max_loop_timeout_seconds: 1,
-            ..cfg()
-        };
-        let mgr = McpViaLlmManager::new(config);
+    fn an_unanswered_call_waits_until_the_session_would_expire() {
+        let mgr = McpViaLlmManager::new(cfg());
+        for (waited, kept) in [(400, 1), (3700, 0)] {
+            let mut pending = make_pending(&["tc-1"]);
+            pending.waiting_since =
+                std::time::Instant::now() - std::time::Duration::from_secs(waited);
+            mgr.pending_executions.insert("c1", pending);
+            mgr.cleanup_expired_sessions();
+            assert_eq!(
+                mgr.pending_executions.count("c1"),
+                kept,
+                "waited {waited} s"
+            );
+        }
+    }
 
-        let mut pending = make_pending(&[]);
-        pending.started_at = std::time::Instant::now() - std::time::Duration::from_secs(10);
-        mgr.pending_executions.insert("c1".to_string(), pending);
+    fn pending_of(session: &str, client_id: &str, question: &str) -> PendingMixedExecution {
+        let mut pending = make_pending(&[client_id]);
+        pending.session_id = session.into();
+        pending.client_message_hashes =
+            crate::session::compute_message_hashes(&[user_message(question)]);
+        pending
+    }
 
-        mgr.cleanup_expired_sessions();
-        assert!(mgr.pending_executions.get("c1").is_none());
+    fn user_message(text: &str) -> ChatMessage {
+        ChatMessage {
+            annotations: None,
+            role: "user".into(),
+            content: ChatMessageContent::Text(text.into()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            reasoning_content: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn conversations_of_one_client_wait_side_by_side() {
+        let mgr = McpViaLlmManager::new(cfg());
+        let call = tokio::spawn(std::future::pending());
+        let running = call.abort_handle();
+        let mut first = pending_of("s1", "tc-1", "a");
+        first.mcp_handles.push(call);
+        mgr.pending_executions.insert("c1", first);
+        mgr.pending_executions
+            .insert("c1", pending_of("s2", "tc-2", "b"));
+        tokio::task::yield_now().await;
+        assert!(!running.is_finished(), "the first one's call goes on");
+        for (call, session) in [("tc-2", "s2"), ("tc-1", "s1")] {
+            let (pending, _) = mgr
+                .take_pending_if_matching("c1", &make_request(&[call]), &TurnOptions::default())
+                .unwrap();
+            assert_eq!(pending.session_id, session);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_conversation_that_went_on_stops_its_earlier_calls() {
+        let mgr = McpViaLlmManager::new(cfg());
+        let call = tokio::spawn(std::future::pending());
+        let running = call.abort_handle();
+        let mut first = pending_of("s1", "tc-1", "a");
+        first.mcp_handles.push(call);
+        mgr.pending_executions.insert("c1", first);
+        mgr.pending_executions
+            .insert("c1", pending_of("s1", "tc-2", "a"));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !running.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the replaced call is stopped");
+        assert_eq!(mgr.pending_executions.count("c1"), 1);
+    }
+
+    #[test]
+    fn a_reused_call_id_resumes_the_conversation_it_belongs_to() {
+        let mgr = McpViaLlmManager::new(cfg());
+        mgr.pending_executions
+            .insert("c1", pending_of("s1", "call_0", "weather"));
+        mgr.pending_executions
+            .insert("c1", pending_of("s2", "call_0", "news"));
+        let mut request = make_request(&["call_0"]);
+        request.messages.insert(0, user_message("weather"));
+        let (pending, _) = mgr
+            .take_pending_if_matching("c1", &request, &TurnOptions::default())
+            .unwrap();
+        assert_eq!(pending.session_id, "s1");
+    }
+
+    #[test]
+    fn unanswered_calls_per_client_are_capped() {
+        let mgr = McpViaLlmManager::new(cfg());
+        for i in 0..80 {
+            mgr.pending_executions
+                .insert("c1", pending_of(&format!("s{i}"), &format!("tc-{i}"), "a"));
+        }
+        assert_eq!(mgr.pending_executions.count("c1"), 64);
+        let options = TurnOptions::default();
+        assert!(mgr
+            .take_pending_if_matching("c1", &make_request(&["tc-0"]), &options)
+            .is_none());
+        assert!(mgr
+            .take_pending_if_matching("c1", &make_request(&["tc-79"]), &options)
+            .is_some());
+    }
+
+    /// The session an approval popup started the servers for is used by the
+    /// next turn that needs a new one, and by that turn only.
+    #[test]
+    fn a_preview_session_is_taken_over_by_one_turn() {
+        for keyed in [false, true] {
+            let mgr = McpViaLlmManager::new(cfg());
+            let turn = || {
+                if keyed {
+                    mgr.keyed_session("c1", None, None)
+                } else {
+                    mgr.get_or_create_session("c1", Some(&[user_message("hi")]))
+                }
+            };
+            let preview = mgr.get_or_create_session("c1", None);
+            let id = preview.read().id.clone();
+            preview.write().gateway_initialized = true;
+            let first = turn();
+            assert_eq!(first.read().id, id);
+            assert_eq!(first.read().keyed, keyed);
+            assert_ne!(turn().read().id, id);
+        }
     }
 
     #[test]
@@ -927,7 +1046,8 @@ mod streaming_accumulator_tests {
 #[cfg(test)]
 mod session_matching_tests {
     use crate::session::{
-        compute_message_hashes, normalize_for_hash, reconstruct_history, score_session_match,
+        compute_message_hash, compute_message_hashes, normalize_for_hash, reconstruct_history,
+        score_session_match, SessionHistory,
     };
     use lr_providers::{ChatMessage, ChatMessageContent};
 
@@ -1070,10 +1190,48 @@ mod session_matching_tests {
 
     // ── reconstruct_history ───────────────────────────────────────────────
 
+    fn history(messages: &[ChatMessage]) -> SessionHistory {
+        let mut history = SessionHistory::new();
+        history.set_messages(messages.to_vec());
+        history
+    }
+
+    /// The turn failed after its hidden tool calls: the request it was for,
+    /// sent again, gets them back, and so does a new message after it.
+    #[test]
+    fn reconstruct_an_unfinished_turn_from_its_request() {
+        let mut history = SessionHistory::new();
+        let anchor = msg("user", "Do it");
+        history.set_running_turn(
+            vec![
+                anchor.clone(),
+                msg("assistant", "calling"),
+                msg("tool", "done"),
+            ],
+            Some(compute_message_hash(&anchor.role, &anchor.content)),
+        );
+        for (incoming, expected) in [
+            (vec![anchor.clone()], vec!["Do it", "calling", "done"]),
+            (
+                vec![anchor.clone(), msg("user", "And?")],
+                vec!["Do it", "calling", "done", "And?"],
+            ),
+            (vec![msg("user", "Else")], vec!["Else"]),
+        ] {
+            let rebuilt = reconstruct_history(&history, &incoming, None);
+            let texts: Vec<String> = rebuilt.iter().map(|m| m.content.as_text()).collect();
+            assert_eq!(texts, expected);
+        }
+
+        // Once finished, the final message is the anchor.
+        history.finish_turn(vec![anchor.clone()], msg("assistant", "ok"), None);
+        assert_eq!(history.request_anchor, None);
+    }
+
     #[test]
     fn reconstruct_empty_full_returns_incoming() {
         let incoming = vec![msg("user", "hello")];
-        let result = reconstruct_history(&[], &incoming, None);
+        let result = reconstruct_history(&SessionHistory::new(), &incoming, None);
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].content.as_text(), "hello");
     }
@@ -1082,7 +1240,7 @@ mod session_matching_tests {
     fn reconstruct_no_anchor_returns_incoming() {
         let full = vec![msg("assistant", "xyz")];
         let incoming = vec![msg("user", "hello")];
-        let result = reconstruct_history(&full, &incoming, None);
+        let result = reconstruct_history(&history(&full), &incoming, None);
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].content.as_text(), "hello");
     }
@@ -1105,7 +1263,7 @@ mod session_matching_tests {
             msg("user", "and now?"),
         ];
 
-        let result = reconstruct_history(&full, &incoming, Some("gateway instructions"));
+        let result = reconstruct_history(&history(&full), &incoming, Some("gateway instructions"));
 
         let texts: Vec<String> = result.iter().map(|m| m.content.as_text()).collect();
         assert_eq!(
@@ -1141,7 +1299,7 @@ mod session_matching_tests {
             msg("user", "Read file1.txt"),
         ];
 
-        let result = reconstruct_history(&full, &incoming, None);
+        let result = reconstruct_history(&history(&full), &incoming, None);
 
         // Should be: full history + new user message
         assert_eq!(result.len(), 6);
@@ -1172,7 +1330,7 @@ mod session_matching_tests {
             msg("user", "How are you?"),
         ];
 
-        let result = reconstruct_history(&full, &incoming, Some(instructions));
+        let result = reconstruct_history(&history(&full), &incoming, Some(instructions));
 
         // Server instructions should be stripped (will be re-injected by orchestrator)
         assert_eq!(result.len(), 4);
@@ -1196,7 +1354,7 @@ mod session_matching_tests {
             msg("user", "More"),
         ];
 
-        let result = reconstruct_history(&full, &incoming, None);
+        let result = reconstruct_history(&history(&full), &incoming, None);
 
         // System message should be updated to client's current version
         assert_eq!(result[0].content.as_text(), "New system prompt");
@@ -1209,7 +1367,7 @@ mod session_matching_tests {
         let full = vec![msg("user", "Hello"), msg("assistant", "Hi")];
         let incoming = vec![msg("user", "Hello"), msg("assistant", "Hi")];
 
-        let result = reconstruct_history(&full, &incoming, None);
+        let result = reconstruct_history(&history(&full), &incoming, None);
         assert_eq!(result.len(), 2);
     }
 }
@@ -1505,7 +1663,8 @@ mod session_matching_manager_tests {
 
     #[test]
     fn chat_history_is_found_by_the_joined_text_the_client_got() {
-        use crate::session::reconstruct_history_with_reply;
+        use crate::session::{reconstruct_history, SessionHistory};
+        let mut history = SessionHistory::new();
         let full = vec![
             msg("user", "Read it"),
             msg("assistant", "Let me look."),
@@ -1517,20 +1676,21 @@ mod session_matching_manager_tests {
             msg("assistant", "Let me look.\n\nIt says 42"),
             msg("user", "More?"),
         ];
-        let rebuilt = reconstruct_history_with_reply(
-            &full,
-            Some("Let me look.\n\nIt says 42"),
-            &incoming,
-            None,
+        history.finish_turn(
+            full[..3].to_vec(),
+            full[3].clone(),
+            Some("Let me look.\n\nIt says 42".into()),
         );
+        let rebuilt = reconstruct_history(&history, &incoming, None);
         let texts: Vec<String> = rebuilt.iter().map(|m| m.content.as_text()).collect();
         assert_eq!(
             texts,
             ["Read it", "Let me look.", "42", "It says 42", "More?"]
         );
         // Without the joined text the anchor is not found.
+        history.reply_text = None;
         assert_eq!(
-            reconstruct_history_with_reply(&full, None, &incoming, None).len(),
+            reconstruct_history(&history, &incoming, None).len(),
             incoming.len()
         );
     }
@@ -1564,7 +1724,12 @@ mod session_matching_manager_tests {
 
     #[test]
     fn keyed_reconstruction_drops_the_stored_turns_instructions() {
-        use crate::session::reconstruct_keyed_history;
+        use crate::session::{reconstruct_keyed_history, SessionHistory};
+        let history = |messages: &[ChatMessage]| {
+            let mut history = SessionHistory::new();
+            history.set_messages(messages.to_vec());
+            history
+        };
         let stored = vec![
             msg("system", "Old instructions"),
             msg("user", "q1"),
@@ -1577,14 +1742,19 @@ mod session_matching_manager_tests {
             msg("assistant", "a1"),
             msg("user", "q2"),
         ];
-        let rebuilt =
-            reconstruct_keyed_history(&stored, &incoming, None, Some("Old instructions"), true);
+        let rebuilt = reconstruct_keyed_history(
+            &history(&stored),
+            &incoming,
+            None,
+            Some("Old instructions"),
+            true,
+        );
         let texts: Vec<_> = rebuilt.iter().map(|m| m.content.as_text()).collect();
         assert_eq!(texts, ["New instructions", "q1", "a1", "q2"]);
 
         // No instructions this turn: none are carried over.
         let rebuilt = reconstruct_keyed_history(
-            &stored,
+            &history(&stored),
             &incoming[1..],
             None,
             Some("Old instructions"),
@@ -1596,7 +1766,7 @@ mod session_matching_manager_tests {
         // A system message that was part of the conversation stays.
         let conversation = vec![msg("system", "Developer note"), msg("assistant", "a1")];
         let rebuilt = reconstruct_keyed_history(
-            &conversation,
+            &history(&conversation),
             &[msg("assistant", "a1"), msg("user", "q2")],
             None,
             None,

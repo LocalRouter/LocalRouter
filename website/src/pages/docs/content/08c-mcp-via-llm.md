@@ -139,6 +139,8 @@ The loop continues until:
 - **Max iterations** reached (default: 4)
 - **Timeout** exceeded (default: 300 seconds)
 
+At either limit the LLM is called one last time without tools, so that it can answer with the results it has.
+
 Each iteration appends the tool call and its result as assistant/tool messages, building up the conversation context for the next LLM call.
 
 <!-- @entry mcp-via-llm-mixed-tools -->

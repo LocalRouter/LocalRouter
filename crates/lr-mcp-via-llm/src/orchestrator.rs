@@ -18,11 +18,16 @@ use lr_mcp::protocol::Root;
 use lr_mcp::McpGateway;
 use lr_providers::{
     ChatMessage, ChatMessageContent, CompletionRequest, CompletionResponse, Tool, ToolCall,
+    ToolChoice,
 };
 use lr_router::Router;
 
-use crate::gateway_client::{GatewayClient, McpTool};
+use crate::gateway_client::{GatewayClient, McpPrompt, McpTool};
 use crate::manager::McpViaLlmError;
+use crate::orchestrator_stream::{
+    execute_prompt_read_background, execute_resource_read_background,
+};
+use crate::pending::messages_beside_results;
 use crate::session::{McpViaLlmSession, PendingMixedExecution, PriorTurnTotals};
 
 /// Bundled gateway permissions for background tool execution.
@@ -376,7 +381,6 @@ async fn run_agentic_loop_inner(
 
     // Fetch MCP tools
     let mcp_tools = gw_client.list_tools().await?;
-    let mut mcp_tool_names: HashSet<String> = mcp_tools.iter().map(|t| t.name.clone()).collect();
 
     if mcp_tools.is_empty() {
         tracing::info!(
@@ -405,7 +409,6 @@ async fn run_agentic_loop_inner(
 
     // Always inject ResourceRead tool
     inject_resource_read_tool(&mut request);
-    mcp_tool_names.insert(RESOURCE_READ_TOOL_NAME.to_string());
 
     // Inject PromptRead tool (lazy — prompts are only fetched when the LLM calls it)
     let prompts = match gw_client.list_prompts().await {
@@ -421,8 +424,8 @@ async fn run_agentic_loop_inner(
             prompts.len(),
         );
         inject_prompt_read_tool(&mut request, &prompts);
-        mcp_tool_names.insert(PROMPT_READ_TOOL_NAME.to_string());
     }
+    let mut mcp_tool_names = gateway_tool_names(&mcp_tools, &prompts);
 
     // Emit the transformed request event (after all MCP injections)
     if let Some(callback) = on_transformed_request {
@@ -447,6 +450,7 @@ async fn run_agentic_loop_inner(
     // Earlier mixed-tool HTTP requests were already charged. Keep history for
     // continuation, but aggregate gateway costs only for this request's calls.
     let mut gateway_costs: Vec<Option<f64>> = Vec::new();
+    let request_anchor = session.read().client_message_hashes.last().copied();
 
     let mut iteration: u32 = 0;
     loop {
@@ -456,8 +460,10 @@ async fn run_agentic_loop_inner(
             return Err(McpViaLlmError::MaxIterations(max_iter));
         }
 
-        // Check timeout
-        if started_at.elapsed() > timeout {
+        // Out of time. Once tools have run, the model still gets to answer
+        // with their results: a tool may have waited for the user's approval.
+        let timed_out = started_at.elapsed() > timeout;
+        if timed_out && iteration == 0 {
             return Err(McpViaLlmError::Timeout(config.max_loop_timeout_seconds));
         }
 
@@ -476,28 +482,13 @@ async fn run_agentic_loop_inner(
 
         // On the last allowed iteration, strip tools and force a text response
         // so the LLM summarizes what it found instead of returning empty content.
-        let is_last_iteration = iteration + 1 >= max_iter;
+        let is_last_iteration = timed_out || iteration + 1 >= max_iter;
         if is_last_iteration {
             tracing::info!(
                 "MCP via LLM: last iteration ({}), stripping tools to force text response",
                 iteration + 1
             );
-            completion_request.tools = None;
-            completion_request.tool_choice = None;
-            completion_request.messages.push(ChatMessage {
-                annotations: None,
-                role: "system".to_string(),
-                content: ChatMessageContent::Text(
-                    "You have used all available tool call iterations. You cannot call any more tools. \
-                     Respond to the user now with the information you have gathered so far. \
-                     If you were unable to fully complete the task, explain what you found and what remains."
-                        .to_string(),
-                ),
-                tool_calls: None,
-                tool_call_id: None,
-                name: None,
-                reasoning_content: None,
-            });
+            force_text_answer(&mut completion_request, timed_out);
         }
 
         // Per-iteration LlmCall event (iteration 0 reuses the endpoint's event)
@@ -632,6 +623,11 @@ async fn run_agentic_loop_inner(
                     }
                 }
 
+                // The time for tools is over, and none was offered.
+                if timed_out && client_calls.len() < tool_calls.len() {
+                    return Err(McpViaLlmError::Timeout(config.max_loop_timeout_seconds));
+                }
+
                 // Handle unknown/hallucinated tool calls: add error results and
                 // re-classify as MCP-handled so the loop continues instead of
                 // returning broken tool calls to the client.
@@ -706,78 +702,25 @@ async fn run_agentic_loop_inner(
                     let client_tools_owned: Vec<ToolCall> =
                         client_calls.into_iter().cloned().collect();
 
-                    // Capture state needed for background MCP execution
-                    let client_id = client.id.clone();
-                    let roots = gw_client.roots().to_vec();
-                    let servers = gw_client.allowed_servers().to_vec();
+                    // Run the gateway's calls in the background
                     let gw_session_key = session.read().gateway_session_key.clone();
-                    let perms = GatewayPermissions::from_client_and_session(client, gw_session_key);
-
-                    // Spawn background MCP tool executions
-                    let mut mcp_handles = Vec::new();
-                    for tool_call in &mcp_calls {
-                        let tool_name = tool_call.function.name.clone();
-                        let tool_call_id = tool_call.id.clone();
-
-                        // Unknown/hallucinated tools mixed in: return error result
-                        if !mcp_tool_names.contains(&tool_name) {
-                            let err_msg = format!("Error: tool '{}' does not exist", tool_name);
-                            let tc_id = tool_call_id.clone();
-                            let handle =
-                                lr_types::spawn_traced(async move { (tc_id, Err(err_msg)) });
-                            mcp_handles.push(handle);
-                            continue;
-                        }
-
-                        let arguments: Value =
-                            match serde_json::from_str(&tool_call.function.arguments) {
-                                Ok(v) => v,
-                                Err(e) => {
-                                    tracing::warn!(
-                                        "MCP via LLM: malformed arguments for tool '{}': {}",
-                                        tool_name,
-                                        e
-                                    );
-                                    // Return parse error as tool result so LLM can retry
-                                    let err_msg = format!(
-                                        "Error: invalid JSON arguments for tool '{}': {}. Raw: {}",
-                                        tool_name, e, tool_call.function.arguments
-                                    );
-                                    let tc_id = tool_call_id.clone();
-                                    let handle =
-                                        lr_types::spawn_traced(
-                                            async move { (tc_id, Err(err_msg)) },
-                                        );
-                                    mcp_handles.push(handle);
-                                    mcp_tools_called.push(tool_name.clone());
-                                    continue;
-                                }
-                            };
-
-                        let gw = gateway.clone();
-                        let cid = client_id.clone();
-                        let srv = servers.clone();
-                        let rts = roots.clone();
-                        let p = perms.clone();
-
-                        mcp_tools_called.push(tool_name.clone());
-
-                        let handle = lr_types::spawn_traced(async move {
-                            let result = execute_mcp_tool_background(
-                                &gw, &cid, srv, rts, &p, &tool_name, arguments,
-                            )
-                            .await;
-                            (tool_call_id, result)
-                        });
-                        mcp_handles.push(handle);
-                    }
+                    let mcp_handles = spawn_gateway_calls(
+                        &gateway,
+                        &mcp_calls,
+                        &mcp_tool_names,
+                        &prompts,
+                        gw_client.roots(),
+                        gw_client.allowed_servers(),
+                        &GatewayPermissions::from_client_and_session(client, gw_session_key),
+                        &mut mcp_tools_called,
+                    );
 
                     let pending = PendingMixedExecution {
                         full_assistant_message,
                         mcp_handles,
                         client_tool_call_ids,
                         messages_before_mixed: request.messages.clone(),
-                        started_at,
+                        waiting_since: Instant::now(),
                         prior: prior.then(
                             iteration + 1,
                             total_prompt_tokens,
@@ -786,6 +729,7 @@ async fn run_agentic_loop_inner(
                             &usage_entries,
                         ),
                         session_id: session.read().id.clone(),
+                        client_message_hashes: session.read().client_message_hashes.clone(),
                     };
 
                     // Build response with only client tool calls: the
@@ -849,6 +793,11 @@ async fn run_agentic_loop_inner(
                     )));
                 }
 
+                // No call is left to use the results: do not run the tools.
+                if is_last_iteration {
+                    return Err(McpViaLlmError::MaxIterations(max_iter));
+                }
+
                 // All MCP tools — execute them and loop
                 tracing::info!(
                     "MCP via LLM: LLM requested {} MCP tools: [{}] (iteration {})",
@@ -868,6 +817,7 @@ async fn run_agentic_loop_inner(
                 record_preceding_message(&mut preceding_messages, &assistant_msg);
                 request.messages.push(assistant_msg);
 
+                let mut tool_ran = false;
                 for tool_call in &mcp_calls {
                     let tool_name = &tool_call.function.name;
 
@@ -926,6 +876,7 @@ async fn run_agentic_loop_inner(
                         tool_call.id
                     );
                     mcp_tools_called.push(tool_name.clone());
+                    tool_ran = true;
 
                     let result_content = if tool_name == RESOURCE_READ_TOOL_NAME {
                         // resource_read tool — read MCP resource or skill file
@@ -998,8 +949,7 @@ async fn run_agentic_loop_inner(
 
                         match gw_client.list_tools().await {
                             Ok(refreshed_tools) => {
-                                let new_mcp_names: HashSet<String> =
-                                    refreshed_tools.iter().map(|t| t.name.clone()).collect();
+                                let new_mcp_names = gateway_tool_names(&refreshed_tools, &prompts);
 
                                 if new_mcp_names != mcp_tool_names {
                                     tracing::info!(
@@ -1011,6 +961,7 @@ async fn run_agentic_loop_inner(
                                         &mut request,
                                         &mcp_tool_names,
                                         &refreshed_tools,
+                                        &prompts,
                                     );
                                     mcp_tool_names = new_mcp_names;
                                 }
@@ -1029,8 +980,15 @@ async fn run_agentic_loop_inner(
                 session
                     .write()
                     .history
-                    .set_messages(request.messages.clone());
+                    .set_running_turn(request.messages.clone(), request_anchor);
 
+                if tool_ran {
+                    release_satisfied_tool_choice(
+                        &mut request,
+                        &mcp_tool_names,
+                        &client_tool_names,
+                    );
+                }
                 iteration += 1;
                 continue; // Next iteration
             }
@@ -1054,33 +1012,12 @@ async fn run_agentic_loop_inner(
             ),
         );
 
-        // Memory: write transcript exchange (fire-and-forget)
-        if let Some(ref svc) = memory_service {
-            if let Some(path) = session.read().transcript_path.clone() {
-                // Extract last user message text
-                let user_text = request
-                    .messages
-                    .iter()
-                    .rev()
-                    .find(|m| m.role == "user")
-                    .map(|m| m.content.as_text())
-                    .unwrap_or_default();
-                // Extract assistant response text
-                let assistant_text = choice.message.content.as_text();
-                if !user_text.is_empty() && !assistant_text.is_empty() {
-                    let svc = svc.clone();
-                    let memory_folder = session
-                        .read()
-                        .memory_folder
-                        .clone()
-                        .unwrap_or_else(|| session.read().client_id.clone());
-                    lr_types::spawn_traced(async move {
-                        svc.record_exchange(&memory_folder, &path, &user_text, &assistant_text)
-                            .await;
-                    });
-                }
-            }
-        }
+        record_in_memory(
+            memory_service.as_ref(),
+            &session,
+            &request.messages,
+            choice.message.content.as_text(),
+        );
 
         return Ok(OrchestratorResult::Complete(build_final_response(
             response,
@@ -1186,7 +1123,8 @@ impl PriorTurnTotals {
 ///
 /// `incoming_request` is the client's new request (containing tool results).
 /// We use it as the base for model/temperature/etc. and replace the messages
-/// with our reconstructed history.
+/// with our reconstructed history. `guardrail_gate` is the check of that
+/// request: the client's tool results are new in it.
 pub async fn resume_after_mixed(
     gateway: Arc<McpGateway>,
     router: &Router,
@@ -1197,6 +1135,7 @@ pub async fn resume_after_mixed(
     client_tool_results: Vec<ChatMessage>,
     config: &McpViaLlmConfig,
     allowed_servers: Vec<String>,
+    guardrail_gate: Option<crate::manager::GuardrailGate>,
     context_management_config: &lr_config::ContextManagementConfig,
     monitor: TurnMonitor,
     separate_assistant_messages: bool,
@@ -1225,6 +1164,7 @@ pub async fn resume_after_mixed(
     // 1. Messages before the mixed call
     // 2. The full assistant message (with ALL tool calls)
     // 3. All tool results (MCP + client) in original order
+    // 4. What else the client sent with its results
     let full_assistant_message = std::mem::replace(
         &mut pending.full_assistant_message,
         ChatMessage {
@@ -1350,8 +1290,17 @@ pub async fn resume_after_mixed(
         }
     }
 
+    messages.extend(messages_beside_results(
+        &incoming_request.messages,
+        &pending.client_tool_call_ids,
+    ));
+
     // Store the reconstructed history
-    session.write().history.set_messages(messages.clone());
+    {
+        let mut s = session.write();
+        let request_anchor = s.client_message_hashes.last().copied();
+        s.history.set_running_turn(messages.clone(), request_anchor);
+    }
 
     // Use the incoming request as base (preserves model, temperature, etc.)
     // and replace messages with our reconstructed history
@@ -1360,8 +1309,7 @@ pub async fn resume_after_mixed(
     // Tools will be re-injected by the orchestrator
 
     // Continue the agentic loop with the reconstructed history, from the
-    // totals of the iterations before the mixed call. No guardrail gate
-    // needed: guardrails already completed in the original request.
+    // totals of the iterations before the mixed call.
     let prior = std::mem::take(&mut pending.prior);
     run_agentic_loop(
         gateway,
@@ -1371,7 +1319,7 @@ pub async fn resume_after_mixed(
         request,
         config,
         allowed_servers,
-        None,
+        guardrail_gate,
         prior,
         None, // memory_service not passed through resume path
         None, // no transformed request callback on resume
@@ -1393,13 +1341,177 @@ fn strip_native_response(response: &mut CompletionResponse) {
     }
 }
 
-/// Per-tool timeout for background MCP tool executions (120 seconds)
-pub(crate) const TOOL_EXECUTION_TIMEOUT_SECS: u64 = 120;
+/// Prepare the last LLM call of a loop: without tools, and told to answer with
+/// what there is. `timed_out`: it is the last one because the time is up.
+pub(crate) fn force_text_answer(request: &mut CompletionRequest, timed_out: bool) {
+    let used_up = if timed_out {
+        "The time for tool calls is up."
+    } else {
+        "You have used all available tool call iterations."
+    };
+    request.tools = None;
+    request.tool_choice = None;
+    request.messages.push(ChatMessage {
+        annotations: None,
+        role: "system".to_string(),
+        content: ChatMessageContent::Text(format!(
+            "{used_up} You cannot call any more tools. \
+             Respond to the user now with the information you have gathered so far. \
+             If you were unable to fully complete the task, explain what you found and what remains."
+        )),
+        tool_calls: None,
+        tool_call_id: None,
+        name: None,
+        reasoning_content: None,
+    });
+}
+
+/// Let the model answer once a gateway tool it was made to call has run:
+/// drop a `tool_choice` that names a gateway tool, or that requires a call
+/// when the client offered no tools. A choice that asks for one of the
+/// client's own tools stays until the model calls one.
+pub(crate) fn release_satisfied_tool_choice(
+    request: &mut CompletionRequest,
+    mcp_tool_names: &HashSet<String>,
+    client_tool_names: &HashSet<String>,
+) {
+    let satisfied = match &request.tool_choice {
+        Some(ToolChoice::Auto(mode)) => {
+            mode == "required" && client_tool_names.is_subset(mcp_tool_names)
+        }
+        Some(ToolChoice::Specific { function, .. }) => mcp_tool_names.contains(&function.name),
+        None => false,
+    };
+    if satisfied {
+        request.tool_choice = None;
+    }
+}
+
+/// Record the turn's exchange in the client's memory, in the background.
+pub(crate) fn record_in_memory(
+    memory_service: Option<&Arc<lr_memory::MemoryService>>,
+    session: &RwLock<McpViaLlmSession>,
+    messages: &[ChatMessage],
+    assistant_text: String,
+) {
+    let Some(svc) = memory_service else {
+        return;
+    };
+    let target = session.read().transcript_target();
+    let Some((path, memory_folder)) = target else {
+        return;
+    };
+    let user_text = messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .map(|m| m.content.as_text())
+        .unwrap_or_default();
+    if user_text.is_empty() || assistant_text.is_empty() {
+        return;
+    }
+    let svc = svc.clone();
+    lr_types::spawn_traced(async move {
+        svc.record_exchange(&memory_folder, &path, &user_text, &assistant_text)
+            .await;
+    });
+}
+
+/// Run the gateway's calls of a mixed response in the background, while the
+/// client runs its own.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_gateway_calls(
+    gateway: &Arc<McpGateway>,
+    calls: &[&ToolCall],
+    mcp_tool_names: &HashSet<String>,
+    prompts: &[McpPrompt],
+    roots: &[Root],
+    allowed_servers: &[String],
+    permissions: &GatewayPermissions,
+    mcp_tools_called: &mut Vec<String>,
+) -> Vec<tokio::task::JoinHandle<(String, Result<String, String>)>> {
+    calls
+        .iter()
+        .map(|call| {
+            let id = call.id.clone();
+            let name = call.function.name.clone();
+            // A name the model made up
+            if !mcp_tool_names.contains(&name) {
+                let error = format!("Error: tool '{}' does not exist", name);
+                return lr_types::spawn_traced(async move { (id, Err(error)) });
+            }
+            mcp_tools_called.push(name.clone());
+            let arguments: Value = match serde_json::from_str(&call.function.arguments) {
+                Ok(arguments) => arguments,
+                Err(e) => {
+                    tracing::warn!(
+                        "MCP via LLM: malformed arguments for tool '{}': {}",
+                        name,
+                        e
+                    );
+                    // The model gets the parse error and can try again
+                    let error = format!(
+                        "Error: invalid JSON arguments for tool '{}': {}. Raw: {}",
+                        name, e, call.function.arguments
+                    );
+                    return lr_types::spawn_traced(async move { (id, Err(error)) });
+                }
+            };
+            let gateway = gateway.clone();
+            let prompts = prompts.to_vec();
+            let roots = roots.to_vec();
+            let allowed_servers = allowed_servers.to_vec();
+            let permissions = permissions.clone();
+            lr_types::spawn_traced(async move {
+                let result = if name == RESOURCE_READ_TOOL_NAME {
+                    let resource = arguments.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    execute_resource_read_background(
+                        &gateway,
+                        &permissions.client_id,
+                        allowed_servers,
+                        roots,
+                        &permissions,
+                        resource,
+                    )
+                    .await
+                } else if name == PROMPT_READ_TOOL_NAME {
+                    Ok(execute_prompt_read_background(
+                        &gateway,
+                        &permissions.client_id,
+                        allowed_servers,
+                        roots,
+                        &permissions,
+                        &arguments,
+                        &prompts,
+                    )
+                    .await)
+                } else {
+                    execute_mcp_tool_background(
+                        &gateway,
+                        &permissions.client_id,
+                        allowed_servers,
+                        roots,
+                        &permissions,
+                        &name,
+                        arguments,
+                    )
+                    .await
+                };
+                (id, result)
+            })
+        })
+        .collect()
+}
+
+/// Limit for reading a resource or a prompt in the background (120 seconds)
+pub(crate) const READ_TIMEOUT_SECS: u64 = 120;
 
 /// Execute an MCP tool call in the background via the gateway.
 ///
 /// Uses `handle_request_with_skills` so virtual servers (skills, coding agents,
 /// marketplace, context-mode) are properly dispatched and firewall popups work.
+/// Only the routing deadline, when there is one, cuts the call short: a tool may
+/// run long, and may wait for the user's approval. The gateway has its own limits.
 pub async fn execute_mcp_tool_background(
     gateway: &McpGateway,
     client_id: &str,
@@ -1421,41 +1533,35 @@ pub async fn execute_mcp_tool_background(
         })),
     };
 
-    let timeout = tool_timeout(permissions)?;
-    let response = match tokio::time::timeout(
-        timeout,
-        gateway.handle_request_with_skills(
-            client_id,
-            Some(&permissions.session_key),
-            allowed_servers,
-            roots,
-            permissions.mcp_permissions.clone(),
-            permissions.skills_permissions.clone(),
-            permissions.client_name.clone(),
-            permissions.marketplace_permission.clone(),
-            permissions.coding_agent_permission.clone(),
-            permissions.coding_agent_type,
-            permissions.context_management_overrides.clone(),
-            permissions.mcp_sampling_permission.clone(),
-            permissions.mcp_elicitation_permission.clone(),
-            permissions.memory_enabled,
-            permissions.memory_folder.clone(),
-            permissions.client_mode,
-            lr_config::ClientPushSettings::default(),
-            request,
-            None, // monitor_session_id
-        ),
-    )
-    .await
-    {
-        Ok(result) => result.map_err(|e| format!("tools/call '{}' failed: {}", tool_name, e))?,
-        Err(_) => {
-            return Err(format!(
-                "tools/call '{}' timed out after {}s",
-                tool_name, TOOL_EXECUTION_TIMEOUT_SECS
-            ));
-        }
-    };
+    let remaining = time_to_deadline(permissions)?;
+    let call = gateway.handle_request_with_skills(
+        client_id,
+        Some(&permissions.session_key),
+        allowed_servers,
+        roots,
+        permissions.mcp_permissions.clone(),
+        permissions.skills_permissions.clone(),
+        permissions.client_name.clone(),
+        permissions.marketplace_permission.clone(),
+        permissions.coding_agent_permission.clone(),
+        permissions.coding_agent_type,
+        permissions.context_management_overrides.clone(),
+        permissions.mcp_sampling_permission.clone(),
+        permissions.mcp_elicitation_permission.clone(),
+        permissions.memory_enabled,
+        permissions.memory_folder.clone(),
+        permissions.client_mode,
+        lr_config::ClientPushSettings::default(),
+        request,
+        None, // monitor_session_id
+    );
+    let response = match remaining {
+        Some(remaining) => tokio::time::timeout(remaining, call)
+            .await
+            .map_err(|_| format!("tools/call '{}' ran into the routing deadline", tool_name))?,
+        None => call.await,
+    }
+    .map_err(|e| format!("tools/call '{}' failed: {}", tool_name, e))?;
 
     if let Some(error) = response.error {
         return Err(format!(
@@ -1531,28 +1637,37 @@ pub(crate) fn inject_mcp_tools(request: &mut CompletionRequest, mcp_tools: &[Mcp
     }
 }
 
+/// The names of the tools the gateway answers for: those of the MCP servers,
+/// `ResourceRead`, and `PromptRead` when there are prompts.
+pub(crate) fn gateway_tool_names(mcp_tools: &[McpTool], prompts: &[McpPrompt]) -> HashSet<String> {
+    mcp_tools
+        .iter()
+        .map(|t| t.name.as_str())
+        .chain([RESOURCE_READ_TOOL_NAME])
+        .chain((!prompts.is_empty()).then_some(PROMPT_READ_TOOL_NAME))
+        .map(str::to_string)
+        .collect()
+}
+
 /// Re-inject MCP tools after a tool set change (e.g., marketplace install).
 ///
-/// Removes all old MCP tool definitions from the request and injects the new set,
-/// preserving any client-provided tools.
+/// Removes the gateway's old tools (`old_mcp_names`) from the request and injects
+/// the new set, preserving any client-provided tools.
 pub(crate) fn refresh_mcp_tools_in_request(
     request: &mut CompletionRequest,
     old_mcp_names: &HashSet<String>,
     new_mcp_tools: &[McpTool],
+    prompts: &[McpPrompt],
 ) {
-    // Also remove the synthetic ResourceRead and PromptRead tools since they'll
-    // still be present from the initial injection
     if let Some(ref mut tools) = request.tools {
-        tools.retain(|t| {
-            !old_mcp_names.contains(&t.function.name)
-                && t.function.name != RESOURCE_READ_TOOL_NAME
-                && t.function.name != PROMPT_READ_TOOL_NAME
-        });
+        tools.retain(|t| !old_mcp_names.contains(&t.function.name));
     }
     // Re-inject the refreshed MCP tools (includes any newly installed server's tools)
     inject_mcp_tools(request, new_mcp_tools);
-    // Re-inject ResourceRead (always present when MCP tools exist)
     inject_resource_read_tool(request);
+    if !prompts.is_empty() {
+        inject_prompt_read_tool(request, prompts);
+    }
 }
 
 /// Build the final response with aggregated usage and metadata.
@@ -2101,19 +2216,26 @@ where
         result => result,
     }
 }
-pub(crate) fn tool_timeout(
+/// The time left until the routing deadline; `None` when there is none.
+fn time_to_deadline(
+    permissions: &GatewayPermissions,
+) -> Result<Option<std::time::Duration>, String> {
+    let Some(deadline) = permissions.deadline else {
+        return Ok(None);
+    };
+    deadline
+        .checked_duration_since(tokio::time::Instant::now())
+        .filter(|remaining| !remaining.is_zero())
+        .map(Some)
+        .ok_or_else(|| "Routing deadline exceeded before tool execution".into())
+}
+
+/// The limit for reading a resource or a prompt.
+pub(crate) fn read_timeout(
     permissions: &GatewayPermissions,
 ) -> Result<std::time::Duration, String> {
-    let ordinary = std::time::Duration::from_secs(TOOL_EXECUTION_TIMEOUT_SECS);
-    if let Some(deadline) = permissions.deadline {
-        deadline
-            .checked_duration_since(tokio::time::Instant::now())
-            .map(|remaining| remaining.min(ordinary))
-            .filter(|remaining| !remaining.is_zero())
-            .ok_or_else(|| "Routing deadline exceeded before tool execution".into())
-    } else {
-        Ok(ordinary)
-    }
+    let ordinary = std::time::Duration::from_secs(READ_TIMEOUT_SECS);
+    Ok(time_to_deadline(permissions)?.map_or(ordinary, |remaining| remaining.min(ordinary)))
 }
 
 #[cfg(test)]
@@ -2156,12 +2278,18 @@ mod turn_budget_tests {
             GatewayPermissions::from_client_and_session(&client, "session".into())
         })
         .await;
-        assert!(tool_timeout(&permissions).is_err());
+        assert!(read_timeout(&permissions).is_err());
+        assert!(time_to_deadline(&permissions).is_err());
         let mut ordinary = permissions;
         ordinary.deadline = None;
         assert_eq!(
-            tool_timeout(&ordinary).unwrap(),
-            std::time::Duration::from_secs(TOOL_EXECUTION_TIMEOUT_SECS)
+            read_timeout(&ordinary).unwrap(),
+            std::time::Duration::from_secs(READ_TIMEOUT_SECS)
+        );
+        assert_eq!(
+            time_to_deadline(&ordinary).unwrap(),
+            None,
+            "a tool may run as long as the gateway lets it"
         );
     }
 

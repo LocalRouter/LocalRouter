@@ -1390,6 +1390,7 @@ mod mixed_tool_tests {
             client_tool_results,
             &config,
             vec![],
+            None,
             &cm_config,
             Default::default(),
             false,
@@ -1684,9 +1685,9 @@ mod error_handling_tests {
             Err(other) => panic!("Expected MaxIterations, got: {:?}", other),
         }
 
-        // Mock server should have received tool calls for all iterations
+        // The last call offered no tools: the one it asked for is not run
         let calls = env.mock_servers[0].calls_received.lock();
-        assert_eq!(calls.len(), 2);
+        assert_eq!(calls.len(), 1);
     }
 
     #[tokio::test]
