@@ -161,10 +161,13 @@ impl MemoryService {
             }
         }
 
-        self.stores.insert(client_id.to_string(), store);
-        self.stores
-            .get(client_id)
-            .ok_or_else(|| "Store disappeared after insert".to_string())
+        // Another caller may have opened it meanwhile. That one stays: what was
+        // indexed through it since is in its vector index only.
+        Ok(self
+            .stores
+            .entry(client_id.to_string())
+            .or_insert(store)
+            .downgrade())
     }
 
     /// Record a finished exchange: in the session's transcript file and in the
@@ -349,8 +352,9 @@ impl MemoryService {
         );
 
         for (client_id, folder, path) in ended {
-            // Summaries of the ones before it can take minutes.
-            if self.session_manager.is_active_path(&path) {
+            // Summaries of the ones before it can take minutes: the file may
+            // be archived or cleared by now.
+            if self.session_manager.is_active_path(&path) || !path.exists() {
                 continue;
             }
             if let Err(e) = self.archive_session(&client_id, &folder, &path).await {
@@ -459,12 +463,7 @@ impl MemoryService {
 
         match outcome {
             compaction::CompactionOutcome::ArchivedAndSummarized(result) => {
-                // The summary replaces the raw transcript in the index
-                if let Ok(store) = self.get_or_create_store(folder) {
-                    let summary_label = format!("session/{}-summary", file_stem);
-                    let _ = store.index(&summary_label, &result.summary);
-                    let _ = store.delete(&format!("session/{}", file_stem));
-                }
+                self.index_summary(folder, &file_stem, &result.summary);
                 if let Some(event_id) = &monitor_event_id {
                     complete_compaction_event(
                         &self.monitor_store,
@@ -505,6 +504,39 @@ impl MemoryService {
                 }
                 Ok(false)
             }
+        }
+    }
+
+    /// Put a session's summary into the search index in place of the archived
+    /// transcript.
+    fn index_summary(&self, folder: &str, file_stem: &str, summary: &str) {
+        let raw_label = format!("session/{}", file_stem);
+        // The conversation may have gone on since the transcript was archived.
+        // The summary does not cover what was said then.
+        let active_path = self
+            .memory_dir
+            .join(folder)
+            .join("active")
+            .join(format!("{}.md", file_stem));
+        let later_part = std::fs::read_to_string(active_path)
+            .ok()
+            .filter(|text| !text.trim().is_empty());
+
+        let indexed = self.get_or_create_store(folder).and_then(|store| {
+            store
+                .index(&format!("{}-summary", raw_label), summary)
+                .and_then(|_| match later_part {
+                    Some(text) => store.index(&raw_label, &text).map(|_| ()),
+                    None => store.delete(&raw_label).map(|_| ()),
+                })
+                .map_err(|e| e.to_string())
+        });
+        if let Err(e) = indexed {
+            tracing::warn!(
+                "Memory: failed to index the summary of session {}: {}",
+                short_display_id(file_stem),
+                e
+            );
         }
     }
 
@@ -579,6 +611,11 @@ impl MemoryService {
         let mut summarized_count = 0;
 
         for (i, path) in files_to_compact.iter().enumerate() {
+            // Summaries take a while: the file may be archived by now.
+            if !path.exists() {
+                progress_fn(i + 1, total);
+                continue;
+            }
             match self.archive_session(client_id, client_id, path).await {
                 Ok(summarized) => {
                     archived_count += 1;
@@ -663,25 +700,16 @@ impl MemoryService {
                 Ok(compaction::RecompactOutcome::Summarized(result)) => {
                     recompacted_count += 1;
 
-                    // Update FTS5 index: index summary, delete raw
-                    if let Ok(store) = self.get_or_create_store(client_id) {
-                        let summary_label = format!("session/{}-summary", file_stem);
-                        let _ = store.index(&summary_label, &result.summary);
-
-                        if let Some(event_id) = &monitor_event_id {
-                            complete_compaction_event(
-                                &self.monitor_store,
-                                event_id,
-                                &result,
-                                transcript_bytes,
-                                &summary_rel_path,
-                                started.elapsed().as_millis() as u64,
-                            );
-                        }
-
-                        // Remove raw transcript from index (if it was indexed)
-                        let raw_label = format!("session/{}", file_stem);
-                        let _ = store.delete(&raw_label);
+                    self.index_summary(client_id, file_stem, &result.summary);
+                    if let Some(event_id) = &monitor_event_id {
+                        complete_compaction_event(
+                            &self.monitor_store,
+                            event_id,
+                            &result,
+                            transcript_bytes,
+                            &summary_rel_path,
+                            started.elapsed().as_millis() as u64,
+                        );
                     }
                 }
                 Ok(compaction::RecompactOutcome::EmptyResponse(result)) => {

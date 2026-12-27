@@ -6,6 +6,11 @@ use std::path::{Path, PathBuf};
 
 use tokio::fs::{self, OpenOptions};
 use tokio::io::AsyncWriteExt;
+use tokio::sync::Mutex;
+
+/// Held while a transcript is written to, and while one is added to its
+/// archived part and removed, so that nothing is written in between.
+pub(crate) static TRANSCRIPT_FILES: Mutex<()> = Mutex::const_new(());
 
 /// Writes session transcripts as markdown files.
 pub struct TranscriptWriter;
@@ -113,6 +118,7 @@ impl TranscriptWriter {
     /// Append raw content to a file. Its folder is created if missing: memory
     /// can be cleared while a conversation goes on.
     async fn append_raw(&self, path: &Path, content: &str) -> Result<(), String> {
+        let _files = TRANSCRIPT_FILES.lock().await;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .await

@@ -288,8 +288,8 @@ impl ContentStore {
     /// Add text to the end of a source, after a blank line. A label that is
     /// not indexed yet is created.
     ///
-    /// Only the added text is chunked and embedded, so the cost does not grow
-    /// with the source. Appends to one label from several threads all survive.
+    /// Only the added text is chunked and embedded. Appends to one label from
+    /// several threads all survive.
     pub fn append(&self, label: &str, text: &str) -> Result<(), ContextError> {
         const SEPARATOR: &str = "\n\n";
 
@@ -347,6 +347,7 @@ impl ContentStore {
             )?;
             Self::insert_chunks(&conn, source_id, &chunks)?;
             Self::extract_vocabulary(&conn, text);
+            conn.execute_batch("COMMIT")?;
             Ok(())
         })();
 
@@ -354,7 +355,6 @@ impl ContentStore {
             let _ = conn.execute_batch("ROLLBACK");
             return Err(e);
         }
-        conn.execute_batch("COMMIT")?;
         // Embedding may be slow: leave the database to others meanwhile.
         drop(conn);
 

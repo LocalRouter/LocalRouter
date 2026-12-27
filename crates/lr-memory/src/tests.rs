@@ -1072,6 +1072,138 @@ async fn archiving_a_session_again_keeps_the_earlier_part() {
     assert!(!archive.join("s-summary.md").exists());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_second_archiving_leaves_the_archive_as_it_was() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let active = dir.path().join("active");
+    let archive = dir.path().join("archive");
+    std::fs::create_dir_all(&active).unwrap();
+    std::fs::create_dir_all(&archive).unwrap();
+    let path = active.join("s.md");
+    std::fs::write(archive.join("s.md"), "first part\n").unwrap();
+    std::fs::write(archive.join("s-summary.md"), "summary").unwrap();
+    std::fs::write(&path, "second part\n").unwrap();
+
+    // Files in the folder can be read but not removed.
+    let set_mode =
+        |mode| std::fs::set_permissions(&active, std::fs::Permissions::from_mode(mode)).unwrap();
+    set_mode(0o555);
+    let failed = crate::compaction::compact_session(&path, &archive, None, None, false).await;
+    set_mode(0o755);
+    if failed.is_ok() {
+        return; // The superuser may remove them.
+    }
+    assert_eq!(
+        std::fs::read_to_string(archive.join("s.md")).unwrap(),
+        "first part\n"
+    );
+    assert!(archive.join("s-summary.md").exists());
+
+    crate::compaction::compact_session(&path, &archive, None, None, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(archive.join("s.md")).unwrap(),
+        "first part\nsecond part\n"
+    );
+}
+
+/// An LLM that takes a while: the conversation goes on before it answers.
+struct SlowLlm {
+    service: std::sync::Weak<crate::MemoryService>,
+    transcript: std::path::PathBuf,
+}
+
+#[async_trait::async_trait]
+impl crate::compaction::CompactionLlm for SlowLlm {
+    async fn summarize(
+        &self,
+        model: &str,
+        transcript: &str,
+        thinking: bool,
+    ) -> Result<crate::compaction::CompactionResult, String> {
+        assert!(!transcript.contains("laterword"));
+        let service = self.service.upgrade().unwrap();
+        service
+            .record_exchange("my-client", &self.transcript, "question", "laterword")
+            .await;
+        MockLlm::new("summaryword")
+            .summarize(model, transcript, thinking)
+            .await
+    }
+}
+
+#[tokio::test]
+async fn what_is_said_while_a_session_is_summarized_stays_searchable() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = new_service(dir.path());
+    let client_dir = svc.ensure_client_dir("my-client").unwrap();
+    let path = client_dir.join("active/s.md");
+    svc.update_config(lr_config::MemoryConfig {
+        compaction_enabled: true,
+        compaction_model: Some("test/model".to_string()),
+        ..Default::default()
+    });
+    svc.set_compaction_llm(std::sync::Arc::new(SlowLlm {
+        service: std::sync::Arc::downgrade(&svc),
+        transcript: path.clone(),
+    }));
+    svc.record_exchange("my-client", &path, "question", "earlierword")
+        .await;
+
+    let result = svc.force_compact("my-client", |_, _| {}).await.unwrap();
+    assert_eq!(result.summarized_count, 1);
+
+    let found = |word: &str| {
+        svc.search("my-client", word, 5)
+            .unwrap()
+            .iter()
+            .any(|r| r.content.contains(word))
+    };
+    assert!(found("summaryword"));
+    assert!(found("laterword"));
+    // The summary stands for the archived part.
+    assert!(!found("earlierword"));
+    assert!(std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("laterword"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sessions_archived_while_they_go_on_lose_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = new_service(dir.path());
+    let client_dir = svc.ensure_client_dir("my-client").unwrap();
+    let path = client_dir.join("active/s.md");
+    let archive = client_dir.join("archive");
+
+    let writer = {
+        let (svc, path) = (svc.clone(), path.clone());
+        tokio::spawn(async move {
+            for i in 0..200 {
+                svc.transcript
+                    .append_exchange(&path, "question", &format!("answer{i}."), "now")
+                    .await
+                    .unwrap();
+            }
+        })
+    };
+    while !writer.is_finished() {
+        svc.force_compact("my-client", |_, _| {}).await.unwrap();
+        tokio::task::yield_now().await;
+    }
+    writer.await.unwrap();
+    svc.force_compact("my-client", |_, _| {}).await.unwrap();
+
+    let archived = std::fs::read_to_string(archive.join("s.md")).unwrap();
+    for i in 0..200 {
+        assert!(archived.contains(&format!("answer{i}.")), "answer{i}");
+    }
+}
+
 #[tokio::test]
 async fn transcripts_of_an_earlier_run_are_archived() {
     let dir = tempfile::tempdir().unwrap();
