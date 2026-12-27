@@ -88,10 +88,13 @@ pub struct TextControls {
 pub struct TextFormat {
     #[serde(rename = "type")]
     pub format_type: String,
-    pub strict: bool,
-    pub schema: Value,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict: Option<bool>,
 }
 
 /// A single item in the conversation. Typed enum to match the

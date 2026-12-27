@@ -461,8 +461,10 @@ struct OpenAIChatRequest {
     messages: Vec<ChatMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
+    /// The older `max_tokens` is refused by OpenAI's reasoning models; this
+    /// name is taken for every model.
     #[serde(skip_serializing_if = "Option::is_none")]
-    max_tokens: Option<u32>,
+    max_completion_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     top_p: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -568,7 +570,7 @@ struct OpenAIEmbeddingRequest {
     model: String,
     input: OpenAIEmbeddingInput,
     #[serde(skip_serializing_if = "Option::is_none")]
-    encoding_format: Option<String>,
+    encoding_format: Option<super::EncodingFormat>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dimensions: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -618,6 +620,98 @@ fn audio_mime_type(file_name: &str) -> String {
         _ => "application/octet-stream",
     }
     .to_string()
+}
+
+/// What a listed model does, by its name: OpenAI's list says nothing else.
+/// Empty for a family not known here, which the router takes as "try it".
+fn model_capabilities(id: &str) -> Vec<Capability> {
+    let numbered = |prefix: &str| {
+        id.strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+    };
+    if id.contains("embedding") {
+        return vec![Capability::Embedding];
+    }
+    if id.starts_with("whisper-") || id.contains("-transcribe") {
+        return vec![Capability::Audio];
+    }
+    if id.starts_with("tts-") || id.contains("-tts") {
+        return vec![Capability::TextToSpeech];
+    }
+    if ["dall-e-", "gpt-image-", "chatgpt-image-"]
+        .iter()
+        .any(|family| id.starts_with(family))
+    {
+        return vec![Capability::ImageGeneration];
+    }
+    let chats = numbered("o")
+        || id.starts_with("gpt-")
+        || id.starts_with("chatgpt-")
+        || id.starts_with("text-");
+    // Realtime models answer only in realtime sessions.
+    if !chats || id.contains("realtime") {
+        return Vec::new();
+    }
+    let mut capabilities = vec![Capability::Chat, Capability::Completion];
+    if id == "gpt-6-luna" {
+        capabilities.extend([Capability::Decision, Capability::Vision]);
+    }
+    if !id.starts_with("o1-mini") && !id.starts_with("o1-preview") {
+        capabilities.push(Capability::FunctionCalling);
+    }
+    if id.contains("vision") || id.starts_with("gpt-4o") {
+        capabilities.push(Capability::Vision);
+    }
+    capabilities
+}
+
+/// The entry for a model in OpenAI's list, or `None` for a moderation model:
+/// Safety uses those, and no endpoint here answers with them.
+fn listed_model(id: String) -> Option<ModelInfo> {
+    if id.contains("moderation") {
+        return None;
+    }
+    let capabilities = model_capabilities(&id);
+    let chats = capabilities.contains(&Capability::Chat);
+    let context_window = if !chats {
+        0
+    } else if let Some(model) =
+        lr_catalog::find_model("openai", &id).filter(|m| m.id.rsplit('/').next() == Some(&id))
+    {
+        model.context_length
+    } else if id.contains("32k") {
+        32768
+    } else if id.contains("turbo") {
+        16384
+    } else if id.starts_with("gpt-4o") || id.starts_with("chatgpt-4o") || id.starts_with("o1-") {
+        128000
+    } else if id.starts_with('o') {
+        200000
+    } else if id.starts_with("gpt-4") {
+        8192
+    } else {
+        4096
+    };
+    // Estimates.
+    let parameter_count = if !chats {
+        None
+    } else if id.starts_with("gpt-4") {
+        Some(1_760_000_000_000)
+    } else if id.starts_with("gpt-3.5") {
+        Some(175_000_000_000)
+    } else {
+        None
+    };
+    Some(ModelInfo {
+        name: id.clone(),
+        id,
+        provider: "openai".to_string(),
+        parameter_count,
+        context_window,
+        supports_streaming: chats || capabilities.contains(&Capability::TextToSpeech),
+        capabilities,
+        detailed_capabilities: None,
+    })
 }
 
 #[async_trait]
@@ -892,97 +986,11 @@ impl ModelProvider for OpenAIProvider {
             .await
             .map_err(|e| AppError::Provider(format!("Failed to parse models response: {}", e)))?;
 
-        let mut models = Vec::new();
-
-        for model in models_response.data {
-            // Classify models by prefix to assign capabilities and metadata
-            let is_chat_model = model.id.starts_with("gpt-")
-                || model.id.starts_with("o1-")
-                || model.id.starts_with("text-");
-            let is_embedding = model.id.starts_with("text-embedding-");
-            let is_audio = model.id.starts_with("whisper-");
-            let is_tts = model.id.starts_with("tts-");
-            let is_image = model.id.starts_with("dall-e-");
-
-            if !is_chat_model && !is_embedding && !is_audio && !is_tts && !is_image {
-                continue;
-            }
-
-            // Non-chat models get specialized capabilities and defaults
-            if is_embedding || is_audio || is_tts || is_image {
-                let capabilities = if is_embedding {
-                    vec![Capability::Embedding]
-                } else if is_audio {
-                    vec![Capability::Audio]
-                } else if is_tts {
-                    vec![Capability::TextToSpeech]
-                } else {
-                    // dall-e: empty = unknown/try everything
-                    vec![]
-                };
-
-                models.push(ModelInfo {
-                    id: model.id.clone(),
-                    name: model.id,
-                    provider: "openai".to_string(),
-                    parameter_count: None,
-                    context_window: 0,
-                    supports_streaming: is_tts, // TTS supports streaming audio
-                    capabilities,
-                    detailed_capabilities: None,
-                });
-                continue;
-            }
-
-            // Determine context window based on model name
-            let context_window = if model.id.contains("32k") {
-                32768
-            } else if model.id.contains("turbo") {
-                16384
-            } else if model.id.starts_with("gpt-4o") || model.id.starts_with("o1") {
-                128000
-            } else if model.id.starts_with("gpt-4") {
-                8192
-            } else {
-                // Default for gpt-3.5 and others
-                4096
-            };
-
-            // Determine parameter count (estimates)
-            let parameter_count = if model.id.starts_with("gpt-4") {
-                Some(1_760_000_000_000) // 1.76T parameters (estimated)
-            } else if model.id.starts_with("gpt-3.5") {
-                Some(175_000_000_000) // 175B parameters
-            } else {
-                None
-            };
-
-            // Determine capabilities
-            let mut capabilities = vec![Capability::Chat, Capability::Completion];
-            if model.id == "gpt-6-luna" {
-                capabilities.extend([Capability::Decision, Capability::Vision]);
-            }
-            if !model.id.starts_with("o1") {
-                capabilities.push(Capability::FunctionCalling);
-            }
-            // GPT-4 Vision models
-            if model.id.contains("vision") || model.id.starts_with("gpt-4o") {
-                capabilities.push(Capability::Vision);
-            }
-
-            models.push(ModelInfo {
-                id: model.id.clone(),
-                name: model.id,
-                provider: "openai".to_string(),
-                parameter_count,
-                context_window,
-                supports_streaming: true,
-                capabilities,
-                detailed_capabilities: None,
-            });
-        }
-
-        Ok(models)
+        Ok(models_response
+            .data
+            .into_iter()
+            .filter_map(|model| listed_model(model.id))
+            .collect())
     }
 
     async fn get_pricing(&self, model: &str) -> AppResult<PricingInfo> {
@@ -1069,7 +1077,7 @@ impl ModelProvider for OpenAIProvider {
             model: request.model.clone(),
             messages: request.messages.clone(),
             temperature: request.temperature,
-            max_tokens: request.max_tokens,
+            max_completion_tokens: request.max_tokens,
             top_p: request.top_p,
             frequency_penalty: request.frequency_penalty,
             presence_penalty: request.presence_penalty,
@@ -1185,7 +1193,7 @@ impl ModelProvider for OpenAIProvider {
             model: request.model.clone(),
             messages: request.messages.clone(),
             temperature: request.temperature,
-            max_tokens: request.max_tokens,
+            max_completion_tokens: request.max_tokens,
             top_p: request.top_p,
             frequency_penalty: request.frequency_penalty,
             presence_penalty: request.presence_penalty,
@@ -1244,7 +1252,8 @@ impl ModelProvider for OpenAIProvider {
                             }
 
                             // Parse JSON chunk
-                            match serde_json::from_str::<OpenAIStreamChunk>(json_str) {
+                            match crate::http_client::stream_payload::<OpenAIStreamChunk>(json_str)
+                            {
                                 Ok(openai_chunk) => {
                                     // OpenAI sends delta chunks, not cumulative
                                     let chunk = CompletionChunk {
@@ -1278,13 +1287,7 @@ impl ModelProvider for OpenAIProvider {
                                     };
                                     chunks.push(Ok(chunk));
                                 }
-                                Err(e) => {
-                                    tracing::error!(
-                                        "Failed to parse OpenAI stream chunk: {} - Line: {}",
-                                        e,
-                                        json_str
-                                    );
-                                }
+                                Err(e) => chunks.push(Err(e)),
                             }
                         }
                     }
@@ -1314,15 +1317,10 @@ impl ModelProvider for OpenAIProvider {
             }
         };
 
-        let encoding_format = request.encoding_format.map(|format| match format {
-            super::EncodingFormat::Float => "float".to_string(),
-            super::EncodingFormat::Base64 => "base64".to_string(),
-        });
-
         let openai_request = OpenAIEmbeddingRequest {
             model: request.model.clone(),
             input,
-            encoding_format,
+            encoding_format: request.encoding_format,
             dimensions: request.dimensions,
             user: request.user,
         };
@@ -1457,8 +1455,8 @@ impl ModelProvider for OpenAIProvider {
         if let Some(prompt) = request.prompt {
             form = form.text("prompt", prompt);
         }
-        if let Some(response_format) = request.response_format {
-            form = form.text("response_format", response_format);
+        if let Some(response_format) = &request.response_format {
+            form = form.text("response_format", response_format.clone());
         }
         if let Some(temperature) = request.temperature {
             form = form.text("temperature", temperature.to_string());
@@ -1483,12 +1481,7 @@ impl ModelProvider for OpenAIProvider {
             return Err(crate::http_client::response_error(response).await);
         }
 
-        let transcription: super::AudioTranscriptionResponse = response
-            .json()
-            .await
-            .map_err(|e| AppError::Provider(format!("Failed to parse response: {}", e)))?;
-
-        Ok(transcription)
+        crate::transcripts::read(response, request.response_format.as_deref()).await
     }
 
     async fn translate_audio(
@@ -1512,8 +1505,8 @@ impl ModelProvider for OpenAIProvider {
         if let Some(prompt) = request.prompt {
             form = form.text("prompt", prompt);
         }
-        if let Some(response_format) = request.response_format {
-            form = form.text("response_format", response_format);
+        if let Some(response_format) = &request.response_format {
+            form = form.text("response_format", response_format.clone());
         }
         if let Some(temperature) = request.temperature {
             form = form.text("temperature", temperature.to_string());
@@ -1533,12 +1526,7 @@ impl ModelProvider for OpenAIProvider {
             return Err(crate::http_client::response_error(response).await);
         }
 
-        let translation: super::AudioTranslationResponse = response
-            .json()
-            .await
-            .map_err(|e| AppError::Provider(format!("Failed to parse response: {}", e)))?;
-
-        Ok(translation)
+        crate::transcripts::read(response, request.response_format.as_deref()).await
     }
 
     async fn speech(&self, request: super::SpeechRequest) -> AppResult<super::SpeechResponse> {
@@ -1765,6 +1753,75 @@ fn stored_completion_metadata(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn listed_models_are_classified_by_name() {
+        use crate::EndpointType::{self, *};
+        let ids = [
+            ("o1", vec![Chat, Messages, SystemOne]),
+            ("o3-mini", vec![Chat, Messages, SystemOne]),
+            ("o4-mini-2025-04-16", vec![Chat, Messages, SystemOne]),
+            ("chatgpt-4o-latest", vec![Chat, Messages, SystemOne]),
+            ("gpt-5.4", vec![Chat, Messages, SystemOne]),
+            ("gpt-image-2", vec![ImageGeneration]),
+            ("chatgpt-image-latest", vec![ImageGeneration]),
+            ("dall-e-3", vec![ImageGeneration]),
+            ("gpt-4o-transcribe", vec![Transcription, Translation]),
+            ("whisper-1", vec![Transcription, Translation]),
+            ("gpt-4o-mini-tts", vec![Speech]),
+            ("text-embedding-3-small", vec![Embedding]),
+        ];
+        let unknown = ["nova-1", "gpt-realtime-2", "sora-2"];
+        let data: Vec<_> = ids
+            .iter()
+            .map(|(id, _)| *id)
+            .chain(unknown)
+            .chain(["omni-moderation-latest", "text-moderation-stable"])
+            .map(|id| serde_json::json!({"id": id, "object": "model", "created": 1, "owned_by": "o"}))
+            .collect();
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/models"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"object": "list", "data": data})),
+            )
+            .mount(&server)
+            .await;
+        let models = OpenAIProvider::with_base_url("key".into(), server.uri())
+            .unwrap()
+            .list_models()
+            .await
+            .unwrap();
+        assert_eq!(models.len(), ids.len() + unknown.len());
+
+        let everything = [
+            Chat,
+            Messages,
+            Embedding,
+            Transcription,
+            Translation,
+            Speech,
+            ImageGeneration,
+            SystemOne,
+        ];
+        let answers = |capabilities: &[Capability]| -> Vec<EndpointType> {
+            everything
+                .into_iter()
+                .filter(|endpoint| endpoint.is_compatible_with(capabilities))
+                .collect()
+        };
+        for ((id, endpoints), model) in ids.iter().zip(&models) {
+            assert_eq!(model.id, *id);
+            assert_eq!(&answers(&model.capabilities), endpoints, "{id}");
+        }
+        for (id, model) in unknown.iter().zip(&models[ids.len()..]) {
+            assert_eq!((model.id.as_str(), model.capabilities.len()), (*id, 0));
+        }
+        let calls_functions =
+            |id: &str| model_capabilities(id).contains(&Capability::FunctionCalling);
+        assert!(calls_functions("o1") && calls_functions("o3-mini"));
+        assert!(!calls_functions("o1-mini") && !calls_functions("o1-preview"));
+    }
 
     #[test]
     fn metadata_is_forwarded_only_for_stored_completions() {

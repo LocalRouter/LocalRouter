@@ -438,7 +438,7 @@ impl ModelProvider for MistralProvider {
                             break;
                         }
 
-                        match serde_json::from_str::<OpenAIStreamChunk>(data) {
+                        match crate::http_client::stream_payload::<OpenAIStreamChunk>(data) {
                             Ok(mistral_chunk) => {
                                 let chunk = CompletionChunk {
                                     id: mistral_chunk.id,
@@ -463,12 +463,7 @@ impl ModelProvider for MistralProvider {
                                 };
                                 chunks.push(Ok(chunk));
                             }
-                            Err(e) => {
-                                chunks.push(Err(AppError::Provider(format!(
-                                    "Failed to parse stream chunk: {}",
-                                    e
-                                ))));
-                            }
+                            Err(e) => chunks.push(Err(e)),
                         }
                     }
 

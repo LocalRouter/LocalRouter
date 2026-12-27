@@ -35,16 +35,16 @@ impl LocalAIProvider {
         Self {
             base_url: "http://localhost:8080/v1".to_string(),
             api_key: None,
-            client: crate::http_client::default_client(),
+            client: crate::http_client::loopback_client(),
         }
     }
 
     /// Creates a new LocalAI provider with custom base URL
     pub fn with_base_url(base_url: String) -> Self {
         Self {
+            client: crate::http_client::client_for(&base_url),
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key: None,
-            client: crate::http_client::default_client(),
         }
     }
 
@@ -579,39 +579,38 @@ fn parse_line(line: &str) -> Option<AppResult<CompletionChunk>> {
     if json_str.trim() == "[DONE]" {
         return None;
     }
-    Some(match serde_json::from_str::<LocalAIStreamChunk>(json_str) {
-        Ok(chunk) => Ok(CompletionChunk {
-            id: chunk.id,
-            object: chunk.object,
-            created: chunk.created,
-            model: chunk.model,
-            choices: chunk
-                .choices
-                .into_iter()
-                .map(|choice| ChunkChoice {
-                    index: choice.index,
-                    delta: ChunkDelta {
-                        annotations: None,
-                        role: choice.delta.role,
-                        content: choice.delta.content,
-                        tool_calls: choice.delta.tool_calls,
-                        reasoning_content: None,
-                    },
-                    finish_reason: choice.finish_reason,
-                })
-                .collect(),
-            extensions: None,
-            usage: chunk
-                .usage
-                .as_ref()
-                .and_then(stream_usage::parse_openai_usage),
-            provider: None,
-        }),
-        Err(e) => Err(AppError::Provider(format!(
-            "Failed to parse LocalAI chunk: {}",
-            e
-        ))),
-    })
+    Some(
+        match crate::http_client::stream_payload::<LocalAIStreamChunk>(json_str) {
+            Ok(chunk) => Ok(CompletionChunk {
+                id: chunk.id,
+                object: chunk.object,
+                created: chunk.created,
+                model: chunk.model,
+                choices: chunk
+                    .choices
+                    .into_iter()
+                    .map(|choice| ChunkChoice {
+                        index: choice.index,
+                        delta: ChunkDelta {
+                            annotations: None,
+                            role: choice.delta.role,
+                            content: choice.delta.content,
+                            tool_calls: choice.delta.tool_calls,
+                            reasoning_content: None,
+                        },
+                        finish_reason: choice.finish_reason,
+                    })
+                    .collect(),
+                extensions: None,
+                usage: chunk
+                    .usage
+                    .as_ref()
+                    .and_then(stream_usage::parse_openai_usage),
+                provider: None,
+            }),
+            Err(e) => Err(e),
+        },
+    )
 }
 
 #[cfg(test)]

@@ -62,9 +62,11 @@ pub(crate) fn maybe_repair_json_content(
         return content;
     }
     let schema = match &request.response_format {
-        Some(crate::types::ResponseFormat::JsonObject { .. }) => None,
-        Some(crate::types::ResponseFormat::JsonSchema { schema, .. }) => Some(schema),
-        _ => return content,
+        Some(crate::types::ResponseFormat::JsonObject) => None,
+        Some(crate::types::ResponseFormat::JsonSchema { json_schema }) => {
+            json_schema.schema.as_ref()
+        }
+        Some(crate::types::ResponseFormat::Text) | None => return content,
     };
 
     let config = state.config_manager.get();
@@ -139,7 +141,7 @@ impl StreamingRepair {
     ) -> Option<Self> {
         if !matches!(
             request.response_format,
-            Some(crate::types::ResponseFormat::JsonObject { .. })
+            Some(crate::types::ResponseFormat::JsonObject)
                 | Some(crate::types::ResponseFormat::JsonSchema { .. })
         ) || lr_types::is_duplicate_hop()
         {

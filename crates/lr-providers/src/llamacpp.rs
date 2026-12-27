@@ -33,16 +33,16 @@ impl LlamaCppProvider {
         Self {
             base_url: "http://localhost:8080/v1".to_string(),
             api_key: None,
-            client: crate::http_client::default_client(),
+            client: crate::http_client::loopback_client(),
         }
     }
 
     /// Creates a new llama.cpp provider with custom base URL
     pub fn with_base_url(base_url: String) -> Self {
         Self {
+            client: crate::http_client::client_for(&base_url),
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key: None,
-            client: crate::http_client::default_client(),
         }
     }
 
@@ -462,7 +462,7 @@ fn parse_line(line: &str) -> Option<AppResult<CompletionChunk>> {
         return None;
     }
     Some(
-        match serde_json::from_str::<LlamaCppStreamChunk>(json_str) {
+        match crate::http_client::stream_payload::<LlamaCppStreamChunk>(json_str) {
             Ok(chunk) => Ok(CompletionChunk {
                 id: chunk.id,
                 object: chunk.object,
@@ -490,10 +490,7 @@ fn parse_line(line: &str) -> Option<AppResult<CompletionChunk>> {
                     .and_then(stream_usage::parse_openai_usage),
                 provider: None,
             }),
-            Err(e) => Err(AppError::Provider(format!(
-                "Failed to parse llama.cpp chunk: {}",
-                e
-            ))),
+            Err(e) => Err(e),
         },
     )
 }

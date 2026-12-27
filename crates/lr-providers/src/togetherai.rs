@@ -408,7 +408,7 @@ impl ModelProvider for TogetherAIProvider {
                             break;
                         }
 
-                        match serde_json::from_str::<OpenAIStreamChunk>(data) {
+                        match crate::http_client::stream_payload::<OpenAIStreamChunk>(data) {
                             Ok(together_chunk) => {
                                 let chunk = CompletionChunk {
                                     id: together_chunk.id,
@@ -433,12 +433,7 @@ impl ModelProvider for TogetherAIProvider {
                                 };
                                 chunks.push(Ok(chunk));
                             }
-                            Err(e) => {
-                                chunks.push(Err(AppError::Provider(format!(
-                                    "Failed to parse stream chunk: {}",
-                                    e
-                                ))));
-                            }
+                            Err(e) => chunks.push(Err(e)),
                         }
                     }
 
@@ -492,8 +487,8 @@ impl ModelProvider for TogetherAIProvider {
         if let Some(prompt) = request.prompt {
             form = form.text("prompt", prompt);
         }
-        if let Some(response_format) = request.response_format {
-            form = form.text("response_format", response_format);
+        if let Some(response_format) = &request.response_format {
+            form = form.text("response_format", response_format.clone());
         }
         if let Some(temperature) = request.temperature {
             form = form.text("temperature", temperature.to_string());
@@ -517,12 +512,7 @@ impl ModelProvider for TogetherAIProvider {
             return Err(crate::http_client::provider_error("TogetherAI", response).await);
         }
 
-        let transcription: super::AudioTranscriptionResponse = response
-            .json()
-            .await
-            .map_err(|e| AppError::Provider(format!("Failed to parse response: {}", e)))?;
-
-        Ok(transcription)
+        crate::transcripts::read(response, request.response_format.as_deref()).await
     }
 
     async fn speech(&self, request: super::SpeechRequest) -> AppResult<super::SpeechResponse> {
@@ -612,12 +602,8 @@ impl ModelProvider for TogetherAIProvider {
             "input": input,
         });
 
-        if let Some(fmt) = request.encoding_format {
-            let format_str = match fmt {
-                super::EncodingFormat::Float => "float",
-                super::EncodingFormat::Base64 => "base64",
-            };
-            embed_request["encoding_format"] = serde_json::json!(format_str);
+        if let Some(format) = request.encoding_format {
+            embed_request["encoding_format"] = serde_json::json!(format);
         }
 
         if let Some(dims) = request.dimensions {

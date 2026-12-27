@@ -344,7 +344,7 @@ impl ModelProvider for GroqProvider {
                             break;
                         }
 
-                        match serde_json::from_str::<OpenAIStreamChunk>(data) {
+                        match crate::http_client::stream_payload::<OpenAIStreamChunk>(data) {
                             Ok(groq_chunk) => {
                                 let chunk = CompletionChunk {
                                     id: groq_chunk.id,
@@ -369,12 +369,7 @@ impl ModelProvider for GroqProvider {
                                 };
                                 chunks.push(Ok(chunk));
                             }
-                            Err(e) => {
-                                chunks.push(Err(AppError::Provider(format!(
-                                    "Failed to parse stream chunk: {}",
-                                    e
-                                ))));
-                            }
+                            Err(e) => chunks.push(Err(e)),
                         }
                     }
 
@@ -414,8 +409,8 @@ impl ModelProvider for GroqProvider {
         if let Some(prompt) = request.prompt {
             form = form.text("prompt", prompt);
         }
-        if let Some(response_format) = request.response_format {
-            form = form.text("response_format", response_format);
+        if let Some(response_format) = &request.response_format {
+            form = form.text("response_format", response_format.clone());
         }
         if let Some(temperature) = request.temperature {
             form = form.text("temperature", temperature.to_string());
@@ -441,15 +436,7 @@ impl ModelProvider for GroqProvider {
             return Err(crate::http_client::provider_error("Groq", response).await);
         }
 
-        let transcription: super::AudioTranscriptionResponse =
-            response.json().await.map_err(|e| {
-                AppError::Provider(format!(
-                    "Failed to parse Groq transcription response: {}",
-                    e
-                ))
-            })?;
-
-        Ok(transcription)
+        crate::transcripts::read(response, request.response_format.as_deref()).await
     }
 
     async fn translate_audio(
@@ -472,8 +459,8 @@ impl ModelProvider for GroqProvider {
         if let Some(prompt) = request.prompt {
             form = form.text("prompt", prompt);
         }
-        if let Some(response_format) = request.response_format {
-            form = form.text("response_format", response_format);
+        if let Some(response_format) = &request.response_format {
+            form = form.text("response_format", response_format.clone());
         }
         if let Some(temperature) = request.temperature {
             form = form.text("temperature", temperature.to_string());
@@ -494,14 +481,7 @@ impl ModelProvider for GroqProvider {
             return Err(crate::http_client::provider_error("Groq", response).await);
         }
 
-        let translation: super::AudioTranslationResponse = response.json().await.map_err(|e| {
-            AppError::Provider(format!(
-                "Failed to parse Groq audio translation response: {}",
-                e
-            ))
-        })?;
-
-        Ok(translation)
+        crate::transcripts::read(response, request.response_format.as_deref()).await
     }
 
     async fn speech(&self, request: super::SpeechRequest) -> AppResult<super::SpeechResponse> {

@@ -521,7 +521,7 @@ impl ModelProvider for OpenRouterProvider {
                                 continue;
                             }
 
-                            match serde_json::from_str::<OpenRouterChunk>(json_str) {
+                            match crate::http_client::stream_payload::<OpenRouterChunk>(json_str) {
                                 Ok(chunk) => {
                                     let mut attribution =
                                         serde_json::from_str::<serde_json::Value>(json_str)
@@ -561,12 +561,7 @@ impl ModelProvider for OpenRouterProvider {
                                         provider: None,
                                     }));
                                 }
-                                Err(e) => {
-                                    parsed_chunks.push(Err(AppError::Provider(format!(
-                                        "Failed to parse chunk: {}",
-                                        e
-                                    ))));
-                                }
+                                Err(e) => parsed_chunks.push(Err(e)),
                             }
                         }
                     }
@@ -603,12 +598,8 @@ impl ModelProvider for OpenRouterProvider {
             "input": input,
         });
 
-        if let Some(fmt) = request.encoding_format {
-            let format_str = match fmt {
-                super::EncodingFormat::Float => "float",
-                super::EncodingFormat::Base64 => "base64",
-            };
-            embed_request["encoding_format"] = serde_json::json!(format_str);
+        if let Some(format) = request.encoding_format {
+            embed_request["encoding_format"] = serde_json::json!(format);
         }
 
         if let Some(dims) = request.dimensions {

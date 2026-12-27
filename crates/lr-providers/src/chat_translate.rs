@@ -172,13 +172,15 @@ impl<'a> JsonOutput<'a> {
     /// `None` when plain text is asked for.
     pub(crate) fn of(format: Option<&'a ResponseFormat>) -> Option<Self> {
         match format? {
-            ResponseFormat::JsonSchema { schema, .. } if schema.is_object() => {
-                Some(Self::Schema(schema))
-            }
-            ResponseFormat::JsonSchema { .. } => Some(Self::Object),
-            ResponseFormat::JsonObject { format_type } => {
-                (format_type != "text").then_some(Self::Object)
-            }
+            ResponseFormat::Text => None,
+            ResponseFormat::JsonObject => Some(Self::Object),
+            ResponseFormat::JsonSchema { json_schema } => Some(
+                json_schema
+                    .schema
+                    .as_ref()
+                    .filter(|schema| schema.is_object())
+                    .map_or(Self::Object, Self::Schema),
+            ),
         }
     }
 
@@ -419,10 +421,7 @@ mod tests {
 
     #[test]
     fn plain_text_is_not_json_output() {
-        let text = ResponseFormat::JsonObject {
-            format_type: "text".into(),
-        };
-        assert!(JsonOutput::of(Some(&text)).is_none());
+        assert!(JsonOutput::of(Some(&ResponseFormat::Text)).is_none());
         assert!(JsonOutput::of(None).is_none());
     }
 }

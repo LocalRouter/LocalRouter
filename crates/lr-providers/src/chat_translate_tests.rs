@@ -1,7 +1,7 @@
 //! What each provider with a request format of its own puts on the wire for
 //! JSON output and for images.
 
-use crate::openai_compatible::stream_usage::test_support::stream_request;
+use crate::openai_compatible::stream_usage::test_support::{sse, sse_server, stream_request};
 use crate::{ChatMessageContent, CompletionRequest, ModelProvider, ResponseFormat};
 use lr_types::{AppError, AppResult};
 use serde_json::{json, Value};
@@ -13,6 +13,29 @@ const PIXEL: &str = "data:image/png;base64,AAAA";
 fn provider(name: &str, base: String) -> Box<dyn ModelProvider> {
     let key = "test-key".to_string();
     match name {
+        "cerebras" => {
+            Box::new(crate::cerebras::CerebrasProvider::with_base_url(key, base).unwrap())
+        }
+        "deepinfra" => {
+            Box::new(crate::deepinfra::DeepInfraProvider::with_base_url(key, base).unwrap())
+        }
+        "groq" => Box::new(crate::groq::GroqProvider::with_base_url(key, base).unwrap()),
+        "mistral" => {
+            Box::new(crate::mistral::MistralProvider::with_base_url(key, Some(base)).unwrap())
+        }
+        "openai" => Box::new(crate::openai::OpenAIProvider::with_base_url(key, base).unwrap()),
+        "openai_compatible" => Box::new(crate::openai_compatible::OpenAICompatibleProvider::new(
+            "test".into(),
+            base,
+            Some(key),
+        )),
+        "perplexity" => {
+            Box::new(crate::perplexity::PerplexityProvider::with_base_url(key, base).unwrap())
+        }
+        "togetherai" => {
+            Box::new(crate::togetherai::TogetherAIProvider::with_base_url(key, base).unwrap())
+        }
+        "xai" => Box::new(crate::xai::XAIProvider::with_base_url(key, base).unwrap()),
         "cohere" => Box::new(crate::cohere::CohereProvider::with_base_url(key, base).unwrap()),
         "gpt4all" => Box::new(crate::gpt4all::GPT4AllProvider::with_base_url(base)),
         "jan" => Box::new(crate::jan::JanProvider::with_base_url(base)),
@@ -59,15 +82,12 @@ fn schema() -> Value {
 }
 
 fn json_object() -> ResponseFormat {
-    ResponseFormat::JsonObject {
-        format_type: "json_object".into(),
-    }
+    ResponseFormat::JsonObject
 }
 
 fn json_schema() -> ResponseFormat {
     ResponseFormat::JsonSchema {
-        format_type: "json_schema".into(),
-        schema: schema(),
+        json_schema: crate::JsonSchemaFormat::of(schema()),
     }
 }
 
@@ -107,12 +127,84 @@ async fn json_output_is_sent_in_each_providers_form() {
             }
         }
         let mut text = stream_request("m");
-        text.response_format = Some(ResponseFormat::JsonObject {
-            format_type: "text".into(),
-        });
+        text.response_format = Some(ResponseFormat::Text);
         for body in bodies(name, &text).await {
             assert_eq!(setting(&body), None, "{name}");
         }
+    }
+}
+
+/// Providers with OpenAI's own request format.
+const OPENAI_STYLE: [&str; 9] = [
+    "cerebras",
+    "deepinfra",
+    "groq",
+    "mistral",
+    "openai",
+    "openai_compatible",
+    "perplexity",
+    "togetherai",
+    "xai",
+];
+
+#[tokio::test]
+async fn a_schema_keeps_its_name_and_strictness() {
+    let format = json!({"type": "json_schema", "json_schema": {
+        "name": "count", "schema": schema(), "strict": true}});
+    for name in OPENAI_STYLE {
+        let mut request = stream_request("m");
+        request.response_format = Some(serde_json::from_value(format.clone()).unwrap());
+        for body in bodies(name, &request).await {
+            assert_eq!(body["response_format"], format, "{name}");
+        }
+    }
+}
+
+/// OpenAI's reasoning models refuse `max_tokens`; other servers may not know
+/// the newer name.
+#[tokio::test]
+async fn openai_gets_the_token_limit_under_its_current_name() {
+    let mut request = stream_request("gpt-5.4");
+    request.max_tokens = Some(2000);
+    for (name, sent, left_out) in [
+        ("openai", "max_completion_tokens", "max_tokens"),
+        ("openai_compatible", "max_tokens", "max_completion_tokens"),
+    ] {
+        for body in bodies(name, &request).await {
+            assert_eq!(body[sent], 2000, "{name}");
+            assert!(body.get(left_out).is_none(), "{name}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_error_inside_a_stream_ends_it_with_the_upstreams_message() {
+    use futures::StreamExt;
+
+    let content = r#"{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"Hel"},"finish_reason":null}]}"#;
+    let failure = r#"{"error":{"message":"The server had an error","type":"server_error"}}"#;
+    let server = sse_server("/chat/completions", sse(&[content, failure])).await;
+    for name in OPENAI_STYLE
+        .into_iter()
+        .chain(["gpt4all", "jan", "llamacpp", "lmstudio", "localai"])
+    {
+        let items: Vec<_> = provider(name, server.uri())
+            .stream_complete(stream_request("m"))
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        let first = items[0].as_ref().unwrap();
+        assert_eq!(first.choices[0].delta.content.as_deref(), Some("Hel"));
+        assert!(
+            matches!(
+                &items[1],
+                Err(AppError::ProviderUnavailable { message, .. })
+                    if message == "The server had an error"
+            ),
+            "{name}: {:?}",
+            items[1]
+        );
     }
 }
 

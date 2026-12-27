@@ -185,12 +185,7 @@ pub struct StreamOptions {
     pub include_usage: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-#[serde(untagged)]
-pub enum ResponseFormat {
-    JsonObject { r#type: String },
-    JsonSchema { r#type: String, schema: Value },
-}
+pub use lr_providers::{JsonSchemaFormat, ResponseFormat};
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(untagged)]

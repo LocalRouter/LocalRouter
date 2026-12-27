@@ -44,7 +44,7 @@ impl OllamaProvider {
         let base_url = "http://localhost:11434".to_string();
 
         Self {
-            http_client: crate::http_client::default_client(),
+            http_client: crate::http_client::loopback_client(),
             base_url,
             decision_models: Arc::default(),
             installed_decision_models: Arc::default(),
@@ -55,7 +55,7 @@ impl OllamaProvider {
     /// Creates a new Ollama provider with custom base URL
     pub fn with_base_url(base_url: String) -> Self {
         Self {
-            http_client: crate::http_client::default_client(),
+            http_client: crate::http_client::client_for(&base_url),
             base_url,
             decision_models: Arc::default(),
             installed_decision_models: Arc::default(),

@@ -383,7 +383,7 @@ impl ModelProvider for PerplexityProvider {
                             break;
                         }
 
-                        match serde_json::from_str::<OpenAIStreamChunk>(data) {
+                        match crate::http_client::stream_payload::<OpenAIStreamChunk>(data) {
                             Ok(perplexity_chunk) => {
                                 let chunk = CompletionChunk {
                                     id: perplexity_chunk.id,
@@ -408,12 +408,7 @@ impl ModelProvider for PerplexityProvider {
                                 };
                                 chunks.push(Ok(chunk));
                             }
-                            Err(e) => {
-                                chunks.push(Err(AppError::Provider(format!(
-                                    "Failed to parse stream chunk: {}",
-                                    e
-                                ))));
-                            }
+                            Err(e) => chunks.push(Err(e)),
                         }
                     }
 

@@ -169,6 +169,12 @@ pub struct CreateResponseRequest {
     pub max_output_tokens: Option<u32>,
     #[serde(default)]
     pub reasoning: Option<ReasoningRequest>,
+    /// The form of the text output. Its `format` is `text`, `json_object`, or
+    /// a `json_schema` with `name`, `schema` and `strict`.
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub text: Option<Value>,
+    /// `text.format` in the form of Chat Completions
     #[serde(default)]
     #[schema(value_type = Option<Object>)]
     pub response_format: Option<Value>,
@@ -988,10 +994,7 @@ fn build_chat_completion_request(
         .as_ref()
         .and_then(value_to_server_tool_choice);
 
-    let response_format = req
-        .response_format
-        .as_ref()
-        .and_then(value_to_server_response_format);
+    let response_format = requested_response_format(req)?;
 
     Ok(ChatCompletionRequest {
         max_tool_calls: None,
@@ -1392,27 +1395,20 @@ fn value_to_server_tool_choice(v: &Value) -> Option<ServerToolChoice> {
     })
 }
 
-fn value_to_server_response_format(v: &Value) -> Option<ServerResponseFormat> {
-    let obj = v.as_object()?;
-    let format_type = obj
-        .get("type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    if format_type == "json_schema" {
-        let schema = obj
-            .get("schema")
-            .or_else(|| obj.get("json_schema").and_then(|j| j.get("schema")))
-            .cloned()
-            .unwrap_or(Value::Null);
-        return Some(ServerResponseFormat::JsonSchema {
-            r#type: format_type,
-            schema,
-        });
-    }
-    Some(ServerResponseFormat::JsonObject {
-        r#type: format_type,
-    })
+/// The output format of a request: `text.format`, or `response_format` as in
+/// Chat Completions.
+fn requested_response_format(
+    req: &CreateResponseRequest,
+) -> ApiResult<Option<ServerResponseFormat>> {
+    let (format, param) = match req.text.as_ref().and_then(|text| text.get("format")) {
+        Some(format) if !format.is_null() => (Some(format), "text.format"),
+        _ => (req.response_format.as_ref(), "response_format"),
+    };
+    format
+        .map(|format| {
+            super::gateway_json::typed(format.clone()).map_err(|error| error.with_param(param))
+        })
+        .transpose()
 }
 
 // ============================================================================
@@ -2071,6 +2067,40 @@ mod tests {
             chat.extensions.unwrap()[lr_providers::openai_responses::INPUT_REASONING_EXTENSION],
             serde_json::json!([stored])
         );
+    }
+
+    #[test]
+    fn the_output_format_is_read_from_text_and_from_response_format() {
+        let schema = serde_json::json!({"type": "object"});
+        let flat = serde_json::json!({
+            "type": "json_schema", "name": "x", "schema": schema, "strict": true});
+        let nested = serde_json::json!({
+            "type": "json_schema",
+            "json_schema": {"name": "x", "schema": schema, "strict": true}});
+        let format = |body: serde_json::Value| {
+            let mut request = serde_json::json!({"model": "m", "input": "hi"});
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(body.as_object().unwrap().clone());
+            let request: super::CreateResponseRequest = serde_json::from_value(request).unwrap();
+            super::build_chat_completion_request(&request, vec![], None, vec![])
+                .map(|chat| serde_json::to_value(chat.response_format).unwrap())
+        };
+        for body in [
+            serde_json::json!({"text": {"format": flat}}),
+            serde_json::json!({"text": {"format": flat, "verbosity": "low"},
+                               "response_format": {"type": "text"}}),
+            serde_json::json!({"response_format": flat}),
+            serde_json::json!({"response_format": nested}),
+            serde_json::json!({"text": {"verbosity": "low"}, "response_format": nested}),
+        ] {
+            assert_eq!(format(body).unwrap(), nested);
+        }
+        assert!(format(serde_json::json!({"text": {}})).unwrap().is_null());
+        let error = format(serde_json::json!({"text": {"format": {"type": "xml"}}})).unwrap_err();
+        assert_eq!(error.status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(error.error.error.param.as_deref(), Some("text.format"));
     }
 
     #[test]

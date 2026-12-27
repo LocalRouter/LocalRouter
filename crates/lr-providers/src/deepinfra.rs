@@ -359,7 +359,7 @@ impl ModelProvider for DeepInfraProvider {
                             break;
                         }
 
-                        match serde_json::from_str::<OpenAIStreamChunk>(data) {
+                        match crate::http_client::stream_payload::<OpenAIStreamChunk>(data) {
                             Ok(deepinfra_chunk) => {
                                 let chunk = CompletionChunk {
                                     id: deepinfra_chunk.id,
@@ -384,12 +384,7 @@ impl ModelProvider for DeepInfraProvider {
                                 };
                                 chunks.push(Ok(chunk));
                             }
-                            Err(e) => {
-                                chunks.push(Err(AppError::Provider(format!(
-                                    "Failed to parse stream chunk: {}",
-                                    e
-                                ))));
-                            }
+                            Err(e) => chunks.push(Err(e)),
                         }
                     }
 
@@ -438,8 +433,8 @@ impl ModelProvider for DeepInfraProvider {
         if let Some(prompt) = request.prompt {
             form = form.text("prompt", prompt);
         }
-        if let Some(response_format) = request.response_format {
-            form = form.text("response_format", response_format);
+        if let Some(response_format) = &request.response_format {
+            form = form.text("response_format", response_format.clone());
         }
         if let Some(temperature) = request.temperature {
             form = form.text("temperature", temperature.to_string());
@@ -463,12 +458,7 @@ impl ModelProvider for DeepInfraProvider {
             return Err(crate::http_client::provider_error("DeepInfra", response).await);
         }
 
-        let transcription: super::AudioTranscriptionResponse = response
-            .json()
-            .await
-            .map_err(|e| AppError::Provider(format!("Failed to parse response: {}", e)))?;
-
-        Ok(transcription)
+        crate::transcripts::read(response, request.response_format.as_deref()).await
     }
 
     async fn translate_audio(
@@ -492,8 +482,8 @@ impl ModelProvider for DeepInfraProvider {
         if let Some(prompt) = request.prompt {
             form = form.text("prompt", prompt);
         }
-        if let Some(response_format) = request.response_format {
-            form = form.text("response_format", response_format);
+        if let Some(response_format) = &request.response_format {
+            form = form.text("response_format", response_format.clone());
         }
         if let Some(temperature) = request.temperature {
             form = form.text("temperature", temperature.to_string());
@@ -512,12 +502,7 @@ impl ModelProvider for DeepInfraProvider {
             return Err(crate::http_client::provider_error("DeepInfra", response).await);
         }
 
-        let translation: super::AudioTranslationResponse = response
-            .json()
-            .await
-            .map_err(|e| AppError::Provider(format!("Failed to parse response: {}", e)))?;
-
-        Ok(translation)
+        crate::transcripts::read(response, request.response_format.as_deref()).await
     }
 
     fn get_feature_support(&self, instance_name: &str) -> super::ProviderFeatureSupport {

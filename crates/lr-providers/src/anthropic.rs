@@ -2154,14 +2154,7 @@ mod tests {
     }
 
     fn json_format(format: serde_json::Value) -> Option<crate::ResponseFormat> {
-        let format_type = format["type"].as_str().unwrap().to_string();
-        Some(match format.get("schema") {
-            Some(schema) => crate::ResponseFormat::JsonSchema {
-                format_type,
-                schema: schema.clone(),
-            },
-            None => crate::ResponseFormat::JsonObject { format_type },
-        })
+        Some(serde_json::from_value(format).unwrap())
     }
 
     #[test]

@@ -28,7 +28,7 @@ use crate::types::{AudioTranscriptionResponse, SpeechRequest, TokenUsage};
     path = "/v1/audio/transcriptions",
     tag = "audio",
     responses(
-        (status = 200, description = "Successful transcription", body = AudioTranscriptionResponse),
+        (status = 200, description = "Successful transcription. With `response_format` `text`, `srt` or `vtt` the body is that text as `text/plain`.", body = AudioTranscriptionResponse),
         (status = 400, description = "Bad request", body = crate::types::ErrorResponse),
         (status = 401, description = "Unauthorized", body = crate::types::ErrorResponse),
         (status = 502, description = "Provider error", body = crate::types::ErrorResponse)
@@ -331,6 +331,7 @@ pub async fn audio_transcriptions(
     let created_at = Utc::now();
     let started_at = Instant::now();
 
+    let plain_text = lr_providers::transcripts::is_plain_text(response_format.as_deref());
     let provider_request = lr_providers::AudioTranscriptionRequest {
         file: file_data,
         file_name: file_name.unwrap_or_else(|| "audio.wav".to_string()),
@@ -480,16 +481,28 @@ pub async fn audio_transcriptions(
         latency_ms
     );
 
-    let api_response = AudioTranscriptionResponse {
-        text: response.text,
-        task: response.task,
-        language: response.language,
-        duration: response.duration,
-        words: response.words,
-        segments: response.segments,
-    };
+    Ok(transcript_response(response, plain_text))
+}
 
-    Ok(Json(api_response).into_response())
+/// The answer in the form the client asked for: the text itself, or a JSON
+/// object that holds it.
+fn transcript_response(
+    transcript: lr_providers::AudioTranscriptionResponse,
+    plain_text: bool,
+) -> Response {
+    if plain_text {
+        // Axum sends a `String` as `text/plain; charset=utf-8`.
+        return transcript.text.into_response();
+    }
+    Json(AudioTranscriptionResponse {
+        text: transcript.text,
+        task: transcript.task,
+        language: transcript.language,
+        duration: transcript.duration,
+        words: transcript.words,
+        segments: transcript.segments,
+    })
+    .into_response()
 }
 
 /// POST /v1/audio/translations
@@ -499,7 +512,7 @@ pub async fn audio_transcriptions(
     path = "/v1/audio/translations",
     tag = "audio",
     responses(
-        (status = 200, description = "Successful translation", body = AudioTranscriptionResponse),
+        (status = 200, description = "Successful translation. With `response_format` `text`, `srt` or `vtt` the body is that text as `text/plain`.", body = AudioTranscriptionResponse),
         (status = 400, description = "Bad request", body = crate::types::ErrorResponse),
         (status = 401, description = "Unauthorized", body = crate::types::ErrorResponse),
         (status = 502, description = "Provider error", body = crate::types::ErrorResponse)
@@ -761,6 +774,7 @@ pub async fn audio_translations(
     let created_at = Utc::now();
     let started_at = Instant::now();
 
+    let plain_text = lr_providers::transcripts::is_plain_text(response_format.as_deref());
     let provider_request = lr_providers::AudioTranslationRequest {
         file: file_data,
         file_name: file_name.unwrap_or_else(|| "audio.wav".to_string()),
@@ -904,16 +918,7 @@ pub async fn audio_translations(
         latency_ms
     );
 
-    let api_response = AudioTranscriptionResponse {
-        text: response.text,
-        task: response.task,
-        language: response.language,
-        duration: response.duration,
-        words: response.words,
-        segments: response.segments,
-    };
-
-    Ok(Json(api_response).into_response())
+    Ok(transcript_response(response, plain_text))
 }
 
 /// POST /v1/audio/speech

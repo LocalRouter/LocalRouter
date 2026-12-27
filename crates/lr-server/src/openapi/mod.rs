@@ -221,6 +221,7 @@ use utoipa::OpenApi;
 
             // Configuration types
             crate::types::ResponseFormat,
+            crate::types::JsonSchemaFormat,
 
             // Choice types
             crate::types::ChatCompletionChoice,

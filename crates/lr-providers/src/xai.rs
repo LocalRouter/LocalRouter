@@ -321,7 +321,7 @@ impl ModelProvider for XAIProvider {
                             break;
                         }
 
-                        match serde_json::from_str::<OpenAIStreamChunk>(data) {
+                        match crate::http_client::stream_payload::<OpenAIStreamChunk>(data) {
                             Ok(xai_chunk) => {
                                 let chunk = CompletionChunk {
                                     id: xai_chunk.id,
@@ -346,12 +346,7 @@ impl ModelProvider for XAIProvider {
                                 };
                                 chunks.push(Ok(chunk));
                             }
-                            Err(e) => {
-                                chunks.push(Err(AppError::Provider(format!(
-                                    "Failed to parse stream chunk: {}",
-                                    e
-                                ))));
-                            }
+                            Err(e) => chunks.push(Err(e)),
                         }
                     }
 

@@ -1838,12 +1838,9 @@ mod tests {
     fn json_output_is_set_or_asked_for() {
         let schema = json!({"type": "object", "properties": {"n": {"type": "integer"}}});
         let formats = [
-            crate::ResponseFormat::JsonObject {
-                format_type: "json_object".into(),
-            },
+            crate::ResponseFormat::JsonObject,
             crate::ResponseFormat::JsonSchema {
-                format_type: "json_schema".into(),
-                schema: schema.clone(),
+                json_schema: crate::JsonSchemaFormat::of(schema.clone()),
             },
         ];
         for (format, sent_schema) in formats.into_iter().zip([None, Some(&schema)]) {

@@ -2026,7 +2026,6 @@ async fn handle_streaming_parallel(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::ResponseFormat;
     use serde_json::json;
 
     #[test]
@@ -2453,211 +2452,64 @@ mod tests {
         assert!(crate::routes::pipeline::validate_request(&request).is_err());
     }
 
+    /// What a client sends as `response_format` is what the provider gets.
     #[test]
-    fn test_validate_response_format_json_object_valid() {
-        let request = ChatCompletionRequest {
-            max_tool_calls: None,
-            model: "gpt-4".to_string(),
-            messages: vec![ChatMessage {
-                annotations: None,
-                role: "user".to_string(),
-                content: Some(MessageContent::Text("Hello".to_string())),
-                name: None,
-                tool_calls: None,
-                tool_call_id: None,
-                reasoning_content: None,
-            }],
-            temperature: None,
-            max_tokens: None,
-            stream: false,
-            stream_options: None,
-            top_p: None,
-            frequency_penalty: None,
-            presence_penalty: None,
-            stop: None,
-            top_k: None,
-            seed: None,
-            repetition_penalty: None,
-            response_format: Some(ResponseFormat::JsonObject {
-                r#type: "json_object".to_string(),
-            }),
-            tools: None,
-            tool_choice: None,
-            extensions: None,
-            user: None,
-            max_completion_tokens: None,
-            n: None,
-            logprobs: None,
-            top_logprobs: None,
-            parallel_tool_calls: None,
-            logit_bias: None,
-            service_tier: None,
-            store: None,
-            metadata: None,
-            modalities: None,
-            audio: None,
-            prediction: None,
-            reasoning_effort: None,
-        };
-
-        assert!(crate::routes::pipeline::validate_request(&request).is_ok());
+    fn response_formats_are_decoded_and_passed_on() {
+        let schema = json!({"type": "object", "properties": {"n": {"type": "integer"}}});
+        let full = json!({"type": "json_schema", "json_schema": {
+            "name": "x", "description": "d", "schema": schema, "strict": true}});
+        let bare = json!({"type": "json_schema",
+            "json_schema": {"name": "response", "schema": schema}});
+        for (sent, expected) in [
+            (json!({"type": "text"}), json!({"type": "text"})),
+            (
+                json!({"type": "json_object"}),
+                json!({"type": "json_object"}),
+            ),
+            (full.clone(), full.clone()),
+            (bare.clone(), bare.clone()),
+            (
+                json!({"type": "json_schema", "schema": schema}),
+                bare.clone(),
+            ),
+            (
+                json!({"type": "json_schema", "name": "x", "description": "d",
+                       "schema": schema, "strict": true}),
+                full,
+            ),
+        ] {
+            let request = crate::routes::gateway_json::typed::<ChatCompletionRequest>(json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}],
+                "response_format": sent,
+            }))
+            .unwrap();
+            crate::routes::pipeline::validate_request(&request).unwrap();
+            let provider = crate::routes::pipeline::convert_to_provider_request(&request).unwrap();
+            assert_eq!(
+                serde_json::to_value(provider.response_format).unwrap(),
+                expected
+            );
+        }
     }
 
     #[test]
-    fn test_validate_response_format_json_object_invalid_type() {
-        let request = ChatCompletionRequest {
-            max_tool_calls: None,
-            model: "gpt-4".to_string(),
-            messages: vec![ChatMessage {
-                annotations: None,
-                role: "user".to_string(),
-                content: Some(MessageContent::Text("Hello".to_string())),
-                name: None,
-                tool_calls: None,
-                tool_call_id: None,
-                reasoning_content: None,
-            }],
-            temperature: None,
-            max_tokens: None,
-            stream: false,
-            stream_options: None,
-            top_p: None,
-            frequency_penalty: None,
-            presence_penalty: None,
-            stop: None,
-            top_k: None,
-            seed: None,
-            repetition_penalty: None,
-            response_format: Some(ResponseFormat::JsonObject {
-                r#type: "invalid_type".to_string(),
-            }),
-            tools: None,
-            tool_choice: None,
-            extensions: None,
-            user: None,
-            max_completion_tokens: None,
-            n: None,
-            logprobs: None,
-            top_logprobs: None,
-            parallel_tool_calls: None,
-            logit_bias: None,
-            service_tier: None,
-            store: None,
-            metadata: None,
-            modalities: None,
-            audio: None,
-            prediction: None,
-            reasoning_effort: None,
-        };
-
-        assert!(crate::routes::pipeline::validate_request(&request).is_err());
-    }
-
-    #[test]
-    fn test_validate_response_format_json_schema_valid() {
-        let request = ChatCompletionRequest {
-            max_tool_calls: None,
-            model: "gpt-4".to_string(),
-            messages: vec![ChatMessage {
-                annotations: None,
-                role: "user".to_string(),
-                content: Some(MessageContent::Text("Hello".to_string())),
-                name: None,
-                tool_calls: None,
-                tool_call_id: None,
-                reasoning_content: None,
-            }],
-            temperature: None,
-            max_tokens: None,
-            stream: false,
-            stream_options: None,
-            top_p: None,
-            frequency_penalty: None,
-            presence_penalty: None,
-            stop: None,
-            top_k: None,
-            seed: None,
-            repetition_penalty: None,
-            response_format: Some(ResponseFormat::JsonSchema {
-                r#type: "json_schema".to_string(),
-                schema: json!({
-                    "type": "object",
-                    "properties": {
-                        "name": {"type": "string"}
-                    }
-                }),
-            }),
-            tools: None,
-            tool_choice: None,
-            extensions: None,
-            user: None,
-            max_completion_tokens: None,
-            n: None,
-            logprobs: None,
-            top_logprobs: None,
-            parallel_tool_calls: None,
-            logit_bias: None,
-            service_tier: None,
-            store: None,
-            metadata: None,
-            modalities: None,
-            audio: None,
-            prediction: None,
-            reasoning_effort: None,
-        };
-
-        assert!(crate::routes::pipeline::validate_request(&request).is_ok());
-    }
-
-    #[test]
-    fn test_validate_response_format_json_schema_invalid_schema() {
-        let request = ChatCompletionRequest {
-            max_tool_calls: None,
-            model: "gpt-4".to_string(),
-            messages: vec![ChatMessage {
-                annotations: None,
-                role: "user".to_string(),
-                content: Some(MessageContent::Text("Hello".to_string())),
-                name: None,
-                tool_calls: None,
-                tool_call_id: None,
-                reasoning_content: None,
-            }],
-            temperature: None,
-            max_tokens: None,
-            stream: false,
-            stream_options: None,
-            top_p: None,
-            frequency_penalty: None,
-            presence_penalty: None,
-            stop: None,
-            top_k: None,
-            seed: None,
-            repetition_penalty: None,
-            response_format: Some(ResponseFormat::JsonSchema {
-                r#type: "json_schema".to_string(),
-                schema: json!("not an object"),
-            }),
-            tools: None,
-            tool_choice: None,
-            extensions: None,
-            user: None,
-            max_completion_tokens: None,
-            n: None,
-            logprobs: None,
-            top_logprobs: None,
-            parallel_tool_calls: None,
-            logit_bias: None,
-            service_tier: None,
-            store: None,
-            metadata: None,
-            modalities: None,
-            audio: None,
-            prediction: None,
-            reasoning_effort: None,
-        };
-
-        assert!(crate::routes::pipeline::validate_request(&request).is_err());
+    fn a_response_format_of_no_known_shape_is_a_bad_request() {
+        for format in [
+            json!({"type": "xml"}),
+            json!({"type": "json_schema"}),
+            json!({"type": "json_schema", "json_schema": {"name": "x", "schema": "no object"}}),
+        ] {
+            let error = crate::routes::gateway_json::typed::<ChatCompletionRequest>(json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}],
+                "response_format": format,
+            }))
+            .and_then(|request| crate::routes::pipeline::validate_request(&request))
+            .unwrap_err();
+            assert_eq!(error.status, axum::http::StatusCode::BAD_REQUEST);
+            assert_eq!(error.error.error.param.as_deref(), Some("response_format"));
+        }
     }
 
     #[test]
