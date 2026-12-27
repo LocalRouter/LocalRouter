@@ -31,13 +31,24 @@ export const McpOAuthModal: React.FC<McpOAuthModalProps> = ({
   const [flowResult, setFlowResult] = useState<OAuthBrowserFlowResult | null>(null);
   const [flowStatus, setFlowStatus] = useState<OAuthBrowserFlowStatus | null>(null);
 
+  // The server knows a sign-in only by its MCP server, so starting and
+  // cancelling go one after the other: no cancel hits a later sign-in.
+  const calls = useRef<Promise<unknown>>(Promise.resolve());
+  const inOrder = <T,>(call: () => Promise<T>): Promise<T> => {
+    const result = calls.current.then(call);
+    calls.current = result.catch(() => {});
+    return result;
+  };
+  const cancelOnServer = () =>
+    invoke('cancel_mcp_oauth_browser_flow', { serverId } satisfies CancelMcpOAuthBrowserFlowParams).catch(() => {});
+
   const cancelFlow = () => {
     flowGeneration.current += 1;
     if (successTimer.current) clearTimeout(successTimer.current);
     stopPolling.current?.();
     if (!flowRunning.current) return;
     flowRunning.current = false;
-    invoke('cancel_mcp_oauth_browser_flow', { serverId } satisfies CancelMcpOAuthBrowserFlowParams).catch(() => {});
+    void inOrder(cancelOnServer);
   };
 
   useEffect(() => cancelFlow, [serverId]);
@@ -55,13 +66,16 @@ export const McpOAuthModal: React.FC<McpOAuthModalProps> = ({
     setFlowResult(null);
     setFlowStatus(null);
     try {
-      const result = await invoke<OAuthBrowserFlowResult>('start_mcp_oauth_browser_flow', {
-        serverId,
-      } satisfies StartMcpOAuthBrowserFlowParams);
-      if (generation !== flowGeneration.current) {
-        await invoke('cancel_mcp_oauth_browser_flow', { serverId } satisfies CancelMcpOAuthBrowserFlowParams).catch(() => {});
-        return;
-      }
+      const result = await inOrder(async () => {
+        if (generation !== flowGeneration.current) return null;
+        const started = await invoke<OAuthBrowserFlowResult>('start_mcp_oauth_browser_flow', {
+          serverId,
+        } satisfies StartMcpOAuthBrowserFlowParams);
+        if (generation === flowGeneration.current) return started;
+        await cancelOnServer();
+        return null;
+      });
+      if (!result) return;
       flowRunning.current = true;
       setFlowResult(result);
       setFlowStatus({ type: 'Pending' });
