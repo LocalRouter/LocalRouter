@@ -55,3 +55,19 @@ export class PendingSave<T> {
     this.timer = null
   }
 }
+
+/** Whose values a form has, and what was last loaded or sent of them, as text. */
+export interface FormOwner {
+  id: string
+  saved: string
+}
+
+/**
+ * What a form with this text means for what is `shown`. Null if the form is not
+ * that of what is shown: right after a switch it still has the values of what
+ * was left, and saving them would overwrite what is shown now.
+ */
+export function formChange(owner: FormOwner | null, shown: string | null, text: string): { id: string; edited: boolean } | null {
+  if (!owner || owner.id !== shown) return null
+  return { id: owner.id, edited: text !== owner.saved }
+}

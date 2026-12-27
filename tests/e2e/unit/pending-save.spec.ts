@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test'
-import { PendingSave } from '../../../src/utils/pending-save'
+import { formChange, PendingSave } from '../../../src/utils/pending-save'
 
 type Edits = Record<string, unknown>
 const later = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
@@ -64,4 +64,13 @@ test('saves do not overtake each other', async () => {
   pending.add('a', 'second')
   await pending.flush()
   expect(log).toEqual(['start first', 'end first', 'start second', 'end second'])
+})
+
+test('the form of what was left is never saved for what is shown now', () => {
+  const owner = { id: 'a', saved: 'name: A' }
+  expect(formChange(owner, 'a', 'name: A2')).toEqual({ id: 'a', edited: true })
+  expect(formChange(owner, 'a', 'name: A')).toEqual({ id: 'a', edited: false })
+  expect(formChange(owner, 'b', 'name: A2')).toBeNull()
+  expect(formChange(owner, null, 'name: A2')).toBeNull()
+  expect(formChange(null, 'b', 'name: A2')).toBeNull()
 })

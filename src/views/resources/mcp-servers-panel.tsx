@@ -2,10 +2,12 @@ import { useServerConnection } from "@/hooks/useServerConnection"
 import { Logo } from "@/components/Logo"
 import { LOCALROUTER_MCP_ID, LOCALROUTER_MCP_NAME } from "@/constants/localrouter-mcp"
 import { discoverResourceIcon, forgetResourceIcon } from '@/utils/resource-icons'
-import { useState, useEffect, useRef, useCallback } from "react"
+import { useState, useEffect, useRef } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { open } from "@tauri-apps/plugin-shell"
 import { listenSafe } from "@/hooks/useTauriListener"
+import { usePendingSave } from "@/hooks/use-pending-save"
+import { formChange, type FormOwner } from "@/utils/pending-save"
 import { toast } from "sonner"
 import { pickPath } from "@/lib/pick-path"
 import { Plus, CheckCircle, XCircle, Loader2, RefreshCw, FlaskConical, Grid, Store, ArrowLeft, Settings2, Copy, Trash2, Brain } from "lucide-react"
@@ -66,6 +68,21 @@ interface McpServer {
   gateway_url: string
 }
 
+/** The settings of a server as the form has them. */
+interface ServerForm {
+  serverName: string
+  transportType: "Stdio" | "Sse"
+  command: string
+  url: string
+  envVars: Record<string, string>
+  cwd: string
+  headers: Record<string, string>
+  authMethod: McpAuthMethod
+  bearerToken: string
+  oauthClientId: string
+  oauthClientSecret: string
+}
+
 export interface McpHealthStatus {
   status: "pending" | "healthy" | "ready" | "unhealthy" | "unknown" | "disabled"
   latency_ms?: number
@@ -103,7 +120,13 @@ export function McpServersPanel({
   onInitialAuthenticateHandled,
   onViewChange,
 }: McpServersPanelProps) {
-  const [servers, setServers] = useState<McpServer[]>([])
+  const [servers, setServerList] = useState<McpServer[]>([])
+  // Also read by saves that end after the view has moved on
+  const serversRef = useRef<McpServer[]>([])
+  const setServers = (list: McpServer[]) => {
+    serversRef.current = list
+    setServerList(list)
+  }
   const [loading, setLoading] = useState(true)
   const [search, setSearch] = useState("")
 
@@ -132,10 +155,6 @@ export function McpServersPanel({
   // Detail tab state
   const [detailTab, setDetailTab] = useState("info")
 
-  // Serialize saves so edits made while a request is in flight are not dropped.
-  const isSavingRef = useRef(false)
-  const queuedSaveRef = useRef<(() => Promise<void>) | null>(null)
-  const editRevisionRef = useRef(0)
   const [saveStatus, setSaveStatus] = useState("Changes save automatically")
 
   // Create modal state
@@ -221,27 +240,40 @@ export function McpServersPanel({
   // Template field values: { fieldId: userInputValue }
   const [templateFieldValues, setTemplateFieldValues] = useState<Record<string, string>>({})
 
-  // Compare against the persisted form so loading Settings does not auto-save.
-  const populatedFormSnapshot = useRef("")
-  const activeServerIdRef = useRef(selectedId)
-  activeServerIdRef.current = selectedId
-  const autoSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const form: ServerForm = {
+    serverName, transportType, command, url, envVars, cwd, headers, authMethod, bearerToken, oauthClientId, oauthClientSecret,
+  }
+  const formText = JSON.stringify(form)
+  // The server the form was filled for, and what was last loaded or sent of
+  // it. Null while the settings are closed: for a moment after a switch, the
+  // form still has the values of the server that was left.
+  const formOwner = useRef<FormOwner | null>(null)
+  // The settings on screen. Null when others or none are shown.
+  const shownForm = useRef<{ serverId: string; text: string } | null>(null)
+  shownForm.current = detailTab === "settings" && selectedId ? { serverId: selectedId, text: formText } : null
+  useEffect(() => () => { shownForm.current = null }, [])
 
-  const saveServerConfig = useCallback(async (revision: number) => {
-    const server = servers.find((s) => s.id === selectedId)
+  const formSaves = usePendingSave<ServerForm>(600, async (serverId, form) => {
+    const server = serversRef.current.find((s) => s.id === serverId)
     if (!server) return
-    if (isSavingRef.current) {
-      queuedSaveRef.current = () => saveServerConfig(revision)
-      return
+    const { serverName, transportType, command, url, envVars, cwd, headers, authMethod, bearerToken, oauthClientId, oauthClientSecret } = form
+    const text = JSON.stringify(form)
+    const report = (status: string, failed = false) => {
+      if (shownForm.current?.serverId === serverId) {
+        // A newer edit has a status of its own.
+        if (shownForm.current.text === text) setSaveStatus(status)
+      } else if (failed) {
+        toast.error(`${server.name}: ${status}`)
+      }
     }
 
     if (!serverName.trim() || (transportType === "Stdio" ? !command.trim() : !url.trim())) {
-      if (revision === editRevisionRef.current) setSaveStatus("Not saved — complete the required server fields")
+      report("Not saved — complete the required server fields", true)
       return
     }
 
-    isSavingRef.current = true
-    if (revision === editRevisionRef.current) setSaveStatus("Saving…")
+    report("Saving…")
+    if (formOwner.current?.id === serverId) formOwner.current.saved = text
     try {
       let transportConfig
       if (transportType === "Stdio") {
@@ -264,66 +296,30 @@ export function McpServersPanel({
         if (authConfig !== undefined) updates.auth_config = authConfig
       }
 
-      await invoke<void>("update_mcp_server", { serverId: server.id, updates } satisfies UpdateMcpServerParams)
-      void discoverResourceIcon(`mcp:${server.id}`, transportType === "Sse" ? url : undefined)
-      if (activeServerIdRef.current === server.id) {
-        populatedFormSnapshot.current = JSON.stringify([serverName, transportType, command, url, envVars, cwd, headers, authMethod, bearerToken, oauthClientId, oauthClientSecret])
-      }
+      await invoke<void>("update_mcp_server", { serverId, updates } satisfies UpdateMcpServerParams)
+      void discoverResourceIcon(`mcp:${serverId}`, transportType === "Sse" ? url : undefined)
       await loadServersOnly()
-      if (revision === editRevisionRef.current) setSaveStatus("All changes saved")
+      report("All changes saved")
     } catch (error) {
       console.error("Failed to update MCP server:", error)
-      if (revision === editRevisionRef.current) setSaveStatus(`Not saved — ${error}`)
-    } finally {
-      isSavingRef.current = false
-      const queued = queuedSaveRef.current
-      queuedSaveRef.current = null
-      if (queued) void queued()
+      // Save again on the next edit, whatever it is.
+      if (formOwner.current?.saved === text) formOwner.current.saved = ""
+      report(`Not saved — ${error}`, true)
     }
-  }, [servers, selectedId, serverName, transportType, command, url, envVars, cwd, headers, authMethod, bearerToken, oauthClientId, oauthClientSecret])
+  })
 
-  // Keep a ref to the latest save function so the auto-save effect below can
-  // invoke it without taking it as a dependency. If we put `saveServerConfig`
-  // in the effect deps, `loadServersOnly()` inside the save would update
-  // `servers`, which recreates `saveServerConfig`, which re-fires the effect
-  // and reschedules another save — a tight loop that also repeatedly rebuilds
-  // the system tray menu (closing it on macOS).
-  const saveServerConfigRef = useRef(saveServerConfig)
+  // Save edits after a pause in typing
   useEffect(() => {
-    saveServerConfigRef.current = saveServerConfig
-  }, [saveServerConfig])
-
-  /** Save now what waits for a pause in typing. */
-  const flushAutoSave = () => {
-    if (!autoSaveTimer.current) return
-    clearTimeout(autoSaveTimer.current)
-    autoSaveTimer.current = null
-    void saveServerConfigRef.current(editRevisionRef.current)
-  }
-
-  // Leaving the settings or the server. Before the auto-save effect, whose
-  // cleanup clears the timer; the ref still has the form that is left.
-  useEffect(() => flushAutoSave, [detailTab, selectedId])
-
-  // Debounced auto-save when form fields change
-  useEffect(() => {
-    if (detailTab !== "settings" || !selectedId) return
-    const snapshot = JSON.stringify([serverName, transportType, command, url, envVars, cwd, headers, authMethod, bearerToken, oauthClientId, oauthClientSecret])
-    if (snapshot === populatedFormSnapshot.current && !isSavingRef.current) return
-
-    const revision = ++editRevisionRef.current
-    setSaveStatus("Unsaved changes — saving automatically…")
-    if (autoSaveTimer.current) clearTimeout(autoSaveTimer.current)
-    autoSaveTimer.current = setTimeout(() => {
-      autoSaveTimer.current = null
-      void saveServerConfigRef.current(revision)
-    }, 600)
-
-    return () => {
-      if (autoSaveTimer.current) clearTimeout(autoSaveTimer.current)
-      autoSaveTimer.current = null
+    const change = formChange(formOwner.current, detailTab === "settings" ? selectedId : null, formText)
+    if (!change) return
+    if (change.edited) {
+      setSaveStatus("Unsaved changes — saving automatically…")
+      formSaves.add(change.id, form)
+    } else if (formSaves.pending(change.id)) {
+      setSaveStatus("Changes save automatically")
+      formSaves.discard()
     }
-  }, [serverName, transportType, command, url, envVars, cwd, headers, authMethod, bearerToken, oauthClientId, oauthClientSecret, detailTab, selectedId])
+  }, [formText, detailTab, selectedId, formSaves])
 
   useEffect(() => {
     loadServers()
@@ -566,7 +562,6 @@ export function McpServersPanel({
   }
 
   const populateFormFromServer = (server: McpServer) => {
-    editRevisionRef.current += 1
     setSaveStatus("Changes save automatically")
     setSelectedSource(null)
     const tc = server.transport_config as Record<string, unknown>
@@ -585,9 +580,14 @@ export function McpServersPanel({
     const nextClientId = nextAuth === "oauth_pregenerated" || nextAuth === "oauth_browser"
       ? (server.auth_config?.client_id as string || "") : ""
 
-    // Compare actual values rather than suppressing edits for a timer window.
-    // An edit made immediately after entering Settings must still auto-save.
-    populatedFormSnapshot.current = JSON.stringify([server.name, nextTransport, nextCommand, nextUrl, nextEnv, nextCwd, nextHeaders, nextAuth, "", nextClientId, ""])
+    // Loading the settings is no edit.
+    formOwner.current = {
+      id: server.id,
+      saved: JSON.stringify({
+        serverName: server.name, transportType: nextTransport, command: nextCommand, url: nextUrl, envVars: nextEnv, cwd: nextCwd,
+        headers: nextHeaders, authMethod: nextAuth, bearerToken: "", oauthClientId: nextClientId, oauthClientSecret: "",
+      } satisfies ServerForm),
+    }
     setServerName(server.name)
     setTransportType(nextTransport)
     setCommand(nextCommand)
@@ -606,8 +606,7 @@ export function McpServersPanel({
     if (!serverToDelete) return
     try {
       await invoke("delete_mcp_server", { serverId: serverToDelete.id })
-      if (autoSaveTimer.current) clearTimeout(autoSaveTimer.current)
-      autoSaveTimer.current = null
+      if (selectedId === serverToDelete.id) formSaves.discard()
       forgetResourceIcon(`mcp:${serverToDelete.id}`)
       toast.success("Server deleted")
       if (selectedId === serverToDelete.id) { onSelect(null) }
@@ -736,12 +735,25 @@ export function McpServersPanel({
     }
   }, [selectedId, servers])
 
-  // Populate edit form when switching to settings tab
+  // Fill the form when its tab opens, and save what waits when it is left
   useEffect(() => {
-    if (detailTab === "settings" && selectedServer) {
-      populateFormFromServer(selectedServer)
+    if (detailTab !== "settings" || !selectedServer) return
+    let left = false
+    populateFormFromServer(selectedServer)
+    // An earlier save may still be on its way: show its result, unless the
+    // form was edited meanwhile.
+    formSaves.flush().catch(() => {}).then(() => {
+      const server = serversRef.current.find((s) => s.id === selectedServer.id)
+      if (!left && server && server !== selectedServer && shownForm.current?.text === formOwner.current?.saved) {
+        populateFormFromServer(server)
+      }
+    })
+    return () => {
+      left = true
+      formSaves.flush().catch(() => {})
+      formOwner.current = null
     }
-  }, [detailTab, selectedId])
+  }, [detailTab, selectedId, formSaves])
 
   const filteredServers = servers.filter((s) =>
     s.name.toLowerCase().includes(search.toLowerCase()) ||
