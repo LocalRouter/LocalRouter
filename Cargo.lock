@@ -5809,6 +5809,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "dashmap",
+ "futures",
  "lr-config",
  "lr-skills",
  "lr-types",

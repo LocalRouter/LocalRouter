@@ -1,11 +1,13 @@
 //! Skill sources client
 //!
 //! Lists a GitHub repository with one git trees request, which names every
-//! file of every skill in it. Reads the files via raw.githubusercontent.com.
+//! file of every skill in it (a few requests, if the repository is too large
+//! for that). Reads the files via raw.githubusercontent.com.
 
 use crate::types::{
     tokenize_name, MarketplaceCache, MarketplaceError, SkillFileInfo, SkillListing,
 };
+use futures::StreamExt;
 use lr_config::MarketplaceSkillSource;
 use parking_lot::RwLock;
 use serde::Deserialize;
@@ -32,6 +34,10 @@ const MAX_SKILL_PATH_DEPTH: usize = 32;
 const MAX_SKILL_PATH_BYTES: usize = 1024;
 /// Longest single path component, in bytes (the limit of common filesystems).
 const MAX_SKILL_COMPONENT_BYTES: usize = 255;
+
+/// `SKILL.md` files of a source read at the same time. A source can have
+/// thousands of skills.
+const CONCURRENT_READS: usize = 8;
 
 const GITHUB_API: &str = "https://api.github.com";
 const GITHUB_RAW: &str = "https://raw.githubusercontent.com";
@@ -270,9 +276,11 @@ impl SkillSourcesClient {
             "Fetching skills from {} (path: {}, branch: {})",
             source.repo_url, source.path, source.branch
         );
-        let tree = self.fetch_tree(&source.repo_url, &source.branch).await?;
-
         let root = source.path.trim_matches('/');
+        let tree = self
+            .fetch_tree(&source.repo_url, &source.branch, root)
+            .await?;
+
         if tree.files_below(root).next().is_none() {
             return Err(MarketplaceError::SkillSourceError(format!(
                 "{} has no folder '{}'",
@@ -290,8 +298,15 @@ impl SkillSourcesClient {
             skills: Vec::new(),
             complete: true,
         };
-        for skill_dir in skill_dirs {
-            match self.fetch_skill(source, &tree, root, skill_dir).await {
+        let reads: Vec<_> = skill_dirs
+            .map(|dir| {
+                let read = self.fetch_skill(source, &tree, root, dir);
+                async move { (dir, read.await) }
+            })
+            .collect();
+        let mut reads = futures::stream::iter(reads).buffered(CONCURRENT_READS);
+        while let Some((skill_dir, skill)) = reads.next().await {
+            match skill {
                 Ok(skill) => fetched.skills.push(skill),
                 Err(MarketplaceError::ParseError(e)) => {
                     debug!(
@@ -368,7 +383,8 @@ impl SkillSourcesClient {
         })
     }
 
-    /// List every file of a repository's branch.
+    /// List every file below `folder` of a repository's branch, by its path
+    /// from the root of the repository.
     ///
     /// Fails rather than returning a list that may lack files: GitHub allows
     /// 60 requests an hour without a login, and cuts very large lists short.
@@ -376,14 +392,66 @@ impl SkillSourcesClient {
         &self,
         repo_url: &str,
         branch: &str,
+        folder: &str,
     ) -> Result<RepositoryTree, MarketplaceError> {
         let (owner, repo) = parse_github_url(repo_url)?;
+        let repo = format!("{owner}/{repo}");
+        let tree = self.request_tree(&repo, branch, true).await?;
+        if !tree.truncated {
+            return Ok(tree);
+        }
+
+        // The list of the folder alone may still be short enough.
+        let too_many = || {
+            MarketplaceError::SkillSourceError(format!(
+                "{repo} has too many files for GitHub to list them all"
+            ))
+        };
+        let folders: Vec<&str> = folder.split('/').filter(|name| !name.is_empty()).collect();
+        let mut sha = branch.to_string();
+        for name in &folders {
+            let level = self.request_tree(&repo, &sha, false).await?;
+            let entry = level
+                .tree
+                .into_iter()
+                .find(|entry| entry.entry_type == "tree" && entry.path == *name);
+            sha = match entry {
+                Some(entry) => entry.sha,
+                None if level.truncated => return Err(too_many()),
+                None => {
+                    return Err(MarketplaceError::SkillSourceError(format!(
+                        "{repo_url} has no folder '{folder}'"
+                    )))
+                }
+            };
+        }
+        if folders.is_empty() {
+            return Err(too_many());
+        }
+        let mut tree = self.request_tree(&repo, &sha, true).await?;
+        if tree.truncated {
+            return Err(too_many());
+        }
+        let parent = folders.join("/");
+        for entry in &mut tree.tree {
+            entry.path = format!("{parent}/{}", entry.path);
+        }
+        Ok(tree)
+    }
+
+    /// Ask GitHub for a git tree by branch or hash, optionally with everything
+    /// below it.
+    async fn request_tree(
+        &self,
+        repo: &str,
+        tree: &str,
+        recursive: bool,
+    ) -> Result<RepositoryTree, MarketplaceError> {
         let url = format!(
-            "{}/repos/{}/{}/git/trees/{}?recursive=1",
+            "{}/repos/{repo}/git/trees/{}{}",
             self.api_base,
-            owner,
-            repo,
-            urlencoding::encode(branch)
+            urlencoding::encode(tree),
+            if recursive { "?recursive=1" } else { "" }
         );
         debug!("Listing files: {}", url);
 
@@ -396,7 +464,7 @@ impl SkillSourcesClient {
         let status = response.status();
         if matches!(status.as_u16(), 403 | 429) {
             return Err(MarketplaceError::SkillSourceError(format!(
-                "GitHub refused to list the files of {owner}/{repo} ({status}). Its limit of \
+                "GitHub refused to list the files of {repo} ({status}). Its limit of \
                  requests per hour is probably used up; try again later"
             )));
         }
@@ -407,13 +475,7 @@ impl SkillSourcesClient {
                 status, body
             )));
         }
-        let tree: RepositoryTree = response.json().await?;
-        if tree.truncated {
-            return Err(MarketplaceError::SkillSourceError(format!(
-                "{owner}/{repo} has too many files for GitHub to list them all"
-            )));
-        }
-        Ok(tree)
+        Ok(response.json().await?)
     }
 
     /// Download a skill's files to a directory
@@ -429,7 +491,11 @@ impl SkillSourcesClient {
         target_dir: &Path,
     ) -> Result<(), MarketplaceError> {
         let tree = self
-            .fetch_tree(&listing.source_repo, &listing.source_branch)
+            .fetch_tree(
+                &listing.source_repo,
+                &listing.source_branch,
+                &listing.source_path,
+            )
             .await?;
         let files = skill_files(&tree, &listing.source_path, &listing.skill_md_url)?;
         self.download_files(&listing.skill_md_url, &files, target_dir)
@@ -660,8 +726,9 @@ struct RepositoryTree {
 
 #[derive(Debug, Deserialize)]
 struct TreeEntry {
-    /// Path from the root of the repository
+    /// Path from the listed tree
     path: String,
+    sha: String,
     mode: String,
     #[serde(rename = "type")]
     entry_type: String,
@@ -999,6 +1066,90 @@ mod tests {
             }
             assert!(cache.read().skills_cache.is_empty());
         }
+    }
+
+    /// GitHub cuts the list of the whole repository short, but not the one of
+    /// the folder with the skills.
+    #[tokio::test]
+    async fn a_folder_of_a_repository_too_large_to_list_is_listed_alone() {
+        use wiremock::matchers::{query_param, query_param_is_missing};
+        let server = MockServer::start().await;
+        let trees = "/repos/owner/repo/git/trees";
+        let entry = |path: &str, kind: &str, sha: &str| {
+            let mode = if kind == "tree" { "040000" } else { "100644" };
+            serde_json::json!({"path": path, "type": kind, "mode": mode, "sha": sha})
+        };
+        let list = |entries: Vec<serde_json::Value>, truncated: bool| {
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"tree": entries, "truncated": truncated}))
+        };
+        for (tree, recursive, response) in [
+            ("main", true, list(vec![entry("a.txt", "blob", "a")], true)),
+            (
+                "main",
+                false,
+                list(
+                    vec![entry("skills", "blob", "x"), entry("skills", "tree", "s1")],
+                    false,
+                ),
+            ),
+            (
+                "s1",
+                true,
+                list(
+                    vec![
+                        entry("example/SKILL.md", "blob", "b"),
+                        entry("example/run.sh", "blob", "c"),
+                    ],
+                    false,
+                ),
+            ),
+            (
+                "s1",
+                false,
+                list(vec![entry("example", "tree", "e1")], false),
+            ),
+            (
+                "e1",
+                true,
+                list(
+                    vec![entry("SKILL.md", "blob", "b"), entry("run.sh", "blob", "c")],
+                    false,
+                ),
+            ),
+        ] {
+            let request = Mock::given(method("GET")).and(path(format!("{trees}/{tree}")));
+            let request = match recursive {
+                true => request.and(query_param("recursive", "1")),
+                false => request.and(query_param_is_missing("recursive")),
+            };
+            request.respond_with(response).mount(&server).await;
+        }
+        for (file, body) in [("SKILL.md", SKILL_MD), ("run.sh", "run")] {
+            answer(
+                &server,
+                &format!("/raw/owner/repo/main/skills/example/{file}"),
+                ResponseTemplate::new(200).set_body_string(body),
+            )
+            .await;
+        }
+        let client = client_of(&server);
+
+        let skills = client.search(None, None).await.unwrap();
+        assert_eq!(skills.len(), 1, "{skills:?}");
+        assert_eq!(skills[0].source_path, "skills/example");
+        assert_eq!(skills[0].files[0].path, "run.sh");
+        let dir = tempfile::tempdir().unwrap();
+        client.download_skill(&skills[0], dir.path()).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("run.sh")).unwrap(),
+            "run"
+        );
+
+        let missing = client
+            .fetch_tree("https://github.com/owner/repo", "main", "other")
+            .await;
+        assert!(missing.unwrap_err().to_string().contains("no folder"));
     }
 
     #[tokio::test]

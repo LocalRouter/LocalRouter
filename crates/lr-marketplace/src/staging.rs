@@ -306,7 +306,8 @@ mod tests {
             .iter()
             .map(|(path, _, _)| {
                 serde_json::json!({
-                    "path": format!("skills/example{path}"), "type": "blob", "mode": "100644"
+                    "path": format!("skills/example{path}"), "type": "blob", "mode": "100644",
+                    "sha": "0"
                 })
             })
             .collect();
