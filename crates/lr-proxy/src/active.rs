@@ -811,6 +811,8 @@ mod body_policy_tests {
         let it = interceptor(BodyPolicy::PassThrough, false);
         for path in [
             "/v1/messages",
+            "/v1/messages/count_tokens",
+            "/v1/messages/count_tokens?beta=true",
             "/v1/chat/completions",
             "/v1/responses",
             "/backend-api/codex/responses",

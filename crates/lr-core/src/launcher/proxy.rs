@@ -152,6 +152,13 @@ fn is_retrieval(method: &str, path: &str) -> bool {
                     .is_some_and(|p| p.ends_with("/cancel"))))
 }
 
+/// Whether a request counts toward the strategy's and the client's limits. A
+/// token count generates nothing and costs nothing; every other policy
+/// applies to it, because it carries the whole conversation.
+fn is_rate_limited(path: &str) -> bool {
+    !lr_proxy::wire::detect(path).is_some_and(|format| format.is_token_count())
+}
+
 #[async_trait::async_trait]
 impl lr_proxy::active::Firewall for AppFirewall {
     /// The refusals [`evaluate`](Self::evaluate) reaches whatever the body
@@ -199,13 +206,15 @@ impl lr_proxy::active::Firewall for AppFirewall {
         if off {
             return BodyPolicy::Reject(403, "LLM access is disabled for this client".into());
         }
-        let in_flight = self.strategy_in_flight(&strategy.id, head.trace);
-        if let Some(denial) = rate_limit_exceeded(&self.metrics, strategy, &in_flight) {
-            return BodyPolicy::RateLimited {
-                message: strategy_limit_message(&denial),
-                code: Some(STRATEGY_LIMIT_CODE.into()),
-                retry_after: denial.retry_after_secs,
-            };
+        if is_rate_limited(head.path) {
+            let in_flight = self.strategy_in_flight(&strategy.id, head.trace);
+            if let Some(denial) = rate_limit_exceeded(&self.metrics, strategy, &in_flight) {
+                return BodyPolicy::RateLimited {
+                    message: strategy_limit_message(&denial),
+                    code: Some(STRATEGY_LIMIT_CODE.into()),
+                    retry_after: denial.retry_after_secs,
+                };
+            }
         }
         // A body above the stream lag is forwarded as it uploads when nothing
         // needs it whole; smaller bodies are still read whole and evaluated.
@@ -1029,7 +1038,7 @@ impl AppFirewall {
     ) -> lr_proxy::interceptor::RequestAction {
         use lr_proxy::interceptor::RequestAction;
         let action = self.judge_policy(req).await;
-        if matches!(action, RequestAction::Reject { .. }) {
+        if matches!(action, RequestAction::Reject { .. }) || !is_rate_limited(&req.path) {
             return action;
         }
         let config = self.config_manager.get();
@@ -1209,9 +1218,11 @@ impl AppFirewall {
 
         // Rate limits (shared with the gateway), before any popup; the share
         // is reserved once the request is admitted (`evaluate_policy`).
-        let in_flight = self.strategy_in_flight(&strategy.id, req.trace.as_ref());
-        if let Some(denial) = rate_limit_exceeded(&self.metrics, strategy, &in_flight) {
-            return strategy_limited(&denial);
+        if is_rate_limited(&req.path) {
+            let in_flight = self.strategy_in_flight(&strategy.id, req.trace.as_ref());
+            if let Some(denial) = rate_limit_exceeded(&self.metrics, strategy, &in_flight) {
+                return strategy_limited(&denial);
+            }
         }
 
         // Outbound secret scan — the same check, config, monitor events, and
@@ -2153,6 +2164,19 @@ mod body_policy_tests {
             "{body}"
         );
 
+        // A token count is no request against the limit.
+        let messages = std::mem::replace(
+            &mut request.path,
+            "/v1/messages/count_tokens?beta=true".into(),
+        );
+        assert_eq!(policy(&firewall, &request, &headers), BodyPolicy::Buffered);
+        assert!(!matches!(
+            firewall.evaluate(&request).await,
+            RequestAction::Reject { .. }
+        ));
+        assert!(!request.admission.is_held());
+        request.path = messages;
+
         request.body = serde_json::Value::Null;
         request.method = "GET".into();
         request.path = "/backend-api/codex/responses/resp_stored".into();
@@ -2428,6 +2452,44 @@ mod secret_policy_tests {
                 "MCP result structure and escaping must round-trip"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn token_counts_are_masked_like_the_messages_they_count() {
+        let root = tempfile::tempdir().unwrap();
+        let (firewall, mut request) = fixture(
+            root.path(),
+            lr_config::LlmMode::Proxy,
+            Arc::new(lr_api_keys::MockKeychain::new()),
+        );
+        request.path = "/v1/messages/count_tokens?beta=true".into();
+        request.host = "api.anthropic.com".into();
+        request.provider = "anthropic".into();
+        let content = format!("aws_secret_access_key={KEY}");
+        request.body = json!({"model":"local-test","messages":[
+            {"role":"user","content":content},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"t-1",
+                "content":[{"type":"text","text":content}]}]}
+        ]});
+        let RequestAction::Protect { body, .. } = firewall.evaluate(&request).await else {
+            panic!("a token count must proceed with protection")
+        };
+        assert!(!String::from_utf8_lossy(&body).contains(KEY));
+
+        // The model list applies too.
+        firewall
+            .config_manager
+            .update(|c| {
+                c.strategies[0].model_permissions.models.insert(
+                    "anthropic__local-test".into(),
+                    lr_config::PermissionState::Off,
+                );
+            })
+            .unwrap();
+        assert!(matches!(
+            firewall.evaluate(&request).await,
+            RequestAction::Reject { status: 403, .. }
+        ));
     }
 
     #[tokio::test]
