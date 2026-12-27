@@ -110,8 +110,14 @@ impl TranscriptWriter {
         out
     }
 
-    /// Append raw content to a file.
+    /// Append raw content to a file. Its folder is created if missing: memory
+    /// can be cleared while a conversation goes on.
     async fn append_raw(&self, path: &Path, content: &str) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .await
+                .map_err(|e| format!("Failed to create transcript folder: {}", e))?;
+        }
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)

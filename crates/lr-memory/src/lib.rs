@@ -10,6 +10,7 @@ pub mod transcript;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -154,7 +155,7 @@ impl MemoryService {
             if let Err(e) = store.rebuild_vectors() {
                 tracing::warn!(
                     "Failed to rebuild vectors for client {}: {}",
-                    &client_id[..8.min(client_id.len())],
+                    short_client_id(client_id),
                     e
                 );
             }
@@ -166,10 +167,41 @@ impl MemoryService {
             .ok_or_else(|| "Store disappeared after insert".to_string())
     }
 
-    /// Index transcript content into the client's FTS5 store.
-    ///
-    /// `label` should be `"session/{session_id}"` for transcript exchanges.
-    /// Content is re-indexed atomically if the label already exists.
+    /// Record a finished exchange: in the session's transcript file and in the
+    /// client's search index.
+    pub async fn record_exchange(
+        self: &Arc<Self>,
+        client_id: &str,
+        transcript_path: &Path,
+        user_text: &str,
+        assistant_text: &str,
+    ) {
+        let timestamp = chrono::Utc::now().to_rfc3339();
+        if let Err(e) = self
+            .transcript
+            .append_exchange(transcript_path, user_text, assistant_text, &timestamp)
+            .await
+        {
+            tracing::warn!("Memory: failed to write transcript: {}", e);
+        }
+        self.touch_session(transcript_path);
+
+        let service = Arc::clone(self);
+        let client_id = client_id.to_string();
+        let session_id = file_stem(transcript_path);
+        let exchange = format!("{}\n\n{}", user_text, assistant_text);
+        // Indexing writes to disk and may compute embeddings.
+        let indexed = tokio::task::spawn_blocking(move || {
+            service.index_transcript(&client_id, &session_id, &exchange)
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        if let Err(e) = indexed {
+            tracing::warn!("Memory: FTS5 index failed: {}", e);
+        }
+    }
+
+    /// Add an exchange to a session's text in the client's FTS5 store.
     pub fn index_transcript(
         &self,
         client_id: &str,
@@ -180,40 +212,9 @@ impl MemoryService {
             return Ok(());
         }
 
-        let store = self.get_or_create_store(client_id)?;
-        let label = format!("session/{}", session_id);
-
-        // Read existing content for this label, append new content
-        let existing = match store.read(&label, None, Some(100_000)) {
-            Ok(r) => {
-                // Strip line numbers from the read output to get raw content
-                r.content
-                    .lines()
-                    .map(|line| {
-                        // Content from read() is in cat -n format: "    N\tcontent"
-                        if let Some(idx) = line.find('\t') {
-                            &line[idx + 1..]
-                        } else {
-                            line
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            }
-            Err(_) => String::new(),
-        };
-
-        let full_content = if existing.trim().is_empty() {
-            content.to_string()
-        } else {
-            format!("{}\n\n{}", existing.trim(), content)
-        };
-
-        store
-            .index(&label, &full_content)
-            .map_err(|e| format!("FTS5 index failed: {}", e))?;
-
-        Ok(())
+        self.get_or_create_store(client_id)?
+            .append(&format!("session/{}", session_id), content)
+            .map_err(|e| format!("FTS5 index failed: {}", e))
     }
 
     /// Search memories for a client using FTS5 full-text search.
@@ -318,150 +319,193 @@ impl MemoryService {
         let service = Arc::clone(self);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(60));
+            let mut failed = HashSet::new();
             loop {
                 interval.tick().await;
-                let expired = service.session_manager.close_expired_sessions();
-                for (client_id, session) in expired {
-                    let config = service.config.read().clone();
-                    let client_dir = service.memory_dir.join(&session.memory_folder);
-                    let archive_dir = client_dir.join("archive");
-
-                    // Only provide LLM when compaction is explicitly enabled + model configured
-                    let (llm_arc, model) =
-                        if config.compaction_enabled && config.compaction_model.is_some() {
-                            (
-                                service.compaction_llm.read().clone(),
-                                config.compaction_model.clone(),
-                            )
-                        } else {
-                            (None, None)
-                        };
-
-                    let file_stem = session
-                        .file_path
-                        .file_stem()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_string();
-                    let display_id = session_manager::short_display_id(&file_stem);
-
-                    // Read transcript size for monitor event (before archiving moves the file)
-                    let transcript_bytes = tokio::fs::metadata(&session.file_path)
-                        .await
-                        .map(|m| m.len())
-                        .unwrap_or(0);
-
-                    // Compute file paths for monitor event
-                    let transcript_rel_path =
-                        format!("{}/archive/{}.md", session.memory_folder, file_stem);
-                    let summary_rel_path =
-                        format!("{}/archive/{}-summary.md", session.memory_folder, file_stem);
-
-                    // Emit monitor event if LLM compaction will happen
-                    let monitor_event_id = if model.is_some() {
-                        emit_compaction_event(
-                            &service.monitor_store,
-                            &display_id,
-                            model.as_deref().unwrap_or(""),
-                            transcript_bytes,
-                            &client_id,
-                            Some(&transcript_rel_path),
-                        )
-                    } else {
-                        None
-                    };
-
-                    let started = std::time::Instant::now();
-
-                    // Always archive, optionally summarize with LLM
-                    match compaction::compact_session(
-                        &session.file_path,
-                        &archive_dir,
-                        llm_arc.as_deref(),
-                        model.as_deref(),
-                        config.compaction_thinking,
-                    )
-                    .await
-                    {
-                        Ok(outcome) => {
-                            // Update FTS5 index based on outcome
-                            if let Ok(store) = service.get_or_create_store(&session.memory_folder) {
-                                match outcome {
-                                    compaction::CompactionOutcome::ArchivedAndSummarized(
-                                        result,
-                                    ) => {
-                                        // Index the summary
-                                        let summary_label =
-                                            format!("session/{}-summary", file_stem);
-                                        let _ = store.index(&summary_label, &result.summary);
-
-                                        // Complete monitor event with full metadata
-                                        if let Some(event_id) = &monitor_event_id {
-                                            complete_compaction_event(
-                                                &service.monitor_store,
-                                                event_id,
-                                                &result,
-                                                transcript_bytes,
-                                                &summary_rel_path,
-                                                started.elapsed().as_millis() as u64,
-                                            );
-                                        }
-
-                                        // Remove raw transcript from index
-                                        let raw_label = format!("session/{}", file_stem);
-                                        let _ = store.delete(&raw_label);
-                                    }
-                                    compaction::CompactionOutcome::ArchivedEmptyResponse(
-                                        result,
-                                    ) => {
-                                        // LLM responded but summary was empty — preserve metadata for debugging
-                                        if let Some(event_id) = &monitor_event_id {
-                                            error_compaction_event_with_result(
-                                                &service.monitor_store,
-                                                event_id,
-                                                "LLM returned empty summary",
-                                                &result,
-                                                transcript_bytes,
-                                                started.elapsed().as_millis() as u64,
-                                            );
-                                        }
-                                    }
-                                    compaction::CompactionOutcome::ArchivedOnly => {
-                                        // Raw transcript stays indexed as-is.
-                                        // If we expected summarization, mark as error
-                                        // (LLM failed gracefully inside compact_session)
-                                        if let Some(event_id) = &monitor_event_id {
-                                            error_compaction_event(
-                                                &service.monitor_store,
-                                                event_id,
-                                                "LLM summarization failed (archived without summary)",
-                                                started.elapsed().as_millis() as u64,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            // Error monitor event
-                            if let Some(event_id) = &monitor_event_id {
-                                error_compaction_event(
-                                    &service.monitor_store,
-                                    event_id,
-                                    &e,
-                                    started.elapsed().as_millis() as u64,
-                                );
-                            }
-                            tracing::warn!(
-                                "Memory compaction failed for client {}: {}",
-                                &client_id[..8.min(client_id.len())],
-                                e
-                            );
-                        }
-                    }
-                }
+                service.archive_ended_sessions(&mut failed).await;
             }
         })
+    }
+
+    /// Archive the sessions that expired, and the transcripts in `active/`
+    /// that belong to no running session: those of an earlier run of the
+    /// server, and of sessions replaced since the last call.
+    ///
+    /// Transcripts that could not be archived are added to `failed`, and the
+    /// ones in it are left alone.
+    async fn archive_ended_sessions(&self, failed: &mut HashSet<PathBuf>) {
+        let mut ended: Vec<(String, String, PathBuf)> = self
+            .session_manager
+            .close_expired_sessions()
+            .into_iter()
+            .map(|(client_id, session)| (client_id, session.memory_folder, session.file_path))
+            .collect();
+        let expired: HashSet<PathBuf> = ended.iter().map(|(_, _, path)| path.clone()).collect();
+        ended.extend(
+            self.leftover_transcripts()
+                .into_iter()
+                .filter(|(_, path)| !expired.contains(path) && !failed.contains(path))
+                .map(|(folder, path)| (folder.clone(), folder, path)),
+        );
+
+        for (client_id, folder, path) in ended {
+            // Summaries of the ones before it can take minutes.
+            if self.session_manager.is_active_path(&path) {
+                continue;
+            }
+            if let Err(e) = self.archive_session(&client_id, &folder, &path).await {
+                tracing::warn!(
+                    "Memory compaction failed for client {}: {}",
+                    short_client_id(&client_id),
+                    e
+                );
+                failed.insert(path);
+            }
+        }
+    }
+
+    /// Transcripts in the clients' `active/` folders that no running session
+    /// writes to, as (memory folder, path), once they have been unchanged for
+    /// as long as a session may be inactive.
+    fn leftover_transcripts(&self) -> Vec<(String, PathBuf)> {
+        let max_idle = Duration::from_secs(self.config.read().session_inactivity_minutes * 60);
+        let is_idle = |path: &Path| {
+            std::fs::metadata(path)
+                .and_then(|m| m.modified())
+                .is_ok_and(|at| at.elapsed().is_ok_and(|idle| idle > max_idle))
+        };
+
+        let Ok(folders) = std::fs::read_dir(&self.memory_dir) else {
+            return Vec::new();
+        };
+        folders
+            .flatten()
+            .flat_map(|folder| {
+                let name = folder.file_name().to_string_lossy().to_string();
+                md_files(&folder.path().join("active"))
+                    .into_iter()
+                    .map(move |path| (name.clone(), path))
+            })
+            .filter(|(_, path)| is_idle(path) && !self.session_manager.is_active_path(path))
+            .collect()
+    }
+
+    /// Move a session's transcript to the archive, summarize it if compaction
+    /// is set up, and update the search index. Returns whether a summary was
+    /// written.
+    ///
+    /// `client_id` names the client in the monitor event; `folder` is its
+    /// memory folder.
+    async fn archive_session(
+        &self,
+        client_id: &str,
+        folder: &str,
+        path: &Path,
+    ) -> Result<bool, String> {
+        let archive_dir = self.memory_dir.join(folder).join("archive");
+        let config = self.config.read().clone();
+
+        // Only provide LLM when compaction is explicitly enabled + model configured
+        let (llm_arc, model) = if config.compaction_enabled && config.compaction_model.is_some() {
+            (
+                self.compaction_llm.read().clone(),
+                config.compaction_model.clone(),
+            )
+        } else {
+            (None, None)
+        };
+
+        let file_stem = file_stem(path);
+
+        // Read transcript size for monitor event (before archiving moves the file)
+        let transcript_bytes = tokio::fs::metadata(path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+
+        // Compute file paths for monitor event
+        let transcript_rel_path = format!("{}/archive/{}.md", folder, file_stem);
+        let summary_rel_path = format!("{}/archive/{}-summary.md", folder, file_stem);
+
+        // Emit monitor event if LLM compaction will happen
+        let monitor_event_id = model.as_deref().and_then(|model| {
+            emit_compaction_event(
+                &self.monitor_store,
+                &session_manager::short_display_id(&file_stem),
+                model,
+                transcript_bytes,
+                client_id,
+                Some(&transcript_rel_path),
+            )
+        });
+
+        let started = std::time::Instant::now();
+        let elapsed_ms = || started.elapsed().as_millis() as u64;
+
+        // Always archive, optionally summarize with LLM
+        let outcome = compaction::compact_session(
+            path,
+            &archive_dir,
+            llm_arc.as_deref(),
+            model.as_deref(),
+            config.compaction_thinking,
+        )
+        .await
+        .inspect_err(|e| {
+            if let Some(event_id) = &monitor_event_id {
+                error_compaction_event(&self.monitor_store, event_id, e, elapsed_ms());
+            }
+        })?;
+
+        match outcome {
+            compaction::CompactionOutcome::ArchivedAndSummarized(result) => {
+                // The summary replaces the raw transcript in the index
+                if let Ok(store) = self.get_or_create_store(folder) {
+                    let summary_label = format!("session/{}-summary", file_stem);
+                    let _ = store.index(&summary_label, &result.summary);
+                    let _ = store.delete(&format!("session/{}", file_stem));
+                }
+                if let Some(event_id) = &monitor_event_id {
+                    complete_compaction_event(
+                        &self.monitor_store,
+                        event_id,
+                        &result,
+                        transcript_bytes,
+                        &summary_rel_path,
+                        elapsed_ms(),
+                    );
+                }
+                Ok(true)
+            }
+            // Without a summary the raw transcript stays indexed as-is.
+            compaction::CompactionOutcome::ArchivedEmptyResponse(result) => {
+                // LLM responded but summary was empty — preserve metadata for debugging
+                if let Some(event_id) = &monitor_event_id {
+                    error_compaction_event_with_result(
+                        &self.monitor_store,
+                        event_id,
+                        "LLM returned empty summary",
+                        &result,
+                        transcript_bytes,
+                        elapsed_ms(),
+                    );
+                }
+                Ok(false)
+            }
+            compaction::CompactionOutcome::ArchivedOnly => {
+                // If we expected summarization, mark as error
+                // (LLM failed gracefully inside compact_session)
+                if let Some(event_id) = &monitor_event_id {
+                    error_compaction_event(
+                        &self.monitor_store,
+                        event_id,
+                        "LLM summarization failed (archived without summary)",
+                        elapsed_ms(),
+                    );
+                }
+                Ok(false)
+            }
+        }
     }
 
     /// Update configuration.
@@ -490,10 +534,9 @@ impl MemoryService {
         let active_dir = client_dir.join("active");
         let archive_dir = client_dir.join("archive");
 
-        let active_path = self.session_manager.active_session_path(client_id);
-        let session_files = count_md_files(&active_dir);
-        let active_sessions = if active_path.is_some() { 1 } else { 0 };
-        let pending_compaction = session_files.saturating_sub(active_sessions);
+        let (active, pending): (Vec<_>, Vec<_>) = md_files(&active_dir)
+            .into_iter()
+            .partition(|path| self.session_manager.is_active_path(path));
         let archived_sessions = count_raw_archive_files(&archive_dir);
         let summarized_sessions = count_summary_files(&archive_dir);
 
@@ -506,8 +549,8 @@ impl MemoryService {
         };
 
         Ok(CompactionStats {
-            active_sessions,
-            pending_compaction,
+            active_sessions: active.len(),
+            pending_compaction: pending.len(),
             archived_sessions,
             summarized_sessions,
             indexed_sources,
@@ -524,155 +567,24 @@ impl MemoryService {
         client_id: &str,
         mut progress_fn: impl FnMut(usize, usize),
     ) -> Result<CompactResult, String> {
-        let client_dir = self.memory_dir.join(client_id);
-        let active_dir = client_dir.join("active");
-        let archive_dir = client_dir.join("archive");
-
-        let active_path = self.session_manager.active_session_path(client_id);
-
-        // Collect files to compact
-        let entries = std::fs::read_dir(&active_dir)
-            .map_err(|e| format!("Failed to read active dir: {}", e))?;
-
-        let mut files_to_compact: Vec<PathBuf> = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("md") {
-                continue;
-            }
-            if active_path.as_ref().is_some_and(|active| active == &path) {
-                continue;
-            }
-            files_to_compact.push(path);
-        }
+        let active_dir = self.memory_dir.join(client_id).join("active");
+        let mut files_to_compact =
+            try_md_files(&active_dir).map_err(|e| format!("Failed to read active dir: {}", e))?;
+        files_to_compact.retain(|path| !self.session_manager.is_active_path(path));
 
         let total = files_to_compact.len();
         progress_fn(0, total);
-
-        // Clone Arc to avoid holding RwLock across await
-        let config = self.config.read().clone();
-        let (llm_arc, model) = if config.compaction_enabled && config.compaction_model.is_some() {
-            (
-                self.compaction_llm.read().clone(),
-                config.compaction_model.clone(),
-            )
-        } else {
-            (None, None)
-        };
 
         let mut archived_count = 0;
         let mut summarized_count = 0;
 
         for (i, path) in files_to_compact.iter().enumerate() {
-            let file_stem = path
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string();
-            let display_id = session_manager::short_display_id(&file_stem);
-
-            // Read transcript size for monitor event
-            let transcript_bytes = tokio::fs::metadata(path)
-                .await
-                .map(|m| m.len())
-                .unwrap_or(0);
-
-            // Compute file paths for monitor event
-            let transcript_rel_path = format!("{}/archive/{}.md", client_id, file_stem);
-            let summary_rel_path = format!("{}/archive/{}-summary.md", client_id, file_stem);
-
-            // Emit monitor event if LLM compaction will happen
-            let monitor_event_id = if model.is_some() {
-                emit_compaction_event(
-                    &self.monitor_store,
-                    &display_id,
-                    model.as_deref().unwrap_or(""),
-                    transcript_bytes,
-                    client_id,
-                    Some(&transcript_rel_path),
-                )
-            } else {
-                None
-            };
-
-            let started = std::time::Instant::now();
-
-            match compaction::compact_session(
-                path,
-                &archive_dir,
-                llm_arc.as_deref(),
-                model.as_deref(),
-                config.compaction_thinking,
-            )
-            .await
-            {
-                Ok(outcome) => {
+            match self.archive_session(client_id, client_id, path).await {
+                Ok(summarized) => {
                     archived_count += 1;
-
-                    // Update FTS5 index based on outcome
-                    if let Ok(store) = self.get_or_create_store(client_id) {
-                        match outcome {
-                            compaction::CompactionOutcome::ArchivedAndSummarized(result) => {
-                                summarized_count += 1;
-                                // Index the summary
-                                let summary_label = format!("session/{}-summary", file_stem);
-                                let _ = store.index(&summary_label, &result.summary);
-
-                                // Complete monitor event with full metadata
-                                if let Some(event_id) = &monitor_event_id {
-                                    complete_compaction_event(
-                                        &self.monitor_store,
-                                        event_id,
-                                        &result,
-                                        transcript_bytes,
-                                        &summary_rel_path,
-                                        started.elapsed().as_millis() as u64,
-                                    );
-                                }
-
-                                // Remove raw transcript from index
-                                let raw_label = format!("session/{}", file_stem);
-                                let _ = store.delete(&raw_label);
-                            }
-                            compaction::CompactionOutcome::ArchivedEmptyResponse(result) => {
-                                if let Some(event_id) = &monitor_event_id {
-                                    error_compaction_event_with_result(
-                                        &self.monitor_store,
-                                        event_id,
-                                        "LLM returned empty summary",
-                                        &result,
-                                        transcript_bytes,
-                                        started.elapsed().as_millis() as u64,
-                                    );
-                                }
-                            }
-                            compaction::CompactionOutcome::ArchivedOnly => {
-                                // Raw transcript stays indexed as-is.
-                                // If we expected summarization, mark as error
-                                if let Some(event_id) = &monitor_event_id {
-                                    error_compaction_event(
-                                        &self.monitor_store,
-                                        event_id,
-                                        "LLM summarization failed (archived without summary)",
-                                        started.elapsed().as_millis() as u64,
-                                    );
-                                }
-                            }
-                        }
-                    }
+                    summarized_count += usize::from(summarized);
                 }
-                Err(e) => {
-                    // Error monitor event
-                    if let Some(event_id) = &monitor_event_id {
-                        error_compaction_event(
-                            &self.monitor_store,
-                            event_id,
-                            &e,
-                            started.elapsed().as_millis() as u64,
-                        );
-                    }
-                    tracing::warn!("Force compact failed for {:?}: {}", path, e);
-                }
+                Err(e) => tracing::warn!("Force compact failed for {:?}: {}", path, e),
             }
 
             progress_fn(i + 1, total);
@@ -926,14 +838,15 @@ impl MemoryService {
 
     /// Clear all memory for a client: deletes FTS5 index, session files, and archive.
     pub fn clear_memory(&self, client_id: &str) -> Result<(), String> {
-        // Close any active sessions for this client
-        self.session_manager.force_close(client_id);
+        let client_dir = self.memory_dir.join(client_id);
+
+        // Forget the active sessions whose transcripts are about to be deleted
+        self.session_manager.close_sessions_under(&client_dir);
 
         // Remove the ContentStore from the cache (drops the SQLite connection)
         self.stores.remove(client_id);
 
         // Delete the entire client directory (sessions, archive, memory.db)
-        let client_dir = self.memory_dir.join(client_id);
         if client_dir.exists() {
             std::fs::remove_dir_all(&client_dir)
                 .map_err(|e| format!("Failed to delete memory directory: {}", e))?;
@@ -941,7 +854,7 @@ impl MemoryService {
 
         tracing::info!(
             "Cleared all memory for client {}",
-            &client_id[..8.min(client_id.len())]
+            short_client_id(client_id)
         );
         Ok(())
     }
@@ -1031,8 +944,13 @@ fn complete_compaction_event(
     } else {
         0.0
     };
-    let content_preview = if result.summary.len() > 10_000 {
-        Some(format!("{}...", &result.summary[..10_000]))
+    const PREVIEW_MAX_BYTES: usize = 10_000;
+    let content_preview = if result.summary.len() > PREVIEW_MAX_BYTES {
+        let mut end = PREVIEW_MAX_BYTES;
+        while !result.summary.is_char_boundary(end) {
+            end -= 1;
+        }
+        Some(format!("{}...", &result.summary[..end]))
     } else {
         Some(result.summary.clone())
     };
@@ -1135,16 +1053,31 @@ fn error_compaction_event_with_result(
     });
 }
 
-/// Count `.md` files in a directory (all markdown files).
-fn count_md_files(dir: &Path) -> usize {
-    std::fs::read_dir(dir)
-        .map(|entries| {
-            entries
-                .flatten()
-                .filter(|e| e.path().extension().and_then(|ext| ext.to_str()) == Some("md"))
-                .count()
-        })
-        .unwrap_or(0)
+/// The start of a client id or memory folder name, for log messages.
+fn short_client_id(client_id: &str) -> String {
+    client_id.chars().take(8).collect()
+}
+
+/// A transcript's file name without its extension: the session's id.
+fn file_stem(path: &Path) -> String {
+    path.file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string()
+}
+
+/// The `.md` files in a directory.
+fn try_md_files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    Ok(std::fs::read_dir(dir)?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("md"))
+        .collect())
+}
+
+/// The `.md` files in a directory; none if it cannot be read.
+fn md_files(dir: &Path) -> Vec<PathBuf> {
+    try_md_files(dir).unwrap_or_default()
 }
 
 /// Count raw archive files (`.md` files NOT ending in `-summary.md`).
