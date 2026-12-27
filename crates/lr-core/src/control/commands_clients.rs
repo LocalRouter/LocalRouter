@@ -2427,10 +2427,17 @@ pub(crate) fn reevaluate_pending_approvals(
                     decided(check_coding_agent_access(&client.coding_agent_permission)),
                     Some(InterceptCategory::CodingAgent),
                 ),
-                "_marketplace" => (
-                    check_marketplace_install(&client.marketplace_permission, false),
-                    Some(InterceptCategory::Marketplace),
-                ),
+                "_marketplace" => {
+                    let permission = &client.marketplace_permission;
+                    // A search is only ever held by the Monitor
+                    let search = info.tool_name == config.marketplace.search_tool_name;
+                    let result = if search && permission.is_enabled() {
+                        FirewallCheckResult::Allow
+                    } else {
+                        check_marketplace_install(permission, false)
+                    };
+                    (result, Some(InterceptCategory::Marketplace))
+                }
                 "_skills" => {
                     let Some(skill_name) = requested_skill(info) else {
                         continue;

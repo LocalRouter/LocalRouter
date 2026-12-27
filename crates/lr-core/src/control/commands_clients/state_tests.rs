@@ -594,6 +594,23 @@ async fn tools_of_localrouter_follow_their_own_permission() {
         );
     }
 
+    // A search in the marketplace is not asked about, only intercepted.
+    let mut a = client("a");
+    a.marketplace_permission = PermissionState::Ask;
+    let mut held = Held::new();
+    let search = lr_config::MarketplaceConfig::default().search_tool_name;
+    held.add(&search, "_marketplace", json!({}));
+    held.firewall.set_intercept_rule(Some(InterceptRule {
+        categories: vec![InterceptCategory::Marketplace],
+        client_ids: vec![],
+    }));
+    assert_eq!(held.decided(&a, &[], "_marketplace"), None);
+    held.firewall.set_intercept_rule(None);
+    assert_eq!(
+        held.decided(&a, &[], "_marketplace"),
+        Some(FirewallApprovalAction::AllowOnce)
+    );
+
     // Nothing is known about these.
     let mut a = client("a");
     a.mcp_permissions.global = PermissionState::Allow;
