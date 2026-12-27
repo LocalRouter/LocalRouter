@@ -46,13 +46,16 @@ impl McpGateway {
     /// Legacy backends return plain results and take the fast path
     /// unchanged. Only elicitation input requests are supported — sampling
     /// is deprecated in 2026-07-28 and never had an input-request shape
-    /// LocalRouter forwards. At most three input rounds are resolved.
+    /// LocalRouter forwards. At most three input rounds are resolved. A client
+    /// that cancels meanwhile withdraws the input popup, and the call is not
+    /// sent again.
     pub(crate) async fn send_tool_call_with_mrtr(
         &self,
         transports: &Arc<SessionTransportSet>,
         server_id: &str,
         mut request: JsonRpcRequest,
         session_key: &str,
+        cancellation: &Option<super::session_lifecycle::RunningRequest>,
     ) -> AppResult<JsonRpcResponse> {
         const MAX_INPUT_ROUNDS: usize = 3;
 
@@ -140,15 +143,19 @@ impl McpGateway {
                     .cloned()
                     .unwrap_or_else(|| json!({}));
 
-                let answer = self
-                    .elicitation_manager
-                    .request_input_for_session(
+                let answer = unless_cancelled(
+                    cancellation,
+                    self.elicitation_manager.request_input_for_session(
                         server_id.to_string(),
                         Some(session_key.to_string()),
                         crate::protocol::ElicitationRequest { message, schema },
                         None,
-                    )
-                    .await;
+                    ),
+                )
+                .await;
+                let Some(answer) = answer else {
+                    return Ok(request_cancelled(request.id));
+                };
 
                 let response_value = match answer {
                     Ok(resp) => json!({ "action": "accept", "content": resp.data }),
@@ -158,6 +165,10 @@ impl McpGateway {
                     }
                 };
                 input_responses.push(json!({ "id": id, "response": response_value }));
+            }
+
+            if is_cancelled(cancellation) {
+                return Ok(request_cancelled(request.id));
             }
 
             // Retry the original call carrying the collected responses and
@@ -725,6 +736,7 @@ impl McpGateway {
                 &server_id,
                 transformed_request,
                 &session_key_for_mrtr,
+                &cancellation,
             )
             .await;
 
@@ -1312,6 +1324,14 @@ impl McpGateway {
         };
         let decision = match firewall_result {
             VirtualFirewallResult::Standard(check) => {
+                let mut asked = request.clone();
+                if let Some(arguments) = asked
+                    .params
+                    .as_mut()
+                    .and_then(|params| params.get_mut("arguments"))
+                {
+                    vs.name_what_is_asked(arguments);
+                }
                 let decision = unless_cancelled(
                     &cancellation,
                     self.apply_firewall_result(
@@ -1320,7 +1340,7 @@ impl McpGateway {
                         &client_id,
                         tool_name,
                         vs.id(),
-                        &request,
+                        &asked,
                         Some(vs_intercept_category),
                         None,
                     ),

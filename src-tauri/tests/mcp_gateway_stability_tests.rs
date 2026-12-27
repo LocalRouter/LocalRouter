@@ -2692,15 +2692,16 @@ async fn discovery_snapshots_isolate_clients_and_working_directories() {
         state.client_cwd = None;
         state.client_id = "another-client".into();
     }
-    let different_client = request_as(
+    let different_client = send(
         &gateway,
-        "another-client",
         "isolation",
-        allow_all(),
-        JsonRpcRequest::new(Some(json!(1)), "tools/list".to_string(), None),
+        &[ECHO_ID],
+        &allow_all(),
+        None,
+        "tools/list",
+        None,
     )
-    .await
-    .unwrap();
+    .await;
     assert!(tool_names(&different_client).is_empty());
     session.write().await.initialization_pending = false;
     gateway.terminate_session("isolation").await.unwrap();
@@ -3670,6 +3671,27 @@ async fn a_session_key_of_another_client_is_refused() {
         .await
         .is_err());
     assert_eq!(owned.read().await.client_id, "client-1");
+
+    // Its own client gets a new session even while the old one is stuck
+    let _stuck = owned.write().await;
+    let owner = JsonRpcRequest::new(
+        Some(json!(1)),
+        "initialize".into(),
+        Some(json!({"protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": {"name": "owner", "version": "1"}})),
+    );
+    let answer = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        request_as(&gateway, "client-1", "owned", allow_all(), owner),
+    )
+    .await
+    .expect("not held up by the old session")
+    .unwrap();
+    assert!(answer.error.is_none(), "{answer:?}");
+    assert!(!Arc::ptr_eq(
+        &owned,
+        &gateway.get_session("owned").expect("a new session")
+    ));
 }
 
 /// Servers ask clients for input, not the other way around: a client cannot
@@ -3921,10 +3943,9 @@ async fn masked_calls_work_after_the_tool_list_was_invalidated() {
     assert!(answer.error.is_none(), "{:?}", answer.error);
 }
 
-/// With elicitation off, a server of the stateless revision that wants input
-/// for a call is declined without asking the user.
-#[tokio::test]
-async fn input_requests_inside_calls_are_declined_while_elicitation_is_off() {
+/// A server of the stateless revision that wants input for a call, and
+/// answers `went without` once it has a response to that.
+async fn input_wanting_backend() -> MockServer {
     let server = MockServer::start().await;
     mock(
         &server,
@@ -3959,6 +3980,14 @@ async fn input_requests_inside_calls_are_declined_while_elicitation_is_off() {
         }]})),
     )
     .await;
+    server
+}
+
+/// With elicitation off, a server that wants input for a call is declined
+/// without asking the user.
+#[tokio::test]
+async fn input_requests_inside_calls_are_declined_while_elicitation_is_off() {
+    let server = input_wanting_backend().await;
     let manager = Arc::new(McpServerManager::new_for_test());
     manager.add_config(http_server(ECHO_ID, "Echo Server", server.uri(), true));
     let config = GatewayConfig {
@@ -3992,6 +4021,141 @@ async fn input_requests_inside_calls_are_declined_while_elicitation_is_off() {
         retry["params"]["inputResponses"],
         json!([{"id": "in-1", "response": {"action": "decline"}}])
     );
+}
+
+/// Cancelling a call whose server waits for the user's input withdraws that
+/// popup, and the call is not sent again.
+#[tokio::test]
+async fn cancelling_a_call_withdraws_its_input_popup() {
+    let server = input_wanting_backend().await;
+    let manager = Arc::new(McpServerManager::new_for_test());
+    manager.add_config(http_server(ECHO_ID, "Echo Server", server.uri(), true));
+    let gateway = Arc::new(McpGateway::new(
+        manager,
+        GatewayConfig::default(),
+        test_router(),
+    ));
+    initialize(&gateway, "input", &[ECHO_ID], &allow_all(), None).await;
+    let call = {
+        let gateway = gateway.clone();
+        tokio::spawn(async move {
+            request_as(
+                &gateway,
+                "client-1",
+                "input",
+                allow_all(),
+                JsonRpcRequest::new(
+                    Some(json!(77)),
+                    "tools/call".into(),
+                    Some(json!({"name": echo_tool("echo"), "arguments": {}})),
+                ),
+            )
+            .await
+        })
+    };
+    let popups = gateway.get_elicitation_manager();
+    wait_until("the input popup", || !popups.list_pending().is_empty()).await;
+    request_as(
+        &gateway,
+        "client-1",
+        "input",
+        allow_all(),
+        JsonRpcRequest::new(
+            None,
+            "notifications/cancelled".into(),
+            Some(json!({"requestId": 77})),
+        ),
+    )
+    .await
+    .unwrap();
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(5), call)
+        .await
+        .expect("the call ends")
+        .unwrap()
+        .unwrap();
+    assert!(answer.error.is_some(), "{answer:?}");
+    assert!(popups.list_pending().is_empty());
+    assert_eq!(method_count(&server, "tools/call").await, 1);
+}
+
+/// The popup for a skill named slightly wrong shows the skill that will be
+/// read, so that a permanent answer is stored for that one.
+#[tokio::test]
+async fn the_popup_for_a_nearly_right_skill_name_shows_the_skill() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("deploy-prod");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: deploy-prod\ndescription: d\n---\nSteps\n",
+    )
+    .unwrap();
+    let skills = Arc::new(lr_skills::SkillManager::new());
+    skills.initial_scan(&[dir.display().to_string()], &[]);
+    let gateway = Arc::new(McpGateway::new(
+        Arc::new(McpServerManager::new_for_test()),
+        GatewayConfig::default(),
+        test_router(),
+    ));
+    gateway.register_virtual_server(Arc::new(
+        localrouter::mcp::gateway::virtual_skills::SkillsVirtualServer::new(
+            skills,
+            lr_config::ContextManagementConfig::default(),
+            lr_config::SkillsConfig::default(),
+        ),
+    ));
+    let mut permissions = lr_config::SkillsPermissions {
+        global: PermissionState::Allow,
+        ..Default::default()
+    };
+    permissions
+        .skills
+        .insert("deploy-prod".to_string(), PermissionState::Ask);
+    let call = {
+        let gateway = gateway.clone();
+        tokio::spawn(async move {
+            gateway
+                .handle_request_with_skills(
+                    "client-1",
+                    Some("near"),
+                    vec![],
+                    vec![],
+                    McpPermissions::default(),
+                    permissions,
+                    "Test Client".to_string(),
+                    PermissionState::Off,
+                    PermissionState::Off,
+                    None,
+                    None,
+                    PermissionState::default(),
+                    PermissionState::default(),
+                    None,
+                    None,
+                    lr_config::ClientMode::default(),
+                    lr_config::ClientPushSettings::default(),
+                    JsonRpcRequest::new(
+                        Some(json!(1)),
+                        "tools/call".to_string(),
+                        Some(json!({"name": "SkillRead", "arguments": {"name": "Deploy_Prod"}})),
+                    ),
+                    None,
+                )
+                .await
+        })
+    };
+    wait_until("the approval popup", || {
+        !gateway.firewall_manager.list_pending().is_empty()
+    })
+    .await;
+    let asked = gateway.firewall_manager.list_pending().remove(0);
+    let shown: Value = serde_json::from_str(&asked.full_arguments.unwrap()).unwrap();
+    assert_eq!(shown, json!({"name": "deploy-prod"}));
+    gateway
+        .firewall_manager
+        .submit_response(&asked.request_id, FirewallApprovalAction::AllowOnce, None)
+        .unwrap();
+    let answer = call.await.unwrap().unwrap();
+    assert!(first_text(answer.result.as_ref().unwrap()).contains("Steps"));
 }
 
 /// What a server sends reaches the client in the order it was sent.
@@ -4140,6 +4304,13 @@ async fn a_reconnected_server_gets_the_capabilities_and_log_level_again() {
         let declared = again[0]["params"]["capabilities"].as_object().unwrap();
         assert_eq!(declared.contains_key("sampling"), !off);
         assert_eq!(declared.contains_key("elicitation"), !off);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while method_count(&new, "logging/setLevel").await == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the level is set again");
         let levels = requests_for(&new, "logging/setLevel").await;
         assert_eq!(levels.len(), 1);
         assert_eq!(levels[0]["params"]["level"], "warning");

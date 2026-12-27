@@ -9,6 +9,7 @@
 //!   leaves its client's capabilities for a later session under its key.
 
 use dashmap::DashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -86,16 +87,19 @@ type RequestKey = (String, String);
 
 /// Cancellation of client requests in progress, by session key and request
 /// id. A request forwarded to a server is cancelled there; this also ends one
-/// that still waits for the user's approval.
+/// that still waits for the user's approval. Requests can share an id: only
+/// those running when the cancellation arrives are cancelled.
 #[derive(Default)]
 pub(crate) struct RunningRequests {
-    requests: DashMap<RequestKey, (CancellationToken, usize)>,
+    requests: DashMap<RequestKey, Vec<(u64, CancellationToken)>>,
+    next: AtomicU64,
 }
 
 /// One request in progress (see [`RunningRequests`]).
 pub(crate) struct RunningRequest {
     requests: Arc<RunningRequests>,
     key: RequestKey,
+    number: u64,
     token: CancellationToken,
 }
 
@@ -103,22 +107,26 @@ impl RunningRequests {
     /// Track the request until the guard drops.
     pub(crate) fn track(self: &Arc<Self>, session_key: &str, request_id: &str) -> RunningRequest {
         let key = (session_key.to_string(), request_id.to_string());
-        let token = {
-            let mut entry = self.requests.entry(key.clone()).or_default();
-            entry.1 += 1;
-            entry.0.clone()
-        };
+        let number = self.next.fetch_add(1, Ordering::Relaxed);
+        let token = CancellationToken::new();
+        self.requests
+            .entry(key.clone())
+            .or_default()
+            .push((number, token.clone()));
         RunningRequest {
             requests: self.clone(),
             key,
+            number,
             token,
         }
     }
 
     pub(crate) fn cancel(&self, session_key: &str, request_id: &str) {
         let key = (session_key.to_string(), request_id.to_string());
-        if let Some(entry) = self.requests.get(&key) {
-            entry.0.cancel();
+        if let Some(running) = self.requests.get(&key) {
+            for (_, token) in running.iter() {
+                token.cancel();
+            }
         }
     }
 }
@@ -131,10 +139,12 @@ impl RunningRequest {
 
 impl Drop for RunningRequest {
     fn drop(&mut self) {
-        self.requests.requests.remove_if_mut(&self.key, |_, entry| {
-            entry.1 = entry.1.saturating_sub(1);
-            entry.1 == 0
-        });
+        self.requests
+            .requests
+            .remove_if_mut(&self.key, |_, running| {
+                running.retain(|(number, _)| *number != self.number);
+                running.is_empty()
+            });
     }
 }
 
@@ -265,12 +275,15 @@ mod tests {
         assert!(!request.token().is_cancelled());
         running.cancel("s", "1");
         assert!(request.token().is_cancelled());
+        // Another one with the same id starts anew, also while the cancelled
+        // one still ends
+        let later = running.track("s", "1");
+        assert!(!later.token().is_cancelled());
         drop(request);
+        running.cancel("s", "1");
+        assert!(later.token().is_cancelled());
+        drop(later);
         assert!(running.requests.is_empty());
-        assert!(
-            !running.track("s", "1").token().is_cancelled(),
-            "a later request with the same id starts anew"
-        );
     }
 
     #[test]

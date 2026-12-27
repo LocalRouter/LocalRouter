@@ -50,6 +50,18 @@ impl ElicitationSession {
     }
 }
 
+/// Withdraws a request nobody waits for any more.
+struct PendingInput {
+    pending: Arc<DashMap<String, ElicitationSession>>,
+    id: String,
+}
+
+impl Drop for PendingInput {
+    fn drop(&mut self) {
+        self.pending.remove(&self.id);
+    }
+}
+
 /// Manages elicitation lifecycle for MCP gateway
 pub struct ElicitationManager {
     /// Pending elicitation sessions (request_id -> session)
@@ -132,8 +144,12 @@ impl ElicitationManager {
             response_sender: Some(tx),
         };
 
-        // Store session
+        // Store session, until this ends or is dropped
         self.pending.insert(request_id.clone(), session);
+        let _pending = PendingInput {
+            pending: self.pending.clone(),
+            id: request_id.clone(),
+        };
 
         info!(
             "Elicitation request {} created for server {}",
@@ -176,13 +192,11 @@ impl ElicitationManager {
         match tokio::time::timeout(Duration::from_secs(timeout), rx).await {
             Ok(Ok(response)) => {
                 debug!("Received response for elicitation request {}", request_id);
-                self.pending.remove(&request_id);
                 Ok(response)
             }
             Ok(Err(_)) => {
                 // Channel closed without response (cancelled)
                 warn!("Elicitation request {} was cancelled", request_id);
-                self.pending.remove(&request_id);
                 Err(AppError::Internal(
                     "Elicitation request was cancelled".to_string(),
                 ))
@@ -190,7 +204,6 @@ impl ElicitationManager {
             Err(_) => {
                 // Timeout
                 warn!("Elicitation request {} timed out", request_id);
-                self.pending.remove(&request_id);
                 Err(AppError::Internal(format!(
                     "Elicitation request timed out after {} seconds",
                     timeout

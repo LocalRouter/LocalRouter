@@ -194,6 +194,10 @@ pub struct McpGateway {
     /// Open streams that keep their session alive ([`Self::hold_session`]).
     pub(crate) session_holds: Arc<super::session_lifecycle::SessionHolds>,
 
+    /// The client each session belongs to, readable while the session is
+    /// locked. An entry counts only while `sessions` has the key.
+    session_owners: Arc<DashMap<String, String>>,
+
     /// Client requests in progress that a client can cancel before they reach
     /// a server.
     pub(crate) running_requests: Arc<super::session_lifecycle::RunningRequests>,
@@ -303,6 +307,7 @@ impl McpGateway {
             snapshot_recorder: Arc::new(SnapshotRecorder::new()),
             push_stream_sinks: Arc::new(super::push_relay::PushStreamSinks::default()),
             session_holds: Arc::default(),
+            session_owners: Arc::default(),
             running_requests: Arc::default(),
             cache_epochs: Arc::default(),
             retired_capabilities: Arc::default(),
@@ -1216,7 +1221,7 @@ impl McpGateway {
             allowed_servers.len()
         );
 
-        self.check_session_owner(session_key, client_id).await?;
+        self.check_session_owner(session_key, client_id)?;
 
         // For initialize requests, always start with a fresh session.
         // This prevents lock contention with any previous task that may still
@@ -1805,19 +1810,15 @@ impl McpGateway {
     }
 
     /// Refuse a session key that belongs to another client: a session's
-    /// tools, subscriptions and server connections are its own client's.
-    async fn check_session_owner(&self, session_key: &str, client_id: &str) -> AppResult<()> {
-        let Some(session) = self.get_session(session_key) else {
-            return Ok(());
-        };
-        // Bounded: a session whose lock stays taken can be replaced only by
-        // a client known to own it.
-        let owner = tokio::time::timeout(Duration::from_secs(5), session.read())
-            .await
-            .map_err(|_| AppError::Mcp("The MCP session is busy".to_string()))?
-            .client_id
-            .clone();
-        if owner != client_id {
+    /// tools, subscriptions and server connections are its own client's. Never
+    /// waits for the session, so `initialize` can replace a stuck one.
+    fn check_session_owner(&self, session_key: &str, client_id: &str) -> AppResult<()> {
+        if self.sessions.contains_key(session_key)
+            && self
+                .session_owners
+                .get(session_key)
+                .is_none_or(|owner| owner.value() != client_id)
+        {
             tracing::warn!("Refused an MCP session key that belongs to another client");
             return Err(AppError::Mcp("Unknown or expired MCP session".to_string()));
         }
@@ -1838,6 +1839,7 @@ impl McpGateway {
         // Check if session exists (clone the Arc out: holding the DashMap
         // entry across the awaits below would block the shard)
         let existing = self.sessions.get(session_key).map(|s| s.value().clone());
+        self.check_session_owner(session_key, client_id)?;
         // A session rebuilt in place keeps the client's capabilities: the
         // client initialized once and will not again, and passthrough
         // sampling / elicitation need them.
@@ -1909,13 +1911,23 @@ impl McpGateway {
         // Two first requests for one key may race here: the first insert
         // wins and both use its session (otherwise the loser would run on an
         // orphan, starting its own set of upstream processes).
-        match self.sessions.entry(session_key.to_string()) {
-            dashmap::mapref::entry::Entry::Occupied(existing) => Ok(existing.get().clone()),
-            dashmap::mapref::entry::Entry::Vacant(slot) => {
-                slot.insert(session.clone());
-                Ok(session)
+        let session = {
+            // Locked before `sessions`, as in `cleanup_expired_sessions`
+            let mut owner = self
+                .session_owners
+                .entry(session_key.to_string())
+                .or_default();
+            match self.sessions.entry(session_key.to_string()) {
+                dashmap::mapref::entry::Entry::Occupied(existing) => existing.get().clone(),
+                dashmap::mapref::entry::Entry::Vacant(slot) => {
+                    *owner = client_id.to_string();
+                    slot.insert(session.clone());
+                    session
+                }
             }
-        }
+        };
+        self.check_session_owner(session_key, client_id)?;
+        Ok(session)
     }
 
     /// Register request callbacks on per-session transports.
@@ -2608,8 +2620,15 @@ impl McpGateway {
         }
         if changed {
             self.observe_upstream_capabilities(&transports, &recovered);
-            let recovered_ids: Vec<String> = recovered.iter().map(|(id, _)| id.clone()).collect();
-            self.apply_log_level(session, Some(&recovered_ids)).await;
+            {
+                // Aside: a server slow to take it must not hold up the request
+                // this recovery is for
+                let recovered: Vec<String> = recovered.iter().map(|(id, _)| id.clone()).collect();
+                let (gateway, session) = (self.clone(), session.clone());
+                tokio::spawn(
+                    async move { gateway.apply_log_level(&session, Some(&recovered)).await },
+                );
+            }
             // A new connection holds no subscriptions: re-establish the
             // client's, its listen streams' and the Push Relay's on it
             let resubscribe: Vec<(String, String)> = {
@@ -3191,11 +3210,11 @@ impl McpGateway {
                     );
                 }
                 let _ = sender.send(result);
-                gateway.apply_log_level(&background_session, None).await;
                 // Grants received during warm-up use its finished transport set.
                 gateway
                     .spawn_backend_recovery(&background_session, vec![])
                     .await;
+                gateway.apply_log_level(&background_session, None).await;
             });
             state.initialization_abort = Some(task.abort_handle());
         }
@@ -4542,6 +4561,7 @@ impl McpGateway {
         let live = |key: &str| self.sessions.contains_key(key);
         self.stdio_bridge_sessions.retain(|key| live(key));
         self.push_test_sessions.retain(|key| live(key));
+        self.session_owners.retain(|key, _| live(key));
         self.session_holds.prune(live);
         self.retired_capabilities.prune();
     }
@@ -4764,7 +4784,6 @@ impl McpGateway {
         client: &lr_config::Client,
         allowed_servers: &[String],
     ) -> AppResult<()> {
-        self.check_session_owner(session_key, &client.id).await?;
         let session = self
             .get_or_create_session(session_key, &client.id, allowed_servers.to_vec(), vec![])
             .await?;

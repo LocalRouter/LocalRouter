@@ -156,12 +156,9 @@ impl McpGateway {
         };
         // Held before the request: the first update may precede its answer
         let hold = ListenHold::new(self, session, server_id, uri).await;
-        let request = JsonRpcRequest::new(
-            Some(json!(format!("_listen_{}", hold.uri))),
-            "resources/subscribe".to_string(),
-            Some(json!({ "uri": hold.uri })),
-        );
-        let response = transports.send_request(&hold.server_id, request).await?;
+        let response = transports
+            .send_request(&hold.server_id, subscribe_request(&hold.uri))
+            .await?;
         Ok(response.error.is_none().then_some(hold))
     }
 
@@ -199,5 +196,23 @@ impl McpGateway {
         if let Err(e) = transports.send_request(&server_id, request).await {
             tracing::debug!("Unsubscribing {uri} on {server_id} after a listen stream: {e}");
         }
+        // A stream opened in its place may have subscribed before this ended
+        // the subscription
+        if session.read().await.holds_resource(&server_id, &uri) {
+            if let Err(e) = transports
+                .send_request(&server_id, subscribe_request(&uri))
+                .await
+            {
+                tracing::warn!("Subscribing to {uri} again on {server_id}: {e}");
+            }
+        }
     }
+}
+
+fn subscribe_request(uri: &str) -> JsonRpcRequest {
+    JsonRpcRequest::new(
+        Some(json!(format!("_listen_{uri}"))),
+        "resources/subscribe".to_string(),
+        Some(json!({ "uri": uri })),
+    )
 }

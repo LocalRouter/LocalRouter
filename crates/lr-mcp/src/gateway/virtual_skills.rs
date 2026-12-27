@@ -166,6 +166,21 @@ impl VirtualMcpServer for SkillsVirtualServer {
         VirtualFirewallResult::Standard(access_control::check_needs_approval(&ctx))
     }
 
+    fn name_what_is_asked(&self, arguments: &mut Value) {
+        let Some(asked) = extract_skill_name_from_arguments(Some(arguments)) else {
+            return;
+        };
+        let Some((skill, _)) = self.skill_manager.resolve(&asked) else {
+            return;
+        };
+        let key = if arguments.get("name").is_some() {
+            "name"
+        } else {
+            "skill"
+        };
+        arguments[key] = Value::String(skill.metadata.name);
+    }
+
     async fn handle_tool_call(
         &self,
         state: Box<dyn VirtualSessionState>,
@@ -357,6 +372,25 @@ mod tests {
             check(PermissionState::Allow, PermissionState::Ask, "write_notes"),
             FirewallCheckResult::Allow
         );
+
+        // The popup names the skill that will be read
+        for (mut shown, expected) in [
+            (
+                serde_json::json!({ "name": "deploy_prod", "path": "a" }),
+                serde_json::json!({ "name": "deploy-prod", "path": "a" }),
+            ),
+            (
+                serde_json::json!({ "skill": "Deploy-Prod" }),
+                serde_json::json!({ "skill": "deploy-prod" }),
+            ),
+            (
+                serde_json::json!({ "name": "unrelated" }),
+                serde_json::json!({ "name": "unrelated" }),
+            ),
+        ] {
+            vs.name_what_is_asked(&mut shown);
+            assert_eq!(shown, expected);
+        }
     }
 
     /// Response indexing is on by default; it must not shorten the skill
