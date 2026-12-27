@@ -15,7 +15,8 @@ fn secret() -> String {
 
 type Seen = Arc<std::sync::Mutex<Vec<String>>>;
 
-/// Every JSON content route behind the boundary. The endpoint records the
+/// Every JSON content route behind the ingress policy gate and the boundary,
+/// in the order the server runs them. The endpoint records the
 /// body it receives and echoes it back as JSON; `/v1/audio/speech` answers
 /// with audio bytes that contain the received text.
 fn app(
@@ -61,6 +62,8 @@ fn app(
     ] {
         router = router.route(path, post(echo.clone()));
     }
+    let gate_state = state.clone();
+    let gate_owner = owner.clone();
     router
         .route("/v1/audio/speech", post(speech))
         .layer(axum::middleware::from_fn_with_state(
@@ -75,11 +78,49 @@ fn app(
                 }
             },
         ))
+        .layer(axum::middleware::from_fn(
+            move |request: Request, next: Next| {
+                let gate =
+                    crate::privacy::check_ingress(&gate_state, &gate_owner, request.uri().path());
+                async move {
+                    match gate {
+                        Ok(()) => next.run(request).await,
+                        Err(error) => error.into_response(),
+                    }
+                }
+            },
+        ))
         .layer(Extension(AuthContext {
             api_key_id: owner,
             credential_scope: None,
             model_selection: None,
         }))
+}
+
+/// Redact refuses only the routes nothing masks.
+#[tokio::test]
+async fn redact_admits_every_masked_route_and_refuses_the_others() {
+    let root = tempfile::tempdir().unwrap();
+    let state = boundary_tests::state(root.path());
+    let owner = state.config_manager.get().clients[0].id.clone();
+    for path in [
+        "/v1/audio/speech",
+        "/v1/audio/transcriptions",
+        "/v1/audio/translations",
+        "/v1/images/generations",
+        "/v1/images/edits",
+        "/v1/videos",
+        "/videos/abc/content",
+    ] {
+        assert!(
+            crate::privacy::check_ingress(&state, &owner, path).is_ok(),
+            "{path}"
+        );
+    }
+    for path in ["/v1/realtime", "/realtime", "/v1/batches", "/batches/abc"] {
+        let error = crate::privacy::check_ingress(&state, &owner, path).unwrap_err();
+        assert_eq!(error.status, 403, "{path}");
+    }
 }
 
 /// One request per route, with the secret in the field that carries the

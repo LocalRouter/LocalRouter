@@ -13,13 +13,11 @@ pub fn check_ingress(state: &AppState, client_id: &str, path: &str) -> ApiResult
         .and_then(|c| c.secret_scanning.action.as_ref())
         .unwrap_or(&config.secret_scanning.action);
     if *action == lr_config::SecretScanAction::Redact {
+        // The routes Secret Scan cannot mask: a socket, and files of many
+        // requests. Every other route's text is masked behind this gate
+        // (`secret_placeholders`, `content_scan`).
         let text_path = path.strip_prefix("/v1").unwrap_or(path);
-        if text_path.contains("/audio")
-            || text_path.contains("/images")
-            || text_path.contains("/realtime")
-            || text_path.contains("/videos")
-            || text_path.contains("/batches")
-        {
+        if text_path.contains("/realtime") || text_path.contains("/batches") {
             return Err(ApiErrorResponse::forbidden(
                 "This endpoint has no verified restorable-secret mapping",
             ));
