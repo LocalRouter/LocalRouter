@@ -50,9 +50,9 @@ This provides cost control through human oversight.
 
 <!-- @entry policy-per-mcp -->
 
-Per-MCP-server policies trigger approval for tool calls targeting specific MCP servers. This is useful for servers that perform sensitive operations (file system access, database writes, API calls).
+Per-MCP-server policies trigger approval for tool calls, resource reads and prompts of specific MCP servers. This is useful for servers that perform sensitive operations (file system access, database writes, API calls).
 
-Each tool invocation on the protected server requires explicit user approval.
+Each of these on the protected server requires explicit user approval.
 
 <!-- @entry policy-per-skill -->
 
