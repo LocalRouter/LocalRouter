@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
+use std::time::{Duration, SystemTime};
 
 use chrono::Utc;
 use lr_control::ClientError;
@@ -66,8 +67,10 @@ pub struct ProblemCard {
     pub server: String,
     /// What is wrong. Nothing is shown if it is empty.
     pub keys: Vec<String>,
-    /// Problems not among `keys` are solved. Otherwise they are unknown.
+    /// Problems not among `keys` are solved, except for those in `unknown`.
+    /// Otherwise nothing is known of them.
     pub complete: bool,
+    pub unknown: Vec<String>,
     /// The server cannot be reached.
     pub down: bool,
     pub title: String,
@@ -162,6 +165,16 @@ struct Item {
     error: Option<String>,
 }
 
+impl Health {
+    /// Providers and MCP servers with the keys of their problems.
+    fn items(&self) -> impl Iterator<Item = (String, &Item)> {
+        let providers = self.providers.iter().map(|item| ("provider", item));
+        let mcp_servers = self.mcp_servers.iter().map(|item| ("mcp", item));
+        let all = providers.chain(mcp_servers);
+        all.map(|(kind, (id, item))| (format!("{kind}/{id}"), item))
+    }
+}
+
 impl Item {
     fn is_problem(&self) -> bool {
         ["unhealthy", "degraded"].contains(&&*self.status)
@@ -180,13 +193,89 @@ impl Item {
     }
 }
 
-/// What is known of a connected server.
+/// The gateway of the server, among the keys of its problems.
+const GATEWAY: &str = "gateway";
+
+/// Whether something is down, for the notification about problems.
+#[derive(Debug, Default)]
+struct Verdict {
+    /// `None` until it is known for the first time.
+    down: Option<bool>,
+    /// Since when it looks different from that.
+    differs: Option<SystemTime>,
+    /// The last time it was down.
+    item: Item,
+}
+
+/// What is known of a server. Outlives its connections.
 #[derive(Debug, Default)]
 pub struct State {
-    pub health: Option<Health>,
+    health: Option<Health>,
+    /// A change counts once it lasted this long: a server that restarts or
+    /// connects anew is no news.
+    grace: Duration,
+    /// By the key of the problem.
+    verdicts: HashMap<String, Verdict>,
 }
 
 impl State {
+    pub fn new(grace: Duration) -> Self {
+        Self {
+            grace,
+            ..Default::default()
+        }
+    }
+
+    /// Decide what is down, now that it is `now`.
+    pub fn settle(&mut self, now: SystemTime) {
+        let Some(health) = &self.health else {
+            return;
+        };
+        let mut seen = vec![(GATEWAY.to_string(), Some(!health.server_running), None)];
+        for (key, item) in health.items() {
+            let down = match &*item.status {
+                // A stopped gateway checks nothing.
+                _ if !health.server_running => None,
+                "pending" => None,
+                status => Some(status == "unhealthy"),
+            };
+            seen.push((key, down, Some(item)));
+        }
+        if health.server_running {
+            self.verdicts
+                .retain(|key, _| seen.iter().any(|(seen, ..)| seen == key));
+        }
+        for (key, down, item) in seen {
+            let verdict = self.verdicts.entry(key).or_default();
+            let Some(down) = down else {
+                continue;
+            };
+            if let Some(item) = item.filter(|_| down) {
+                verdict.item = item.clone();
+            }
+            if verdict.down == Some(down) {
+                verdict.differs = None;
+                continue;
+            }
+            let since = *verdict.differs.get_or_insert(now);
+            // The clock may have been set back.
+            let lasted = now.duration_since(since).unwrap_or(self.grace);
+            if lasted >= self.grace || (verdict.down.is_none() && !down) {
+                (verdict.down, verdict.differs) = (Some(down), None);
+            }
+        }
+    }
+
+    /// How long until `settle` may decide something new.
+    pub fn settles_in(&self, now: SystemTime) -> Option<Duration> {
+        let differs = self.verdicts.values().filter_map(|v| v.differs);
+        let left = differs.map(|since| {
+            let lasted = now.duration_since(since).unwrap_or(self.grace);
+            self.grace.saturating_sub(lasted)
+        });
+        left.min()
+    }
+
     /// While something is checked again, what was known of it still counts.
     pub fn update(&mut self, mut health: Health) {
         if let Some(old) = &self.health {
@@ -254,6 +343,7 @@ pub fn unreachable(entry: &ServerEntry, error: &ClientError) -> ProblemCard {
         server: lost.id,
         keys: vec!["down".into()],
         complete: false,
+        unknown: vec![],
         down: true,
         title: format!("{}: {}", lost.name, lower_first(&lost.text)),
         text: lost.lines[0].clone(),
@@ -271,54 +361,57 @@ pub fn problems(entry: &ServerEntry, state: &State) -> ProblemCard {
             ..Default::default()
         };
     };
-    if !health.server_running {
+    let items = || state.verdicts.iter().filter(|(key, _)| *key != GATEWAY);
+    let is_down = |verdict: &Verdict| verdict.down == Some(true);
+    if state.verdicts.get(GATEWAY).is_some_and(is_down) {
         let error = health.server_error.as_deref().map(first_line);
         let error = error.filter(|error| !error.is_empty());
         return ProblemCard {
             server,
-            keys: vec!["gateway".into()],
+            keys: vec![GATEWAY.into()],
+            complete: true,
+            unknown: sorted(items().map(|(key, _)| key.clone())),
             title: format!("{}: gateway stopped", name(entry)),
             text: error.unwrap_or("Apps cannot use it").to_string(),
             ..Default::default()
         };
     }
-    let kinds = [
-        ("provider", &health.providers),
-        ("mcp", &health.mcp_servers),
-    ];
-    let all = kinds
-        .into_iter()
-        .flat_map(|(kind, items)| items.iter().map(move |(id, item)| (kind, id, item)));
-    let mut down: Vec<_> = all
-        .filter(|(_, _, item)| item.status == "unhealthy")
+    let mut down: Vec<(&String, &Item)> = items()
+        .filter(|(_, verdict)| is_down(verdict))
+        .map(|(key, verdict)| (key, &verdict.item))
         .collect();
-    down.sort_by_key(|(kind, id, item)| (&item.name, *kind, *id));
+    down.sort_by_key(|(key, item)| (&item.name, *key));
     let (title, text, lines) = match &*down {
         [] => Default::default(),
-        [(_, _, item)] => {
+        [(_, item)] => {
             let error = first_line(item.error.as_deref().unwrap_or_default());
             let title = format!("{}: {} is down", name(entry), item.name);
             (title, error.to_string(), vec![])
         }
         many => {
-            let names: Vec<_> = many.iter().map(|(_, _, item)| &*item.name).collect();
+            let names: Vec<_> = many.iter().map(|(_, item)| &*item.name).collect();
             let title = format!("{}: {} are down", name(entry), many.len());
-            let lines = limited(many.iter().map(|(_, _, item)| item.line()).collect());
+            let lines = limited(many.iter().map(|(_, item)| item.line()).collect());
             (title, names.join(", "), lines)
         }
     };
+    let unknown = items().filter(|(_, verdict)| verdict.down.is_none());
     ProblemCard {
         server,
-        keys: down
-            .iter()
-            .map(|(kind, id, _)| format!("{kind}/{id}"))
-            .collect(),
+        keys: down.iter().map(|(key, _)| key.to_string()).collect(),
         complete: true,
+        unknown: sorted(unknown.map(|(key, _)| key.clone())),
         down: false,
         title,
         text,
         lines,
     }
+}
+
+fn sorted(keys: impl Iterator<Item = String>) -> Vec<String> {
+    let mut keys: Vec<_> = keys.collect();
+    keys.sort();
+    keys
 }
 
 fn lower_first(text: &str) -> String {

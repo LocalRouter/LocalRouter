@@ -689,7 +689,7 @@ impl McpServerManager {
         Vec<crate::gateway::types::ServerFailure>,
     ) {
         use crate::gateway::types::ServerFailure;
-        use crate::transport::SessionTransportSet;
+        use crate::transport::session_transport_set::{SessionTransportSet, CONNECTING};
 
         let transport_set = SessionTransportSet::new();
         self.session_failures
@@ -710,10 +710,9 @@ impl McpServerManager {
                 let error = error.map(str::to_string).or_else(|| {
                     sessions.iter().find_map(|entry| {
                         entry.value().upgrade().and_then(|state| {
-                            state
-                                .read()
-                                .get(id)
-                                .and_then(|methods| methods.values().next().cloned())
+                            let state = state.read();
+                            let mut errors = state.get(id)?.values();
+                            errors.find(|error| *error != CONNECTING).cloned()
                         })
                     })
                 });
@@ -726,11 +725,7 @@ impl McpServerManager {
             }
         }));
         for id in server_ids {
-            transport_set.record_failure(
-                id,
-                "_connect",
-                "MCP connection is still initializing; client tools are not ready yet",
-            );
+            transport_set.record_connecting(id);
         }
         let mut failures = Vec::new();
 
@@ -1810,15 +1805,22 @@ mod tests {
             .create_transports(std::slice::from_ref(&id), std::time::Duration::from_secs(2))
             .await;
         assert!(failures.is_empty());
-        assert_eq!(
-            cache.get().mcp_servers[&id].status,
-            ItemHealthStatus::Unhealthy
-        );
-        // Creating a socket is not readiness; complete this client's handshake.
+        // Creating a socket is not readiness, and no failure either.
+        assert!(cache.get().mcp_servers.is_empty());
+        assert!(transports.failures.read()[&id].contains_key("_connect"));
+        // Nor is another client that still connects.
+        let (connecting, _) = manager
+            .create_transports(std::slice::from_ref(&id), std::time::Duration::from_secs(2))
+            .await;
         transports
             .send_request(&id, JsonRpcRequest::with_id(0, "initialize".into(), None))
             .await
             .unwrap();
+        assert_eq!(
+            cache.get().mcp_servers[&id].status,
+            ItemHealthStatus::Healthy
+        );
+        connecting.close_all().await;
         broken.store(true, std::sync::atomic::Ordering::Relaxed);
         let request = JsonRpcRequest::with_id(1, "tools/list".into(), None);
         assert!(transports.send_request(&id, request.clone()).await.is_err());

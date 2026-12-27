@@ -36,9 +36,10 @@ closed and after a restart of the phone.
   that is on. Android asks for it as long as the app keeps a connection. It says
   whether the server can be reached; expand it for details. Minimize this category
   in the system's settings if it is in the way; the others stay as they are.
-- **Problems**: appears when a provider or MCP server is down, the gateway stopped,
-  the server rejects the access token, or it could not be reached for a minute.
-  It goes away by itself once that is solved.
+- **Problems**: appears when a provider or MCP server is down, the gateway stopped
+  or the server could not be reached, for a minute, or at once when it rejects
+  the access token. It goes away by itself once that is solved. A problem that
+  returns within an hour makes no sound.
 - **Approvals**: each request is a notification of its own, with the main buttons
   of its dialog, such as **Deny Once** and **Allow Once**, and the icon and color
   of its type. So are notices, such as

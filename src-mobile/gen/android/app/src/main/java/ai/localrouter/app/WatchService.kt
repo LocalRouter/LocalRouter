@@ -17,7 +17,6 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.net.Uri
 import android.os.Build
-import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -56,6 +55,8 @@ class WatchService : Service() {
     private const val PROBLEM = 4
     /** After the phone is online again, for the servers to answer. */
     private const val SETTLE_MS = 30_000L
+    /** A problem that returns sooner after it was solved makes no sound. */
+    private const val QUIET_MS = 3_600_000L
     /** More swiped requests than this never wait at once. */
     private const val MAX_SWIPED = 100
     /** Long enough to ask the server for details and show them. */
@@ -121,6 +122,14 @@ class WatchService : Service() {
   private val swiped by lazy {
     LinkedHashSet(JSONArray(settings.getString("swiped", "[]")).strings())
   }
+  /**
+   * Tags of the problems the user was told of, and when each was solved, or 0
+   * while it lasts. Also kept over a restart of this process.
+   */
+  private val told by lazy {
+    val saved = JSONObject(settings.getString("told", "{}")!!)
+    saved.keys().asSequence().associateWithTo(HashMap()) { saved.getLong(it) }
+  }
   private val settings by lazy { getSharedPreferences("watch", MODE_PRIVATE) }
   /** Id of the notification that belongs to the service, or 0. */
   private var own = 0
@@ -146,8 +155,8 @@ class WatchService : Service() {
     super.onCreate()
     service = this
     createChannels()
-    // Left by a process that was killed. What still applies comes back, and
-    // problems would make a sound again.
+    // Left by a process that was killed. What still applies comes back, but for
+    // problems that takes a while.
     cancelAll(except = PROBLEM)
     // The system expects this soon.
     belong(STARTING, starting())
@@ -250,16 +259,42 @@ class WatchService : Service() {
     val server = card.getString("server")
     val all = "$server/problem/"
     val tags = card.getJSONArray("keys").strings().map { all + it }
-    if (card.getBoolean("complete")) {
-      val solved = swiped.filter { it.startsWith(all) && it !in tags }
-      if (solved.isNotEmpty()) rememberSwiped { removeAll(solved.toSet()) }
+    val unknown = card.getJSONArray("unknown").strings().map { all + it }
+    val solved = { tag: String ->
+      card.getBoolean("complete") && tag.startsWith(all) && tag !in tags && tag !in unknown
     }
-    if (tags.all { it in swiped }) {
+    if (swiped.any(solved)) rememberSwiped { removeAll(solved) }
+    val over = told.filter { it.value == 0L && solved(it.key) }.keys.toList()
+    if (over.isNotEmpty()) rememberTold { over.forEach { put(it, System.currentTimeMillis()) } }
+
+    if (tags.any { it !in swiped }) {
+      // Without a network it is the phone that is away.
+      if (card.getBoolean("down") && !network.online) return
+      updates.post(all) {
+        var quiet = false
+        rememberTold {
+          quiet = keys.containsAll(tags)
+          tags.forEach { put(it, 0) }
+        }
+        notifications.notify(server, PROBLEM, problem(card, tags, quiet))
+      }
+    } else if (over.isNotEmpty() || lasting(server).all { it in swiped }) {
+      // Otherwise it still says what is not known to be solved.
       updates.drop(all)
       notifications.cancel(server, PROBLEM)
-    } else if (!card.getBoolean("down") || network.online) {
-      updates.post(all) { notifications.notify(server, PROBLEM, problem(card, tags)) }
     }
+  }
+
+  /** The problems of a server the user was told of and that are not solved. */
+  private fun lasting(server: String) =
+    told.filter { it.key.startsWith("$server/problem/") && it.value == 0L }.keys
+
+  /** What was solved a while ago is news when it returns. */
+  private fun rememberTold(change: HashMap<String, Long>.() -> Unit) {
+    val old = System.currentTimeMillis() - QUIET_MS
+    told.values.removeAll { it != 0L && it < old }
+    told.change()
+    settings.edit().putString("told", JSONObject(told as Map<*, *>).toString()).apply()
   }
 
   private fun rememberSwiped(change: LinkedHashSet<String>.() -> Unit) {
@@ -278,6 +313,7 @@ class WatchService : Service() {
       if (idOf(id) != own) notifications.cancel(idOf(id))
     }
     problems.keys.retainAll(ids.toSet())
+    rememberTold { keys.removeAll { it.substringBefore("/problem/") !in ids } }
     for (shown in notifications.activeNotifications) {
       if (shown.id == PROBLEM && shown.tag !in ids) {
         updates.drop("${shown.tag}/problem/")
@@ -392,19 +428,15 @@ class WatchService : Service() {
     return builder.build()
   }
 
-  private fun problem(card: JSONObject, tags: List<String>): Notification {
+  private fun problem(card: JSONObject, tags: List<String>, quiet: Boolean): Notification {
     val server = card.getString("server")
     val text = card.getString("text")
     val lines = card.getJSONArray("lines").strings().ifEmpty { listOf(text) }
     val look =
       if (card.getBoolean("down")) Look(R.drawable.ic_down, 0xFFEF4444)
       else Look(R.drawable.ic_problem, 0xFFF59E0B)
-    val shown =
-      notifications.activeNotifications
-        .find { it.id == PROBLEM && it.tag == server }
-        ?.notification?.extras?.getStringArray(EXTRA_TAGS).orEmpty().toSet()
-    // Those that are only unknown for now are not new when they return.
-    val known = if (card.getBoolean("complete")) tags else tags + shown
+    // Swiping it away also counts for those that are only unknown for now.
+    val lasting = lasting(server)
     return NotificationCompat.Builder(this, PROBLEM_CHANNEL)
       .setSmallIcon(look.icon)
       .setLargeIcon(picture(look))
@@ -415,12 +447,9 @@ class WatchService : Service() {
       .setContentIntent(open(server))
       .setDeleteIntent(
         send(ACTION_SWIPED, server, "$server/problem") {
-          putExtra(EXTRA_TAGS, known.toTypedArray())
+          putExtra(EXTRA_TAGS, lasting.toTypedArray())
         })
-      .addExtras(Bundle().apply { putStringArray(EXTRA_TAGS, known.toTypedArray()) })
-      // Again for one that is new.
-      .setOnlyAlertOnce(shown.containsAll(tags))
-      .setSilent(isAppOnScreen())
+      .setSilent(quiet || isAppOnScreen())
       .setCategory(NotificationCompat.CATEGORY_ERROR)
       .setGroup("$server/problem")
       .build()

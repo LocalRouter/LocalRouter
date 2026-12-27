@@ -11,7 +11,7 @@ mod tests;
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use lr_control::{Client, ClientError, EventOptions, InvokeError, Target};
 use lr_control::{HEARTBEAT_EVENT, RESYNC_EVENT};
@@ -46,7 +46,8 @@ const EVENTS: EventOptions = EventOptions {
 
 /// Pause before reconnecting, doubled up to the second value.
 const RETRY: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(120));
-/// A server that is away for less long is not worth an interruption.
+/// What is down for less long is not worth an interruption.
+#[cfg_attr(not(target_os = "android"), expect(dead_code))]
 const GRACE: Duration = Duration::from_secs(60);
 /// The built-in server may just be starting.
 const BUILTIN_PATIENCE: u32 = 4;
@@ -75,6 +76,7 @@ pub struct Watcher {
     open: Open,
     /// How to enter the built-in server now.
     builtin: fn() -> Result<Target, ClientError>,
+    grace: Duration,
     servers: Mutex<HashMap<String, Watched>>,
     approvals: Mutex<HashMap<Key, Shown>>,
     /// The server the app controls.
@@ -118,12 +120,14 @@ impl Watcher {
         board: Box<dyn Board>,
         open: Open,
         builtin: fn() -> Result<Target, ClientError>,
+        grace: Duration,
     ) -> Arc<Self> {
         Arc::new(Self {
             runtime,
             board,
             open,
             builtin,
+            grace,
             servers: Mutex::default(),
             approvals: Mutex::default(),
             active: Mutex::default(),
@@ -141,7 +145,8 @@ impl Watcher {
             let dir = lr_utils::paths::config_dir().expect("the app has a data folder");
             ServerStore::open(&dir)
         };
-        Self::new(runtime, board, Box::new(open), crate::backend::local_target)
+        let builtin = crate::backend::local_target;
+        Self::new(runtime, board, Box::new(open), builtin, GRACE)
     }
 
     /// Watch the servers that are on now, and only those. Call it on the
@@ -208,10 +213,11 @@ impl Watcher {
         let mut pause = RETRY.0;
         let mut failures = 0;
         let mut lost_at = Instant::now();
+        let mut state = State::new(self.grace);
         loop {
             let mut attached = false;
             let error = tokio::select! {
-                error = self.follow(&server, &mut attached) => error,
+                error = self.follow(&server, &mut state, &mut attached) => error,
                 () = self.anew.notified(), if entry.kind == ServerKind::Remote => {
                     // The new network may take a moment.
                     tokio::time::sleep(RETRY.0).await;
@@ -235,7 +241,7 @@ impl Watcher {
                 if for_good {
                     pause = RETRY.1;
                 }
-                if for_good || lost_at.elapsed() >= GRACE {
+                if for_good || lost_at.elapsed() >= self.grace {
                     self.show_problems(cards::unreachable(entry, &error));
                 }
             }
@@ -257,7 +263,7 @@ impl Watcher {
     }
 
     /// Show what happens on the server until the connection breaks.
-    async fn follow(&self, server: &Server, attached: &mut bool) -> ClientError {
+    async fn follow(&self, server: &Server, state: &mut State, attached: &mut bool) -> ClientError {
         let client = match self.connect(server).await {
             Ok(client) => client,
             Err(e) => return e,
@@ -271,9 +277,11 @@ impl Watcher {
             }
         });
         let show = async {
-            let mut state = State::default();
             loop {
-                let next = self.next_expiry(&server.entry.id);
+                let expiry = self.next_expiry(&server.entry.id);
+                let settled = state.settles_in(SystemTime::now());
+                let settled = settled.map(|left| Instant::now() + left);
+                let next = expiry.into_iter().chain(settled).min();
                 let event = tokio::select! {
                     event = rx.recv() => match event {
                         Some(event) => event,
@@ -282,7 +290,7 @@ impl Watcher {
                     },
                     () = sleep_until(next) => {
                         self.drop_expired();
-                        self.show_connected(server, &state);
+                        self.show_connected(server, state);
                         continue;
                     }
                 };
@@ -290,21 +298,14 @@ impl Watcher {
                 *attached = true;
                 if load {
                     self.board.show(Message::Busy);
-                    self.load(&client, server, &mut state).await;
+                    self.load(&client, server, state).await;
                 } else if event.event != HEARTBEAT_EVENT {
                     self.board.show(Message::Busy);
-                    self.event(
-                        &client,
-                        server,
-                        &mut state,
-                        &event.event,
-                        event.payload.get(),
-                    )
-                    .await;
-                } else {
-                    continue;
+                    self.event(&client, server, state, &event.event, event.payload.get())
+                        .await;
                 }
-                self.show_connected(server, &state);
+                // Also with a heartbeat: while the phone sleeps, no timer runs.
+                self.show_connected(server, state);
             }
         };
         tokio::select! {
@@ -480,7 +481,8 @@ impl Watcher {
         self.board.show(Message::Problems(card));
     }
 
-    fn show_connected(&self, server: &Server, state: &State) {
+    fn show_connected(&self, server: &Server, state: &mut State) {
+        state.settle(SystemTime::now());
         self.show_problems(cards::problems(&server.entry, state));
         let waiting = {
             let approvals = self.approvals.lock();

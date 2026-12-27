@@ -115,10 +115,10 @@ impl Phone {
         let (tx, messages) = mpsc::unbounded_channel();
         let path = dir.path().to_path_buf();
         let open: Open = Box::new(move || test_store(&path));
+        let builtin = || Err(ClientError::Unreachable("it is starting".into()));
+        let screen = Box::new(Screen(tx));
         Self {
-            watcher: Watcher::new(Handle::current(), Box::new(Screen(tx)), open, || {
-                Err(ClientError::Unreachable("it is starting".into()))
-            }),
+            watcher: Watcher::new(Handle::current(), screen, open, builtin, GRACE),
             messages,
             dir,
         }
@@ -216,6 +216,8 @@ fn health(error: Option<&str>) -> Value {
     })
 }
 
+/// For `Phone`.
+const GRACE: Duration = Duration::from_millis(500);
 const FINE: &str = "Connected · 1 provider · 1 MCP server";
 
 #[tokio::test]
@@ -232,6 +234,17 @@ async fn the_state_of_a_server_is_followed() {
     // Shown once, however often it is said.
     fake.emit(HEALTH_CHANGED, health(None));
     fake.emit(HEALTH_CHANGED, health(Some("timeout\nmore")));
+    // The one that is always shown stays as calm as it was.
+    let card = phone
+        .next("what is down", |message| match message {
+            Message::Server(card) if !card.lines.is_empty() => Some(card.clone()),
+            Message::Problems(_) => panic!("too soon"),
+            _ => None,
+        })
+        .await;
+    assert_eq!((&*card.text, card.tone), (FINE, Tone::Ok));
+    assert_eq!(card.lines, ["GitHub: down – timeout"]);
+    // Nothing else has to happen for it to become a problem.
     let problem = phone.problems().await;
     assert_eq!(problem.title, "Home: GitHub is down");
     assert_eq!(problem.text, "timeout");
@@ -239,10 +252,6 @@ async fn the_state_of_a_server_is_followed() {
         (problem.keys, problem.complete),
         (vec!["mcp/gh".to_string()], true)
     );
-    // The one that is always shown stays as calm as it was.
-    let card = phone.state(FINE).await;
-    assert_eq!(card.tone, Tone::Ok);
-    assert_eq!(card.lines, ["GitHub: down – timeout"]);
 
     // Checking it again solves nothing.
     let mut again = health(None);
@@ -251,9 +260,9 @@ async fn the_state_of_a_server_is_followed() {
 
     // What was missed is asked for.
     fake.emit(RESYNC_EVENT, Value::Null);
+    phone.state(FINE).await;
     let solved = phone.problems().await;
     assert!(solved.keys.is_empty() && solved.complete);
-    phone.state(FINE).await;
 
     // A connection that breaks and comes back says nothing.
     fake.events.send(None).unwrap();
@@ -462,9 +471,8 @@ async fn a_notice_is_dismissed_and_a_question_cancelled() {
 fn every_kind_of_request_says_what_it_is_about() {
     let dir = tempfile::tempdir().unwrap();
     let entry = test_store(dir.path()).builtin();
-    let state = State {
-        health: serde_json::from_value(health(None)).unwrap(),
-    };
+    let mut state = State::default();
+    state.update(serde_json::from_value(health(None)).unwrap());
     let request = |kind, notify_only| ApprovalRequest {
         kind,
         request_id: "1".into(),
@@ -594,8 +602,12 @@ fn every_kind_of_request_has_an_icon() {
 fn a_state_names_what_is_down_first() {
     let dir = tempfile::tempdir().unwrap();
     let entry = test_store(dir.path()).builtin();
-    let state = |health: Value| State {
-        health: serde_json::from_value(health).unwrap(),
+    // Without a grace period.
+    let state = |health: Value| {
+        let mut state = State::default();
+        state.update(serde_json::from_value(health).unwrap());
+        state.settle(SystemTime::now());
+        state
     };
     let item = |name: &str, status: &str| json!({ "name": name, "status": status });
     let mut providers = json!({
@@ -610,6 +622,7 @@ fn a_state_names_what_is_down_first() {
     let problem = problems(&entry, &state(mixed));
     assert_eq!(problem.title, "This phone: 2 are down");
     assert_eq!(problem.keys, ["provider/b", "provider/c"]);
+    assert_eq!(problem.unknown, ["provider/new"]);
     assert_eq!((&*problem.text, problem.lines.len()), ("B, C", 2));
 
     for i in 0..5 {
@@ -622,11 +635,90 @@ fn a_state_names_what_is_down_first() {
     let stopped = json!({ "server_running": false, "server_error": "port in use" });
     let problem = problems(&entry, &state(stopped.clone()));
     assert_eq!(problem.title, "This phone: gateway stopped");
-    assert_eq!((&*problem.text, problem.complete), ("port in use", false));
+    assert_eq!((&*problem.text, problem.complete), ("port in use", true));
     let card = connected(&entry, &state(stopped), 0);
     assert_eq!((&*card.text, card.tone), ("Gateway stopped", Tone::Problem));
     assert_eq!(card.lines, ["port in use"]);
     assert_eq!(connected(&entry, &State::default(), 0).text, "Connected");
+}
+
+#[test]
+fn only_what_lasts_is_a_problem() {
+    let dir = tempfile::tempdir().unwrap();
+    let entry = test_store(dir.path()).builtin();
+    let start = SystemTime::now();
+    let at = |seconds| start + Duration::from_secs(seconds);
+    let mut state = State::new(Duration::from_secs(60));
+    let mut keys = |seconds, health: Value| {
+        state.update(serde_json::from_value(health).unwrap());
+        state.settle(at(seconds));
+        let card = problems(&entry, &state);
+        assert!(card.complete);
+        (card.keys, card.unknown, state.settles_in(at(seconds)))
+    };
+    let known = |keys: &[&str]| keys.iter().map(|key| key.to_string()).collect::<Vec<_>>();
+    let left = |seconds| Some(Duration::from_secs(seconds));
+    let gone = || health(Some("gone"));
+    let pending = || {
+        let mut health = health(None);
+        health["mcp_servers"]["gh"]["status"] = json!("pending");
+        health
+    };
+    let stopped = || json!({ "server_running": false });
+    let nothing = known(&[]);
+    let gh = known(&["mcp/gh"]);
+
+    assert_eq!(keys(0, pending()), (nothing.clone(), gh.clone(), None));
+    assert_eq!(keys(1, gone()), (nothing.clone(), gh.clone(), left(60)));
+    // A client that connects is no problem, also if it does so often.
+    assert_eq!(
+        keys(2, health(None)),
+        (nothing.clone(), nothing.clone(), None)
+    );
+    assert_eq!(keys(50, gone()).2, left(60));
+    assert_eq!(keys(51, health(None)).2, None);
+    assert_eq!(keys(100, gone()).2, left(60));
+    // It is still the same one while it is checked again.
+    assert_eq!(keys(130, pending()).2, left(30));
+    assert_eq!(keys(160, gone()), (gh.clone(), nothing.clone(), None));
+    // Nor is it solved by a good moment.
+    assert_eq!(
+        keys(200, health(None)),
+        (gh.clone(), nothing.clone(), left(60))
+    );
+    assert_eq!(keys(201, gone()), (gh.clone(), nothing.clone(), None));
+    // A gateway that restarts changes nothing either.
+    assert_eq!(keys(300, stopped()).2, left(60));
+    assert_eq!(keys(310, gone()), (gh.clone(), nothing.clone(), None));
+    assert_eq!(keys(400, health(None)).0, gh);
+    assert_eq!(
+        keys(460, health(None)),
+        (nothing.clone(), nothing.clone(), None)
+    );
+    // A server that was removed is no problem.
+    assert_eq!(keys(500, gone()).2, left(60));
+    let without = json!({ "server_running": true });
+    assert_eq!(keys(501, without), (nothing.clone(), nothing, None));
+}
+
+#[tokio::test]
+async fn a_problem_outlives_the_connection() {
+    let (fake, url) = Fake::start().await;
+    fake.set("get_health_cache", Ok(health(Some("timeout"))));
+    let mut phone = Phone::new();
+    phone.add("Home", &url);
+    assert_eq!(phone.problems().await.unknown, ["mcp/gh"]);
+    assert_eq!(phone.problems().await.keys, ["mcp/gh"]);
+    // Right after a restart the server has not checked anything yet.
+    let mut fresh = health(None);
+    fresh["mcp_servers"]["gh"]["status"] = json!("pending");
+    fake.set("get_health_cache", Ok(fresh));
+    fake.events.send(None).unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    while let Ok(message) = phone.messages.try_recv() {
+        assert_eq!(message, Message::Busy);
+    }
+    assert!(fake.asked("get_health_cache").len() > 1);
 }
 
 #[test]

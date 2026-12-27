@@ -24,6 +24,11 @@ pub(crate) type SessionFailures = parking_lot::RwLock<
 
 type FailureCallback = Arc<dyn Fn(&str, Option<&str>) + Send + Sync>;
 
+/// Holds for every server of a new session at first, so it says nothing about
+/// their health.
+pub(crate) const CONNECTING: &str =
+    "MCP connection is still initializing; client tools are not ready yet";
+
 pub struct SessionTransportSet {
     pub(crate) failures: Arc<SessionFailures>,
     failure_callback: parking_lot::RwLock<Option<FailureCallback>>,
@@ -64,6 +69,13 @@ impl SessionTransportSet {
 
     pub(crate) fn set_failure_callback(&self, callback: FailureCallback) {
         *self.failure_callback.write() = Some(callback);
+    }
+
+    /// The server cannot be used until it answered.
+    pub(crate) fn record_connecting(&self, server_id: &str) {
+        let mut failures = self.failures.write();
+        let methods = failures.entry(server_id.to_string()).or_default();
+        methods.insert("_connect".to_string(), CONNECTING.to_string());
     }
 
     pub(crate) fn record_failure(&self, server_id: &str, method: &str, error: &str) {
