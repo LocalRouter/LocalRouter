@@ -123,13 +123,33 @@ pub async fn get_server_config(
     })
 }
 
+/// Refuse a port the gateway cannot listen on. The control API usually shares
+/// it, so a UI that saved one from elsewhere could not take it back. An
+/// address this machine does not have is accepted: it may join that network
+/// later.
+fn check_new_port(server: &lr_config::ServerConfig) -> Result<(), String> {
+    let mut held = Vec::new();
+    for ip in server.listen_ips().unwrap_or_default() {
+        match std::net::TcpListener::bind((ip, server.port)) {
+            Ok(listener) => held.push(listener),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => {}
+            Err(e) => {
+                return Err(
+                    lr_server::ServerBindError::new(&ip.to_string(), server.port, &e).to_string(),
+                )
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Update server configuration
 ///
 /// # Arguments
 /// * `host` - Replace the selection with a single host.
 /// * `listen_hosts` - Addresses to listen on, with loopback preferred as the primary address.
 /// * `tls` - Inbound HTTPS certificate and plaintext policy.
-/// * `port` - Port number to listen on
+/// * `port` - Port number to listen on. A new one must be free.
 /// * `enable_cors` - Whether to enable CORS
 /// * `max_request_body_bytes` - Native API request-body limit in bytes
 ///   (1 MiB to 256 MiB; validated)
@@ -178,6 +198,17 @@ pub async fn update_server_config(
             .await
             .map_err(|error| error.to_string())?
             .map_err(|error| format!("{error:#}"))?;
+    }
+
+    // With the port it has, the gateway itself is in the way.
+    let mut server = config_manager.get().server;
+    if let Some(port) = port.filter(|port| *port != server.port) {
+        server.port = port;
+        if let Some((host, additional_hosts)) = &selection {
+            server.host = host.clone();
+            server.additional_hosts = additional_hosts.clone();
+        }
+        check_new_port(&server)?;
     }
 
     config_manager
@@ -566,6 +597,7 @@ pub async fn create_test_client_for_strategy(
             cfg.clients.push(client);
         })
         .map_err(|e| e.to_string())?;
+    config_manager.save().await.map_err(|e| e.to_string())?;
 
     Ok(secret)
 }
@@ -2498,20 +2530,36 @@ pub async fn get_skill_files(
         category_map.insert(a.clone(), "asset".to_string());
     }
 
-    let mut files = Vec::new();
-    collect_skill_files_recursive(
-        &skill.skill_dir,
-        &skill.skill_dir,
-        &category_map,
-        &mut files,
-    );
+    let mut files = tokio::task::spawn_blocking(move || {
+        let mut files = Vec::new();
+        // A source folder may itself be linked from elsewhere.
+        if let Ok(root) = skill.skill_dir.canonicalize() {
+            collect_skill_files_recursive(
+                &skill.skill_dir,
+                &root,
+                &skill.skill_dir,
+                &category_map,
+                &mut files,
+            );
+        }
+        files
+    })
+    .await
+    .map_err(|e| e.to_string())?;
     files.sort_by(|a, b| a.name.cmp(&b.name));
 
     Ok(files)
 }
 
+/// More files than this of one skill are not listed
+const SKILL_FILES_MAX: usize = 2000;
+
+/// Collect the files below `current_dir`. What a link points to is shown only
+/// if it is a file of the skill, that is below `root`, the resolved
+/// `base_dir`; linked directories are left out.
 fn collect_skill_files_recursive(
     base_dir: &std::path::Path,
+    root: &std::path::Path,
     current_dir: &std::path::Path,
     category_map: &std::collections::HashMap<String, String>,
     files: &mut Vec<SkillFileInfo>,
@@ -2524,31 +2572,44 @@ fn collect_skill_files_recursive(
     entries.sort_by_key(|e| e.file_name());
 
     for entry in entries {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_skill_files_recursive(base_dir, &path, category_map, files);
-        } else if path.is_file() {
-            let relative = path
-                .strip_prefix(base_dir)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .to_string();
-
-            let preview = if is_text_file(&path) {
-                read_file_preview(&path)
-            } else {
-                None
-            };
-
-            let category = category_map.get(&relative).cloned().unwrap_or_default();
-
-            files.push(SkillFileInfo {
-                name: relative,
-                path: path.to_string_lossy().into_owned(),
-                category,
-                content_preview: preview,
-            });
+        if files.len() >= SKILL_FILES_MAX {
+            return;
         }
+        let path = entry.path();
+        // Does not follow links
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            collect_skill_files_recursive(base_dir, root, &path, category_map, files);
+            continue;
+        }
+        let Ok(resolved) = path.canonicalize() else {
+            continue;
+        };
+        if !resolved.is_file() || (file_type.is_symlink() && !resolved.starts_with(root)) {
+            continue;
+        }
+        let relative = path
+            .strip_prefix(base_dir)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .to_string();
+
+        let preview = if is_text_file(&path) {
+            read_file_preview(&resolved)
+        } else {
+            None
+        };
+
+        let category = category_map.get(&relative).cloned().unwrap_or_default();
+
+        files.push(SkillFileInfo {
+            name: relative,
+            path: path.to_string_lossy().into_owned(),
+            category,
+            content_preview: preview,
+        });
     }
 }
 
@@ -2566,9 +2627,26 @@ pub struct SkillFileInfo {
 const SKILL_FILE_PREVIEW_MAX_CHARS: usize = 200_000;
 
 fn read_file_preview(path: &std::path::Path) -> Option<String> {
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|content| truncate_file_preview(content, SKILL_FILE_PREVIEW_MAX_CHARS))
+    use std::io::Read;
+
+    // A character takes up to four bytes; one more shows that there is more.
+    let limit = 4 * (SKILL_FILE_PREVIEW_MAX_CHARS + 1);
+    let mut bytes = Vec::new();
+    let file = std::fs::File::open(path).ok()?;
+    file.take(limit as u64).read_to_end(&mut bytes).ok()?;
+    let cut = bytes.len() == limit;
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        // The limit may be in the middle of a character.
+        Err(e) if cut && e.utf8_error().error_len().is_none() => {
+            let valid = e.utf8_error().valid_up_to();
+            let mut bytes = e.into_bytes();
+            bytes.truncate(valid);
+            String::from_utf8(bytes).ok()?
+        }
+        Err(_) => return None,
+    };
+    Some(truncate_file_preview(text, SKILL_FILE_PREVIEW_MAX_CHARS))
 }
 
 fn truncate_file_preview(content: String, max_chars: usize) -> String {
@@ -3630,6 +3708,44 @@ pub async fn toggle_safety_model(
 // Provider Model Pull Commands
 // ============================================================================
 
+/// Report the progress of a pull, then with one event how it ended. A provider
+/// says "success" when it is done: without it the model is not there.
+async fn report_model_pull<S>(pull: lr_types::AppResult<S>, emit: impl Fn(&str, serde_json::Value))
+where
+    S: futures::Stream<Item = lr_types::AppResult<lr_providers::PullProgress>> + Unpin,
+{
+    use futures::StreamExt;
+
+    let run = async {
+        let mut stream = pull.map_err(|e| e.to_string())?;
+        while let Some(progress) = stream.next().await {
+            let progress = progress.map_err(|e| e.to_string())?;
+            emit(
+                "provider-model-pull-progress",
+                serde_json::json!({
+                    "status": progress.status,
+                    "total": progress.total,
+                    "completed": progress.completed,
+                }),
+            );
+            if progress.status == "success" {
+                return Ok(());
+            }
+        }
+        Err("The download ended before it was complete".to_string())
+    };
+    match run.await {
+        Ok(()) => emit("provider-model-pull-complete", serde_json::json!({})),
+        Err(error) => {
+            tracing::warn!("Model pull failed: {error}");
+            emit(
+                "provider-model-pull-failed",
+                serde_json::json!({ "error": error }),
+            );
+        }
+    }
+}
+
 /// Pull (download) a model through a provider that supports it.
 ///
 /// Supports any provider that implements `supports_pull()` (Ollama, LM Studio, LocalAI).
@@ -3642,8 +3758,6 @@ pub async fn pull_provider_model(
     app_handle: AppHandle,
     provider_registry: State<'_, Arc<ProviderRegistry>>,
 ) -> Result<(), String> {
-    use futures::StreamExt;
-
     let provider = provider_registry
         .get_provider(&provider_id)
         .ok_or_else(|| format!("Provider '{}' not found or disabled", provider_id))?;
@@ -3655,65 +3769,15 @@ pub async fn pull_provider_model(
         ));
     }
 
-    let model_name_clone = model_name.clone();
-    let provider_id_clone = provider_id.clone();
-
     // Spawn in background so the command returns immediately
     tokio::spawn(async move {
-        match provider.pull_model(&model_name_clone).await {
-            Ok(mut stream) => {
-                while let Some(result) = stream.next().await {
-                    match result {
-                        Ok(progress) => {
-                            let _ = app_handle.emit(
-                                "provider-model-pull-progress",
-                                serde_json::json!({
-                                    "provider_id": provider_id_clone,
-                                    "model_name": model_name_clone,
-                                    "status": progress.status,
-                                    "total": progress.total,
-                                    "completed": progress.completed,
-                                }),
-                            );
-
-                            // "success" status means the pull is complete
-                            if progress.status == "success" {
-                                let _ = app_handle.emit(
-                                    "provider-model-pull-complete",
-                                    serde_json::json!({
-                                        "provider_id": provider_id_clone,
-                                        "model_name": model_name_clone,
-                                    }),
-                                );
-                                return;
-                            }
-                        }
-                        Err(e) => {
-                            tracing::warn!("Pull progress error for '{}': {}", model_name_clone, e);
-                        }
-                    }
-                }
-
-                // Stream ended without explicit "success" — treat as complete
-                let _ = app_handle.emit(
-                    "provider-model-pull-complete",
-                    serde_json::json!({
-                        "provider_id": provider_id_clone,
-                        "model_name": model_name_clone,
-                    }),
-                );
-            }
-            Err(e) => {
-                let _ = app_handle.emit(
-                    "provider-model-pull-failed",
-                    serde_json::json!({
-                        "provider_id": provider_id_clone,
-                        "model_name": model_name_clone,
-                        "error": e.to_string(),
-                    }),
-                );
-            }
-        }
+        let emit = |event: &str, mut details: serde_json::Value| {
+            details["provider_id"] = provider_id.clone().into();
+            details["model_name"] = model_name.clone().into();
+            let _ = app_handle.emit(event, details);
+        };
+        let pull = provider.pull_model(&model_name).await;
+        report_model_pull(pull, emit).await;
     });
 
     Ok(())
@@ -3951,6 +4015,7 @@ pub async fn install_embedding_model(
         config_manager
             .update(|c| c.context_management.vector_search_enabled = true)
             .map_err(|e| e.to_string())?;
+        config_manager.save().await.map_err(|e| e.to_string())?;
     }
     context_mode_vs.set_embedding_service(Some(svc.clone()));
 
@@ -4759,6 +4824,123 @@ mod tests {
             truncate_file_preview("héllo world".into(), 5),
             "héllo\n... (truncated)"
         );
+    }
+
+    #[test]
+    fn a_preview_reads_no_more_than_it_shows() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        for (text, shown) in [
+            ("x".repeat(9), "x".repeat(9)),
+            (
+                "🌍".repeat(SKILL_FILE_PREVIEW_MAX_CHARS + 9),
+                "🌍".repeat(SKILL_FILE_PREVIEW_MAX_CHARS) + "\n... (truncated)",
+            ),
+            (
+                format!("x{}", "é".repeat(5 * SKILL_FILE_PREVIEW_MAX_CHARS)),
+                format!(
+                    "x{}\n... (truncated)",
+                    "é".repeat(SKILL_FILE_PREVIEW_MAX_CHARS - 1)
+                ),
+            ),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            assert!(read_file_preview(&file).unwrap() == shown);
+        }
+        std::fs::write(&file, b"a\xff").unwrap();
+        assert_eq!(read_file_preview(&file), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_files_of_the_skill_are_shown() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let skill = dir.path().join("skill");
+        let outside = dir.path().join("home");
+        std::fs::create_dir_all(skill.join("references")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+        std::fs::write(skill.join("references/real.md"), "real").unwrap();
+        symlink("references/real.md", skill.join("inside.md")).unwrap();
+        symlink(outside.join("secret.txt"), skill.join("outside.txt")).unwrap();
+        symlink(&outside, skill.join("references/home")).unwrap();
+        symlink(&skill, skill.join("references/again")).unwrap();
+        // The folder of the skill may be linked itself.
+        let linked = dir.path().join("linked");
+        symlink(&skill, &linked).unwrap();
+
+        for base in [skill, linked] {
+            let root = base.canonicalize().unwrap();
+            let categories = [("references/real.md".into(), "reference".into())].into();
+            let mut files = Vec::new();
+            collect_skill_files_recursive(&base, &root, &base, &categories, &mut files);
+            let shown = |f: &SkillFileInfo| (f.name.clone(), f.content_preview.clone().unwrap());
+            assert_eq!(
+                files.iter().map(shown).collect::<Vec<_>>(),
+                [
+                    ("inside.md".to_string(), "real".to_string()),
+                    ("references/real.md".to_string(), "real".to_string()),
+                ]
+            );
+            assert_eq!(files[1].category, "reference");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pull_succeeds_only_if_the_provider_says_so() {
+        use futures::StreamExt;
+        use lr_providers::PullProgress;
+        let step = |status: &str| {
+            Ok(PullProgress {
+                status: status.into(),
+                total: Some(2),
+                completed: Some(1),
+            })
+        };
+        let error = || Err(lr_types::AppError::Provider("disk full".into()));
+        let progress = "provider-model-pull-progress";
+        let failed = "provider-model-pull-failed";
+        let complete = "provider-model-pull-complete";
+        let ended = |items: Vec<_>| futures::stream::iter(items).boxed();
+        for (pull, events, reason) in [
+            (
+                Ok(ended(vec![step("downloading"), step("success")])),
+                vec![progress, progress, complete],
+                None,
+            ),
+            // A stream that ended may go on returning its error.
+            (
+                Ok(ended(vec![step("downloading")])
+                    .chain(futures::stream::repeat_with(error))
+                    .boxed()),
+                vec![progress, failed],
+                Some("disk full"),
+            ),
+            (
+                Ok(ended(vec![step("downloading")])),
+                vec![progress, failed],
+                Some("ended before"),
+            ),
+            (
+                error().map(|_| ended(vec![])),
+                vec![failed],
+                Some("disk full"),
+            ),
+        ] {
+            let seen = std::cell::RefCell::new(Vec::new());
+            report_model_pull(pull, |event, details| {
+                seen.borrow_mut().push((event.to_string(), details));
+            })
+            .await;
+            let seen = seen.into_inner();
+            let names: Vec<_> = seen.iter().map(|(event, _)| event.as_str()).collect();
+            assert_eq!(names, events);
+            if let Some(reason) = reason {
+                let error = seen.last().unwrap().1["error"].as_str().unwrap();
+                assert!(error.contains(reason), "{error}");
+            }
+        }
     }
 
     #[test]
