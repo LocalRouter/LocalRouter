@@ -78,6 +78,25 @@ fn client_binding(
     Ok((client, binding))
 }
 
+/// Save whether a client's listener is to stay off. Done before the listener
+/// is touched: every change of a client starts the listeners the settings ask
+/// for.
+async fn set_paused(
+    config_manager: &ConfigManager,
+    client_id: &str,
+    paused: bool,
+) -> Result<(), String> {
+    config_manager
+        .update(|cfg| {
+            let client = cfg.clients.iter_mut().find(|c| c.id == client_id);
+            if let Some(binding) = client.and_then(|c| c.reverse_proxy.as_mut()) {
+                binding.paused = paused;
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    config_manager.save().await.map_err(|e| e.to_string())
+}
+
 /// Build the relocation plan for a client's binding.
 fn plan_for_client(
     client: &lr_config::Client,
@@ -139,7 +158,7 @@ pub async fn get_client_reverse_proxy_setup(
             .as_deref()
             .and_then(reverse_setup::provider_key_for_template)
             .map(str::to_string),
-        provider_instance: binding.provider_instance.clone(),
+        provider_instance: reverse_setup::instance_to_move(&config_manager.get(), &client),
         listen_host: binding.listen_host.clone(),
         listen_port: binding.listen_port,
         upstream_url: binding.upstream_base().to_string(),
@@ -229,18 +248,11 @@ pub(crate) async fn retarget_provider(
     let new_base = retarget_base_url(&current, new_port);
     values.insert("base_url".to_string(), new_base.clone());
 
-    // Keep the in-memory provider's API key: the registry rebuilds the instance
-    // from this map, and the key lives in the keychain, not in the config file.
-    if !values.contains_key("api_key") {
-        if let Ok(Some(key)) = lr_providers::key_storage::get_provider_key(instance_name) {
-            values.insert("api_key".to_string(), key);
-        }
-    }
-
-    let provider_type = serde_json::to_value(provider.provider_type)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_string))
-        .ok_or_else(|| "Unsupported provider type".to_string())?;
+    // The registry rebuilds the instance from this map, and its secrets live
+    // in the keychain, not in the config file.
+    lr_providers::key_storage::add_stored_secrets(instance_name, &mut values)
+        .map_err(|e| e.to_string())?;
+    let provider_type = provider.provider_type.factory_id().to_string();
 
     registry
         .update_provider(instance_name.to_string(), provider_type, values)
@@ -294,8 +306,8 @@ pub async fn configure_client_reverse_proxy(
     // 1. Point LocalRouter's own provider instance at the new address first.
     //    Doing this before the move means that if the user aborts, the gateway
     //    is pointing somewhere harmless rather than at our own listener.
-    if let Some(instance) = binding.provider_instance.as_deref() {
-        match retarget_provider(&registry, &config_manager, instance, upstream_port).await {
+    if let Some(instance) = reverse_setup::instance_to_move(&config_manager.get(), &client) {
+        match retarget_provider(&registry, &config_manager, &instance, upstream_port).await {
             Ok(url) => steps.push(format!("Provider '{instance}' now points at {url}")),
             Err(e) => return Err(format!("Could not retarget provider '{instance}': {e}")),
         }
@@ -327,6 +339,7 @@ pub async fn configure_client_reverse_proxy(
 
     // 3. Bind the original port. This retries briefly: a just-restarted
     //    provider can still be holding the old socket.
+    set_paused(&config_manager, &client_id, false).await?;
     let listener_msg = match app.try_state::<Arc<ReverseProxyService>>() {
         Some(service) => match service.start_client(&client).await {
             Ok(port) => format!("Listening on {}:{port}", binding.listen_host),
@@ -377,9 +390,11 @@ pub async fn unconfigure_client_reverse_proxy(
     let plan = plan_for_client(&client, &binding);
     let mut steps: Vec<String> = Vec::new();
 
-    // Free the port before the provider tries to take it back.
+    // Free the port before the provider tries to take it back, and leave it
+    // to the provider from now on.
+    set_paused(&config_manager, &client_id, true).await?;
     if let Some(service) = app.try_state::<Arc<ReverseProxyService>>() {
-        service.stop_client(&client_id);
+        service.pause_client(&client_id);
         steps.push(format!("Listener on port {} stopped", binding.listen_port));
     }
 
@@ -416,8 +431,8 @@ pub async fn unconfigure_client_reverse_proxy(
         ));
     }
 
-    if let Some(instance) = binding.provider_instance.as_deref() {
-        match retarget_provider(&registry, &config_manager, instance, binding.listen_port).await {
+    if let Some(instance) = reverse_setup::instance_to_move(&config_manager.get(), &client) {
+        match retarget_provider(&registry, &config_manager, &instance, binding.listen_port).await {
             Ok(url) => steps.push(format!("Provider '{instance}' points back at {url}")),
             Err(e) => steps.push(format!("Could not retarget provider '{instance}': {e}")),
         }
@@ -448,16 +463,17 @@ pub async fn start_client_reverse_proxy(
     let service = app
         .try_state::<Arc<ReverseProxyService>>()
         .ok_or_else(|| "Reverse proxy service unavailable".to_string())?;
-    if let Some(instance) = binding.provider_instance.as_deref() {
+    if let Some(instance) = reverse_setup::instance_to_move(&config_manager.get(), &client) {
         retarget_provider(
             &registry,
             &config_manager,
-            instance,
+            &instance,
             upstream_port_of(&binding),
         )
         .await?;
         let _ = app.emit("providers-changed", ());
     }
+    set_paused(&config_manager, &client_id, false).await?;
     if let Err(e) = service.start_client(&client).await {
         return Err(e.to_string());
     }
@@ -465,16 +481,18 @@ pub async fn start_client_reverse_proxy(
     Ok(service.state_for(&client_id))
 }
 
-/// Stop a client's listener, freeing the port.
+/// Stop a client's listener, freeing the port until it is started again.
 #[command]
 pub async fn stop_client_reverse_proxy(
     client_id: String,
     app: AppHandle,
+    config_manager: State<'_, ConfigManager>,
 ) -> Result<ReverseListenerState, String> {
     let service = app
         .try_state::<Arc<ReverseProxyService>>()
         .ok_or_else(|| "Reverse proxy service unavailable".to_string())?;
-    service.stop_client(&client_id);
+    set_paused(&config_manager, &client_id, true).await?;
+    service.pause_client(&client_id);
     let _ = app.emit("clients-changed", ());
     Ok(service.state_for(&client_id))
 }
@@ -502,6 +520,7 @@ pub async fn set_client_reverse_proxy_config(
                         .unwrap_or_else(|| "127.0.0.1".to_string()),
                     listen_port,
                     upstream_url: url.clone(),
+                    paused: existing.as_ref().is_some_and(|r| r.paused),
                     provider_instance: provider_instance
                         .clone()
                         .or_else(|| existing.and_then(|r| r.provider_instance)),
@@ -588,6 +607,7 @@ mod tests {
             listen_port: 11434,
             upstream_url: "http://127.0.0.1:11435/".into(),
             provider_instance: None,
+            paused: false,
         };
         assert_eq!(upstream_port_of(&binding), 11435);
 

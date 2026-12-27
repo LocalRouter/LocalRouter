@@ -32,7 +32,7 @@ use super::sse::SseDecoder;
 use crate::gateway::types::MCP_SESSION_ID_HEADER;
 use futures_util::StreamExt;
 use lr_api_keys::keychain_trait::{CachedKeychain, KeychainStorage};
-use lr_config::{AppConfig, Client, ConfigManager, ServerConfig};
+use lr_config::{AppConfig, Client, ServerConfig};
 use lr_types::{AppError, AppResult};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -92,12 +92,11 @@ impl StdioBridge {
         config_path: Option<PathBuf>,
         url: Option<String>,
     ) -> AppResult<Self> {
-        let config_manager = if let Some(path) = config_path {
-            ConfigManager::open_path(path).await?
-        } else {
-            ConfigManager::open().await?
+        let config_path = match config_path {
+            Some(path) => path,
+            None => lr_utils::paths::config_file()?,
         };
-        let config = config_manager.get();
+        let config = lr_config::read_usable_config(&config_path).await?;
 
         let (client_id, client_secret) = resolve_client_secret(client_id, &config).await?;
 

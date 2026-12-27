@@ -21,7 +21,7 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
 use crate::error::ProxyError;
 
-const ROOT_CA_CERT_FILE: &str = "root-ca.pem";
+pub const ROOT_CA_CERT_FILE: &str = "root-ca.pem";
 const ROOT_CA_KEY_FILE: &str = "root-ca.key";
 const CA_COMMON_NAME: &str = "LocalRouter Proxy Root CA";
 

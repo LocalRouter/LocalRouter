@@ -5615,6 +5615,7 @@ dependencies = [
  "chrono",
  "dashmap",
  "dirs 5.0.1",
+ "dotenvy",
  "futures",
  "futures-util",
  "gethostname",
@@ -5809,7 +5810,6 @@ version = "0.0.213"
 dependencies = [
  "anyhow",
  "chrono",
- "dashmap",
  "futures",
  "lr-config",
  "lr-skills",
@@ -6327,6 +6327,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "tracing",
  "which 7.0.3",
  "winreg 0.55.0",

@@ -36,6 +36,18 @@ export type TakeTappedApprovalResult = ApprovalClosed | null
 /** Rust: src-tauri/src/ui/commands.rs - show_approval_popup returns (). */
 export type ShowApprovalPopupResult = null
 
+/** Rust: crates/lr-config/src/storage.rs - ConfigRecovery struct; get_config_recovery returns Option of it. */
+export interface ConfigRecovery {
+  /** When the server started with the backup (RFC 3339) */
+  at: string
+  /** Why settings.yaml could not be used */
+  error: string
+  /** Where the unusable file is now; null if it was empty or could not be copied */
+  kept_as: string | null
+  /** The backup whose settings are used */
+  restored_from: string
+}
+
 /** Rust: crates/lr-core/src/control/commands.rs - get_server_status returns this string. */
 export type ServerStatus = 'running' | 'stopped'
 
@@ -264,6 +276,8 @@ export interface ClientReverseProxy {
   upstream_url: string
   /** Provider instance this wraps, kept in sync on relocation. */
   provider_instance?: string | null
+  /** The user stopped the listener or undid the wrapping (left out when false). */
+  paused?: boolean
 }
 
 /**
@@ -2734,25 +2748,6 @@ export interface McpOAuthDiscovery {
 }
 
 // =============================================================================
-// Pending Install Types (Marketplace)
-// Rust: crates/lr-marketplace/src/install_popup.rs
-// =============================================================================
-
-/**
- * Pending install information for marketplace items.
- * Rust: crates/lr-marketplace/src/install_popup.rs - PendingInstallInfo struct
- */
-export interface PendingInstallInfo {
-  request_id: string
-  install_type: 'mcp_server' | 'skill'
-  listing: McpServerListing | SkillListing
-  client_id: string
-  client_name: string
-  created_at_secs_ago: number
-  timeout_seconds: number
-}
-
-// =============================================================================
 // Servers & Connection Types (answered by the desktop app itself)
 // =============================================================================
 
@@ -3850,18 +3845,6 @@ export interface MarketplaceDeleteSkillParams {
 /** Params for marketplace_is_skill_from_marketplace */
 export interface MarketplaceIsSkillFromMarketplaceParams {
   skillPath: string
-}
-
-/** Params for marketplace_get_pending_install */
-export interface MarketplaceGetPendingInstallParams {
-  requestId: string
-}
-
-/** Params for marketplace_install_respond */
-export interface MarketplaceInstallRespondParams {
-  requestId: string
-  action: string
-  config?: Record<string, unknown> | null
 }
 
 // =============================================================================

@@ -12,6 +12,7 @@
 use lr_api_keys::keychain_trait::{CachedKeychain, KeychainStorage};
 use lr_config::PROVIDER_KEYRING_SERVICE;
 use lr_types::errors::AppResult;
+use std::collections::HashMap;
 use std::sync::OnceLock;
 use tracing::{debug, warn};
 
@@ -38,7 +39,18 @@ fn get_keychain() -> &'static CachedKeychain {
 /// gateway token), so their values are kept in the keyring next to the API
 /// key instead of the plaintext config file.
 pub fn custom_headers_account(provider_name: &str) -> String {
-    format!("{}:custom_headers", provider_name)
+    lr_config::provider_headers_account(provider_name)
+}
+
+/// Refuse a new provider name that is the account of another provider's
+/// custom headers: the keyring would then return those as its API key. The
+/// one of Windows does not tell upper from lower case.
+pub fn check_provider_name(name: &str) -> Result<(), String> {
+    let reserved = custom_headers_account("");
+    if name.trim().to_ascii_lowercase().ends_with(&reserved) {
+        return Err(format!("A provider name cannot end in '{reserved}'"));
+    }
+    Ok(())
 }
 
 /// Store a provider API key in the system keyring
@@ -91,6 +103,35 @@ pub fn get_provider_key(provider_name: &str) -> AppResult<Option<String>> {
     Ok(result)
 }
 
+/// Add the secrets of a provider instance that are stored in the keyring to
+/// its configuration: the API key if there is none in it, or an empty one,
+/// and the custom headers if they are not mentioned. One that cannot be read
+/// does not keep the other out.
+pub fn add_stored_secrets(
+    provider_name: &str,
+    config: &mut HashMap<String, String>,
+) -> AppResult<()> {
+    let secrets = [
+        ("api_key", provider_name.to_string()),
+        ("custom_headers", custom_headers_account(provider_name)),
+    ];
+    let mut result = Ok(());
+    for (field, account) in secrets {
+        let given = match config.get(field) {
+            Some(value) => field != "api_key" || !value.is_empty(),
+            None => false,
+        };
+        if given {
+            continue;
+        }
+        match get_provider_key(&account) {
+            Ok(secret) => config.extend(secret.map(|secret| (field.to_string(), secret))),
+            Err(e) => result = Err(e),
+        }
+    }
+    result
+}
+
 /// Delete a provider API key from the system keyring
 ///
 /// # Arguments
@@ -136,6 +177,15 @@ mod tests {
     // Clean up test key before and after each test
     fn cleanup_test_key() {
         let _ = delete_provider_key(TEST_PROVIDER);
+    }
+
+    #[test]
+    fn a_name_cannot_be_the_account_of_custom_headers() {
+        assert!(check_provider_name("OpenAI").is_ok());
+        assert!(check_provider_name("OpenAI:custom").is_ok());
+        assert!(check_provider_name(&custom_headers_account("OpenAI")).is_err());
+        assert!(check_provider_name("OpenAI:custom_headers ").is_err());
+        assert!(check_provider_name("OpenAI:Custom_Headers").is_err());
     }
 
     // Note: Keyring tests may fail in automated/CI environments due to:

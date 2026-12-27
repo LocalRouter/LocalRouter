@@ -152,7 +152,16 @@ impl ProviderExecutor {
         &self,
         request: CompletionRequest,
     ) -> Result<CompletionResponse, String> {
-        let url = format!("{}/v1/completions", self.base_url.trim_end_matches('/'));
+        let base = self.base_url.trim_end_matches('/');
+        if base.is_empty() {
+            return Err("The provider has no address".to_string());
+        }
+        // Some providers include /v1 in base_url, some don't
+        let url = if base.ends_with("/v1") {
+            format!("{}/completions", base)
+        } else {
+            format!("{}/v1/completions", base)
+        };
 
         let mut body = serde_json::json!({
             "model": request.model,

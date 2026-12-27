@@ -123,7 +123,7 @@ pub struct ServerBindError {
 }
 
 impl ServerBindError {
-    fn new(host: &str, port: u16, error: &std::io::Error) -> Self {
+    pub fn new(host: &str, port: u16, error: &std::io::Error) -> Self {
         let port_in_use = error.kind() == std::io::ErrorKind::AddrInUse;
         let message = match error.kind() {
             std::io::ErrorKind::AddrInUse => format!(

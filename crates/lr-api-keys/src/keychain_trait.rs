@@ -505,13 +505,26 @@ impl FileKeychain {
     }
 
     /// Store several secrets, by service and account, in one write.
-    #[cfg(all(target_os = "linux", not(debug_assertions)))]
-    pub(crate) fn store_all(&self, secrets: HashMap<(String, String), String>) -> AppResult<()> {
+    #[cfg(any(all(target_os = "linux", not(debug_assertions)), test))]
+    pub(crate) fn store_all(
+        &self,
+        secrets: HashMap<(String, String), String>,
+        overwrite: bool,
+    ) -> AppResult<()> {
         self.change(|known| {
             for ((service, account), secret) in secrets {
-                known.insert(Self::make_key(&service, &account), secret);
+                let key = Self::make_key(&service, &account);
+                if overwrite || !known.contains_key(&key) {
+                    known.insert(key, secret);
+                }
             }
         })
+    }
+
+    /// Keep only the entries for which `keep` returns true, given the key
+    /// ("service:account") and the secret.
+    pub fn retain(&self, mut keep: impl FnMut(&str, &str) -> bool) -> AppResult<()> {
+        self.change(|known| known.retain(|key, secret| keep(key, secret)))
     }
 
     /// Load secrets from file
@@ -866,6 +879,22 @@ impl KeychainStorage for MockKeychain {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secrets_taken_over_replace_those_in_the_file_only_if_they_are_newer() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = FileKeychain::new(dir.path().join("secrets.json")).unwrap();
+        let entry =
+            |account: &str, secret: &str| (("service".into(), account.into()), secret.to_string());
+        file.store("service", "both", "file").unwrap();
+        let keyring = || HashMap::from([entry("both", "keyring"), entry("one", "keyring")]);
+
+        file.store_all(keyring(), false).unwrap();
+        assert_eq!(file.get("service", "both").unwrap().unwrap(), "file");
+        assert_eq!(file.get("service", "one").unwrap().unwrap(), "keyring");
+        file.store_all(keyring(), true).unwrap();
+        assert_eq!(file.get("service", "both").unwrap().unwrap(), "keyring");
+    }
 
     #[test]
     fn test_mock_keychain() {

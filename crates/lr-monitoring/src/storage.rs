@@ -9,9 +9,10 @@ use anyhow::Result;
 #[allow(unused_imports)]
 use chrono::{DateTime, DurationRound, Utc};
 use parking_lot::Mutex;
-use rusqlite::{params, Connection};
-use std::path::PathBuf;
+use rusqlite::{params, Connection, ErrorCode};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tracing::{error, warn};
 
 /// Time granularity for metrics
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,6 +148,36 @@ pub fn sum_usage_rows(rows: &[UsageRow], start: i64, end: i64) -> (u64, u64, f64
     (requests.max(0) as u64, tokens.max(0) as u64, cost)
 }
 
+fn is_damaged(error: &anyhow::Error) -> bool {
+    let code = error
+        .downcast_ref::<rusqlite::Error>()
+        .and_then(rusqlite::Error::sqlite_error_code);
+    matches!(
+        code,
+        Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt)
+    )
+}
+
+/// Rename a database together with the files SQLite keeps next to it. Returns
+/// its new name.
+fn set_aside(db_path: &Path) -> std::io::Result<PathBuf> {
+    let with = |path: &Path, suffix: &str| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    let damaged = Utc::now().format(".damaged-%Y%m%d-%H%M%S").to_string();
+    let kept = with(db_path, &damaged);
+    std::fs::rename(db_path, &kept)?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        match std::fs::rename(with(db_path, suffix), with(&kept, suffix)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(kept)
+}
+
 /// SQLite database for metrics storage
 pub struct MetricsDatabase {
     conn: Arc<Mutex<Connection>>,
@@ -161,6 +192,36 @@ impl MetricsDatabase {
         };
         db.initialize_schema()?;
         Ok(db)
+    }
+
+    /// [`Self::new`] for a server that starts, which it can without its
+    /// statistics: a damaged file is set aside for a new one, and if the file
+    /// cannot be used for another reason, the statistics of this run are kept
+    /// in memory only.
+    pub fn open_or_replace(db_path: PathBuf) -> Result<Self> {
+        let error = match Self::new(db_path.clone()) {
+            Ok(db) => return Ok(db),
+            Err(e) => e,
+        };
+        error!("Cannot use {}: {error:#}", db_path.display());
+        if is_damaged(&error) {
+            let replaced = set_aside(&db_path)
+                .map_err(anyhow::Error::from)
+                .and_then(|kept| {
+                    let db = Self::new(db_path)?;
+                    warn!(
+                        "Statistics start anew; the damaged file is kept as {}",
+                        kept.display()
+                    );
+                    Ok(db)
+                });
+            match replaced {
+                Ok(db) => return Ok(db),
+                Err(e) => error!("Cannot replace the damaged statistics: {e:#}"),
+            }
+        }
+        error!("Statistics are not saved until LocalRouter starts again");
+        Self::new(":memory:".into())
     }
 
     /// Initialize database schema
@@ -682,6 +743,45 @@ impl MetricsDatabase {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn a_damaged_database_is_set_aside() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("metrics.db");
+        let garbage = [0x5a; 8192];
+        std::fs::write(&path, garbage).unwrap();
+
+        let db = MetricsDatabase::open_or_replace(path.clone()).unwrap();
+        db.atomic_record_failure("llm_global", Utc::now(), 1)
+            .unwrap();
+        drop(db);
+        // The new one is usable, and stays.
+        let db = MetricsDatabase::open_or_replace(path).unwrap();
+        let since = Utc::now() - chrono::Duration::hours(1);
+        let rows = db.get_usage_rows("llm_global", since, Utc::now()).unwrap();
+        assert_eq!(rows.len(), 1);
+
+        let kept: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.to_string_lossy().contains(".damaged-"))
+            .collect();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(std::fs::read(&kept[0]).unwrap(), garbage);
+    }
+
+    #[test]
+    fn statistics_stay_in_memory_when_their_file_cannot_be_opened() {
+        let dir = tempdir().unwrap();
+        // A folder has the name.
+        let path = dir.path().join("metrics.db");
+        std::fs::create_dir(&path).unwrap();
+        let db = MetricsDatabase::open_or_replace(path.clone()).unwrap();
+        db.atomic_record_failure("llm_global", Utc::now(), 1)
+            .unwrap();
+        assert!(path.is_dir());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     /// `sum_usage_rows` over the rows of a range totals exactly what the
     /// SQL query does, for every window start across minute rows, hourly

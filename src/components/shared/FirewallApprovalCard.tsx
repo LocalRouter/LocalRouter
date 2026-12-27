@@ -72,6 +72,8 @@ export interface MarketplaceListingInfo {
   source_label?: string | null
   source_repo?: string | null
   install_type?: "mcp_server" | "skill"
+  /** The command that will run, or the address that will be connected to */
+  runs?: string | null
 }
 
 export interface FirewallApprovalCardProps {
@@ -557,6 +559,8 @@ function StandardApprovalCard({
   // One-shot approvals, and requests shown as a read-only preview (too large to edit here),
   // cannot be modified.
   const canEdit = !oneShotOnly && !requestPreview && requestType !== "marketplace" && requestType !== "guardrail" && requestType !== "free_tier_fallback" && requestType !== "secret_scan"
+  // Each marketplace install is asked about, so no longer approval is offered.
+  const allowOnceOnly = oneShotOnly || requestType === "marketplace"
   const disabled = !onAction || submitting || savingPolicy
 
   return (
@@ -598,6 +602,12 @@ function StandardApprovalCard({
                   )}
                   <span className="text-muted-foreground">Type:</span>
                   <span>{marketplaceListing.install_type === "mcp_server" ? "MCP Server" : "Skill"}</span>
+                  {marketplaceListing.runs && (
+                    <>
+                      <span className="text-muted-foreground">Runs:</span>
+                      <SectionedText text={marketplaceListing.runs} label="Runs" className="text-[11px] max-h-24 break-all" />
+                    </>
+                  )}
                   {(marketplaceListing.vendor || marketplaceListing.author) && (
                     <>
                       <span className="text-muted-foreground">{marketplaceListing.install_type === "mcp_server" ? "Vendor:" : "Author:"}</span>
@@ -971,13 +981,13 @@ function StandardApprovalCard({
         {/* Split button: Allow Once (main) + dropdown */}
         <div className="flex flex-1">
           <Button
-            className={`flex-1 h-10 bg-emerald-600 hover:bg-emerald-700 text-white font-bold ${oneShotOnly ? "" : "rounded-r-none"}`}
+            className={`flex-1 h-10 bg-emerald-600 hover:bg-emerald-700 text-white font-bold ${allowOnceOnly ? "" : "rounded-r-none"}`}
             onClick={() => act("allow_once")}
             disabled={disabled}
           >
             {APPROVAL_TYPES[requestType].actions.allow_once}
           </Button>
-          {!oneShotOnly && (
+          {!allowOnceOnly && (
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <Button

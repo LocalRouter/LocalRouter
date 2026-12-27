@@ -304,14 +304,12 @@ impl MonitorEventStore {
         duration_ms: Option<u64>,
     ) -> String {
         let id = format!("mon-{}", Uuid::new_v4());
-        let sequence = self.next_sequence.fetch_add(1, Ordering::Relaxed);
-
         let mut event = MonitorEvent {
             conversation: None,
             payload_redacted: false,
             payload_trimmed: false,
             id: id.clone(),
-            sequence,
+            sequence: 0,
             timestamp: Utc::now(),
             event_type,
             client_id,
@@ -330,6 +328,8 @@ impl MonitorEventStore {
 
         {
             let mut events = self.events.write();
+            // Under the lock, so an event never appears behind a later number.
+            event.sequence = self.next_sequence.fetch_add(1, Ordering::Relaxed);
             let before = events.pending_requests;
             if !event.payload_redacted && event.session_id.is_some() {
                 event.conversation = events.queue.iter().rev().find_map(|s| {
@@ -1092,6 +1092,24 @@ mod tests {
         // newest first: sequence descending
         assert!(result.events[0].sequence > result.events[1].sequence);
         assert!(result.events[1].sequence > result.events[2].sequence);
+    }
+
+    #[test]
+    fn events_are_stored_in_the_order_of_their_sequence() {
+        let store = make_store(10_000);
+        std::thread::scope(|scope| {
+            for thread in 0..8 {
+                let store = &store;
+                scope.spawn(move || {
+                    for i in 0..400 {
+                        push_llm_call(store, &"m".repeat((thread + i) % 50 * 40));
+                    }
+                });
+            }
+        });
+        let events = store.list(0, 10_000, None).events;
+        assert_eq!(events.len(), 3200);
+        assert!(events.windows(2).all(|w| w[0].sequence > w[1].sequence));
     }
 
     #[test]

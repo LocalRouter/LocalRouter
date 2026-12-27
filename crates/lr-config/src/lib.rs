@@ -21,6 +21,7 @@ mod routing_profiles;
 pub use routing_profiles::*;
 mod named_routes;
 pub use named_routes::*;
+mod provider_rename;
 mod push_relay;
 pub use push_relay::*;
 mod client_security;
@@ -40,7 +41,10 @@ mod validation;
 pub use validation::validate_config;
 mod watcher;
 
-pub use storage::{content_hash, load_config, save_config, ContentHash};
+pub use storage::{
+    content_hash, load_config, migrate_secrets_file_to_keychain, read_config, read_usable_config,
+    save_config, ConfigRecovery, ContentHash,
+};
 pub use types::*;
 pub use watcher::{ConfigWatcher, Debounce, ReloadGate, Seen};
 
@@ -101,6 +105,9 @@ pub struct ConfigManager {
     event_sink: Option<SharedEventSink>,
     /// Optional callback to sync clients to ClientManager when config changes
     client_sync_callback: Option<ClientSyncCallback>,
+    /// Held while the callback takes a client list, so that the newest list
+    /// is the last one it gets.
+    client_sync: Arc<parking_lot::Mutex<()>>,
     /// Mutex to serialize disk writes, preventing concurrent save races.
     /// Reloads from disk hold it too, so a reload never sees the file from
     /// one side of a save and `reload_gate` from the other.
@@ -112,6 +119,8 @@ pub struct ConfigManager {
     /// the common base when an outside edit meets unsaved in-app changes.
     /// Written only under `save_mutex`.
     synced: Arc<parking_lot::Mutex<AppConfig>>,
+    /// Set when a backup replaced the file on load.
+    recovery: Option<ConfigRecovery>,
 }
 
 // Manual Debug implementation since the event sink doesn't implement Debug
@@ -135,9 +144,11 @@ impl Clone for ConfigManager {
             config_path: self.config_path.clone(),
             event_sink: self.event_sink.clone(),
             client_sync_callback: self.client_sync_callback.clone(),
+            client_sync: self.client_sync.clone(),
             save_mutex: self.save_mutex.clone(),
             reload_gate: self.reload_gate.clone(),
             synced: self.synced.clone(),
+            recovery: self.recovery.clone(),
         }
     }
 }
@@ -151,76 +162,51 @@ impl ConfigManager {
             config_path,
             event_sink: None,
             client_sync_callback: None,
+            client_sync: Arc::default(),
             save_mutex: Arc::new(AsyncMutex::new(())),
             reload_gate: Arc::new(parking_lot::Mutex::new(ReloadGate::default())),
+            recovery: None,
         }
     }
 
-    /// Load configuration from default location
+    /// Load configuration from default location, for the process that runs the
+    /// server. See [`load_config`] for what it does to a missing or damaged
+    /// file.
     pub async fn load() -> AppResult<Self> {
         Self::load_from_path(lr_utils::paths::config_file()?).await
     }
 
-    /// Load configuration with custom path
+    /// [`Self::load`] with custom path
     pub async fn load_from_path(path: PathBuf) -> AppResult<Self> {
-        let config = load_config(&path).await?;
-        let manager = Self::new(config, path);
-        manager.seed_reload_gate().await;
-        Ok(manager)
+        let loaded = storage::load(&path).await?;
+        Ok(Self::from_loaded(loaded, path))
     }
 
-    /// Read the configuration at the default location without owning it; see
-    /// [`Self::open_path`].
+    /// Open the configuration in a process that does not run the server.
+    /// Nothing on disk changes before [`Self::save`]; see [`read_config`].
     pub async fn open() -> AppResult<Self> {
         Self::open_path(lr_utils::paths::config_file()?).await
     }
 
-    /// Read the configuration for a process that does not run the server.
-    ///
-    /// Reading never changes a file: where [`Self::load_from_path`] restores
-    /// a backup over content it cannot use, this returns the error, because
-    /// the user may be editing the file and the server that owns it still
-    /// runs on its settings. A missing file means the defaults. Changes can
-    /// be made and saved as usual.
+    /// [`Self::open`] with custom path
     pub async fn open_path(path: PathBuf) -> AppResult<Self> {
-        let bytes = match tokio::fs::read(&path).await {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::new(AppConfig::default(), path));
-            }
-            Err(e) => {
-                return Err(AppError::Config(format!(
-                    "Failed to read configuration file: {}",
-                    e
-                )))
-            }
-        };
-        // Caught while an editor rewrites it, not every setting at its default.
-        if bytes.iter().all(u8::is_ascii_whitespace) {
-            return Err(AppError::Config(format!(
-                "Configuration file {:?} is empty",
-                path
-            )));
-        }
-        let manager = Self::new(storage::parse_config_bytes(&bytes)?, path);
-        manager
-            .reload_gate
-            .lock()
-            .record_synced(content_hash(&bytes));
-        Ok(manager)
+        let loaded = storage::read(&path).await?;
+        Ok(Self::from_loaded(loaded, path))
     }
 
-    /// Record the file's current content as the one the running configuration
-    /// corresponds to, unless something already is. Without this, the first
-    /// file event after startup would look like an outside edit.
-    async fn seed_reload_gate(&self) {
-        let _guard = self.save_mutex.lock().await;
-        if self.reload_gate.lock().is_seeded() {
-            return;
+    fn from_loaded(loaded: storage::Loaded, path: PathBuf) -> Self {
+        let mut manager = Self::new(loaded.config, path);
+        // Otherwise the first file event would look like an outside edit.
+        if let Some(hash) = loaded.synced {
+            manager.reload_gate.lock().record_synced(hash);
         }
-        if let Ok(bytes) = tokio::fs::read(&self.config_path).await {
-            self.reload_gate.lock().record_synced(content_hash(&bytes));
-        }
+        manager.recovery = loaded.recovery;
+        manager
+    }
+
+    /// The backup that replaced a damaged settings file when this was loaded.
+    pub fn recovery(&self) -> Option<&ConfigRecovery> {
+        self.recovery.as_ref()
     }
 
     /// Attach the sink that receives config events
@@ -235,6 +221,7 @@ impl ConfigManager {
     ///
     /// This callback is invoked whenever clients are modified in the config,
     /// allowing the ClientManager to stay in sync automatically.
+    /// It must not change the config.
     pub fn set_client_sync_callback(&mut self, callback: ClientSyncCallback) {
         self.client_sync_callback = Some(callback);
     }
@@ -242,6 +229,7 @@ impl ConfigManager {
     /// Sync clients to the registered callback (if any)
     fn sync_clients(&self) {
         if let Some(ref callback) = self.client_sync_callback {
+            let _in_order = self.client_sync.lock();
             let clients = self.config.read().clients.clone();
             callback(clients);
         }
@@ -264,9 +252,9 @@ impl ConfigManager {
 
     /// [`Self::start_watching`] with explicit debounce timings.
     pub fn start_watching_with(&self, debounce: Debounce) -> AppResult<ConfigWatcher> {
-        // A manager that was not loaded from the file (startup fell back to
-        // defaults) has nothing recorded yet. If a save holds the mutex right
-        // now, that save records its own hash.
+        // A manager that was not loaded from the file has nothing recorded
+        // yet. If a save holds the mutex right now, that save records its own
+        // hash.
         if let Ok(_guard) = self.save_mutex.try_lock() {
             let mut gate = self.reload_gate.lock();
             if !gate.is_seeded() {
@@ -446,26 +434,35 @@ impl ConfigManager {
 
     /// The outside edit on disk that the app has not loaded yet, parsed:
     /// `None` when the file holds content the app knows (its own write, a
-    /// loaded or a rejected edit), is missing or empty, or does not parse
-    /// (that edit is replaced by the save, and survives in the backup the
-    /// save makes first). Call with `save_mutex` held.
+    /// loaded edit), is missing or empty, or does not parse (that edit is
+    /// replaced by the save, so it is kept under another name). Call with
+    /// `save_mutex` held.
     async fn unloaded_edit(&self) -> Option<AppConfig> {
         let bytes = tokio::fs::read(&self.config_path).await.ok()?;
-        let gate = self.reload_gate.lock();
-        let unloaded = gate.is_seeded() && gate.check(&content_hash(&bytes)) == Seen::New;
-        drop(gate);
-        if !unloaded || bytes.iter().all(u8::is_ascii_whitespace) {
+        if bytes.iter().all(u8::is_ascii_whitespace) {
             return None;
+        }
+        let seen = {
+            let gate = self.reload_gate.lock();
+            gate.is_seeded().then(|| gate.check(&content_hash(&bytes)))
+        };
+        match seen {
+            Some(Seen::New) => {}
+            Some(Seen::Rejected) => {
+                storage::keep_unreadable(&self.config_path, &bytes).await;
+                return None;
+            }
+            Some(Seen::Synced) | None => return None,
         }
         match storage::parse_config_bytes(&bytes) {
             Ok(theirs) => Some(theirs),
             Err(e) => {
                 warn!(
                     "Configuration file {:?} was edited outside the app but is not valid ({}); \
-                     the app's save replaces it (the edited file is kept as a \
-                     settings.yaml.backup.* next to it)",
+                     the app's save replaces it",
                     self.config_path, e
                 );
+                storage::keep_unreadable(&self.config_path, &bytes).await;
                 None
             }
         }
@@ -660,7 +657,7 @@ impl ConfigManager {
             return Ok(ReloadOutcome::Equivalent);
         }
 
-        storage::after_load(&new_config);
+        migrate_secrets_file_to_keychain(&new_config);
         info!("Configuration reloaded from disk");
 
         // Same order as `update()`: the client manager first, so listeners of
@@ -712,6 +709,16 @@ impl ConfigManager {
 
     /// Create a client with an auto-created strategy
     pub fn create_client_with_strategy(&self, name: String) -> AppResult<(Client, Strategy)> {
+        self.create_client_with(name, |_| {})
+    }
+
+    /// Create a client with an auto-created strategy, and `configure` it
+    /// before it is validated and added.
+    pub fn create_client_with(
+        &self,
+        name: String,
+        configure: impl FnOnce(&mut Client),
+    ) -> AppResult<(Client, Strategy)> {
         let client_id = Uuid::new_v4().to_string();
         let strategy = Strategy::new_for_client(client_id.clone(), name.clone());
 
@@ -724,7 +731,7 @@ impl ConfigManager {
             .collect();
         let memory_folder = unique_memory_folder(&name, &existing_folders);
 
-        let client = Client {
+        let mut client = Client {
             id: client_id,
             name,
             enabled: true,
@@ -770,6 +777,7 @@ impl ConfigManager {
             push_permissions: PushPermissions::default(),
             push_webhook_urls: Vec::new(),
         };
+        configure(&mut client);
 
         self.update(|cfg| {
             cfg.clients.push(client.clone());

@@ -198,6 +198,56 @@ pub fn current() -> InstallSource {
     )
 }
 
+/// The path under which this program can still be started after it quits, or
+/// is updated or moved, for the configuration of other programs.
+pub fn lasting_exe() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("This program has no path: {e}"))?;
+    let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
+    lasting_path(current_for(&exe), &exe, appimage)
+}
+
+/// [`current`] for the path of this program: an AppImage only when it runs
+/// from that image. A program started from another one, such as a terminal in
+/// an editor, inherits its variables.
+pub fn current_for(exe: &Path) -> InstallSource {
+    let mount = std::env::var_os("APPDIR").map(PathBuf::from);
+    match current() {
+        InstallSource::AppImage if !is_in_image(exe, mount.as_deref()) => InstallSource::Direct,
+        source => source,
+    }
+}
+
+/// Whether `exe`, a path without links, is in the AppImage mounted at `mount`.
+fn is_in_image(exe: &Path, mount: Option<&Path>) -> bool {
+    let Some(mount) = mount.filter(|mount| !mount.as_os_str().is_empty()) else {
+        return false;
+    };
+    exe.starts_with(mount)
+        || mount
+            .canonicalize()
+            .is_ok_and(|mount| exe.starts_with(mount))
+}
+
+/// [`lasting_exe`] for the program at `exe`.
+pub fn lasting_path(
+    source: InstallSource,
+    exe: &Path,
+    appimage: Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    let path = exe.to_string_lossy();
+    if source == InstallSource::AppImage {
+        // `exe` is in a mount that goes away with the process.
+        return appimage.ok_or_else(|| "The AppImage has no path.".into());
+    }
+    if path.contains("/AppTranslocation/") || path.starts_with("/Volumes/") {
+        return Err("Move LocalRouter to the Applications folder and open it again.".into());
+    }
+    // The kernel's note after an update replaced the running program.
+    Ok(path
+        .strip_suffix(" (deleted)")
+        .map_or_else(|| exe.to_path_buf(), PathBuf::from))
+}
+
 /// Pure install-source detection, parameterised over every input it reads.
 ///
 /// `marker` is the raw contents of the marker file, if it exists.
@@ -314,6 +364,70 @@ mod tests {
 
     fn no_paths(_: &Path) -> bool {
         false
+    }
+
+    #[test]
+    fn a_lasting_path_is_found_or_refused() {
+        let find = |source, exe: &str| lasting_path(source, Path::new(exe), None);
+        for (source, exe, expected) in [
+            (
+                InstallSource::Debian,
+                "/usr/bin/localrouter (deleted)",
+                "/usr/bin/localrouter",
+            ),
+            (
+                InstallSource::Nix,
+                "/nix/store/abc-localrouter/bin/localrouter",
+                "/nix/store/abc-localrouter/bin/localrouter",
+            ),
+            (
+                InstallSource::Homebrew,
+                "/Applications/LocalRouter.app/Contents/MacOS/localrouter",
+                "/Applications/LocalRouter.app/Contents/MacOS/localrouter",
+            ),
+        ] {
+            assert_eq!(find(source, exe).unwrap(), Path::new(expected));
+        }
+        for exe in [
+            "/Volumes/LocalRouter/LocalRouter.app/Contents/MacOS/localrouter",
+            "/private/var/folders/x/T/AppTranslocation/1/d/LocalRouter.app/Contents/MacOS/localrouter",
+        ] {
+            assert!(find(InstallSource::Direct, exe).is_err(), "{exe}");
+        }
+
+        let mounted = Path::new("/tmp/.mount_LocalRXX/usr/bin/localrouter");
+        let image = PathBuf::from("/home/me/LocalRouter.AppImage");
+        assert_eq!(
+            lasting_path(InstallSource::AppImage, mounted, Some(image.clone())),
+            Ok(image)
+        );
+        assert!(lasting_path(InstallSource::AppImage, mounted, None).is_err());
+    }
+
+    #[test]
+    fn the_variables_of_another_appimage_do_not_count() {
+        let mounted = Path::new("/tmp/.mount_LocalRXX/usr/bin/localrouter");
+        assert!(is_in_image(
+            mounted,
+            Some(Path::new("/tmp/.mount_LocalRXX"))
+        ));
+        for other in [None, Some(""), Some("/tmp/.mount_Editor")] {
+            assert!(!is_in_image(mounted, other.map(Path::new)), "{other:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_image_mounted_behind_a_link_is_recognized() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().canonicalize().unwrap().join("real");
+        std::fs::create_dir_all(real.join("mount")).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(is_in_image(
+            &real.join("mount/usr/bin/localrouter"),
+            Some(&link.join("mount"))
+        ));
     }
 
     #[test]

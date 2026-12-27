@@ -392,6 +392,7 @@ pub async fn set_start_on_boot(
 async fn set_autolaunch(enabled: bool, backend: &Backend, app: &AppHandle) -> Result<(), String> {
     use tauri_plugin_autostart::ManagerExt;
 
+    let settings = backend.settings().await?;
     let autolaunch = app.autolaunch();
     if enabled {
         autolaunch
@@ -403,7 +404,6 @@ async fn set_autolaunch(enabled: bool, backend: &Backend, app: &AppHandle) -> Re
             .map_err(|e| format!("Failed to disable start-on-boot: {}", e))?;
     }
 
-    let settings = backend.settings().await?;
     settings
         .update(|cfg| {
             cfg.start_on_boot = enabled;

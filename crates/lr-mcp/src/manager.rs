@@ -466,6 +466,17 @@ impl McpServerManager {
             return result;
         }
 
+        // Starting takes a while. What was disabled, edited or deleted in the
+        // meantime does not run on with the settings it had.
+        let current = self.get_config(server_id);
+        if !current.is_some_and(|now| now.enabled && now.same_connection(&config)) {
+            self.stop_if_running(server_id).await;
+            return Err(AppError::Mcp(format!(
+                "The settings of MCP server '{}' changed while it started",
+                config.name
+            )));
+        }
+
         tracing::info!("MCP server started: {}", server_id);
         Ok(())
     }
@@ -1141,6 +1152,32 @@ impl McpServerManager {
         Err(AppError::Mcp(format!("Server not running: {}", server_id)))
     }
 
+    /// Stop the connection this manager holds to a server, if there is one, so
+    /// that nothing goes on with settings that no longer apply. Sessions of
+    /// clients have connections of their own.
+    pub async fn stop_if_running(&self, server_id: &str) {
+        if !self.is_running(server_id) {
+            return;
+        }
+        if let Err(e) = self.stop_server(server_id).await {
+            tracing::warn!("Failed to stop MCP server {server_id}: {e}");
+        }
+    }
+
+    /// The connection to a running server. It is taken out of the map, which
+    /// stays locked while an entry is borrowed: a request waiting for its
+    /// answer would hold up the thread that stops the server.
+    fn transport(&self, server_id: &str) -> Option<Arc<dyn Transport>> {
+        if let Some(transport) = self.stdio_transports.get(server_id) {
+            return Some(transport.clone());
+        }
+        if let Some(transport) = self.sse_transports.get(server_id) {
+            return Some(transport.clone());
+        }
+        let transport = self.websocket_transports.get(server_id)?;
+        Some(transport.clone())
+    }
+
     /// Send a JSON-RPC request to an MCP server
     ///
     /// # Arguments
@@ -1154,22 +1191,10 @@ impl McpServerManager {
         server_id: &str,
         request: JsonRpcRequest,
     ) -> AppResult<JsonRpcResponse> {
-        // Check STDIO transport
-        if let Some(transport) = self.stdio_transports.get(server_id) {
-            return transport.send_request(request).await;
+        match self.transport(server_id) {
+            Some(transport) => transport.send_request(request).await,
+            None => Err(AppError::Mcp(format!("Server not running: {}", server_id))),
         }
-
-        // Check SSE transport
-        if let Some(transport) = self.sse_transports.get(server_id) {
-            return transport.send_request(request).await;
-        }
-
-        // Check WebSocket transport
-        if let Some(transport) = self.websocket_transports.get(server_id) {
-            return transport.send_request(request).await;
-        }
-
-        Err(AppError::Mcp(format!("Server not running: {}", server_id)))
     }
 
     /// Check if a server's transport supports streaming
@@ -1211,22 +1236,10 @@ impl McpServerManager {
         server_id: &str,
         request: JsonRpcRequest,
     ) -> AppResult<Pin<Box<dyn Stream<Item = AppResult<StreamingChunk>> + Send>>> {
-        // Check STDIO transport
-        if let Some(transport) = self.stdio_transports.get(server_id) {
-            return transport.stream_request(request).await;
+        match self.transport(server_id) {
+            Some(transport) => transport.stream_request(request).await,
+            None => Err(AppError::Mcp(format!("Server not running: {}", server_id))),
         }
-
-        // Check SSE transport
-        if let Some(transport) = self.sse_transports.get(server_id) {
-            return transport.stream_request(request).await;
-        }
-
-        // Check WebSocket transport
-        if let Some(transport) = self.websocket_transports.get(server_id) {
-            return transport.stream_request(request).await;
-        }
-
-        Err(AppError::Mcp(format!("Server not running: {}", server_id)))
     }
 
     /// Get the health status of an MCP server
@@ -1696,6 +1709,79 @@ mod tests {
             assert!(!message.contains("could not start"));
         }
         manager.stop_server(&id).await.unwrap();
+        task.abort();
+    }
+
+    /// A server that takes a while to connect to, and longer to answer a
+    /// request. Every arrival adds a permit.
+    async fn slow_fixture() -> (
+        McpServerManager,
+        String,
+        Arc<tokio::sync::Semaphore>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use axum::{http::StatusCode, routing::get, Router};
+        let arrived = Arc::new(tokio::sync::Semaphore::new(0));
+        let answer = |millis: u64, status: StatusCode| {
+            let arrived = arrived.clone();
+            move || async move {
+                arrived.add_permits(1);
+                tokio::time::sleep(std::time::Duration::from_millis(millis)).await;
+                status
+            }
+        };
+        let app = Router::new().route(
+            "/mcp",
+            get(answer(300, StatusCode::METHOD_NOT_ALLOWED))
+                .post(answer(5000, StatusCode::SERVICE_UNAVAILABLE)),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let manager = McpServerManager::new_for_test();
+        let config = McpServerConfig::new(
+            "slow".into(),
+            McpTransportType::HttpSse,
+            McpTransportConfig::HttpSse {
+                url,
+                headers: HashMap::new(),
+            },
+        );
+        let id = config.id.clone();
+        manager.add_config(config);
+        (manager, id, arrived, task)
+    }
+
+    #[tokio::test]
+    async fn a_server_disabled_while_it_starts_does_not_run() {
+        let (manager, id, arrived, task) = slow_fixture().await;
+        let (start, disable) = tokio::join!(manager.start_server(&id), async {
+            arrived.acquire().await.unwrap().forget();
+            manager.set_config_enabled(&id, false)
+        });
+        assert!(disable);
+        let error = start.unwrap_err().to_string();
+        assert!(error.contains("changed while it started"), "{error}");
+        assert!(!manager.is_running(&id));
+        task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stopping_does_not_wait_for_an_open_request() {
+        let (manager, id, arrived, task) = slow_fixture().await;
+        manager.start_server(&id).await.unwrap();
+        arrived.acquire().await.unwrap().forget();
+        let (asking, server) = (manager.clone(), id.clone());
+        let request = tokio::spawn(async move {
+            let request = JsonRpcRequest::with_id(1, "tools/list".into(), None);
+            asking.send_request(&server, request).await
+        });
+        arrived.acquire().await.unwrap().forget();
+        let start = std::time::Instant::now();
+        manager.stop_if_running(&id).await;
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        assert!(!manager.is_running(&id));
+        request.abort();
         task.abort();
     }
 

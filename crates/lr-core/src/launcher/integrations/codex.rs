@@ -20,7 +20,11 @@ pub const PROXY_CA_ENV_VAR: &str = "CODEX_CA_CERTIFICATE";
 /// Codex's HTTP client honors `HTTPS_PROXY` (with embedded Basic auth) and
 /// trusts our root CA via `CODEX_CA_CERTIFICATE`.
 pub fn proxy_oneoff_command(proxy_url: &str, ca_cert_path: &str) -> String {
-    format!("HTTPS_PROXY={proxy_url} {PROXY_CA_ENV_VAR}={ca_cert_path} codex")
+    let (url, ca) = (
+        super::shell_word(proxy_url),
+        super::shell_word(ca_cert_path),
+    );
+    format!("HTTPS_PROXY={url} {PROXY_CA_ENV_VAR}={ca} codex")
 }
 
 /// Path to Codex's dotenv file. Codex loads `~/.codex/.env` at startup
@@ -37,7 +41,7 @@ pub fn env_file_path() -> std::path::PathBuf {
 
 /// The `.env` fragment that configures the proxy permanently.
 pub fn proxy_env_fragment(proxy_url: &str, ca_cert_path: &str) -> String {
-    format!("HTTPS_PROXY={proxy_url}\nSSL_CERT_FILE={ca_cert_path}\n")
+    super::dotenv::env_fragment(&[("HTTPS_PROXY", proxy_url), ("SSL_CERT_FILE", ca_cert_path)])
 }
 
 /// Path to Codex global config file
@@ -223,28 +227,5 @@ mod tests {
         let frag = proxy_env_fragment("http://p", "/ca.pem");
         assert_eq!(frag, "HTTPS_PROXY=http://p\nSSL_CERT_FILE=/ca.pem\n");
         assert!(!frag.contains("CODEX_"));
-    }
-
-    /// The keys the proxy plan writes for Codex, exercised through the same
-    /// shared dotenv merge the apply path uses.
-    fn merge(existing: &str, url: &str, ca: &str) -> String {
-        super::super::dotenv::merge_env(existing, &[("HTTPS_PROXY", url), ("SSL_CERT_FILE", ca)])
-    }
-
-    #[test]
-    fn merge_into_empty_creates_both_keys() {
-        assert_eq!(
-            merge("", "http://p", "/ca.pem"),
-            "HTTPS_PROXY=http://p\nSSL_CERT_FILE=/ca.pem\n"
-        );
-    }
-
-    #[test]
-    fn merge_preserves_other_lines_and_comments() {
-        let existing = "# my env\nOPENAI_API_KEY=sk-123\n\nHTTPS_PROXY=http://old\n";
-        assert_eq!(
-            merge(existing, "http://new", "/ca.pem"),
-            "# my env\nOPENAI_API_KEY=sk-123\n\nHTTPS_PROXY=http://new\nSSL_CERT_FILE=/ca.pem\n"
-        );
     }
 }

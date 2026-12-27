@@ -26,6 +26,9 @@ use crate::host::{AppHandle, SinkId};
 const MAX_PENDING: usize = 2000;
 const MAX_PENDING_BYTES: usize = 32 * 1024 * 1024;
 
+/// A line of what the installation of an engine prints.
+const INSTALL_OUTPUT: &str = "engine-install-output";
+
 #[derive(Default)]
 struct Pending {
     events: VecDeque<(String, String)>,
@@ -67,11 +70,13 @@ impl EventSink for Queue {
             return;
         };
         let mut pending = self.pending.lock();
-        // Most events only say that something changed. Once is enough.
-        if pending
-            .events
-            .iter()
-            .any(|(name, waiting)| name == event && *waiting == payload)
+        // Most events only say that something changed. Once is enough. The
+        // lines of an installation may repeat.
+        if event != INSTALL_OUTPUT
+            && pending
+                .events
+                .iter()
+                .any(|(name, waiting)| name == event && *waiting == payload)
         {
             return;
         }
@@ -108,6 +113,9 @@ fn visible(event: &str, payload: String, grants: &[Grant]) -> Option<String> {
     ]) {
         return has(Grant::Monitor).then_some(payload);
     }
+    if event == INSTALL_OUTPUT {
+        return has(Grant::Manage).then_some(payload);
+    }
     if event == "config-changed" {
         // Carries the whole configuration. That it changed is no secret.
         let whole = has(Grant::Configuration) && has(Grant::Secrets);
@@ -124,6 +132,7 @@ fn visible(event: &str, payload: String, grants: &[Grant]) -> Option<String> {
         "-loaded",
         "-reloaded",
         "-conflict",
+        "-health-check",
     ]);
     // An event nobody classified may carry anything.
     let everything = Grant::ALL.iter().all(|grant| has(*grant));
@@ -264,6 +273,10 @@ mod tests {
         );
         queue.emit_json("clients-changed", "null".into());
         assert_eq!(names(&queue.take()), ["clients-changed"]);
+        // Output may hold the same line twice.
+        queue.emit_json(INSTALL_OUTPUT, "1".into());
+        queue.emit_json(INSTALL_OUTPUT, "1".into());
+        assert_eq!(queue.take().events.len(), 2);
     }
 
     #[test]
@@ -322,5 +335,13 @@ mod tests {
         );
         assert!(seen("approval-requested", &[Grant::Intercept]).is_some());
         assert!(seen("llm-log-entry", &[Grant::Monitor]).is_some());
+        for health in ["provider-health-check", "mcp-health-check"] {
+            assert_eq!(seen(health, &read).unwrap(), "1");
+        }
+        assert_eq!(seen("engine-install-output", &read), None);
+        assert_eq!(
+            seen("engine-install-output", &[Grant::Read, Grant::Manage]).unwrap(),
+            "1"
+        );
     }
 }

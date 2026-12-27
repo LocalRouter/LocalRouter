@@ -62,7 +62,7 @@ export interface SnippetContext {
 }
 
 export interface ClientTemplateConfigFile {
-  /** With {{HOME_DIR}} or {{CONFIG_DIR}} placeholder */
+  /** With {{HOME_DIR}}, {{CONFIG_DIR}} or {{GOOSE_DIR}} placeholder */
   path: string
   /** Template JSON with placeholders. Can be a function for dynamic content (e.g. model lists). */
   jsonSnippet: string | ((context: SnippetContext) => string)
@@ -265,7 +265,7 @@ export const CLIENT_TEMPLATES: ClientTemplate[] = [
     defaultMode: 'both',
     setupType: 'config_file',
     configFile: {
-      path: '{{HOME_DIR}}/.config/goose/custom_providers/localrouter.json',
+      path: '{{GOOSE_DIR}}/custom_providers/localrouter.json',
       jsonSnippet: ({ models }) => JSON.stringify({
         name: 'localrouter',
         engine: 'openai',
@@ -282,7 +282,7 @@ export const CLIENT_TEMPLATES: ClientTemplate[] = [
       description: 'Adds a LocalRouter provider with the models permitted for this client.',
     },
     mcpConfigFile: {
-      path: '{{HOME_DIR}}/.config/goose/config.yaml',
+      path: '{{GOOSE_DIR}}/config.yaml',
       jsonSnippet: `extensions:
   localrouter:
     type: streamable_http
@@ -824,6 +824,12 @@ export const ClientTemplates: React.FC<ClientTemplatesProps> = ({ onSelectTempla
   )
 }
 
+/** Goose's configuration folder. The server's own folders tell its system. */
+function gooseDir(configDir?: string): string {
+  const isWindows = configDir !== undefined && /^([A-Za-z]:|\\\\)/.test(configDir)
+  return isWindows ? '{{CONFIG_DIR}}\\Block\\goose\\config' : '{{HOME_DIR}}/.config/goose'
+}
+
 /** Resolve placeholders in template strings */
 export function resolveTemplatePlaceholders(
   text: string,
@@ -837,6 +843,7 @@ export function resolveTemplatePlaceholders(
     .replace(/\{\{BASE_URL\}\}/g, baseUrl)
     .replace(/\{\{CLIENT_SECRET\}\}/g, clientSecret)
     .replace(/\{\{CLIENT_ID\}\}/g, clientId)
+    .replace(/\{\{GOOSE_DIR\}\}/g, gooseDir(configDir))
   if (homeDir) {
     result = result.replace(/\{\{HOME_DIR\}\}/g, homeDir)
   }

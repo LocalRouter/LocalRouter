@@ -113,6 +113,7 @@ fn forward(app: &AppHandle, channel: &str, notification: &JsonRpcNotification) {
         // Unexpectedly invalidated approvals stay visible: the popup
         // becomes informational, keeping its context until dismissed.
         "firewall/approvalResolved" => {
+            firewall_changed(app);
             if let Err(e) = app.emit(FIREWALL_APPROVAL_ENDED, request_id) {
                 error!("Failed to announce a resolved approval: {e}");
             }
@@ -179,6 +180,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::control::tray::TRAY_MENU_CHANGED;
 
     #[tokio::test]
     async fn requests_open_popups_and_their_end_closes_them() {
@@ -221,5 +223,21 @@ mod tests {
                 json!({ "kind": kind, "request_id": "1" })
             );
         }
+    }
+
+    #[tokio::test]
+    async fn an_ended_approval_leaves_the_tray_menu() {
+        let app = AppHandle::new(tokio::runtime::Handle::current());
+        let sink = RecordingSink::new();
+        app.attach_sink(sink.clone());
+        let ended = JsonRpcNotification {
+            jsonrpc: "2.0".into(),
+            method: "firewall/approvalResolved".into(),
+            params: Some(json!({ "request_id": "r" })),
+        };
+        forward(&app, "_firewall", &ended);
+        assert_eq!(sink.named(FIREWALL_APPROVAL_ENDED).len(), 1);
+        assert_eq!(sink.named(TRAY_MENU_CHANGED).len(), 1);
+        assert!(sink.named(APPROVAL_REQUESTED).is_empty());
     }
 }

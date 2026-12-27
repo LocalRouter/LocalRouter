@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use lr_config::LlmMode;
 use lr_control::Grant;
 use lr_providers::key_storage;
 use lr_providers::registry::ProviderRegistry;
@@ -26,6 +27,15 @@ pub(super) fn needed(app: &AppHandle, spec: &CommandSpec, args: &Value) -> Vec<G
 fn extra(app: &AppHandle, command: &str, args: &Value) -> Vec<Grant> {
     let text = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or_default();
     let given = |key: &str| args.get(key).is_some_and(|value| !value.is_null());
+    // As the command reads it: JSON has more than one form for a mode.
+    let reverse = |key: &str| {
+        let mode = args
+            .get(key)
+            .cloned()
+            .map(serde_json::from_value::<LlmMode>);
+        matches!(mode, Some(Ok(LlmMode::ReverseProxy)))
+    };
+    let stored = |account: &str| !matches!(key_storage::get_provider_key(account), Ok(None));
     match command {
         // Asks the program at that path for its version.
         "engine_status" if !text("binaryPath").trim().is_empty() => vec![Grant::Manage],
@@ -34,14 +44,15 @@ fn extra(app: &AppHandle, command: &str, args: &Value) -> Vec<Grant> {
             vec![Grant::Configuration]
         }
         // Opens a port that forwards to an address of the caller's choice.
-        "create_client" if given("reverseProxy") || text("llmMode") == "reverse_proxy" => {
+        "create_client" if given("reverseProxy") || reverse("llmMode") => {
             vec![Grant::Manage]
         }
-        "set_client_llm_mode" if text("mode") == "reverse_proxy" => vec![Grant::Manage],
+        "set_client_llm_mode" if reverse("mode") => vec![Grant::Manage],
         // An unknown item runs nothing.
         "tray_menu_action" => {
             TrayAction::parse(text("id")).map_or(vec![], |action| action.grants().to_vec())
         }
+        "rename_provider_instance" => rename(text("instanceName"), text("newName"), stored),
         "create_provider_instance" | "update_provider_instance" => {
             let name = text("instanceName");
             let registry = app.try_state::<Arc<ProviderRegistry>>();
@@ -58,8 +69,6 @@ fn extra(app: &AppHandle, command: &str, args: &Value) -> Vec<Grant> {
                     .map(|(key, value)| (key.clone(), value.as_str().unwrap_or_default().into()))
                     .collect(),
             };
-            let stored =
-                |account: &str| !matches!(key_storage::get_provider_key(account), Ok(None));
             provider(
                 current.as_ref(),
                 &wanted,
@@ -69,6 +78,19 @@ fn extra(app: &AppHandle, command: &str, args: &Value) -> Vec<Grant> {
         }
         _ => vec![],
     }
+}
+
+/// Whatever is stored under the new name becomes the provider's, and is sent to
+/// its address.
+fn rename(name: &str, new_name: &str, stored: impl Fn(&str) -> bool) -> Vec<Grant> {
+    let new_name = new_name.trim();
+    if new_name.is_empty() || new_name == name {
+        return vec![];
+    }
+    if stored(new_name) || stored(&key_storage::custom_headers_account(new_name)) {
+        return vec![Grant::Secrets];
+    }
+    vec![]
 }
 
 struct Provider {
@@ -164,17 +186,41 @@ mod tests {
         for args in [
             json!({ "name": "a", "reverseProxy": {} }),
             json!({ "name": "a", "llmMode": "reverse_proxy" }),
+            json!({ "name": "a", "llmMode": { "reverse_proxy": null } }),
         ] {
             assert_eq!(extra("create_client", args), [Grant::Manage]);
         }
-        let mode = |mode| {
+        let mode = |mode: Value| {
             extra(
                 "set_client_llm_mode",
                 json!({ "clientId": "a", "mode": mode }),
             )
         };
-        assert!(mode("gateway").is_empty());
-        assert_eq!(mode("reverse_proxy"), [Grant::Manage]);
+        assert!(mode(json!("gateway")).is_empty());
+        assert!(mode(json!({ "gateway": null })).is_empty());
+        assert_eq!(mode(json!("reverse_proxy")), [Grant::Manage]);
+        assert_eq!(mode(json!({ "reverse_proxy": null })), [Grant::Manage]);
+    }
+
+    #[test]
+    fn a_stored_key_is_not_taken_over_by_a_name() {
+        let stored = |account: &str| ["Old", "Azure:custom_headers"].contains(&account);
+        let rename = |new_name: &str| rename("Mine", new_name, stored);
+        for free in ["Other", "Mine", " Mine ", "", " "] {
+            assert!(rename(free).is_empty(), "{free:?}");
+        }
+        for taken in ["Old", " Old ", "Azure", "Azure:custom_headers"] {
+            assert_eq!(rename(taken), [Grant::Secrets], "{taken:?}");
+        }
+    }
+
+    #[test]
+    fn what_returns_a_key_needs_secrets() {
+        for name in ["try_it_out_app", "get_internal_test_token"] {
+            let spec = crate::commands::TABLE.iter().find(|c| c.name == name);
+            let grants = spec.unwrap().grants;
+            assert_eq!(grants, [Grant::Manage, Grant::Secrets], "{name}");
+        }
     }
 
     #[tokio::test]

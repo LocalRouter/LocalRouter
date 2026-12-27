@@ -39,7 +39,7 @@ import { routingPolicyIssue } from '@app/components/strategy/routing-policy-stat
 import { matchesFilter } from '@app/views/monitor/monitor-events'
 import type { MonitorEventFilter, MonitorEventSummary, MonitorIntercept, SetMonitorInterceptRuleParams, SetUiStateParams, UiStateMap } from '@app/types/tauri-commands'
 // Types for mock return values - see src/types/tauri-commands.ts for full type definitions
-import type { RoutingPolicyPreview, GraphData, TrafficTimeline, ProviderFeatureSupport, FeatureEndpointMatrix, InstallSourceInfo, RequestDedupeConfig } from '@app/types/tauri-commands'
+import type { RoutingPolicyPreview, GraphData, TrafficTimeline, ProviderFeatureSupport, FeatureEndpointMatrix, InstallSourceInfo, RequestDedupeConfig, ConfigRecovery } from '@app/types/tauri-commands'
 import type {
   FreeTierKind,
   GetProviderModelMetadataParams,
@@ -1598,6 +1598,7 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
   // ============================================================================
   'get_setup_wizard_shown': () => true, // Skip wizard in demo
   'set_setup_wizard_shown': () => null,
+  'get_config_recovery': (): ConfigRecovery | null => null,
   'get_home_dir': () => mockData.homeDir,
   'get_config_dir': () => mockData.configDir,
   'detect_available_runtimes': () => ({ npx: true, uvx: true, docker: true }),
@@ -2042,7 +2043,7 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
       message: 'Run the command below in your terminal:',
       modified_files: [],
       backup_files: [],
-      terminal_command: 'ANTHROPIC_BASE_URL=http://127.0.0.1:3625 ANTHROPIC_API_KEY=lr_demo_secret claude --mcp-config \'{"mcpServers":{"localrouter":{"type":"stdio","command":"/Applications/LocalRouter.app/Contents/MacOS/LocalRouter","args":["--mcp-bridge","--client-id","claude-code"],"env":{"LOCALROUTER_CLIENT_SECRET":"lr_demo_secret"}}}}\' --dangerously-load-development-channels server:localrouter',
+      terminal_command: 'ANTHROPIC_BASE_URL=http://127.0.0.1:3625 ANTHROPIC_API_KEY=lr_demo_secret LOCALROUTER_CLIENT_SECRET=lr_demo_secret claude --mcp-config \'{"mcpServers":{"localrouter":{"type":"stdio","command":"/Applications/LocalRouter.app/Contents/MacOS/LocalRouter","args":["--mcp-bridge","--client-id","claude-code"],"env":{"LOCALROUTER_CLIENT_SECRET":"${LOCALROUTER_CLIENT_SECRET}"}}}}\' --dangerously-load-development-channels server:localrouter',
     }
   },
   'toggle_client_sync_config': (args) => {

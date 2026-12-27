@@ -40,6 +40,7 @@ import { CopyableCode, CopyableCodeBlock } from "./CopyableCode"
 import { ClaudeCodeHttpNotice, ClaudeCodeManualMcpSetup, ClaudeChannelsExplanation } from "./ClaudeCodeBridge"
 import ServiceIcon from "@/components/ServiceIcon"
 import { isValidHttpUrl } from "@/utils/url"
+import { shellWord } from "@/utils/shell"
 import { listenSafe } from "@/hooks/useTauriListener"
 import type { LlmMode, McpMode, AppCapabilities, LaunchResult, GetAppCapabilitiesParams, TryItOutAppParams, ToggleClientSyncConfigParams, SyncClientConfigParams, ProxySetupInfo, GetClientProxySetupParams, ConfigureClientProxyParams, UnconfigureClientProxyParams, CaTrustStatus, ReverseProxySetupInfo, ReverseListenerState, GetClientReverseProxySetupParams, ConfigureClientReverseProxyParams, UnconfigureClientReverseProxyParams, StartClientReverseProxyParams, StopClientReverseProxyParams, SetClientReverseProxyConfigParams, ServerConfigInfo } from "@/types/tauri-commands"
 
@@ -1088,7 +1089,7 @@ function ProxyLlmSetup({
   const binary = template?.binaryNames?.[0]
   const oneoff = info.oneoff_command
     ?? (info.proxy_url && info.ca_env_var
-      ? `HTTPS_PROXY=${info.proxy_url} ${info.ca_env_var}=${info.ca_env_path} ${binary ?? "<your-tool>"}`
+      ? `HTTPS_PROXY=${shellWord(info.proxy_url)} ${info.ca_env_var}=${shellWord(info.ca_env_path)} ${binary ?? "<your-tool>"}`
       : null)
 
   const innerTabCount = 2 + (supportsAuto ? 1 : 0)

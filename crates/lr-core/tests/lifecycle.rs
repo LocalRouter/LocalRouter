@@ -24,9 +24,61 @@ fn health(port: u16) -> bool {
     answer.starts_with("HTTP/1.1 200")
 }
 
+fn guardrails_follow_their_provider(core: &Core) {
+    let state = core.handle().state::<Arc<lr_server::state::AppState>>();
+    let models = |expected: usize| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let engine = state.safety_engine.read().clone().unwrap();
+            if engine.model_count() == expected {
+                return engine;
+            }
+            assert!(Instant::now() < deadline, "not {expected} safety models");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let before = models(1);
+    call(
+        core,
+        "rename_provider_instance",
+        json!({ "instanceName": "Guard", "newName": "Renamed" }),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Arc::ptr_eq(&before, &state.safety_engine.read().clone().unwrap()) {
+        assert!(Instant::now() < deadline, "the engine is still the old one");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    models(1);
+    call(
+        core,
+        "set_provider_enabled",
+        json!({ "instanceName": "Renamed", "enabled": false }),
+    );
+    models(0);
+}
+
 #[test]
 fn a_core_restarts_in_the_same_process_and_keeps_its_directory_exclusive() {
-    let home = new_home(|_| {});
+    let home = new_home(|config| {
+        let guarded = json!({
+            "providers": [{
+                "name": "Guard",
+                "provider_type": "ollama",
+                "enabled": true,
+                "provider_config": { "base_url": "http://127.0.0.1:1", "api_key": "k" },
+            }],
+            "guardrails": { "safety_models": [{
+                "id": "guard",
+                "label": "Guard",
+                "model_type": "llama_guard",
+                "provider_id": "Guard",
+                "model_name": "m",
+            }] },
+        });
+        let guarded: lr_config::AppConfig = serde_json::from_value(guarded).unwrap();
+        config.providers = guarded.providers;
+        config.guardrails = guarded.guardrails;
+    });
     let gateway = home.gateway;
 
     let core = Core::start(Default::default()).unwrap();
@@ -74,5 +126,29 @@ fn a_core_restarts_in_the_same_process_and_keeps_its_directory_exclusive() {
         &tracker,
         &core.handle().state::<Arc<lr_usage::UsageTracker>>()
     )));
+    guardrails_follow_their_provider(&core);
     core.shutdown();
+
+    // Neither statistics nor sign-ins are worth not starting.
+    for name in ["metrics.db", "oauth_credentials.json"] {
+        std::fs::write(home.dir.join(name), [0x5a; 8192]).unwrap();
+    }
+    let core = Core::start(Default::default()).unwrap();
+    assert!(health(gateway));
+    core.shutdown();
+
+    // Settings are: without them it would be another gateway.
+    let settings = home.dir.join("settings.yaml");
+    let damaged = b"providers:\n- name: Later\n  provider_type: not_known_yet\n";
+    for entry in std::fs::read_dir(&home.dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.to_string_lossy().contains("settings.yaml") {
+            std::fs::write(path, damaged).unwrap();
+        }
+    }
+    let Err(StartError::Failed(error)) = Core::start(Default::default()) else {
+        panic!("started without its settings");
+    };
+    assert!(format!("{error:#}").contains("settings.yaml"), "{error:#}");
+    assert_eq!(std::fs::read(settings).unwrap(), damaged);
 }

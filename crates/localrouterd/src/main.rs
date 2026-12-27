@@ -46,6 +46,14 @@ struct Cli {
     url: Option<String>,
 }
 
+impl Cli {
+    /// Whether this process works with credentials. The other commands only
+    /// need the configuration, and leave credentials where they are.
+    fn uses_credentials(&self) -> bool {
+        self.mcp_bridge || matches!(self.command, None | Some(Command::Run(_)))
+    }
+}
+
 #[derive(Subcommand, Debug)]
 enum Command {
     /// Run the server (the default)
@@ -112,7 +120,9 @@ fn grant(name: &str) -> Result<Grant, String> {
 // Not async: the core owns a runtime of its own.
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    service::use_file_keychain();
+    if cli.uses_credentials() {
+        service::use_file_keychain();
+    }
     let runtime = || tokio::runtime::Runtime::new();
     if cli.mcp_bridge {
         init_logging();
@@ -262,6 +272,16 @@ mod tests {
         assert_eq!(implicit, explicit);
         assert_eq!(implicit.control_tls, Some(Tls::SelfSigned));
         assert!(parse(&["--control-host", "example.com"]).is_err());
+    }
+
+    #[test]
+    fn commands_that_need_no_credentials_leave_them_alone() {
+        for args in [&[][..], &["run"], &["--mcp-bridge"]] {
+            assert!(parse(args).unwrap().uses_credentials(), "{args:?}");
+        }
+        for args in [&["info"][..], &["token", "list"], &["token", "create", "x"]] {
+            assert!(!parse(args).unwrap().uses_credentials(), "{args:?}");
+        }
     }
 
     #[test]

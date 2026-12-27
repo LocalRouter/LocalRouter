@@ -194,6 +194,21 @@ fn it_shares_the_gateways_port_and_outlasts_the_gateway() {
         }
         assert!(!stream.is_finished());
 
+        // A port the gateway cannot have is refused: no one could connect to
+        // take it back. Other settings of the same port are not.
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy = taken.local_addr().unwrap().port();
+        let args = json!({ "port": busy });
+        let refused = local.invoke("update_server_config", &args).await.unwrap_err();
+        assert!(format!("{refused:?}").contains(&busy.to_string()), "{refused:?}");
+        let config = invoke(&local, "get_server_config", json!({})).await;
+        assert_eq!(config["port"], port);
+        assert_eq!(get(format!("{base}/health")).await.status(), 200);
+        let hosts = config["listen_hosts"].clone();
+        let same = json!({ "port": port, "listenHosts": hosts, "enableCors": true });
+        invoke(&local, "update_server_config", same).await;
+        drop(taken);
+
         // The gateway moves, and control with it.
         let elsewhere = free_port();
         invoke(&local, "update_server_config", json!({ "port": elsewhere })).await;

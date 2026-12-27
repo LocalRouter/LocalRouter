@@ -24,7 +24,9 @@ The configuration file is `settings.yaml` in the folder `.localrouter` of your h
 
 <!-- @entry config-migration -->
 
-When the config format changes between versions, LocalRouter automatically migrates your config on startup. A backup of the pre-migration config is saved before any changes are applied, so your data is safe even if something goes wrong.
+When the config format changes between versions, LocalRouter automatically migrates your config on startup. The first time it saves the migrated config, it keeps the old file as `settings.yaml.v<version>` in the same folder. To go back to an earlier version, restore that file as `settings.yaml`.
+
+If `settings.yaml` is damaged when LocalRouter starts, the newest usable backup (`settings.yaml.backup.*`) takes its place, and the damaged file is kept as `settings.yaml.unreadable-<time>`. Without a usable backup LocalRouter does not start its server and leaves the file as it is.
 
 <!-- @entry environment-variables -->
 

@@ -1137,6 +1137,25 @@ impl ModelProvider for OllamaProvider {
     }
 }
 
+/// A record of a pull. A failed one ends with `{"error": "<reason>"}`.
+fn parse_pull_record(line: &str) -> AppResult<PullProgress> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Record {
+        Failed { error: String },
+        Progress(PullProgress),
+    }
+    match serde_json::from_str(line) {
+        Ok(Record::Progress(progress)) => Ok(progress),
+        Ok(Record::Failed { error }) => {
+            Err(AppError::Provider(format!("Ollama pull failed: {error}")))
+        }
+        Err(e) => Err(AppError::Provider(format!(
+            "Invalid Ollama pull progress: {e}"
+        ))),
+    }
+}
+
 /// Decode pull progress as NDJSON records, independent of network read sizes.
 fn pull_progress_stream<S, B>(
     bytes: S,
@@ -1149,11 +1168,7 @@ where
         crate::sse_lines::lines(bytes).filter_map(|line| async move {
             match line {
                 Ok(line) if line.trim().is_empty() => None,
-                Ok(line) => Some(
-                    serde_json::from_str::<PullProgress>(&line).map_err(|error| {
-                        AppError::Provider(format!("Invalid Ollama pull progress: {error}"))
-                    }),
-                ),
+                Ok(line) => Some(parse_pull_record(&line)),
                 Err(error) => Some(Err(AppError::Provider(
                     crate::http_client::format_stream_error(&error),
                 ))),
@@ -1190,7 +1205,11 @@ mod tests {
                 .collect()
                 .await;
         assert_eq!(progress.len(), 1);
-        assert!(progress[0].is_err());
+        let error = progress[0].as_ref().unwrap_err().to_string();
+        assert!(
+            error.ends_with("Ollama pull failed: pull failed"),
+            "{error}"
+        );
     }
 
     #[test]

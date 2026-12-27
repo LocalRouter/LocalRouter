@@ -1,7 +1,7 @@
 //! OS-specific path resolution for configuration files
 
 use lr_types::{AppError, AppResult};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Get the configuration directory
 ///
@@ -59,16 +59,46 @@ pub fn secrets_file() -> AppResult<PathBuf> {
     Ok(config_dir()?.join("secrets.json"))
 }
 
-/// Ensure a directory exists, creating it if necessary
-pub fn ensure_dir_exists(path: &PathBuf) -> AppResult<()> {
-    if !path.exists() {
-        std::fs::create_dir_all(path).map_err(|e| {
-            AppError::Config(format!(
-                "Failed to create directory {}: {}",
-                path.display(),
-                e
-            ))
-        })?;
+/// Ensure a directory exists. If necessary it is created for this user only;
+/// one that exists is left as it is.
+pub fn ensure_dir_exists(path: &Path) -> AppResult<()> {
+    create_private_dir(path).map_err(|e| {
+        AppError::Config(format!(
+            "Failed to create directory {}: {}",
+            path.display(),
+            e
+        ))
+    })
+}
+
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)
+}
+
+/// Ensure the configuration directory exists and only this user can enter it.
+/// Conversations, logs and databases in it have no protection of their own.
+pub fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
+    create_private_dir(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)?.permissions().mode() & 0o7777;
+        if mode & 0o077 != 0 {
+            // A mounted directory can belong to someone else, or its file
+            // system may have no permissions.
+            if let Err(e) =
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & !0o077))
+            {
+                tracing::warn!(
+                    "Other users of this machine may be able to read {}: {e}",
+                    path.display()
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -78,6 +108,36 @@ mod tests {
     use super::*;
     use crate::test_support::env_lock;
     use std::env;
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_user_can_enter_the_configuration_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |dir: &Path| std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+        let root = tempfile::tempdir().unwrap();
+
+        for (name, create) in [
+            ("a", ensure_private_dir as fn(&Path) -> std::io::Result<()>),
+            ("b", |dir| {
+                ensure_dir_exists(dir).map_err(std::io::Error::other)
+            }),
+        ] {
+            let dir = root.path().join(name);
+            create(&dir).unwrap();
+            assert_eq!(mode(&dir), 0o700, "{name}");
+        }
+
+        let existing = root.path().join("existing");
+        std::fs::create_dir(&existing).unwrap();
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(existing.join("file"), "kept").unwrap();
+        // Not necessarily ours.
+        ensure_dir_exists(&existing).unwrap();
+        assert_eq!(mode(&existing), 0o755);
+        ensure_private_dir(&existing).unwrap();
+        assert_eq!(mode(&existing), 0o700);
+        assert_eq!(std::fs::read(existing.join("file")).unwrap(), b"kept");
+    }
 
     #[test]
     fn test_config_dir() {

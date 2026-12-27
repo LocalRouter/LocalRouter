@@ -140,6 +140,17 @@ pub async fn list_provider_instances(
     Ok(registry.list_providers())
 }
 
+/// A local provider lists the models of this machine: a second one would only
+/// list them twice.
+fn refuse_second_local(registry: &ProviderRegistry, provider_type: &str) -> Result<(), String> {
+    match registry.existing_single_instance(provider_type) {
+        Some(existing) => Err(format!(
+            "This provider is already added as '{existing}'. Local providers can be added once."
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Create a new provider instance
 ///
 /// # Arguments
@@ -159,11 +170,8 @@ pub async fn create_provider_instance(
     provider_type: String,
     config: HashMap<String, String>,
 ) -> Result<(), String> {
-    if let Some(existing) = registry.existing_single_instance(&provider_type) {
-        return Err(format!(
-            "This provider is already added as '{existing}'. Local providers can be added once."
-        ));
-    }
+    lr_providers::key_storage::check_provider_name(&instance_name)?;
+    refuse_second_local(&registry, &provider_type)?;
 
     // Create provider in registry (in-memory) — includes api_key for factory use
     registry
@@ -248,9 +256,13 @@ pub async fn update_provider_instance(
     provider_type: String,
     config: HashMap<String, String>,
 ) -> Result<(), String> {
-    // Update provider in registry (in-memory) — includes api_key for factory use
+    // The running provider needs its secrets, also those that are not given
+    // again because they stay as stored.
+    let mut running = config.clone();
+    lr_providers::key_storage::add_stored_secrets(&instance_name, &mut running)
+        .map_err(|e| format!("Failed to read the stored credentials: {e}"))?;
     registry
-        .update_provider(instance_name.clone(), provider_type.clone(), config.clone())
+        .update_provider(instance_name.clone(), provider_type.clone(), running)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -358,12 +370,18 @@ pub async fn rename_provider_instance(
     if new_name.is_empty() {
         return Err("Provider name cannot be empty".to_string());
     }
+    lr_providers::key_storage::check_provider_name(&new_name)?;
 
     // Check new name doesn't conflict
     let instances = registry.list_providers();
     if instances.iter().any(|i| i.instance_name == new_name) {
         return Err(format!("Provider '{}' already exists", new_name));
     }
+
+    // A name the settings cannot hold is refused before anything has it.
+    let mut renamed = config_manager.get();
+    renamed.rename_provider(&instance_name, &new_name);
+    lr_config::validate_config(&renamed).map_err(|e| e.to_string())?;
 
     // Get current state
     let old_info = instances
@@ -407,30 +425,30 @@ pub async fn rename_provider_instance(
 
     // Update config file
     config_manager
-        .update(|cfg| {
-            if let Some(provider) = cfg.providers.iter_mut().find(|p| p.name == instance_name) {
-                provider.name = new_name.clone();
-            }
-            for excluded in &mut cfg.usage_tracking.poll_excluded_providers {
-                if *excluded == instance_name {
-                    *excluded = new_name.clone();
-                }
-            }
-        })
+        .update(|cfg| cfg.rename_provider(&instance_name, &new_name))
         .map_err(|e| e.to_string())?;
 
     // Persist to disk
     config_manager.save().await.map_err(|e| e.to_string())?;
+
+    // Services with a copy of settings that name providers
+    let config = config_manager.get();
+    registry.update_cache_config(config.model_cache);
+    if let Some(memory) = &*app_state.memory_service.read() {
+        memory.update_config(config.memory);
+    }
     if let Some(tracker) = app.try_state::<Arc<lr_usage::UsageTracker>>() {
-        tracker.set_config(config_manager.get().usage_tracking);
+        tracker.set_config(config.usage_tracking);
     }
 
     // Update health cache
     app_state.health_cache.remove_provider(&instance_name);
 
-    // Notify frontend that providers and models changed
+    // Notify frontend: routes, permissions and wrappers name the provider too
     let _ = app.emit("providers-changed", ());
     let _ = app.emit("models-changed", ());
+    let _ = app.emit("strategies-changed", ());
+    let _ = app.emit("clients-changed", ());
     refresh_instance_models(registry.inner().clone(), app, new_name, Some(instance_name));
 
     Ok(())
@@ -584,6 +602,7 @@ pub async fn clone_provider_instance(
         .find(|i| i.instance_name == instance_name)
         .map(|i| i.provider_type.clone())
         .ok_or_else(|| format!("Provider '{}' not found in registry", instance_name))?;
+    refuse_second_local(&registry, &provider_type_str)?;
 
     // Generate clone name
     let existing_names: Vec<&str> = config.providers.iter().map(|p| p.name.as_str()).collect();
@@ -629,6 +648,7 @@ pub async fn clone_provider_instance(
         .create_provider(clone_name.clone(), provider_type_str, config_map)
         .await
         .map_err(|e| e.to_string())?;
+    let _ = registry.set_provider_enabled(&clone_name, source.enabled);
     let _ = registry.set_model_settings(&clone_name, source.models.clone());
 
     // Store API key in keychain under new name
@@ -836,7 +856,8 @@ pub async fn set_periodic_health_enabled(
         .update(|config| {
             config.health_check.periodic_enabled = enabled;
         })
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    config_manager.save().await.map_err(|e| e.to_string())
 }
 
 /// Refresh all health checks

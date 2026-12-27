@@ -20,7 +20,6 @@ tracing = { workspace = true }
 tokio = { workspace = true }
 parking_lot = { workspace = true }
 uuid = { workspace = true }
-dashmap = { workspace = true }
 futures = { workspace = true }
 reqwest = { workspace = true }
 anyhow = { workspace = true }

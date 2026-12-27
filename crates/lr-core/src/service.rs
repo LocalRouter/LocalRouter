@@ -4,6 +4,8 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use lr_api_keys::handover;
+
 use crate::api::ControlOptions;
 use crate::lock::{self, DirLock};
 use crate::Core;
@@ -13,20 +15,26 @@ use crate::Core;
 /// credentials go to a file only its user can read, with those the desktop app
 /// already has. Call this before anything else runs.
 pub fn use_file_keychain() {
-    if cfg!(target_os = "linux") && std::env::var_os("LOCALROUTER_KEYCHAIN").is_none() {
-        if let Err(e) = take_over_credentials() {
-            // Nothing logs yet.
-            eprintln!("The desktop app's credentials are not available here: {e}");
-        }
-        std::env::set_var("LOCALROUTER_KEYCHAIN", "file");
+    if !cfg!(target_os = "linux") {
+        return;
     }
+    let taken = match std::env::var("LOCALROUTER_KEYCHAIN").as_deref() {
+        Err(std::env::VarError::NotPresent) => take_over_credentials(handover::to_file),
+        Ok("file") => take_over_credentials(handover::stay_in_file),
+        _ => return,
+    };
+    if let Err(e) = taken {
+        // Nothing logs yet.
+        eprintln!("The desktop app's credentials are not available here: {e}");
+    }
+    std::env::set_var("LOCALROUTER_KEYCHAIN", "file");
 }
 
 /// Not while a core uses them, which would go on writing to the keyring.
-fn take_over_credentials() -> lr_types::AppResult<()> {
+fn take_over_credentials(take_over: fn() -> lr_types::AppResult<()>) -> lr_types::AppResult<()> {
     let dir = lr_utils::paths::config_dir()?;
     match DirLock::acquire(&dir, lock::CORE, Duration::ZERO) {
-        Ok(_unused) => lr_api_keys::handover::to_file(),
+        Ok(_unused) => take_over(),
         Err(_) => Ok(()),
     }
 }
