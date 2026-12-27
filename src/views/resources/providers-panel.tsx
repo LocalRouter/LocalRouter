@@ -53,6 +53,7 @@ import { OAuthSettingsControls, OAUTH_PROVIDER_MAP } from "@/components/OAuthSet
 import ProviderIcon from "@/components/ProviderIcon"
 import { LlmTab } from "@/views/try-it-out/llm-tab"
 import { cn } from "@/lib/utils"
+import { DeferredSave } from "@/lib/deferred-save"
 import type { DetailedModelInfo, ProviderFreeTierStatus, ProviderFeatureSupport, GetProviderFeatureSupportParams, ListProviderModelsDetailedParams, ListProviderModelsManagedParams, ProviderManagedModels } from "@/types/tauri-commands"
 import { ModelPricingBadge, FREE_TIER_LABELS, pricingSourceLabel } from "@/components/shared/model-pricing-badge"
 import { ProviderFeatureTable } from "@/components/shared/feature-support-matrix"
@@ -403,14 +404,14 @@ export function ProvidersPanel({
 
   // Debounce refs
   const renameTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const configTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const pendingConfigRef = useRef<Record<string, string> | null>(null)
+  const configSaveRef = useRef(new DeferredSave())
 
-  // Cleanup debounce timeouts on unmount
+  // On unmount, drop an unfinished name and save changed settings
   useEffect(() => {
+    const configSave = configSaveRef.current
     return () => {
       if (renameTimeoutRef.current) clearTimeout(renameTimeoutRef.current)
-      if (configTimeoutRef.current) clearTimeout(configTimeoutRef.current)
+      void configSave.flush()
     }
   }, [])
 
@@ -420,10 +421,17 @@ export function ProvidersPanel({
       setConfigLoading(true)
       setVisibleFields(new Set())
       setEditName(selectedId)
-      invoke<Record<string, string>>("get_provider_config", { instanceName: selectedId })
-        .then((config) => setEditConfig(config))
-        .catch(() => setEditConfig({}))
-        .finally(() => setConfigLoading(false))
+      let current = true
+      configSaveRef.current
+        .flush()
+        .then(() => invoke<Record<string, string>>("get_provider_config", { instanceName: selectedId }))
+        .catch((): Record<string, string> => ({}))
+        .then((config) => {
+          if (!current) return
+          setEditConfig(config)
+          setConfigLoading(false)
+        })
+      return () => { current = false }
     }
   }, [detailTab, selectedId])
 
@@ -450,35 +458,39 @@ export function ProvidersPanel({
     }, 500)
   }, [selectedProvider, onSelect])
 
-  // Debounced config update
-  const debouncedConfigUpdate = useCallback((updatedConfig: Record<string, string>) => {
+  // Hold the settings until `configSaveRef` saves them
+  const holdConfig = useCallback((config: Record<string, string>, delayMs?: number) => {
     if (!selectedProvider) return
-    pendingConfigRef.current = updatedConfig
-    if (configTimeoutRef.current) clearTimeout(configTimeoutRef.current)
-    configTimeoutRef.current = setTimeout(async () => {
-      const config = pendingConfigRef.current
-      pendingConfigRef.current = null
-      if (!config) return
+    const { instance_name: instanceName, provider_type: providerType } = selectedProvider
+    configSaveRef.current.hold(async () => {
       try {
-        await invoke("update_provider_instance", {
-          instanceName: selectedProvider.instance_name,
-          providerType: selectedProvider.provider_type,
-          config,
-        })
-        void discoverResourceIcon(`provider:${selectedProvider.instance_name}`, config.base_url)
+        await invoke("update_provider_instance", { instanceName, providerType, config })
+        void discoverResourceIcon(`provider:${instanceName}`, config.base_url)
         toast.success("Provider updated")
         loadProvidersOnly()
       } catch (error) {
         toast.error(`Failed to update provider: ${error}`)
       }
-    }, 500)
+    }, delayMs)
   }, [selectedProvider])
 
   const handleConfigFieldChange = (key: string, value: string) => {
     const updated = { ...editConfig, [key]: value }
     setEditConfig(updated)
-    debouncedConfigUpdate(updated)
+    holdConfig(updated, 500)
   }
+
+  // A typed value is saved when its field is left: a half-typed one ("htt",
+  // "X-Api-Vers") is refused, or would put a wrong key to use.
+  const typedConfigField = (key: string) => ({
+    value: editConfig[key] || "",
+    onChange: (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+      const updated = { ...editConfig, [key]: e.target.value }
+      setEditConfig(updated)
+      holdConfig(updated)
+    },
+    onBlur: () => void configSaveRef.current.flush(),
+  })
 
   const toggleFieldVisibility = (key: string) => {
     setVisibleFields((prev) => {
@@ -1012,16 +1024,9 @@ export function ProvidersPanel({
                                       return (
                                         <div key={param.key}>
                                           <label className="block text-sm font-medium mb-2">{label}</label>
-                                          {/* Saved on blur, not per keystroke: a
-                                              half-typed line ("X-Api-Vers") is
-                                              rejected by the backend parser, so
-                                              debounced saves would error while
-                                              the user is still typing. */}
                                           <Textarea
                                             placeholder={"X-Api-Version: 2024-01-01\nX-Tenant-Id: acme"}
-                                            value={editConfig[param.key] || ""}
-                                            onChange={(e) => setEditConfig({ ...editConfig, [param.key]: e.target.value })}
-                                            onBlur={(e) => handleConfigFieldChange(param.key, e.target.value)}
+                                            {...typedConfigField(param.key)}
                                             rows={3}
                                             className="font-mono text-xs"
                                           />
@@ -1045,8 +1050,7 @@ export function ProvidersPanel({
                                           <Input
                                             type={fieldType}
                                             placeholder={param.default_value || ""}
-                                            value={editConfig[param.key] || ""}
-                                            onChange={(e) => handleConfigFieldChange(param.key, e.target.value)}
+                                            {...typedConfigField(param.key)}
                                           />
                                           {isSensitive && (
                                             <button
