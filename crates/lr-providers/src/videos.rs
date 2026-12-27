@@ -262,7 +262,7 @@ impl VideoTransport {
         method: reqwest::Method,
         path: &str,
     ) -> AppResult<reqwest_middleware::RequestBuilder> {
-        let mut request = crate::http_client::native_client()?
+        let mut request = crate::http_client::native_client_for(&self.base_url)?
             .request(method, format!("{}{path}", self.base_url))
             .headers(self.headers.clone());
         if self.protocol == VideoProtocol::LlmGateway {

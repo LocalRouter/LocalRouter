@@ -56,7 +56,7 @@ impl OpenRouterProvider {
         .ok()
         .map(std::sync::Arc::new);
         Self {
-            client: crate::http_client::default_client(),
+            client: crate::http_client::client_for(&base_url),
             api_key,
             app_name: Some("LocalRouter".to_string()),
             app_url: Some("https://github.com/localrouter/localrouter".to_string()),
@@ -134,7 +134,7 @@ impl OpenRouterProvider {
         server_tools: bool,
     ) -> AppResult<reqwest_middleware::RequestBuilder> {
         let client = if server_tools {
-            crate::http_client::native_client()?
+            crate::http_client::native_client_for(&self.base_url)?
         } else {
             self.client.clone()
         };

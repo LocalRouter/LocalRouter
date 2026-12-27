@@ -210,9 +210,11 @@ fn is_loopback(url: &str) -> bool {
     let address = host.trim_start_matches('[').trim_end_matches(']');
     host == "localhost"
         || host.ends_with(".localhost")
+        // Connecting to the unspecified address (0.0.0.0) reaches this machine.
         || address
             .parse::<std::net::IpAddr>()
-            .is_ok_and(|address| address.is_loopback())
+            .map(|address| address.to_canonical())
+            .is_ok_and(|address| address.is_loopback() || address.is_unspecified())
 }
 
 /// Client for servers on this machine. The traffic stays on it: it never goes
@@ -935,6 +937,8 @@ mod client_tests {
             "http://127.8.0.1",
             "http://[::1]:8080/v1",
             "http://ollama.localhost",
+            "http://0.0.0.0:11434",
+            "http://[::ffff:127.0.0.1]:8080",
         ] {
             assert!(is_loopback(url), "{url}");
         }
@@ -1026,13 +1030,17 @@ mod client_tests {
         .systemone(decision)
         .await
         .unwrap_err();
+        crate::openrouter::OpenRouterProvider::with_base_url("key".into(), base.clone())
+            .complete(chat())
+            .await
+            .unwrap_err();
         native_client_for(&base)
             .unwrap()
             .get(&base)
             .send()
             .await
             .unwrap();
-        assert_eq!(server.received_requests().await.unwrap().len(), 4);
+        assert_eq!(server.received_requests().await.unwrap().len(), 5);
 
         // Anything else goes through the proxy.
         let remote = client_for("http://remote.invalid/v1")
