@@ -130,22 +130,79 @@ async fn forward(client: &Client, path: &str, request: Request) -> Response {
     }
 }
 
-/// Serve the current server's gateway until the app exits. Returns its base
-/// URL, without a trailing slash.
-pub(super) async fn serve_gateway(route: watch::Receiver<Route>) -> std::io::Result<String> {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    let address = listener.local_addr()?;
-    let secret_path = format!("/{}", uuid::Uuid::new_v4().simple());
-    let app = Router::new().fallback(to_gateway).with_state(Gateway {
-        route,
-        secret_path: secret_path.as_str().into(),
-    });
-    tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, app).await {
-            warn!("Requests to the server's gateway stopped working: {e}");
+/// Serves the current server's gateway on this machine until the app exits.
+pub(super) struct GatewayRelay {
+    address: SocketAddr,
+    secret_path: String,
+    #[cfg(any(target_os = "ios", test))]
+    serving: tokio::task::JoinHandle<()>,
+}
+
+impl GatewayRelay {
+    pub async fn start(route: watch::Receiver<Route>) -> std::io::Result<Self> {
+        let secret_path = format!("/{}", uuid::Uuid::new_v4().simple());
+        let any_port = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        Self::serve(route, any_port, secret_path).await
+    }
+
+    async fn serve(
+        route: watch::Receiver<Route>,
+        address: SocketAddr,
+        secret_path: String,
+    ) -> std::io::Result<Self> {
+        let listener = TcpListener::bind(address).await?;
+        let address = listener.local_addr()?;
+        let app = Router::new().fallback(to_gateway).with_state(Gateway {
+            route,
+            secret_path: secret_path.as_str().into(),
+        });
+        let _serving = tokio::spawn(async move {
+            if let Err(e) = axum::serve(listener, app).await {
+                warn!("Requests to the server's gateway stopped working: {e}");
+            }
+        });
+        Ok(Self {
+            address,
+            secret_path,
+            #[cfg(any(target_os = "ios", test))]
+            serving: _serving,
+        })
+    }
+
+    /// Base URL, without a trailing slash.
+    pub fn url(&self) -> String {
+        format!("http://{}{}", self.address, self.secret_path)
+    }
+
+    /// Serve again if the port no longer answers, because iOS takes the ports
+    /// of an app it suspends. Under the same URL, which open pages keep, as
+    /// long as nobody else took the port.
+    #[cfg(any(target_os = "ios", test))]
+    pub async fn revive(&mut self, route: watch::Receiver<Route>) -> std::io::Result<()> {
+        // Any answer will do, and without the secret path it is a 404.
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .map_err(std::io::Error::other)?;
+        let probe = client.get(format!("http://{}/", self.address)).send();
+        if probe.await.is_ok() {
+            return Ok(());
         }
-    });
-    Ok(format!("http://{address}{secret_path}"))
+        self.serving.abort();
+        // Waits until the old socket is closed.
+        let _ = (&mut self.serving).await;
+        let secret_path = self.secret_path.clone();
+        *self = match Self::serve(route.clone(), self.address, secret_path.clone()).await {
+            Ok(relay) => relay,
+            Err(e) => {
+                warn!("Port {} is taken: {e}", self.address.port());
+                let any_port = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+                Self::serve(route, any_port, secret_path).await?
+            }
+        };
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -219,7 +276,7 @@ mod tests {
     #[tokio::test]
     async fn only_the_app_reaches_the_gateway_and_it_can_read_failures() {
         let (_route, receiver) = watch::channel(Route::Unavailable("away".into()));
-        let base = serve_gateway(receiver).await.unwrap();
+        let base = GatewayRelay::start(receiver).await.unwrap().url();
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
         let root = base.rsplit_once('/').unwrap().0;
         let outside = http.get(format!("{root}/v1/models")).send().await.unwrap();
@@ -240,6 +297,48 @@ mod tests {
         let answer = http.get(format!("{base}/v1/models")).send().await.unwrap();
         assert_eq!(answer.status(), 502);
         assert_eq!(answer.headers()["access-control-allow-origin"], "*");
+    }
+
+    async fn answers(url: &str) -> bool {
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        http.get(url).send().await.is_ok()
+    }
+
+    /// What iOS does to a suspended app.
+    async fn take_port(relay: &mut GatewayRelay) {
+        relay.serving.abort();
+        let _ = (&mut relay.serving).await;
+        relay.serving = tokio::spawn(async {});
+    }
+
+    #[tokio::test]
+    async fn a_relay_that_lost_its_port_comes_back_under_the_same_address() {
+        let (_route, receiver) = watch::channel(Route::Unavailable("away".into()));
+        let mut relay = GatewayRelay::start(receiver.clone()).await.unwrap();
+        let url = relay.url();
+
+        relay.revive(receiver.clone()).await.unwrap();
+        assert!(!relay.serving.is_finished(), "a working one is left alone");
+
+        take_port(&mut relay).await;
+        assert!(!answers(&url).await);
+        relay.revive(receiver.clone()).await.unwrap();
+        assert_eq!(relay.url(), url);
+        assert!(answers(&url).await);
+    }
+
+    #[tokio::test]
+    async fn a_relay_whose_port_was_taken_moves() {
+        let (_route, receiver) = watch::channel(Route::Unavailable("away".into()));
+        let mut relay = GatewayRelay::start(receiver.clone()).await.unwrap();
+        let url = relay.url();
+        take_port(&mut relay).await;
+        // Accepts a connection and answers nothing.
+        let _other = TcpListener::bind(relay.address).await.unwrap();
+
+        relay.revive(receiver).await.unwrap();
+        assert_ne!(relay.url(), url);
+        assert!(answers(&relay.url()).await);
     }
 
     #[tokio::test]
@@ -265,7 +364,7 @@ mod tests {
         })
         .unwrap();
         let (_route, receiver) = watch::channel(Route::Remote(client));
-        let base = serve_gateway(receiver).await.unwrap();
+        let base = GatewayRelay::start(receiver).await.unwrap().url();
         let seen: serde_json::Value = reqwest::Client::builder()
             .no_proxy()
             .build()
