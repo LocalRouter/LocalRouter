@@ -2355,10 +2355,26 @@ async fn a_charge_the_provider_reports_does() {
             h.complete(AUTO).await.unwrap();
         }
         assert!(h.router.free_tier_manager.check_cost_backoff("a").is_some());
-        assert!(matches!(
-            h.complete(AUTO).await,
-            Err(AppError::FreeTierExhausted { .. })
-        ));
+        // Also for a model asked for by name, and on every endpoint.
+        for model in [AUTO, "a/m"] {
+            assert!(matches!(
+                h.complete(model).await,
+                Err(AppError::FreeTierExhausted { .. })
+            ));
+            assert!(matches!(
+                stream_to_end(&h, model).await,
+                Err(AppError::FreeTierExhausted { .. })
+            ));
+            for endpoint in [Endpoint::Embedding].into_iter().chain(AUDIO) {
+                assert!(
+                    matches!(
+                        h.call(endpoint, model, false).await,
+                        Err(AppError::FreeTierExhausted { .. })
+                    ),
+                    "{endpoint:?} {model}"
+                );
+            }
+        }
         assert_eq!(h.script("a").calls(), 1);
     }
 }
@@ -2515,9 +2531,40 @@ async fn free_tiers_only_holds_for_requests_sent_past_the_router() {
     assert!(admit(&h, true).await.is_ok());
 
     let h = free_only(rate_limited_free(), FreeTierFallback::Off).await;
-    admit(&h, false).await.unwrap().complete(None);
-    let tracker = h.router.free_tier_manager.get_rate_tracker("a").unwrap();
-    assert_eq!(tracker.minute_requests, 1);
+    let counted = || {
+        let tracker = h.router.free_tier_manager.get_rate_tracker("a");
+        tracker.map_or(0, |tracker| tracker.minute_requests)
+    };
+    let admission = admit(&h, false).await.unwrap();
+    assert_eq!(counted(), 0, "only a request that succeeded counts");
+    admission.complete(None);
+    assert_eq!(counted(), 1);
+    // The app's own requests use the same free tier.
+    h.router
+        .admit_direct_model_request("internal-test", "a", "m", false)
+        .await
+        .unwrap()
+        .complete(None);
+    assert_eq!(counted(), 2);
+}
+
+/// A request the provider refused for what it is stays that error: paying
+/// for another model would not help it.
+#[tokio::test]
+async fn auto_routed_audio_on_free_tiers_keeps_the_error_of_a_bad_request() {
+    for endpoint in AUDIO {
+        let h = free_only(rate_limited_free(), FreeTierFallback::Allow).await;
+        h.script("a").set(Behavior::Fail(Fail::BadRequest));
+        assert!(matches!(
+            h.call(endpoint, AUTO, false).await,
+            Err(AppError::ProviderStatus { status: 400, .. })
+        ));
+        h.script("a").set(Behavior::Fail(Fail::Unavailable));
+        assert!(matches!(
+            h.call(endpoint, AUTO, false).await,
+            Err(AppError::FreeTierFallbackAvailable { .. })
+        ));
+    }
 }
 
 // ============================================================================

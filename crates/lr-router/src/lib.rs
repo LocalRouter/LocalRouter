@@ -605,7 +605,7 @@ impl DirectAdmission {
             client,
             strategy,
         } = self;
-        if let (Some((manager, provider, usage)), true) = (free_tier, charge) {
+        if let Some((manager, provider, usage)) = free_tier {
             // Tokens and price of the request are not known here.
             manager.record_usage(&provider, &usage.kind, usage.model_is_free, 0, 0.0);
         }
@@ -1080,6 +1080,12 @@ impl Router {
             if let Some(backoff) = self.free_tier_manager.is_in_backoff(provider, model) {
                 debug!("{}/{} is in backoff: {}", provider, model, backoff.reason);
                 backoff.retry_after_secs
+            } else if let Some(wait) = self.free_tier_manager.check_cost_backoff(provider) {
+                debug!(
+                    "{} charged for its free tier, pausing it {}s",
+                    provider, wait
+                );
+                wait
             } else if matches!(
                 self.classify_for_free_tier(provider, model).await,
                 free_tier::ModelFreeStatus::NotFree
@@ -1418,11 +1424,15 @@ impl Router {
             self.require_free_tier(&strategy, provider, model).await?;
         }
         let mut admission = self.admit_direct_request(client_id).await?;
-        admission.free_tier = Some((
-            self.free_tier_manager.clone(),
-            provider.to_string(),
-            self.free_tier_usage(provider, model),
-        ));
+        // Requests that stand for no client use up the provider's free tier
+        // like any other; a duplicate hop is counted by the first one.
+        if !lr_types::is_duplicate_hop() {
+            admission.free_tier = Some((
+                self.free_tier_manager.clone(),
+                provider.to_string(),
+                self.free_tier_usage(provider, model),
+            ));
+        }
         Ok(admission)
     }
 
@@ -3551,20 +3561,16 @@ impl Router {
             }
 
             // Check free tier constraints (when free_tier_only is enabled)
-            if strategy.free_tier_only {
-                let status = self.classify_for_free_tier(provider, model).await;
-                match status {
-                    free_tier::ModelFreeStatus::AlwaysFree
-                    | free_tier::ModelFreeStatus::FreeWithinLimits
-                    | free_tier::ModelFreeStatus::FreeModel => { /* allow */ }
-                    free_tier::ModelFreeStatus::NotFree => {
-                        debug!(
-                            "Skipping {}/{} in free-tier-only mode (embeddings)",
-                            provider, model
-                        );
-                        continue;
-                    }
-                }
+            if self
+                .require_free_tier(strategy, provider, model)
+                .await
+                .is_err()
+            {
+                debug!(
+                    "Skipping {}/{} in free-tier-only mode (embeddings)",
+                    provider, model
+                );
+                continue;
             }
 
             // Admit against strategy rate limits for this attempt; released
@@ -4276,6 +4282,8 @@ impl Router {
 
         let selected_models = &auto_config.prioritized_models;
         let mut last_error = None;
+        // Whether the last error is about the request, not the model.
+        let mut refused = false;
         let mut min_retry_after = None;
 
         for (provider, model) in selected_models {
@@ -4289,11 +4297,10 @@ impl Router {
                 min_retry_after = sooner(min_retry_after, backoff.retry_after_secs);
                 continue;
             }
-            if strategy.free_tier_only
-                && matches!(
-                    self.classify_for_free_tier(provider, model).await,
-                    free_tier::ModelFreeStatus::NotFree
-                )
+            if self
+                .require_free_tier(strategy, provider, model)
+                .await
+                .is_err()
             {
                 debug!(
                     "Skipping {}/{} in free-tier-only mode ({})",
@@ -4324,12 +4331,14 @@ impl Router {
                 }
                 Err(e) => {
                     warn!("Auto-routing {} {}/{} failed: {}", kind, provider, model, e);
+                    refused = !RouterError::classify(&e, provider, model).should_retry();
                     last_error = Some(e);
                 }
             }
         }
 
-        if strategy.free_tier_only {
+        // Paying does not help a request that was refused for what it is.
+        if strategy.free_tier_only && !refused {
             let retry_after = self
                 .free_tier_manager
                 .get_min_retry_after(selected_models)

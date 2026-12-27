@@ -616,6 +616,11 @@ impl MetricsDatabase {
         if free * 2 > pages {
             conn.execute("VACUUM", [])?;
         }
+        // The log keeps the size of its largest write; a large cleanup would
+        // leave it as big as what was deleted.
+        if let Err(e) = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())) {
+            tracing::warn!("Failed to shorten the metrics database's log: {}", e);
+        }
 
         Ok(())
     }
@@ -1243,6 +1248,28 @@ mod tests {
             rows_of(&db, "t", Granularity::Minute),
             [(at("2026-11-20T14:20:00Z").timestamp(), 1)]
         );
+    }
+
+    /// Deleting most of the rows gives the disk space back, that of the log
+    /// too.
+    #[test]
+    fn a_large_cleanup_shrinks_the_files() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let db = MetricsDatabase::new(path.clone()).unwrap();
+        let now = at("2026-11-21T14:20:00Z");
+        let types: Vec<String> = (0..5_000).map(|i| format!("type-{i}")).collect();
+        db.record_success_many(&types, now - chrono::Duration::days(2), 1, 1, 1, 0.1)
+            .unwrap();
+        db.record_success_many(&["t"], now, 1, 1, 1, 0.1).unwrap();
+        let size = || {
+            let log = dir.path().join("test.db-wal");
+            std::fs::metadata(&path).unwrap().len() + std::fs::metadata(log).unwrap().len()
+        };
+        let before = size();
+        db.cleanup_old_data_at(now).unwrap();
+        assert!(size() < before / 10, "{} of {before}", size());
+        assert_eq!(rows_of(&db, "t", Granularity::Minute).len(), 1);
     }
 
     #[test]

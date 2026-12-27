@@ -414,8 +414,8 @@ impl FreeTierManager {
         let persist_path = path.to_path_buf();
         let manager = Self::new(Some(persist_path.clone()));
 
-        if let Ok(data) = std::fs::read_to_string(&persist_path) {
-            if let Ok(state) = serde_json::from_str::<FreeTierState>(&data) {
+        if let Ok(data) = std::fs::read(&persist_path) {
+            if let Ok(state) = serde_json::from_slice::<FreeTierState>(&data) {
                 for (key, tracker) in state.rate_trackers {
                     manager.rate_trackers.insert(key, RwLock::new(tracker));
                 }
@@ -2967,16 +2967,19 @@ mod tests {
     fn a_damaged_state_file_is_set_aside() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("free_tier_state.json");
-        std::fs::write(&path, "{\"rate_trackers\": [").unwrap();
-        let manager = FreeTierManager::load(&path);
-        manager.persist().unwrap();
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("free_tier_state.json.damaged")).unwrap(),
-            "{\"rate_trackers\": ["
-        );
-        assert!(
-            serde_json::from_str::<FreeTierState>(&std::fs::read_to_string(&path).unwrap()).is_ok()
-        );
+        // Cut off, and no text at all.
+        for damaged in [&b"{\"rate_trackers\": ["[..], &[0xff, 0xfe, 0x00]] {
+            std::fs::write(&path, damaged).unwrap();
+            let manager = FreeTierManager::load(&path);
+            manager.persist().unwrap();
+            assert_eq!(
+                std::fs::read(dir.path().join("free_tier_state.json.damaged")).unwrap(),
+                damaged
+            );
+            assert!(
+                serde_json::from_slice::<FreeTierState>(&std::fs::read(&path).unwrap()).is_ok()
+            );
+        }
     }
 }
 
