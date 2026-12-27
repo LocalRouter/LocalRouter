@@ -708,6 +708,16 @@ impl ConfigManager {
 
     /// Create a client with an auto-created strategy
     pub fn create_client_with_strategy(&self, name: String) -> AppResult<(Client, Strategy)> {
+        self.create_client_with(name, |_| {})
+    }
+
+    /// Create a client with an auto-created strategy, and `configure` it
+    /// before it is validated and added.
+    pub fn create_client_with(
+        &self,
+        name: String,
+        configure: impl FnOnce(&mut Client),
+    ) -> AppResult<(Client, Strategy)> {
         let client_id = Uuid::new_v4().to_string();
         let strategy = Strategy::new_for_client(client_id.clone(), name.clone());
 
@@ -720,7 +730,7 @@ impl ConfigManager {
             .collect();
         let memory_folder = unique_memory_folder(&name, &existing_folders);
 
-        let client = Client {
+        let mut client = Client {
             id: client_id,
             name,
             enabled: true,
@@ -766,6 +776,7 @@ impl ConfigManager {
             push_permissions: PushPermissions::default(),
             push_webhook_urls: Vec::new(),
         };
+        configure(&mut client);
 
         self.update(|cfg| {
             cfg.clients.push(client.clone());
