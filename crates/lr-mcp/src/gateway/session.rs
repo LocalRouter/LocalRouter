@@ -265,6 +265,10 @@ pub struct GatewaySession {
     /// `logging/setLevel`); last seen value.
     pub log_level: Option<String>,
 
+    /// Level the client set with `logging/setLevel`, for the servers it is
+    /// connected to now and later.
+    pub upstream_log_level: Option<String>,
+
     /// Serializes lazy backend initialization for stateless clients so
     /// concurrent first requests can't double-create transports (which
     /// would leak the first set's stdio processes).
@@ -372,6 +376,7 @@ impl GatewaySession {
             queued_backend_recovery: HashSet::new(),
             protocol_revision: crate::protocol::ProtocolRevision::default(),
             log_level: None,
+            upstream_log_level: None,
             lazy_init_lock: Arc::new(tokio::sync::Mutex::new(())),
             backend_retry_after: HashMap::new(),
         }

@@ -3996,3 +3996,193 @@ async fn input_requests_inside_calls_are_declined_while_elicitation_is_off() {
         json!([{"id": "in-1", "response": {"action": "decline"}}])
     );
 }
+
+/// What a server sends reaches the client in the order it was sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn notifications_of_a_server_keep_their_order() {
+    let broadcast: Arc<Broadcast> = Arc::new(tokio::sync::broadcast::channel(1024).0);
+    let mut rx = broadcast.subscribe();
+    let (gateway, server) = setup_with_broadcast(Some(broadcast)).await;
+    let mut stream: String = (0..300)
+        .map(|n| {
+            let progress = json!({"jsonrpc": "2.0", "method": "notifications/progress",
+                "params": {"progressToken": "t", "progress": n}});
+            format!("data: {progress}\n\n")
+        })
+        .collect();
+    let result = json!({"jsonrpc": "2.0", "id": 1, "result": {"content": []}});
+    stream.push_str(&format!("data: {result}\n\n"));
+    Mock::given(http_method("POST"))
+        .and(JsonRpcMethod("tools/call"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(stream, "text/event-stream"))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    initialize(&gateway, "order", &[ECHO_ID], &allow_all(), None).await;
+    send(
+        &gateway,
+        "order",
+        &[ECHO_ID],
+        &allow_all(),
+        None,
+        "tools/call",
+        Some(json!({"name": echo_tool("echo"), "arguments": {}})),
+    )
+    .await;
+    let mut seen = Vec::new();
+    while seen.len() < 300 {
+        let (_, notification) = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("every notification arrives")
+            .unwrap();
+        if notification.method == "notifications/progress" {
+            seen.push(
+                notification.params.unwrap()["progress"]
+                    .as_u64()
+                    .expect("a number"),
+            );
+        }
+    }
+    assert_eq!(seen, (0..300).collect::<Vec<u64>>());
+}
+
+/// Bodies of the requests `server` got for `method`.
+async fn requests_for(server: &MockServer, method: &str) -> Vec<Value> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|r| serde_json::from_slice::<Value>(&r.body).ok())
+        .filter(|body| body["method"] == method)
+        .collect()
+}
+
+async fn logging_backend(server: &MockServer, initialize_delay_ms: u64) {
+    Mock::given(http_method("POST"))
+        .and(JsonRpcMethod("initialize"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"jsonrpc": "2.0", "id": 1, "result": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {"tools": {}, "logging": {}},
+                    "serverInfo": {"name": "logging", "version": "1"}
+                }}))
+                .set_delay(std::time::Duration::from_millis(initialize_delay_ms)),
+        )
+        .with_priority(1)
+        .mount(server)
+        .await;
+    mock(server, "logging/setLevel", Some(json!({}))).await;
+    recovery_backend(server).await;
+}
+
+/// A server that reconnects is told the same as at the start: what the
+/// client and LocalRouter can do for it, and the client's log level.
+#[tokio::test]
+async fn a_reconnected_server_gets_the_capabilities_and_log_level_again() {
+    for off in [false, true] {
+        let old = MockServer::start().await;
+        logging_backend(&old, 0).await;
+        let new = MockServer::start().await;
+        logging_backend(&new, 0).await;
+        let quiet = MockServer::start().await;
+        recovery_backend(&quiet).await;
+        let manager = Arc::new(McpServerManager::new_for_test());
+        manager.add_config(http_server("changing", "Changing", old.uri(), true));
+        manager.add_config(http_server("quiet", "Quiet", quiet.uri(), true));
+        let mut config = GatewayConfig::default();
+        if off {
+            config.sampling = lr_config::SamplingBehavior::Off;
+            config.elicitation_mode = lr_config::ElicitationMode::Off;
+        }
+        let gateway = McpGateway::new(manager.clone(), config, test_router());
+        let servers = ["changing", "quiet"];
+        initialize_with(&gateway, "again", &servers, json!({"sampling": {}})).await;
+        wait_for_recovery(&gateway, "again").await;
+        let perms = allow_all();
+        let set_level = |level: &'static str| {
+            send(
+                &gateway,
+                "again",
+                &servers,
+                &perms,
+                None,
+                "logging/setLevel",
+                Some(json!({ "level": level })),
+            )
+        };
+        assert_eq!(
+            set_level("loud").await.error.expect("refused").code,
+            -32602,
+            "not a log level"
+        );
+        assert!(set_level("warning").await.error.is_none());
+        let levels = requests_for(&old, "logging/setLevel").await;
+        assert_eq!(levels.len(), 1);
+        assert_eq!(levels[0]["params"]["level"], "warning");
+        assert_eq!(method_count(&quiet, "logging/setLevel").await, 0);
+
+        manager.add_config(http_server("changing", "Changing", new.uri(), true));
+        send(
+            &gateway,
+            "again",
+            &servers,
+            &allow_all(),
+            None,
+            "tools/call",
+            Some(json!({"name": "changing__write", "arguments": {}})),
+        )
+        .await;
+        let first = requests_for(&old, "initialize").await;
+        let again = requests_for(&new, "initialize").await;
+        assert_eq!(
+            again[0]["params"]["capabilities"],
+            first[0]["params"]["capabilities"]
+        );
+        let declared = again[0]["params"]["capabilities"].as_object().unwrap();
+        assert_eq!(declared.contains_key("sampling"), !off);
+        assert_eq!(declared.contains_key("elicitation"), !off);
+        let levels = requests_for(&new, "logging/setLevel").await;
+        assert_eq!(levels.len(), 1);
+        assert_eq!(levels[0]["params"]["level"], "warning");
+    }
+}
+
+/// A client that sets its log level while the servers still connect is
+/// answered at once, and the servers get the level when they are ready.
+#[tokio::test]
+async fn a_log_level_set_during_startup_reaches_the_servers() {
+    let server = MockServer::start().await;
+    logging_backend(&server, 2500).await;
+    let manager = Arc::new(McpServerManager::new_for_test());
+    manager.add_config(http_server(ECHO_ID, "Echo Server", server.uri(), true));
+    let gateway = McpGateway::new(manager, GatewayConfig::default(), test_router());
+    initialize(&gateway, "early", &[ECHO_ID], &allow_all(), None).await;
+    assert!(
+        gateway
+            .get_session("early")
+            .unwrap()
+            .read()
+            .await
+            .initialization_pending
+    );
+    let answer = send(
+        &gateway,
+        "early",
+        &[ECHO_ID],
+        &allow_all(),
+        None,
+        "logging/setLevel",
+        Some(json!({"level": "error"})),
+    )
+    .await;
+    assert!(answer.error.is_none(), "{:?}", answer.error);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while method_count(&server, "logging/setLevel").await == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the server gets the level");
+}

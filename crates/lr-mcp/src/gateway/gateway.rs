@@ -2469,21 +2469,18 @@ impl McpGateway {
                 state.session_key.clone(),
                 state.client_mode,
                 state.client_cwd.clone(),
-                {
-                    let mut caps = state
+                self.upstream_capabilities(state.client_capabilities_raw.clone().or_else(|| {
+                    state
                         .client_capabilities
                         .as_ref()
-                        .and_then(|c| serde_json::to_value(c).ok())
-                        .unwrap_or_else(|| json!({}));
-                    crate::protocol::declare_events_extension(&mut caps);
-                    declare_roots(&mut caps);
-                    caps
-                },
+                        .and_then(|caps| serde_json::to_value(caps).ok())
+                })),
             )
         };
         let Some(transports) = transports else {
             return;
         };
+        transports.set_client_capabilities(capabilities.clone());
         let timeout = Duration::from_secs(self.config.server_timeout_seconds.max(15));
         {
             let mut state = session.write().await;
@@ -2614,6 +2611,8 @@ impl McpGateway {
         }
         if changed {
             self.observe_upstream_capabilities(&transports, &recovered);
+            let recovered_ids: Vec<String> = recovered.iter().map(|(id, _)| id.clone()).collect();
+            self.apply_log_level(session, Some(&recovered_ids)).await;
             // A new connection holds no subscriptions: re-establish the
             // client's and the Push Relay's on it
             let resubscribe: Vec<(String, String)> = {
@@ -2682,186 +2681,29 @@ impl McpGateway {
                 None => continue,
             };
 
-            // Weak: the session owns the transport that owns this callback
-            let session_weak = Arc::downgrade(session);
-            let transport_weak = Arc::downgrade(&transport);
-            let set_weak = Arc::downgrade(transport_set);
-            let server_id_clone = server_id.clone();
-            let broadcast_clone = self.notification_broadcast.clone();
-            let push_relay = self.push_relay.clone();
-            let server_manager = self.server_manager.clone();
-            let snapshot_recorder = self.snapshot_recorder.clone();
-            let forwarded_requests = self.forwarded_requests.clone();
-
+            let worker = UpstreamNotifications {
+                session: Arc::downgrade(session),
+                transport: Arc::downgrade(&transport),
+                transports: Arc::downgrade(transport_set),
+                server_id: server_id.clone(),
+                broadcast: self.notification_broadcast.clone(),
+                push_relay: self.push_relay.clone(),
+                server_manager: self.server_manager.clone(),
+                snapshot_recorder: self.snapshot_recorder.clone(),
+                forwarded_requests: self.forwarded_requests.clone(),
+            };
+            // One worker per connection keeps a server's notifications in the
+            // order it sent them. It ends with the callback, which the
+            // transport owns.
+            let (sender, mut queue) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                while let Some(notification) = queue.recv().await {
+                    worker.handle(notification).await;
+                }
+            });
             let callback: NotificationCallback =
                 Arc::new(move |notification: JsonRpcNotification| {
-                    let forwarded_requests = forwarded_requests.clone();
-                    let session_weak = session_weak.clone();
-                    let transport_weak = transport_weak.clone();
-                    let set_weak = set_weak.clone();
-                    let server_id_inner = server_id_clone.clone();
-                    let broadcast_inner = broadcast_clone.clone();
-                    let push_relay = push_relay.clone();
-                    let server_manager = server_manager.clone();
-                    let snapshot_recorder = snapshot_recorder.clone();
-
-                    tokio::spawn(async move {
-                        let (Some(session_inner), Some(transport), Some(set)) = (
-                            session_weak.upgrade(),
-                            transport_weak.upgrade(),
-                            set_weak.upgrade(),
-                        ) else {
-                            return;
-                        };
-                        if !set
-                            .get(&server_id_inner)
-                            .is_some_and(|current| Arc::ptr_eq(&current, &transport))
-                        {
-                            return;
-                        }
-                        if !session_inner
-                            .read()
-                            .await
-                            .requested_servers
-                            .contains(&server_id_inner)
-                        {
-                            return;
-                        }
-                        let method = notification.method.as_str();
-                        // The upstream cancelled a request it sent: a forwarded one
-                        // is cancelled at the client under the id the client saw
-                        if method == "notifications/cancelled" {
-                            let key = session_inner.read().await.session_key.clone();
-                            if forwarded_requests.cancel_from_upstream(
-                                &key,
-                                &server_id_inner,
-                                &notification,
-                            ) {
-                                return;
-                            }
-                        }
-                        if method == super::push_relay::EVENTS_LIST_CHANGED_NOTIFICATION {
-                            let (transports, init) = {
-                                let state = session_inner.read().await;
-                                let init = match state.server_init_status.get(&server_id_inner) {
-                                    Some(InitStatus::Completed(init)) => Some(init.clone()),
-                                    _ => None,
-                                };
-                                (state.transports.clone(), init)
-                            };
-                            if let (Some(transports), Some(init)) = (transports, init) {
-                                spawn_capability_observation(
-                                    server_manager,
-                                    snapshot_recorder,
-                                    transports,
-                                    server_id_inner.clone(),
-                                    init,
-                                );
-                            }
-                        }
-                        let is_resource_update =
-                            method == super::push_relay::RESOURCE_UPDATED_NOTIFICATION;
-                        if method == super::push_relay::CLAUDE_CHANNEL_NOTIFICATION
-                            || method == super::push_relay::CLAUDE_CHANNEL_PERMISSION_NOTIFICATION
-                            || is_resource_update
-                            || method.starts_with(super::push_relay::EVENTS_NOTIFICATION_PREFIX)
-                        {
-                            let service = push_relay.read().clone();
-                            if let Some(service) = service {
-                                let (session_key, client_id, resource) = {
-                                    let state = session_inner.read().await;
-                                    let resource = is_resource_update.then(|| {
-                                        resource_update_context(
-                                            &state,
-                                            &server_id_inner,
-                                            &notification,
-                                        )
-                                    });
-                                    (state.session_key.clone(), state.client_id.clone(), resource)
-                                };
-                                if service.on_upstream_notification(UpstreamPushNotification {
-                                    server_id: server_id_inner.clone(),
-                                    session_key,
-                                    client_id,
-                                    notification: notification.clone(),
-                                    resource,
-                                }) {
-                                    return;
-                                }
-                            }
-                        }
-                        match notification.method.as_str() {
-                            "notifications/tools/list_changed" => {
-                                tracing::info!(
-                                    "Received tools/list_changed notification from server: {}",
-                                    server_id_inner
-                                );
-                                {
-                                    let mut session_write = session_inner.write().await;
-                                    session_write.cache_ttl_manager.record_invalidation();
-                                    session_write.cached_tools = None;
-                                }
-                            }
-                            "notifications/resources/list_changed" => {
-                                tracing::info!(
-                                    "Received resources/list_changed notification from server: {}",
-                                    server_id_inner
-                                );
-                                {
-                                    let mut session_write = session_inner.write().await;
-                                    session_write.cache_ttl_manager.record_invalidation();
-                                    session_write.cached_resources = None;
-                                }
-                            }
-                            "notifications/prompts/list_changed" => {
-                                tracing::info!(
-                                    "Received prompts/list_changed notification from server: {}",
-                                    server_id_inner
-                                );
-                                {
-                                    let mut session_write = session_inner.write().await;
-                                    session_write.cache_ttl_manager.record_invalidation();
-                                    session_write.cached_prompts = None;
-                                }
-                            }
-                            other_method => {
-                                tracing::debug!(
-                                    "Received notification from server {}: {}",
-                                    server_id_inner,
-                                    other_method
-                                );
-                            }
-                        }
-
-                        // Forward to the client of this session only: the transport
-                        // belongs to the session, so progress tokens, log messages and
-                        // resource updates are this client's own and pass through unchanged.
-                        if let Some(broadcast) = broadcast_inner.as_ref() {
-                            let session_key = session_inner.read().await.session_key.clone();
-                            let payload = (
-                                super::types::session_server_notification_key(
-                                    &session_key,
-                                    &server_id_inner,
-                                ),
-                                notification,
-                            );
-                            match broadcast.send(payload) {
-                                Ok(receiver_count) => {
-                                    tracing::debug!(
-                                        "Forwarded notification from server {} to {} client(s)",
-                                        server_id_inner,
-                                        receiver_count
-                                    );
-                                }
-                                Err(_) => {
-                                    tracing::trace!(
-                                        "No clients subscribed to notifications from server {}",
-                                        server_id_inner
-                                    );
-                                }
-                            }
-                        }
-                    });
+                    let _ = sender.send(notification);
                 });
 
             transport.set_notification_callback(callback);
@@ -3008,21 +2850,13 @@ impl McpGateway {
             "ping" if !session.read().await.protocol_revision.is_stateless() => Ok(
                 JsonRpcResponse::success(request.id.unwrap_or(Value::Null), json!({})),
             ),
-            "logging/setLevel" | "ping" => {
-                // Removed in 2026-07-28: stateless peers set the log level
-                // per request via _meta and have no ping. Legacy peers keep
-                // the old broadcast behavior.
-                if session.read().await.protocol_revision.is_stateless() {
-                    return Ok(JsonRpcResponse::error(
-                        request.id.unwrap_or(Value::Null),
-                        JsonRpcError::method_not_found(&request.method),
-                    ));
-                }
-                // These are broadcast but we don't merge results
-                self.broadcast_and_return_first(session, request).await
+            "logging/setLevel" if !session.read().await.protocol_revision.is_stateless() => {
+                self.handle_set_log_level(session, request).await
             }
             _ => {
-                // Return JSON-RPC error for unknown methods
+                // Return JSON-RPC error for unknown methods. ping and
+                // logging/setLevel were removed in 2026-07-28: stateless peers
+                // set the log level per request via _meta and have no ping.
                 Ok(JsonRpcResponse::error(
                     request.id.unwrap_or(Value::Null),
                     JsonRpcError::method_not_found(&request.method),
@@ -3359,6 +3193,7 @@ impl McpGateway {
                     );
                 }
                 let _ = sender.send(result);
+                gateway.apply_log_level(&background_session, None).await;
                 // Grants received during warm-up use its finished transport set.
                 gateway
                     .spawn_backend_recovery(&background_session, vec![])
@@ -3555,6 +3390,32 @@ impl McpGateway {
         ))
     }
 
+    /// What the gateway declares to a session's servers, given what the client
+    /// declared (`None` for nothing). LocalRouter itself answers for much of
+    /// it: MCP Events and roots for every client, sampling and elicitation
+    /// unless they are turned off.
+    fn upstream_capabilities(&self, client: Option<Value>) -> Value {
+        let mut capabilities = client.filter(Value::is_object).unwrap_or_else(|| json!({}));
+        // Events-aware servers pick the delivery modes they offer from this
+        crate::protocol::declare_events_extension(&mut capabilities);
+        declare_roots(&mut capabilities);
+        let sampling = !matches!(*self.live_sampling.read(), lr_config::SamplingBehavior::Off);
+        let elicitation = !matches!(
+            *self.live_elicitation_mode.read(),
+            lr_config::ElicitationMode::Off
+        );
+        if let Some(declared) = capabilities.as_object_mut() {
+            for (name, offered) in [("sampling", sampling), ("elicitation", elicitation)] {
+                if offered {
+                    declared.entry(name).or_insert_with(|| json!({}));
+                } else {
+                    declared.remove(name);
+                }
+            }
+        }
+        capabilities
+    }
+
     async fn initialize_backends(
         &self,
         session: Arc<RwLock<GatewaySession>>,
@@ -3617,6 +3478,16 @@ impl McpGateway {
             .create_transports_in(&allowed_servers, start_timeout, client_cwd.as_deref())
             .await;
         let transport_set = Arc::new(transport_set);
+        // Stateless backends get the capabilities in `_meta` on every request
+        // instead of an initialize, also those that connect later.
+        let upstream_capabilities = self.upstream_capabilities(
+            request
+                .params
+                .as_ref()
+                .and_then(|params| params.get("capabilities"))
+                .cloned(),
+        );
+        transport_set.set_client_capabilities(upstream_capabilities.clone());
         let started_servers = {
             let mut state = session.write().await;
             let mut started = transport_set.running_server_ids();
@@ -3739,73 +3610,13 @@ impl McpGateway {
         // Use only the successfully started servers for broadcast
         let servers_to_initialize = started_servers;
 
-        // Filter client capabilities based on global gateway settings before broadcasting
         let broadcast_request_msg = {
-            let sampling_behavior = self.live_sampling.read().clone();
-            let elicitation_mode = self.live_elicitation_mode.read().clone();
-            let mut modified_request = request.clone();
-
-            // LocalRouter consumes MCP Events for every client (the Push
-            // Relay translates them), so upstreams are told it supports them
-            // whatever the downstream client declared. Events-aware servers
-            // pick the delivery modes they offer from this declaration.
-            if let Some(params) = modified_request
-                .params
-                .as_mut()
-                .and_then(Value::as_object_mut)
-            {
-                let caps = params
-                    .entry("capabilities".to_string())
-                    .or_insert_with(|| json!({}));
-                crate::protocol::declare_events_extension(caps);
-                declare_roots(caps);
+            let mut request = request.clone();
+            if let Some(params) = request.params.as_mut().and_then(Value::as_object_mut) {
+                params.insert("capabilities".to_string(), upstream_capabilities);
             }
-
-            if let Some(ref mut params) = modified_request.params {
-                if let Some(caps) = params.get_mut("capabilities") {
-                    // Remove sampling capability if behavior is Off
-                    if matches!(sampling_behavior, lr_config::SamplingBehavior::Off) {
-                        if let Some(obj) = caps.as_object_mut() {
-                            obj.remove("sampling");
-                        }
-                    } else if !caps.as_object().is_some_and(|o| o.contains_key("sampling")) {
-                        // Ensure sampling capability exists if permission is Allow/Ask
-                        if let Some(obj) = caps.as_object_mut() {
-                            obj.insert("sampling".to_string(), serde_json::json!({}));
-                        }
-                    }
-
-                    // Remove elicitation capability if mode is Off
-                    if matches!(elicitation_mode, lr_config::ElicitationMode::Off) {
-                        if let Some(obj) = caps.as_object_mut() {
-                            obj.remove("elicitation");
-                        }
-                    } else {
-                        // For Direct mode, always advertise even if client doesn't support it
-                        // For Passthrough mode, ensure it's present if client declared support
-                        if !caps
-                            .as_object()
-                            .is_some_and(|o| o.contains_key("elicitation"))
-                        {
-                            if let Some(obj) = caps.as_object_mut() {
-                                obj.insert("elicitation".to_string(), serde_json::json!({}));
-                            }
-                        }
-                    }
-                }
-            }
-            modified_request
+            request
         };
-
-        // Declare the (filtered) client capabilities to stateless backends:
-        // they travel in `_meta` on every request instead of an initialize.
-        if let Some(caps) = broadcast_request_msg
-            .params
-            .as_ref()
-            .and_then(|p| p.get("capabilities"))
-        {
-            transport_set.set_client_capabilities(caps.clone());
-        }
 
         // Probe backends for 2026-07-28 stateless support (server/discover)
         // before falling back to the legacy initialize handshake. Backends
@@ -4586,62 +4397,101 @@ impl McpGateway {
         instructions
     }
 
-    /// Broadcast and return first successful response (for ping, logging/setLevel)
-    async fn broadcast_and_return_first(
+    /// Handle `logging/setLevel`: the level is the session's. Servers that
+    /// connect later get it too, so the client need not wait for them.
+    async fn handle_set_log_level(
         &self,
         session: Arc<RwLock<GatewaySession>>,
         request: JsonRpcRequest,
     ) -> AppResult<JsonRpcResponse> {
-        let (mut allowed_servers, transports) = {
-            let session_read = session.read().await;
-            (
-                session_read.allowed_servers.clone(),
-                session_read
-                    .transports
-                    .clone()
-                    .ok_or_else(|| AppError::Mcp("Session not initialized".into()))?,
-            )
+        const LEVELS: [&str; 8] = [
+            "debug",
+            "info",
+            "notice",
+            "warning",
+            "error",
+            "critical",
+            "alert",
+            "emergency",
+        ];
+        let id = request.id.unwrap_or(Value::Null);
+        let level = request
+            .params
+            .as_ref()
+            .and_then(|params| params.get("level"))
+            .and_then(Value::as_str)
+            .filter(|level| LEVELS.contains(level));
+        let Some(level) = level else {
+            return Ok(JsonRpcResponse::error(
+                id,
+                JsonRpcError::invalid_params(format!(
+                    "'level' must be one of: {}",
+                    LEVELS.join(", ")
+                )),
+            ));
         };
-
-        // ping and logging/setLevel were removed in 2026-07-28: don't send
-        // them to stateless backends (they would only answer
-        // method_not_found and pollute their logs).
-        if matches!(request.method.as_str(), "ping" | "logging/setLevel") {
-            allowed_servers.retain(|server_id| !transports.revision(server_id).is_stateless());
-            if allowed_servers.is_empty() {
-                // Nothing legacy to forward to; acknowledge locally.
-                return Ok(JsonRpcResponse::success(
-                    request.id.unwrap_or(Value::Null),
-                    json!({}),
-                ));
-            }
+        let connected = {
+            let mut state = session.write().await;
+            state.upstream_log_level = Some(level.to_string());
+            !state.initialization_pending
+        };
+        if connected {
+            self.apply_log_level(&session, None).await;
         }
+        Ok(JsonRpcResponse::success(id, json!({})))
+    }
 
-        let timeout = Duration::from_secs(self.config.server_timeout_seconds);
-        let max_retries = self.config.max_retry_attempts;
-
+    /// Send the level the client chose to its connected servers (to `only`
+    /// these, when given) that offer logging. The stateless revision has no
+    /// `logging/setLevel`.
+    async fn apply_log_level(
+        &self,
+        session: &Arc<RwLock<GatewaySession>>,
+        only: Option<&[String]>,
+    ) {
+        let (level, transports, servers) = {
+            let state = session.read().await;
+            let (Some(level), Some(transports)) =
+                (state.upstream_log_level.clone(), state.transports.clone())
+            else {
+                return;
+            };
+            let servers: Vec<String> = state
+                .allowed_servers
+                .iter()
+                .filter(|id| only.is_none_or(|only| only.contains(id)))
+                .filter(|id| !transports.revision(id).is_stateless())
+                .filter(|id| {
+                    matches!(
+                        state.server_init_status.get(*id),
+                        Some(InitStatus::Completed(init)) if init.capabilities.logging.is_some()
+                    )
+                })
+                .cloned()
+                .collect();
+            (level, transports, servers)
+        };
+        if servers.is_empty() {
+            return;
+        }
+        let request = JsonRpcRequest::new(
+            Some(json!("_log_level")),
+            "logging/setLevel".to_string(),
+            Some(json!({ "level": level })),
+        );
         let results = broadcast_request(
-            &allowed_servers,
-            request.clone(),
+            &servers,
+            request,
             &transports,
-            timeout,
-            max_retries,
+            Duration::from_secs(self.config.server_timeout_seconds),
+            self.config.max_retry_attempts,
         )
         .await;
-
-        let (successes, _failures) = separate_results(results);
-
-        if successes.is_empty() {
-            return Err(AppError::Mcp("All servers failed".to_string()));
+        for (server_id, result) in results {
+            if let Err(e) = result {
+                tracing::warn!("Server {server_id} did not take the log level: {e}");
+            }
         }
-
-        // Return first successful result
-        let (_, value) = successes.into_iter().next().unwrap();
-
-        Ok(JsonRpcResponse::success(
-            request.id.unwrap_or(Value::Null),
-            value,
-        ))
     }
 
     /// Cleanup expired sessions (call periodically from background task).
@@ -5845,6 +5695,172 @@ fn spawn_capability_observation(
             }
         }
     });
+}
+
+/// Handles what one server connection of a session reports, in order. Weak
+/// references: the session owns the transport that owns the callback feeding it.
+struct UpstreamNotifications {
+    session: std::sync::Weak<RwLock<GatewaySession>>,
+    transport: std::sync::Weak<dyn crate::transport::Transport>,
+    transports: std::sync::Weak<SessionTransportSet>,
+    server_id: String,
+    broadcast: Option<Arc<tokio::sync::broadcast::Sender<(String, JsonRpcNotification)>>>,
+    push_relay: Arc<parking_lot::RwLock<Option<Arc<dyn PushRelayService>>>>,
+    server_manager: Arc<McpServerManager>,
+    snapshot_recorder: Arc<SnapshotRecorder>,
+    forwarded_requests: super::server_requests::ForwardedRequests,
+}
+
+impl UpstreamNotifications {
+    /// Invalidate what the notification outdates and pass it on to the
+    /// session's client.
+    async fn handle(&self, notification: JsonRpcNotification) {
+        let (Some(session), Some(transport), Some(set)) = (
+            self.session.upgrade(),
+            self.transport.upgrade(),
+            self.transports.upgrade(),
+        ) else {
+            return;
+        };
+        if !set
+            .get(&self.server_id)
+            .is_some_and(|current| Arc::ptr_eq(&current, &transport))
+        {
+            return;
+        }
+        if !session
+            .read()
+            .await
+            .requested_servers
+            .contains(&self.server_id)
+        {
+            return;
+        }
+        let method = notification.method.as_str();
+        // The upstream cancelled a request it sent: a forwarded one
+        // is cancelled at the client under the id the client saw
+        if method == "notifications/cancelled" {
+            let key = session.read().await.session_key.clone();
+            if self
+                .forwarded_requests
+                .cancel_from_upstream(&key, &self.server_id, &notification)
+            {
+                return;
+            }
+        }
+        if method == super::push_relay::EVENTS_LIST_CHANGED_NOTIFICATION {
+            let (transports, init) = {
+                let state = session.read().await;
+                let init = match state.server_init_status.get(&self.server_id) {
+                    Some(InitStatus::Completed(init)) => Some(init.clone()),
+                    _ => None,
+                };
+                (state.transports.clone(), init)
+            };
+            if let (Some(transports), Some(init)) = (transports, init) {
+                spawn_capability_observation(
+                    self.server_manager.clone(),
+                    self.snapshot_recorder.clone(),
+                    transports,
+                    self.server_id.clone(),
+                    init,
+                );
+            }
+        }
+        let is_resource_update = method == super::push_relay::RESOURCE_UPDATED_NOTIFICATION;
+        if method == super::push_relay::CLAUDE_CHANNEL_NOTIFICATION
+            || method == super::push_relay::CLAUDE_CHANNEL_PERMISSION_NOTIFICATION
+            || is_resource_update
+            || method.starts_with(super::push_relay::EVENTS_NOTIFICATION_PREFIX)
+        {
+            let service = self.push_relay.read().clone();
+            if let Some(service) = service {
+                let (session_key, client_id, resource) = {
+                    let state = session.read().await;
+                    let resource = is_resource_update
+                        .then(|| resource_update_context(&state, &self.server_id, &notification));
+                    (state.session_key.clone(), state.client_id.clone(), resource)
+                };
+                if service.on_upstream_notification(UpstreamPushNotification {
+                    server_id: self.server_id.clone(),
+                    session_key,
+                    client_id,
+                    notification: notification.clone(),
+                    resource,
+                }) {
+                    return;
+                }
+            }
+        }
+        match notification.method.as_str() {
+            "notifications/tools/list_changed" => {
+                tracing::info!(
+                    "Received tools/list_changed notification from server: {}",
+                    self.server_id
+                );
+                {
+                    let mut session_write = session.write().await;
+                    session_write.cache_ttl_manager.record_invalidation();
+                    session_write.cached_tools = None;
+                }
+            }
+            "notifications/resources/list_changed" => {
+                tracing::info!(
+                    "Received resources/list_changed notification from server: {}",
+                    self.server_id
+                );
+                {
+                    let mut session_write = session.write().await;
+                    session_write.cache_ttl_manager.record_invalidation();
+                    session_write.cached_resources = None;
+                }
+            }
+            "notifications/prompts/list_changed" => {
+                tracing::info!(
+                    "Received prompts/list_changed notification from server: {}",
+                    self.server_id
+                );
+                {
+                    let mut session_write = session.write().await;
+                    session_write.cache_ttl_manager.record_invalidation();
+                    session_write.cached_prompts = None;
+                }
+            }
+            other_method => {
+                tracing::debug!(
+                    "Received notification from server {}: {}",
+                    self.server_id,
+                    other_method
+                );
+            }
+        }
+
+        // Forward to the client of this session only: the transport
+        // belongs to the session, so progress tokens, log messages and
+        // resource updates are this client's own and pass through unchanged.
+        if let Some(broadcast) = self.broadcast.as_ref() {
+            let session_key = session.read().await.session_key.clone();
+            let payload = (
+                super::types::session_server_notification_key(&session_key, &self.server_id),
+                notification,
+            );
+            match broadcast.send(payload) {
+                Ok(receiver_count) => {
+                    tracing::debug!(
+                        "Forwarded notification from server {} to {} client(s)",
+                        self.server_id,
+                        receiver_count
+                    );
+                }
+                Err(_) => {
+                    tracing::trace!(
+                        "No clients subscribed to notifications from server {}",
+                        self.server_id
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Keep the original error envelope if masking cannot preserve its wire shape.
