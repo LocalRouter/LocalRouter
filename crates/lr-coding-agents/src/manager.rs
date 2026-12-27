@@ -2674,7 +2674,8 @@ done"#;
 
     #[tokio::test]
     async fn a_session_without_a_directory_gets_its_own() {
-        let f = fixture("pwd -P", 0, CodingAgentApprovalMode::Allow);
+        // Reads what it is sent first, else sending it can fail.
+        let f = fixture("read -r _\npwd -P", 0, CodingAgentApprovalMode::Allow);
         let mut directories = Vec::new();
         for _ in 0..2 {
             let id = f.start(CodingPermissionMode::Auto).await.unwrap();

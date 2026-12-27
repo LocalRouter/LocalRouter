@@ -13,7 +13,7 @@ for (const width of [390, 1440]) {
     await expect(section.getByText('2. Send the reference')).toBeVisible()
     await expect(section.getByText('3. Restore on return')).toBeVisible()
     await expect(section.locator('code').filter({ hasText: 'API_KEY=demo-only-secret' })).toHaveCount(2)
-    await expect(section.locator('code').filter({ hasText: 'Unmasked when returned verbatim' })).toHaveText('<localrouter-redacted id="abc123" usage="Unmasked when returned verbatim"/>')
+    await expect(section.locator('code').filter({ hasText: 'Unmasked when returned verbatim' })).toHaveText('<localrouter-redacted id=\'abc123\' usage=\'Unmasked when returned verbatim\'/>')
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
     await section.screenshot({ path: `/tmp/localrouter-secret-logs/diagram-${width}-${colorScheme}.png` })
     await section.getByRole('link', { name: 'Read the research' }).click()
