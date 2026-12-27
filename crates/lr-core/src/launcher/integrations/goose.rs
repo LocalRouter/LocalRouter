@@ -818,9 +818,9 @@ pub fn merge_proxy_config(
     serde_yaml::to_string(&config).map_err(|e| format!("Failed to serialize config.yaml: {e}"))
 }
 
-/// Remove `GOOSE_CA_CERT_PATH` from config.yaml if it is ours (undo). Returns the new body
-/// and how many keys were actually removed — zero means nothing was
-/// configured, so the caller can skip rewriting the file.
+/// Remove `GOOSE_CA_CERT_PATH` from config.yaml if it is ours (undo). Returns
+/// the new body and how many keys were actually removed — zero means nothing
+/// was configured, so the caller can skip rewriting the file.
 pub fn remove_proxy_config(
     existing: &str,
     ours: &Ours,

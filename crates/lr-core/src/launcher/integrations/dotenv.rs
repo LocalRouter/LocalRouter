@@ -63,6 +63,7 @@ pub fn lacks_quotes(content: &str, value: &str) -> bool {
     env_value(value) != value
         && content
             .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
             .any(|line| line.split_once('=').is_some_and(|(_, text)| text == value))
 }
 
@@ -202,6 +203,7 @@ mod tests {
         }
         assert_eq!(env_value("/a/b.pem"), "/a/b.pem");
         assert!(lacks_quotes("CA=/a b/c.pem\n", "/a b/c.pem"));
+        assert!(!lacks_quotes("# CA=/a b/c.pem\n", "/a b/c.pem"));
     }
 
     #[test]

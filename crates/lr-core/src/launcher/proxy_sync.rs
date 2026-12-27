@@ -2,10 +2,11 @@
 //! with LocalRouter.
 //!
 //! Putting the proxy into a tool's config is an explicit user action
-//! ([`configure`]). Once it is there it can go stale without the user touching anything: the proxy moves to another port,
-//! the client's secret is rotated, the client leaves proxy mode, or the client
-//! is deleted. A stale entry is not cosmetic — the tool keeps sending its
-//! traffic to a listener that is gone or that now rejects it.
+//! ([`configure`]). Once it is there it can go stale without the user touching
+//! anything: the proxy moves to another port, the client's secret is rotated,
+//! the client leaves proxy mode, or the client is deleted. A stale entry is
+//! not cosmetic — the tool keeps sending its traffic to a listener that is gone
+//! or that now rejects it.
 //!
 //! This module reconciles that. Which client a tool config was written for is
 //! recorded in a small state file (`proxy-client-sync.json` in the data
@@ -222,10 +223,15 @@ impl Places {
         path.map(SyncState::load).unwrap_or_default()
     }
 
-    fn save(&self, state: &SyncState) {
-        if let Some(Err(e)) = self.state_path.as_deref().map(|path| state.save(path)) {
-            tracing::warn!("Could not save the proxy sync state: {e}");
-        }
+    /// Whether `state` is kept.
+    fn save(&self, state: &SyncState) -> bool {
+        let Some(path) = &self.state_path else {
+            return false;
+        };
+        state
+            .save(path)
+            .inspect_err(|e| tracing::warn!("Could not save the proxy sync state: {e}"))
+            .is_ok()
     }
 }
 
@@ -252,10 +258,11 @@ pub fn configure(
         .get(&file)
         .map(|record| record.replaced.clone())
         .unwrap_or_default();
-    let result = {
+    let mut result = {
         let _guard = super::EXTERNAL_CONFIG_LOCK.lock();
         proxy_setup::apply_in(plan, &ours, &mut replaced, &places.backup_dir)?
     };
+    let has_replaced = !replaced.is_empty();
     state.files.insert(
         file,
         FileRecord {
@@ -266,7 +273,14 @@ pub fn configure(
             replaced,
         },
     );
-    places.save(&state);
+    let is_saved = places.save(&state);
+    if has_replaced {
+        result.message.push_str(if is_saved {
+            " Your own proxy settings there were saved and come back when this is removed."
+        } else {
+            " Your own proxy settings there could not be saved: they are only in the backup."
+        });
+    }
     Ok(result)
 }
 
@@ -403,10 +417,19 @@ impl Reconciler {
             // Read and rewrite under the shared lock, so an integration sync
             // editing the same file cannot slip in between.
             let _guard = super::EXTERNAL_CONFIG_LOCK.lock();
-            let Ok(content) = std::fs::read_to_string(file) else {
-                // Not there (the usual case) or unreadable: nothing to keep.
-                state.files.remove(file);
-                continue;
+            let content = match std::fs::read_to_string(file) {
+                Ok(content) => content,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    state.files.remove(file);
+                    continue;
+                }
+                Err(e) => {
+                    // The user's settings are still to be put back once it
+                    // can be read.
+                    tracing::debug!("Could not read {}: {e}", file.display());
+                    failed_files.insert(file.clone());
+                    continue;
+                }
             };
 
             // What LocalRouter recorded writing here, if the file still
@@ -1332,6 +1355,53 @@ mod tests {
             assert_eq!(read(dir.path(), template), own);
             assert!(SyncState::load(&state_path(dir.path())).files.is_empty());
         }
+    }
+
+    #[test]
+    fn what_was_replaced_is_kept_while_the_config_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan_for = plan_in(dir.path());
+        let file = dir.path().join("codex.conf");
+        let own = "HTTPS_PROXY=http://corp:8080\n";
+        std::fs::write(&file, own).unwrap();
+        configure_for_test(dir.path(), "codex", "a", &url("a", 3626));
+        let left = [client("a", "codex", LlmMode::Gateway)];
+        let pass = || reconciler_in(dir.path()).reconcile(&left, CA, &|_| None, &plan_for);
+
+        let aside = dir.path().join("aside");
+        std::fs::rename(&file, &aside).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        pass();
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(&aside, &file).unwrap();
+        pass();
+        assert_eq!(read(dir.path(), "codex"), own);
+    }
+
+    #[test]
+    fn configuring_says_whether_the_users_own_settings_come_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let configure_in = |places: &Places| {
+            std::fs::write(
+                dir.path().join("codex.conf"),
+                "HTTPS_PROXY=http://corp:8080\n",
+            )
+            .unwrap();
+            let url = url("a", 3626);
+            let plan = plan_in(dir.path())("codex", Some(&url));
+            configure(places, &plan, &[], CA, "a", "codex", &url)
+                .unwrap()
+                .message
+        };
+        let message = configure_in(&places(dir.path()));
+        assert!(message.contains("come back"), "{message}");
+
+        // The state cannot be kept where a file is in place of the directory.
+        std::fs::write(dir.path().join("blocked"), "").unwrap();
+        let mut unsaved = places(dir.path());
+        unsaved.state_path = Some(dir.path().join("blocked/state.json"));
+        let message = configure_in(&unsaved);
+        assert!(message.contains("only in the backup"), "{message}");
     }
 
     #[cfg(unix)]

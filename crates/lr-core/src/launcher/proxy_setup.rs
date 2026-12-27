@@ -558,11 +558,6 @@ pub fn apply_in(
 
     let mut message = format!("Configured the proxy in {}", path.display());
     message.push_str(&extra_message);
-    if !replaced.is_empty() {
-        message.push_str(
-            " Your own proxy settings there were saved and come back when this is removed.",
-        );
-    }
     if let Some(hint) = &plan.restart_hint {
         message.push(' ');
         message.push_str(hint);
@@ -791,8 +786,7 @@ mod tests {
             for url in [URL, "http://cid:sec@127.0.0.1:4000"] {
                 let mut p = plan_for(Some(template), Some(url), CA);
                 p.file = Some(file.clone());
-                let result = apply_in(&p, &ours(), &mut replaced, &backups).unwrap();
-                assert!(result.message.contains("Your own proxy"), "{template}");
+                apply_in(&p, &ours(), &mut replaced, &backups).unwrap();
                 let written = std::fs::read_to_string(&file).unwrap();
                 assert!(!written.contains("corp"), "{template}: {written}");
             }
