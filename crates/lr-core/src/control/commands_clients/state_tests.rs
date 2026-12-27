@@ -580,11 +580,9 @@ async fn tools_of_localrouter_follow_their_own_permission() {
         }));
         assert_eq!(held.decided(&a, &[], server), None, "{server}");
         held.firewall.set_intercept_rule(None);
-        assert_eq!(
-            held.decided(&a, &[], server),
-            Some(FirewallApprovalAction::AllowOnce),
-            "{server}"
-        );
+        // Each marketplace install is for the user to answer.
+        let allowed = (server != "_marketplace").then_some(FirewallApprovalAction::AllowOnce);
+        assert_eq!(held.decided(&a, &[], server), allowed, "{server}");
 
         held.add(tool, server, json!({ "name": "pdf" }));
         set(&mut a, PermissionState::Off);
