@@ -488,10 +488,39 @@ struct Received {
     /// The body ended normally (a complete request). False when the
     /// connection was reset or closed before its end.
     complete: bool,
+    /// The upstream is done with the request, however it ended.
+    ended: bool,
     /// Bytes received when the client was told the first bytes arrived.
     first_at: Option<usize>,
     /// Some forbidden string seen anywhere in the body (checked across reads).
     leaked: Option<String>,
+}
+
+/// Marks its request as ended when the upstream lets go of it.
+struct EndMark(Arc<Mutex<Vec<Received>>>, usize);
+
+impl Drop for EndMark {
+    fn drop(&mut self) {
+        self.0.lock().unwrap()[self.1].ended = true;
+    }
+}
+
+/// Wait until the upstream is done with `count` requests. The client may read
+/// an answer of the proxy before the upstream noticed how its request ended.
+async fn requests_ended(seen: &Mutex<Vec<Received>>, count: usize) {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            {
+                let seen = seen.lock().unwrap();
+                if seen.len() >= count && seen.iter().all(|request| request.ended) {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the upstream records the requests");
 }
 
 /// How the test upstream answers.
@@ -552,6 +581,7 @@ async fn spawn_upstream(
                             });
                             all.len() - 1
                         };
+                        let _end = EndMark(all.clone(), index);
                         let chunked = req
                             .headers()
                             .get("transfer-encoding")
@@ -1000,6 +1030,7 @@ async fn compressed_bodies_are_decoded_while_streaming_and_corruption_aborts() {
     )
     .await;
     assert!(matches!(status, 400 | 502), "{status}");
+    requests_ended(&seen, 3).await;
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 3);
     assert!(!seen[1].complete, "a corrupt upload must not complete");
@@ -1094,12 +1125,6 @@ async fn a_client_abort_resets_the_upstream_and_closes_the_pending_event() {
     drop(tx);
     tokio::time::timeout(WAIT, async {
         loop {
-            {
-                let seen = seen.lock().unwrap();
-                if seen.len() == 1 && seen[0].len > 0 {
-                    // Give the abort time to propagate.
-                }
-            }
             let events = proxy.store.list(0, 8, None);
             if events.total == 1 && events.events[0].status != EventStatus::Pending {
                 break;
@@ -1109,7 +1134,7 @@ async fn a_client_abort_resets_the_upstream_and_closes_the_pending_event() {
     })
     .await
     .expect("pending event closed");
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    requests_ended(&seen, 1).await;
     let seen = seen.lock().unwrap();
     assert!(
         !seen[0].complete,
@@ -1252,7 +1277,7 @@ async fn an_ask_denial_mid_stream_never_completes_the_upstream_request() {
     assert_eq!(status, 403);
     assert!(is_denial(&body), "{}", String::from_utf8_lossy(&body));
     assert_eq!(*proxy.asked.lock().unwrap(), 1);
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    requests_ended(&seen, 1).await;
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
     assert!(seen[0].len > 0, "part of the body was released");
@@ -1595,8 +1620,13 @@ async fn a_late_model_is_held_on_disk_until_it_is_known() {
     }
     // Held bytes went to disk and were released with the requests; the
     // spill files are anonymous.
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(proxy.spill.in_flight(), 0);
+    tokio::time::timeout(WAIT, async {
+        while proxy.spill.in_flight() > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("spilled bytes released");
     let files = std::fs::read_dir(proxy.spill.dir())
         .map(|entries| entries.count())
         .unwrap_or(0);
