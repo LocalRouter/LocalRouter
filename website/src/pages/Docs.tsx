@@ -71,6 +71,7 @@ export const sections: DocSection[] = [
         { id: 'install-macos', title: 'macOS' },
         { id: 'install-windows', title: 'Windows' },
         { id: 'install-linux', title: 'Linux' },
+        { id: 'install-android', title: 'Android' },
       ]},
       { id: 'first-run', title: 'First Run' },
       { id: 'configuring-first-provider', title: 'Configuring Your First Provider' },

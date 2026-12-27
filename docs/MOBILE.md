@@ -7,8 +7,14 @@ for a small screen. The switcher at the top chooses what it controls:
   use `http://127.0.0.1:3625`, with a client key you create in the app.
 - **Another server**: the phone controls the LocalRouter of a computer.
 
-There is no store listing yet. [Build the app](#build-it) and install it by
-hand.
+For Android, download
+[LocalRouter_android.apk](https://github.com/LocalRouter/LocalRouter/releases/latest/download/LocalRouter_android.apk)
+on the phone and open it. Android asks once whether your browser may install
+apps. To update, install the package of a newer release the same way; settings
+and servers stay. It needs Android 9 and a 64-bit ARM processor.
+
+There is no store listing yet, and for iOS you have to [build the app](#build-it)
+and install it by hand.
 
 ## Control a computer from the phone
 

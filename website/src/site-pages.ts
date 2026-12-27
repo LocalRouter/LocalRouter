@@ -19,8 +19,8 @@ export const sitePages: SitePage[] = [
   },
   {
     path: '/download/',
-    title: 'Download LocalRouter for macOS, Windows & Linux',
-    description: 'Download LocalRouter, the free, open-source desktop app for AI model routing, MCP servers and skills. Available for macOS, Windows and Linux.',
+    title: 'Download LocalRouter for macOS, Windows, Linux & Android',
+    description: 'Download LocalRouter, the free, open-source app for AI model routing, MCP servers and skills. Available for macOS, Windows, Linux and Android.',
     indexable: true,
   },
   {

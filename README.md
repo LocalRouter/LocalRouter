@@ -18,7 +18,8 @@
 <p align="center">
   <img src="website/public/icons/apple.svg" alt="macOS" width="16" height="16" />&nbsp;macOS&nbsp;&nbsp;
   <img src="website/public/icons/microsoft-windows.svg" alt="Windows" width="16" height="16" />&nbsp;Windows&nbsp;&nbsp;
-  <img src="website/public/icons/penguin.svg" alt="Linux" width="16" height="16" />&nbsp;Linux (x86_64 &amp; ARM64)
+  <img src="website/public/icons/penguin.svg" alt="Linux" width="16" height="16" />&nbsp;Linux (x86_64 &amp; ARM64)&nbsp;&nbsp;
+  <img src="website/public/icons/android.svg" alt="Android" width="20" height="12" />&nbsp;Android
 </p>
 
 <p align="center">
@@ -34,9 +35,9 @@
 
 ## Install
 
-Download the installer for macOS, Windows or Linux from
+Download LocalRouter for macOS, Windows, Linux or Android from
 [localrouter.ai/download](https://localrouter.ai/download). DMG, NSIS, MSI,
-AppImage, `.deb`, `.rpm`, `.flatpak` and `.snap` builds are attached to every
+AppImage, `.deb`, `.rpm`, `.flatpak`, `.snap` and Android `.apk` builds are attached to every
 [release](https://github.com/LocalRouter/LocalRouter/releases).
 
 ```bash

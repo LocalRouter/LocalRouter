@@ -1,6 +1,6 @@
 <!-- @entry installation -->
 
-LocalRouter is distributed as a desktop application for macOS, Windows, and Linux. Download the latest release from the GitHub releases page or build from source with `cargo tauri build --release`.
+LocalRouter is distributed as a desktop application for macOS, Windows, and Linux, and as an app for Android phones. Download the latest release from the GitHub releases page or build from source with `cargo tauri build --release`.
 
 <!-- @entry install-macos -->
 
@@ -19,6 +19,12 @@ Configuration is stored in `%USERPROFILE%\.localrouter\` and secrets are managed
 Download the `.AppImage` or `.deb` package from the releases page. For the AppImage, make it executable with `chmod +x` and run directly. For Debian-based systems, install with `sudo dpkg -i localrouter_*.deb`.
 
 Configuration is stored in `~/.localrouter/` and secrets are stored using the system's secret service (e.g., GNOME Keyring or KWallet).
+
+<!-- @entry install-android -->
+
+Download [LocalRouter_android.apk](https://github.com/LocalRouter/LocalRouter/releases/latest/download/LocalRouter_android.apk) on the phone and open it. Android asks once whether your browser may install apps. To update, install the package of a newer release the same way; your settings and servers stay.
+
+The app runs LocalRouter on the phone, or controls one on a computer and shows its approval requests as notifications. It needs Android 9 or later and a 64-bit ARM processor.
 
 <!-- @entry first-run -->
 

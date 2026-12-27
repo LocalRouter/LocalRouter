@@ -3,7 +3,17 @@ import { Button } from '@/components/ui/Button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/Card'
 import { Check, ArrowRight, ExternalLink } from 'lucide-react'
 
-const platforms = [
+const platforms: {
+  name: string
+  iconSrc: string
+  /** The icon keeps its colors in the dark theme. */
+  colored?: boolean
+  requirements: string[]
+  downloadUrl: string
+  downloadLabel: string
+  altDownloads?: { label: string; url: string }[]
+  note?: { text: string; url: string; label: string }
+}[] = [
   {
     name: 'macOS',
     iconSrc: '/icons/apple.svg',
@@ -36,6 +46,19 @@ const platforms = [
       { label: 'ARM64 .AppImage', url: 'https://github.com/LocalRouter/LocalRouter/releases/latest/download/LocalRouter_aarch64.AppImage' },
     ],
   },
+  {
+    name: 'Android',
+    iconSrc: '/icons/android.svg',
+    colored: true,
+    requirements: ['Android 9+ (64-bit ARM)', 'Runs on the phone, or controls a LocalRouter elsewhere'],
+    downloadUrl: 'https://github.com/LocalRouter/LocalRouter/releases/latest/download/LocalRouter_android.apk',
+    downloadLabel: 'Download .apk',
+    note: {
+      text: 'Android asks to allow installs from your browser.',
+      url: 'https://github.com/LocalRouter/LocalRouter/blob/master/docs/MOBILE.md',
+      label: 'LocalRouter on a phone',
+    },
+  },
 ]
 
 export default function Download() {
@@ -49,7 +72,7 @@ export default function Download() {
               Download LocalRouter
             </h1>
             <p className="mt-6 text-lg text-muted-foreground">
-              Available for macOS, Windows, and Linux. Free and open source.
+              Available for macOS, Windows, Linux, and Android. Free and open source.
             </p>
           </div>
         </div>
@@ -58,11 +81,11 @@ export default function Download() {
       {/* Platform Downloads */}
       <section className="py-16 sm:py-24">
         <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
-          <div className="grid gap-6 md:grid-cols-3">
+          <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-4">
             {platforms.map((platform) => (
               <Card key={platform.name} className="relative overflow-hidden">
                 <CardHeader className="text-center pb-4">
-                  <img src={platform.iconSrc} alt={platform.name} className="mx-auto h-12 w-12 opacity-70 dark:invert" />
+                  <img src={platform.iconSrc} alt={platform.name} className={`mx-auto h-12 w-12 object-contain ${platform.colored ? '' : 'opacity-70 dark:invert'}`} />
                   <CardTitle className="mt-4">{platform.name}</CardTitle>
                 </CardHeader>
                 <CardContent className="space-y-4">
@@ -88,6 +111,14 @@ export default function Download() {
                         </a>
                       </Button>
                     ))}
+                    {platform.note && (
+                      <p className="pt-2 text-xs text-muted-foreground">
+                        {platform.note.text}{' '}
+                        <a href={platform.note.url} target="_blank" rel="noopener noreferrer" className="underline hover:text-foreground">
+                          {platform.note.label}
+                        </a>
+                      </p>
+                    )}
                   </div>
                 </CardContent>
               </Card>
@@ -104,6 +135,10 @@ export default function Download() {
               View all releases on GitHub
               <ExternalLink className="h-4 w-4" />
             </a>
+            <p className="mx-auto mt-6 max-w-2xl text-xs text-muted-foreground">
+              Android is a trademark of Google LLC. The Android robot is reproduced or modified from work created and
+              shared by Google and used according to terms described in the Creative Commons 3.0 Attribution License.
+            </p>
           </div>
         </div>
       </section>
