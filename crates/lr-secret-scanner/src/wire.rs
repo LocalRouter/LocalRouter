@@ -1229,6 +1229,21 @@ mod tests {
         }
     }
     #[test]
+    fn an_answer_with_a_quoted_pattern_keeps_streaming() {
+        let (vault, _, _) = fixture();
+        let mut restorer = ResponseRestorer::new(vault);
+        for text in [r#"re.compile("\d+") "#, "and more text"] {
+            let event = json!({"type":"content_block_delta","index":0,
+                "delta":{"type":"text_delta","text":text}});
+            let output = values(restorer.frame(&format!("data: {event}")).unwrap());
+            let delivered: String = output
+                .iter()
+                .filter_map(|v| v.pointer("/delta/text").and_then(Value::as_str))
+                .collect();
+            assert_eq!(delivered, text);
+        }
+    }
+    #[test]
     fn advisory_tool_validation_does_not_hold_back_streamed_arguments() {
         let (vault, tag, secret) = fixture();
         vault.set_request_contract(&json!({"tools":[{"type":"function","name":"write_file","parameters":{"type":"object","properties":{"content":{"const":"different-value"}},"required":["content"]}}]})).unwrap();

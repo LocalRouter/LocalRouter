@@ -409,11 +409,14 @@ impl RegexEngine {
     }
 }
 
+/// Values of up to this many characters are shown as nothing but stars.
+pub(crate) const FULLY_MASKED_CHARS: usize = 16;
+
 /// Truncate matched text for safe display, masking the middle
-fn truncate_matched_text(text: &str, max_len: usize) -> String {
+pub(crate) fn truncate_matched_text(text: &str, max_len: usize) -> String {
     let count = text.chars().count();
     // Slice at character boundaries: generic password rules can match Unicode.
-    if count <= 16 {
+    if count <= FULLY_MASKED_CHARS {
         return "*".repeat(count);
     }
     let prefix: String = text.chars().take(6).collect();
