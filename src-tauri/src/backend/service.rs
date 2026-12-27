@@ -114,7 +114,6 @@ fn program(
     appimage: Option<PathBuf>,
 ) -> Result<PathBuf, String> {
     let label = source.label();
-    let path = exe.to_string_lossy();
     match source {
         InstallSource::Flatpak | InstallSource::Snap | InstallSource::Docker => Err(format!(
             "The {label} package of LocalRouter cannot install a service on this system. \
@@ -123,14 +122,7 @@ fn program(
         InstallSource::Nix => {
             Err("Nix manages services itself. Use the localrouterd package of the flake.".into())
         }
-        InstallSource::AppImage => appimage.ok_or_else(|| "The AppImage has no path.".into()),
-        _ if path.contains("/AppTranslocation/") || path.starts_with("/Volumes/") => {
-            Err("Move LocalRouter to the Applications folder and open it again.".into())
-        }
-        // The kernel's note after an update replaced the running program.
-        _ => Ok(path
-            .strip_suffix(" (deleted)")
-            .map_or_else(|| exe.to_path_buf(), PathBuf::from)),
+        _ => install_source::lasting_path(source, exe, appimage),
     }
 }
 

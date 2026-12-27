@@ -167,6 +167,42 @@ pub fn current() -> InstallSource {
     )
 }
 
+/// The path under which this program can still be started after it quits, or
+/// is updated or moved, for the configuration of other programs.
+pub fn lasting_exe() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("This program has no path: {e}"))?;
+    let variable = |name| std::env::var_os(name).map(PathBuf::from);
+    // A program started from another AppImage, such as a terminal in an
+    // editor, inherits its variables.
+    let source = match current() {
+        InstallSource::AppImage if !variable("APPDIR").is_some_and(|dir| exe.starts_with(dir)) => {
+            InstallSource::Direct
+        }
+        source => source,
+    };
+    lasting_path(source, &exe, variable("APPIMAGE"))
+}
+
+/// [`lasting_exe`] for the program at `exe`.
+pub fn lasting_path(
+    source: InstallSource,
+    exe: &Path,
+    appimage: Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    let path = exe.to_string_lossy();
+    if source == InstallSource::AppImage {
+        // `exe` is in a mount that goes away with the process.
+        return appimage.ok_or_else(|| "The AppImage has no path.".into());
+    }
+    if path.contains("/AppTranslocation/") || path.starts_with("/Volumes/") {
+        return Err("Move LocalRouter to the Applications folder and open it again.".into());
+    }
+    // The kernel's note after an update replaced the running program.
+    Ok(path
+        .strip_suffix(" (deleted)")
+        .map_or_else(|| exe.to_path_buf(), PathBuf::from))
+}
+
 /// Pure install-source detection, parameterised over every input it reads.
 ///
 /// `marker` is the raw contents of the marker file, if it exists.
@@ -283,6 +319,44 @@ mod tests {
 
     fn no_paths(_: &Path) -> bool {
         false
+    }
+
+    #[test]
+    fn a_lasting_path_is_found_or_refused() {
+        let find = |source, exe: &str| lasting_path(source, Path::new(exe), None);
+        for (source, exe, expected) in [
+            (
+                InstallSource::Debian,
+                "/usr/bin/localrouter (deleted)",
+                "/usr/bin/localrouter",
+            ),
+            (
+                InstallSource::Nix,
+                "/nix/store/abc-localrouter/bin/localrouter",
+                "/nix/store/abc-localrouter/bin/localrouter",
+            ),
+            (
+                InstallSource::Homebrew,
+                "/Applications/LocalRouter.app/Contents/MacOS/localrouter",
+                "/Applications/LocalRouter.app/Contents/MacOS/localrouter",
+            ),
+        ] {
+            assert_eq!(find(source, exe).unwrap(), Path::new(expected));
+        }
+        for exe in [
+            "/Volumes/LocalRouter/LocalRouter.app/Contents/MacOS/localrouter",
+            "/private/var/folders/x/T/AppTranslocation/1/d/LocalRouter.app/Contents/MacOS/localrouter",
+        ] {
+            assert!(find(InstallSource::Direct, exe).is_err(), "{exe}");
+        }
+
+        let mounted = Path::new("/tmp/.mount_LocalRXX/usr/bin/localrouter");
+        let image = PathBuf::from("/home/me/LocalRouter.AppImage");
+        assert_eq!(
+            lasting_path(InstallSource::AppImage, mounted, Some(image.clone())),
+            Ok(image)
+        );
+        assert!(lasting_path(InstallSource::AppImage, mounted, None).is_err());
     }
 
     #[test]

@@ -372,15 +372,13 @@ pub async fn get_network_interfaces() -> Result<Vec<NetworkInterface>, String> {
     Ok(interfaces)
 }
 
-/// Get the path to the current executable
+/// Get the path to the LocalRouter binary
 ///
-/// Returns the full path to the LocalRouter binary, useful for generating
+/// Returns the full path under which it can be started at any time, for
 /// STDIO MCP bridge configuration instructions.
 #[command]
 pub async fn get_executable_path() -> Result<String, String> {
-    std::env::current_exe()
-        .map(|p| p.to_string_lossy().to_string())
-        .map_err(|e| format!("Failed to get executable path: {}", e))
+    lr_utils::install_source::lasting_exe().map(|path| path.to_string_lossy().to_string())
 }
 
 // ============================================================================
