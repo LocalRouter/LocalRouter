@@ -100,9 +100,14 @@ impl StdinWriter {
     /// A server that is busy may read nothing for a while, so a message
     /// larger than the pipe takes as long to write. The line is written by a
     /// task of its own: neither a caller that is cancelled nor one that stops
-    /// waiting after [`super::REQUEST_TIMEOUT`] leaves half a line behind,
-    /// which would swallow the next message.
-    async fn write(&self, message: &impl serde::Serialize) -> AppResult<()> {
+    /// waiting after `timeout` leaves half a line behind, which would swallow
+    /// the next message. After a timeout the message is still delivered once
+    /// the server reads it.
+    async fn write(
+        &self,
+        message: &impl serde::Serialize,
+        timeout: std::time::Duration,
+    ) -> AppResult<()> {
         let mut line = serde_json::to_string(message)
             .map_err(|e| AppError::Mcp(format!("Failed to serialize message: {}", e)))?;
         line.push('\n');
@@ -128,7 +133,7 @@ impl StdinWriter {
                 .await
                 .unwrap_or_else(|| Err(AppError::Mcp("Transport is closed".to_string())))
         });
-        match tokio::time::timeout(super::REQUEST_TIMEOUT, write).await {
+        match tokio::time::timeout(timeout, write).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(AppError::Mcp("Stdin writer stopped".to_string())),
             Err(_) => Err(AppError::McpRequestTimeout(
@@ -465,7 +470,10 @@ impl StdioTransport {
                                         let response = callback(request).await;
 
                                         // Send response back to the server via stdin
-                                        match stdin_clone.write(&response).await {
+                                        match stdin_clone
+                                            .write(&response, super::REQUEST_TIMEOUT)
+                                            .await
+                                        {
                                             Ok(()) => tracing::debug!(
                                                 "Sent response for server request {:?}",
                                                 request_id
@@ -501,6 +509,8 @@ impl StdioTransport {
                 }
             }
 
+            // Nobody can answer what is still being written
+            stdin.closing.cancel();
             // Clean up pending requests on shutdown
             let mut pending = pending.write();
             for (id, _sender) in pending.drain() {
@@ -536,7 +546,7 @@ impl StdioTransport {
         );
         let stdin = self.stdin.clone();
         tokio::spawn(async move {
-            if let Err(e) = stdin.write(&cancelled).await {
+            if let Err(e) = stdin.write(&cancelled, super::REQUEST_TIMEOUT).await {
                 tracing::debug!("Could not cancel a timed-out MCP request: {}", e);
             }
         });
@@ -628,7 +638,7 @@ impl Transport for StdioTransport {
         if is_notification {
             // For notifications: don't add ID, don't wait for response
             tracing::debug!("STDIO sending notification: {}", request.method);
-            self.stdin.write(&request).await?;
+            self.stdin.write(&request, super::REQUEST_TIMEOUT).await?;
 
             // Return empty success response for notifications
             return Ok(JsonRpcResponse {
@@ -663,12 +673,24 @@ impl Transport for StdioTransport {
         self.pending.write().insert(request_id.clone(), tx);
         let _pending_guard = super::PendingRequestGuard::new(&self.pending, request_id.clone());
         let progress = self.progress.register(&request);
+        // Closing fails the requests it finds registered. One registered just
+        // after that would wait for its whole timeout.
+        if *self.closed.read() {
+            return Err(AppError::Mcp("Transport is closed".to_string()));
+        }
 
-        self.stdin.write(&request).await?;
+        // A tool call may have to wait for another one before the server
+        // reads it, so writing gets the same time as answering
+        let timeout = super::request_timeout(&request.method);
+        if let Err(e) = self.stdin.write(&request, timeout).await {
+            if matches!(e, AppError::McpRequestTimeout(_)) {
+                self.cancel_timed_out(&request);
+            }
+            return Err(e);
+        }
 
         // Wait for response: progress restarts the timeout
         let wait_start = std::time::Instant::now();
-        let timeout = super::request_timeout(&request.method);
         let mut response = super::await_with_progress(
             rx,
             timeout,
@@ -744,7 +766,7 @@ impl Transport for StdioTransport {
                         "reason": "Stream closed by LocalRouter",
                     })),
                 );
-                if let Err(e) = stdin.write(&cancelled).await {
+                if let Err(e) = stdin.write(&cancelled, super::REQUEST_TIMEOUT).await {
                     tracing::debug!("Could not cancel MCP stream {}: {}", wire_id, e);
                 }
             });
@@ -755,9 +777,16 @@ impl Transport for StdioTransport {
             request.method,
             wire_id
         );
-        if let Err(e) = self.stdin.write(&request).await {
+        if let Err(e) = self.stdin.write(&request, super::REQUEST_TIMEOUT).await {
             self.streams.write().remove(&key);
+            if matches!(e, AppError::McpRequestTimeout(_)) {
+                self.cancel_timed_out(&request);
+            }
             return Err(e);
+        }
+        // Closing ends the streams it finds registered
+        if *self.closed.read() {
+            self.streams.write().remove(&key);
         }
         Ok(stream)
     }
@@ -1320,6 +1349,81 @@ sleep 30"#,
         let result = response.result.unwrap();
         assert!(result["first"].as_u64().unwrap() > 1024 * 1024);
         assert_eq!(result["second"]["method"], "tools/list");
+        transport.kill().await.unwrap();
+    }
+
+    /// A tool call waits as long for a busy server to read it as it waits
+    /// for the answer; it would run later although it was reported failed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_tool_call_waits_its_whole_budget_to_be_read() {
+        let transport = fake_server("sleep 300").await;
+        // Time jumps to the next deadline whenever nothing else is to be done
+        tokio::time::pause();
+        for method in ["tools/call", "resources/read"] {
+            let params = json!({"data": "x".repeat(1024 * 1024)});
+            let started = tokio::time::Instant::now();
+            let error = transport
+                .send_request(JsonRpcRequest::with_id(1, method.into(), Some(params)))
+                .await
+                .unwrap_err();
+            assert!(matches!(error, AppError::McpRequestTimeout(_)), "{error}");
+            let waited = started.elapsed();
+            assert!(waited >= super::super::request_timeout(method), "{method}");
+            assert!(waited < super::super::request_timeout(method) * 2);
+        }
+    }
+
+    /// A server that closed its output can answer nothing: a message it does
+    /// not read is given up then, not at its timeout.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_end_of_the_output_ends_an_unfinished_write() {
+        let transport = fake_server("sleep 0.5; exec 1>&-; sleep 300 >/dev/null").await;
+        let params = json!({"data": "x".repeat(1024 * 1024)});
+        let request = JsonRpcRequest::with_id(1, "tools/call".into(), Some(params));
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            transport.send_request(request),
+        )
+        .await
+        .expect("the write is given up");
+        assert!(result.is_err());
+        transport.kill().await.unwrap();
+    }
+
+    /// Another tool call may keep the server from reading a message for
+    /// long. The writer waits only as long as it was told to, and the message
+    /// arrives nevertheless.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_message_is_delivered_after_its_writer_stopped_waiting() {
+        let transport = fake_server(
+            r#"sleep 1
+read -r a
+printf '{"jsonrpc":"2.0","method":"notifications/echo","params":{"length":%s}}
+' "${#a}"
+sleep 30"#,
+        )
+        .await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        Transport::set_notification_callback(
+            &transport,
+            Arc::new(move |n: JsonRpcNotification| {
+                let _ = tx.send(n);
+            }),
+        );
+        let big = json!({"data": "x".repeat(1024 * 1024)});
+        let written = transport
+            .stdin
+            .write(&big, std::time::Duration::from_millis(200))
+            .await;
+        assert!(matches!(written, Err(AppError::McpRequestTimeout(_))));
+        let echoed = tokio::time::timeout(std::time::Duration::from_secs(20), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(echoed.params.unwrap()["length"].as_u64().unwrap() > 1024 * 1024);
         transport.kill().await.unwrap();
     }
 
