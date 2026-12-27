@@ -51,6 +51,8 @@ pub struct ParkedMrtrCall {
     pub task: tokio::task::JoinHandle<lr_types::AppResult<JsonRpcResponse>>,
     /// The downstream client that owns this parked call.
     pub client_id: String,
+    /// Ids of the input requests the client was given for this call.
+    pub offered: Vec<String>,
     /// When the call was parked.
     pub parked_at: std::time::Instant,
 }
@@ -138,10 +140,7 @@ impl SseConnectionManager {
     /// Returns the JoinHandle for the new task.
     pub fn register_gateway_task(&self, client_id: &str, handle: tokio::task::AbortHandle) {
         if let Some((_, old_handle)) = self.gateway_task_handles.remove(client_id) {
-            tracing::info!(
-                "Aborting previous gateway task for client {}",
-                &client_id[..8.min(client_id.len())]
-            );
+            tracing::info!("Aborting previous gateway task for client {}", client_id);
             old_handle.abort();
         }
         self.gateway_task_handles
@@ -254,7 +253,7 @@ impl SseConnectionManager {
                 Ok(_) => {
                     tracing::debug!(
                         "SSE response sent: client={}, response_id={:?}",
-                        &client_id[..8.min(client_id.len())],
+                        client_id,
                         response_id
                     );
                     true
@@ -262,7 +261,7 @@ impl SseConnectionManager {
                 Err(e) => {
                     tracing::warn!(
                         "SSE channel closed for client {}: {} (response_id={:?})",
-                        &client_id[..8.min(client_id.len())],
+                        client_id,
                         e,
                         response_id
                     );
@@ -2063,6 +2062,7 @@ mod tests {
                 ))
             }),
             client_id: client_id.to_string(),
+            offered: Vec::new(),
             parked_at: std::time::Instant::now(),
         }
     }

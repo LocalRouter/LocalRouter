@@ -27,9 +27,6 @@ pub fn check_ingress(state: &AppState, client_id: &str, path: &str) -> ApiResult
     if !policy.restricted() {
         return Ok(());
     }
-    if path.starts_with("/mcp") {
-        return Err(ApiErrorResponse::forbidden("Restricted privacy profiles currently support native LLM gateway traffic; use a separately configured client for MCP"));
-    }
     let client = state
         .client_manager
         .get_client(client_id)
@@ -60,6 +57,13 @@ pub fn check_ingress(state: &AppState, client_id: &str, path: &str) -> ApiResult
             | "/decisions"
     ) {
         check_auxiliaries(state, client_id)?;
+    }
+    Ok(())
+}
+/// For every request to the MCP routes, whatever path it uses.
+pub fn check_mcp_ingress(state: &AppState, client_id: &str) -> ApiResult<()> {
+    if state.config_manager.client_privacy(client_id).restricted() {
+        return Err(ApiErrorResponse::forbidden("Restricted privacy profiles currently support native LLM gateway traffic; use a separately configured client for MCP"));
     }
     Ok(())
 }

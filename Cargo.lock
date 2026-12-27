@@ -6220,6 +6220,7 @@ dependencies = [
  "tracing",
  "utoipa",
  "uuid",
+ "x509-parser",
  "zeroize",
 ]
 

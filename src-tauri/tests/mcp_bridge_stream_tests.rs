@@ -17,7 +17,7 @@ use localrouter::clients::{ClientManager, TokenStore};
 use localrouter::config::{
     AppConfig, ConfigManager, McpServerConfig, McpTransportConfig, McpTransportType,
 };
-use localrouter::mcp::gateway::types::session_notification_key;
+use localrouter::mcp::gateway::types::{session_notification_key, streamable_session_key};
 use localrouter::mcp::protocol::JsonRpcNotification;
 use localrouter::mcp::{McpServerManager, StdioBridge};
 use localrouter::monitoring::metrics::MetricsCollector;
@@ -868,7 +868,8 @@ async fn legacy_sse_disconnect_unregisters_and_ends_the_session() {
         .expect("endpoint event with a session id")
         .to_string();
     let sse = server.state.sse_connection_manager.clone();
-    assert!(sse.has_connection(&session));
+    let key = streamable_session_key(CLIENT, &session);
+    assert!(sse.has_connection(&key));
     // Open the gateway session on this connection
     let init = http
         .post(format!(
@@ -884,22 +885,22 @@ async fn legacy_sse_disconnect_unregisters_and_ends_the_session() {
         .unwrap();
     assert!(init.status().is_success());
     wait_until("legacy gateway session", || {
-        server.state.mcp_gateway.get_session(&session).is_some()
+        server.state.mcp_gateway.get_session(&key).is_some()
     })
     .await;
 
     drop(body);
     // The server learns of the disconnect when it next writes to the stream
     for _ in 0..1500 {
-        if !sse.has_connection(&session) {
+        if !sse.has_connection(&key) {
             break;
         }
-        notify(&server, &session, 0);
+        notify(&server, &key, 0);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(!sse.has_connection(&session), "connection unregistered");
+    assert!(!sse.has_connection(&key), "connection unregistered");
     wait_until("session ended", || {
-        server.state.mcp_gateway.get_session(&session).is_none()
+        server.state.mcp_gateway.get_session(&key).is_none()
     })
     .await;
 }

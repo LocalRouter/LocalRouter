@@ -1208,7 +1208,7 @@ impl McpGateway {
         tracing::debug!(
             "Gateway handle_request: client_id={}, session_key={}, method={}, is_broadcast={}, servers={}",
             &client_id[..8.min(client_id.len())],
-            &session_key[..8.min(session_key.len())],
+            session_key,
             method,
             is_broadcast,
             allowed_servers.len()

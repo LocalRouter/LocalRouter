@@ -13,11 +13,15 @@ use axum::{
 };
 use futures::{sink::SinkExt, stream::StreamExt};
 use serde_json::json;
+use std::{future::Future, time::Duration};
+use tokio_util::sync::CancellationToken;
 
 use super::helpers::{check_mcp_access_with_state, get_enabled_client_from_manager};
 use crate::middleware::client_auth::ClientAuthContext;
 use crate::middleware::error::ApiErrorResponse;
+use crate::privacy::check_mcp_ingress;
 use crate::state::AppState;
+use crate::ServerShutdown;
 
 /// WebSocket upgrade handler for MCP notifications
 ///
@@ -61,6 +65,7 @@ use crate::state::AppState;
 pub async fn mcp_websocket_handler(
     State(state): State<AppState>,
     client_auth: Option<axum::Extension<ClientAuthContext>>,
+    shutdown: Option<axum::Extension<ServerShutdown>>,
     ws: WebSocketUpgrade,
     headers: HeaderMap,
 ) -> Response {
@@ -110,178 +115,143 @@ pub async fn mcp_websocket_handler(
         },
         None => client_id.clone(),
     };
+    let closing = shutdown.map_or_else(CancellationToken::new, |stop| stop.0 .0.child_token());
     // Upgrade to WebSocket
-    ws.on_upgrade(move |socket| handle_websocket(socket, state, client_id, session_key))
+    ws.on_upgrade(move |socket| handle_websocket(socket, state, client_id, session_key, closing))
+}
+
+/// How long the client has to take the Close frame.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Run `part` until the socket closes, and close the socket when it ends.
+async fn until_closing(part: impl Future<Output = ()>, closing: &CancellationToken) {
+    let _close = closing.clone().drop_guard();
+    tokio::select! {
+        biased;
+        _ = closing.cancelled() => {}
+        _ = part => {}
+    }
 }
 
 /// Handle WebSocket connection for a specific client
 ///
-/// Uses graceful shutdown via broadcast channel to avoid abrupt task cancellation.
+/// Its parts end together: a socket that no longer delivers anything must not
+/// stay open. The server cancels `closing` when it stops.
 async fn handle_websocket(
     socket: WebSocket,
     state: AppState,
     client_id: String,
     session_key: String,
+    closing: CancellationToken,
 ) {
     let (mut sender, mut receiver) = socket.split();
 
     // Subscribe to broadcast channel
     let mut notification_rx = state.mcp_notification_broadcast.subscribe();
 
-    // Subscribe to per-client permission change notifications
-
-    // Create channel for sending messages from multiple tasks
+    // Create channel for sending messages from multiple parts
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
 
-    // Shutdown signal for graceful termination
-    let (shutdown_tx, mut shutdown_rx1) = tokio::sync::broadcast::channel::<()>(1);
-    let mut shutdown_rx2 = shutdown_tx.subscribe();
-    let mut shutdown_rx3 = shutdown_tx.subscribe();
-
-    // Clone client_id for use in multiple tasks
-    let client_id_forward = client_id.clone();
-    let client_id_receive = client_id.clone();
-
-    // Task 1: Forward notifications from broadcast to send channel
-    let tx_clone = tx.clone();
-    let forward_task = tokio::spawn(async move {
+    // Forward notifications from broadcast to send channel
+    let forward_tx = tx.clone();
+    let forward_client = client_id.clone();
+    let forward = async move {
         loop {
-            tokio::select! {
-                biased;
-                _ = shutdown_rx1.recv() => {
-                    tracing::debug!("Forward task received shutdown signal for client {}", client_id_forward);
-                    break;
-                }
-                result = notification_rx.recv() => {
-                    match result {
-                        Ok((server_id, notification)) => {
-                            // Apply current permissions, and keep built-in notifications
-                            // scoped to the HTTP session this socket belongs to.
-                            let Some(client) = state.client_manager.get_client(&client_id_forward)
-                                .filter(|client| client.credentials_active() && client.mcp_direct_enabled()) else { break; };
-                            let allowed = client.mcp_permissions.allowed_server_ids(&state.config_manager.get().mcp_servers);
-                            let Some(origin) = lr_mcp::gateway::types::notification_target(&server_id, &session_key, &allowed) else { continue; };
-                            if !origin.is_empty() && !allowed.iter().any(|id| id == origin) { continue; }
+            match notification_rx.recv().await {
+                Ok((server_id, notification)) => {
+                    // Apply current permissions, and keep built-in notifications
+                    // scoped to the HTTP session this socket belongs to.
+                    let Some(client) =
+                        state
+                            .client_manager
+                            .get_client(&forward_client)
+                            .filter(|client| {
+                                client.credentials_active() && client.mcp_direct_enabled()
+                            })
+                    else {
+                        break;
+                    };
+                    if check_mcp_ingress(&state, &forward_client).is_err() {
+                        break;
+                    }
+                    let allowed = client
+                        .mcp_permissions
+                        .allowed_server_ids(&state.config_manager.get().mcp_servers);
+                    let Some(origin) = lr_mcp::gateway::types::notification_target(
+                        &server_id,
+                        &session_key,
+                        &allowed,
+                    ) else {
+                        continue;
+                    };
+                    if !origin.is_empty() && !allowed.iter().any(|id| id == origin) {
+                        continue;
+                    }
 
-                            // Create notification message
-                            let message = json!({
-                                "server_id": origin,
-                                "notification": notification,
-                            });
+                    // Create notification message
+                    let message = json!({
+                        "server_id": origin,
+                        "notification": notification,
+                    });
 
-                            let text = match serde_json::to_string(&message) {
-                                Ok(t) => t,
-                                Err(e) => {
-                                    tracing::error!("Failed to serialize notification: {}", e);
-                                    continue;
-                                }
-                            };
-
-                            // Send to channel
-                            if tx_clone.send(Message::Text(text.into())).is_err() {
-                                tracing::debug!("Send channel closed for client {}", client_id_forward);
-                                break;
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                            tracing::warn!("WS notification forwarder lagged, skipped {} messages", n);
+                    let text = match serde_json::to_string(&message) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            tracing::error!("Failed to serialize notification: {}", e);
                             continue;
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                            // Broadcast channel closed
-                            break;
-                        }
+                    };
+
+                    // Send to channel
+                    if forward_tx.send(Message::Text(text.into())).is_err() {
+                        break;
                     }
                 }
-
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    tracing::warn!("WS notification forwarder lagged, skipped {} messages", n);
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
-    });
+    };
 
-    // Task 2: Handle incoming messages (ping/pong keepalive)
-    let tx_clone = tx.clone();
-    let shutdown_tx_clone = shutdown_tx.clone();
-    let receive_task = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                biased;
-                _ = shutdown_rx2.recv() => {
-                    tracing::debug!("Receive task received shutdown signal for client {}", client_id_receive);
+    // Handle incoming messages (ping/pong keepalive)
+    let receive = async move {
+        while let Some(message) = receiver.next().await {
+            match message {
+                Ok(Message::Text(text)) if text.as_str().trim() == "ping" => {
+                    let _ = tx.send(Message::Text("pong".into()));
+                }
+                Ok(Message::Close(_)) => break,
+                // JSON-RPC goes over HTTP; the WebSocket layer answers pings.
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::debug!("WebSocket receive error: {}", e);
                     break;
                 }
-                msg_opt = receiver.next() => {
-                    match msg_opt {
-                        // Ping/pong keepalive — match guard form is
-                        // required by clippy 1.95+ (`collapsible_match`
-                        // forbids the inner `if` over the bound text).
-                        Some(Ok(Message::Text(text))) if text.as_str().trim() == "ping" => {
-                            let _ = tx_clone.send(Message::Text("pong".into()));
-                        }
-                        Some(Ok(Message::Text(_))) => {
-                            // Non-ping text frames: silently consume — JSON-RPC
-                            // payloads come over `Message::Binary` instead.
-                        }
-                        Some(Ok(Message::Close(_))) => {
-                            tracing::debug!(
-                                "WebSocket close message received from client {}",
-                                client_id_receive
-                            );
-                            // Signal other tasks to shutdown gracefully
-                            let _ = shutdown_tx_clone.send(());
-                            break;
-                        }
-                        Some(Err(e)) => {
-                            tracing::debug!("WebSocket receive error: {}", e);
-                            let _ = shutdown_tx_clone.send(());
-                            break;
-                        }
-                        None => {
-                            // Stream ended
-                            let _ = shutdown_tx_clone.send(());
-                            break;
-                        }
-                        _ => {
-                            // Ignore other message types (Binary, Ping, Pong)
-                        }
-                    }
-                }
             }
         }
-    });
+    };
 
-    // Task 3: Send messages from channel to WebSocket
-    let shutdown_tx_clone = shutdown_tx.clone();
-    let send_task = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                biased;
-                _ = shutdown_rx3.recv() => {
-                    tracing::debug!("Send task received shutdown signal");
-                    // Try to send close frame gracefully
-                    let _ = sender.send(Message::Close(None)).await;
+    // Send messages from channel to WebSocket
+    let send = async {
+        let write = async {
+            while let Some(message) = rx.recv().await {
+                if let Err(e) = sender.send(message).await {
+                    tracing::debug!("WebSocket send error (client likely disconnected): {}", e);
                     break;
                 }
-                msg_opt = rx.recv() => {
-                    match msg_opt {
-                        Some(msg) => {
-                            if let Err(e) = sender.send(msg).await {
-                                tracing::debug!("WebSocket send error (client likely disconnected): {}", e);
-                                let _ = shutdown_tx_clone.send(());
-                                break;
-                            }
-                        }
-                        None => {
-                            // Channel closed
-                            break;
-                        }
-                    }
-                }
             }
-        }
-    });
+        };
+        until_closing(write, &closing).await;
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, sender.send(Message::Close(None))).await;
+    };
 
-    // Wait for all tasks to complete gracefully
-    let _ = tokio::join!(forward_task, receive_task, send_task);
+    tokio::join!(
+        until_closing(forward, &closing),
+        until_closing(receive, &closing),
+        send,
+    );
 
     tracing::info!("WebSocket connection closed for client {}", client_id);
 }
