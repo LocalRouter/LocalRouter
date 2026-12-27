@@ -276,6 +276,8 @@ export interface ClientReverseProxy {
   upstream_url: string
   /** Provider instance this wraps, kept in sync on relocation. */
   provider_instance?: string | null
+  /** The user stopped the listener or undid the wrapping (left out when false). */
+  paused?: boolean
 }
 
 /**

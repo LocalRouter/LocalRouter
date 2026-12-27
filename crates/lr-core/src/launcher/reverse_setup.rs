@@ -19,6 +19,8 @@
 use std::process::Command;
 use std::time::Duration;
 
+use lr_config::{AppConfig, Client, ProviderConfig};
+
 use crate::control::commands_clients::LaunchResult;
 
 /// Default relocation for each supported local provider: the port apps already
@@ -84,10 +86,46 @@ pub fn default_ports(provider_key: &str) -> Option<(u16, u16)> {
         .map(|(_, listen, upstream)| (*listen, *upstream))
 }
 
-/// The `lr_config::ProviderType` serde name for a provider key — identical
-/// here, but named so callers don't rely on the coincidence.
-pub fn provider_type_name(provider_key: &str) -> &str {
-    provider_key
+/// The registry's id of the provider type a key stands for, the same word.
+/// The generic template stands for none.
+pub fn provider_type_id(provider_key: &str) -> Option<&str> {
+    (provider_key != CUSTOM_KEY).then_some(provider_key)
+}
+
+/// Whether a provider instance points at one of these ports of this machine.
+pub fn is_local_on(provider: &ProviderConfig, ports: &[u16]) -> bool {
+    let config = provider.provider_config.as_ref();
+    let Some(base_url) = config.and_then(|c| c.get("base_url")?.as_str()) else {
+        return false;
+    };
+    lr_providers::fastflowlm::is_loopback_url(base_url)
+        && reqwest::Url::parse(base_url.trim())
+            .ok()
+            .and_then(|url| url.port_or_known_default())
+            .is_some_and(|port| ports.contains(&port))
+}
+
+/// The provider instance whose address follows the wrapped server. The
+/// generic template can be linked to one that is not that server at all: its
+/// address stays as it is.
+pub fn instance_to_move(config: &AppConfig, client: &Client) -> Option<String> {
+    let binding = client.reverse_proxy.as_ref()?;
+    let name = binding.provider_instance.as_ref()?;
+    let key = client
+        .template_id
+        .as_deref()
+        .and_then(provider_key_for_template);
+    if key.is_some_and(|key| key != CUSTOM_KEY) {
+        return Some(name.clone());
+    }
+    let upstream = lr_proxy::reverse::parse_http_upstream(&binding.upstream_url);
+    let ports = [binding.listen_port, upstream.map_or(0, |(_, port)| port)];
+    config
+        .providers
+        .iter()
+        .find(|p| p.name == *name)
+        .filter(|p| is_local_on(p, &ports))
+        .map(|p| p.name.clone())
 }
 
 /// One command in a relocation sequence.
@@ -946,6 +984,46 @@ pub async fn relocate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the server the generic template wraps follows it, not whatever
+    /// provider the client happens to be linked to.
+    #[test]
+    fn the_generic_template_moves_only_the_server_it_wraps() {
+        let moved = |template: Option<&str>, base_url: &str| {
+            let mut provider = ProviderConfig::default_ollama();
+            provider.name = "Gateway".into();
+            provider.provider_config = Some(serde_json::json!({ "base_url": base_url }));
+            let mut client = Client::new_with_strategy("c".into(), "s".into());
+            client.template_id = template.map(str::to_string);
+            client.reverse_proxy = Some(lr_config::ClientReverseProxy {
+                listen_host: "127.0.0.1".into(),
+                listen_port: 8000,
+                upstream_url: "http://127.0.0.1:8001".into(),
+                provider_instance: Some("Gateway".into()),
+                paused: false,
+            });
+            let config = AppConfig {
+                providers: vec![provider],
+                ..Default::default()
+            };
+            instance_to_move(&config, &client).is_some()
+        };
+        for template in [Some("reverse-custom"), None] {
+            for (base_url, expected) in [
+                ("http://localhost:8000/v1", true),
+                ("http://127.0.0.1:8001/v1", true),
+                ("http://[::1]:8000", true),
+                ("http://127.0.0.1:9000/v1", false),
+                ("https://gw.example:8000/v1", false),
+                ("https://gw.example/v1", false),
+                ("", false),
+            ] {
+                assert_eq!(moved(template, base_url), expected, "{base_url}");
+            }
+        }
+        // The user can run a known server on another machine.
+        assert!(moved(Some("reverse-ollama"), "http://192.168.1.5:11434"));
+    }
 
     /// Reserve a unique TCP port while keeping connection probes offline.
     /// Dropping a listener to obtain a free port races with other tests.

@@ -475,16 +475,14 @@ fn default_reverse_binding(
 
     let key = reverse_setup::provider_key_for_template(template_id)?;
     let (listen_port, upstream_port) = reverse_setup::default_ports(key)?;
-    let type_name = reverse_setup::provider_type_name(key);
     let provider_instance = config_manager
         .get()
         .providers
         .iter()
-        .find(|p| {
-            serde_json::to_value(p.provider_type)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_string))
-                .is_some_and(|t| t == type_name)
+        .find(|p| match reverse_setup::provider_type_id(key) {
+            Some(id) => p.provider_type.factory_id() == id,
+            // Any server may be wrapped: only what listens there is meant.
+            None => reverse_setup::is_local_on(p, &[listen_port]),
         })
         .map(|p| p.name.clone());
 
@@ -493,6 +491,7 @@ fn default_reverse_binding(
         listen_port,
         upstream_url: format!("http://127.0.0.1:{upstream_port}"),
         provider_instance,
+        paused: false,
     })
 }
 
@@ -3756,8 +3755,14 @@ async fn apply_client_mode_change(
     config_manager
         .update(|cfg| {
             if let Some(client) = cfg.clients.iter_mut().find(|c| c.id == client_id) {
+                let was_wrapper = client.llm_reverse_proxy_enabled();
                 if let Some(f) = mutate.take() {
                     f(client);
+                }
+                if client.llm_reverse_proxy_enabled() && !was_wrapper {
+                    if let Some(binding) = &mut client.reverse_proxy {
+                        binding.paused = false;
+                    }
                 }
                 if client.llm_mode == LlmMode::ReverseProxy && client.reverse_proxy.is_none() {
                     client.reverse_proxy = fallback_binding.clone();

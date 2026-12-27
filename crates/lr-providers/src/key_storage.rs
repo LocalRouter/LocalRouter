@@ -12,6 +12,7 @@
 use lr_api_keys::keychain_trait::{CachedKeychain, KeychainStorage};
 use lr_config::PROVIDER_KEYRING_SERVICE;
 use lr_types::errors::AppResult;
+use std::collections::HashMap;
 use std::sync::OnceLock;
 use tracing::{debug, warn};
 
@@ -100,6 +101,26 @@ pub fn get_provider_key(provider_name: &str) -> AppResult<Option<String>> {
     }
 
     Ok(result)
+}
+
+/// Add the secrets of a provider instance that are stored in the keyring to
+/// its configuration: the API key if there is none in it, or an empty one,
+/// and the custom headers if they are not mentioned.
+pub fn add_stored_secrets(
+    provider_name: &str,
+    config: &mut HashMap<String, String>,
+) -> AppResult<()> {
+    if config.get("api_key").is_none_or(String::is_empty) {
+        if let Some(key) = get_provider_key(provider_name)? {
+            config.insert("api_key".to_string(), key);
+        }
+    }
+    if !config.contains_key("custom_headers") {
+        if let Some(headers) = get_provider_key(&custom_headers_account(provider_name))? {
+            config.insert("custom_headers".to_string(), headers);
+        }
+    }
+    Ok(())
 }
 
 /// Delete a provider API key from the system keyring

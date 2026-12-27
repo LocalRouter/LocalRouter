@@ -105,6 +105,7 @@ fn reverse_client(id: &str, enabled: bool) -> Client {
             listen_port: 8080,
             upstream_url: "http://127.0.0.1:9".into(),
             provider_instance: None,
+            paused: false,
         }),
         ..client(id)
     }
@@ -178,6 +179,54 @@ async fn a_client_is_created_whole() {
     assert_eq!(config.clients[0].llm_mode, LlmMode::ReverseProxy);
     assert_eq!(config.clients[0].mcp_mode, McpMode::Off);
     assert_eq!(config.clients[0].template_id.as_deref(), Some("some-app"));
+}
+
+/// The generic template wraps any server. Which provider that is shows in
+/// its address only.
+#[tokio::test]
+async fn a_generic_wrapper_is_linked_to_the_server_at_its_port_or_to_none() {
+    let provider = |name: &str, base_url: &str| {
+        let mut provider = lr_config::ProviderConfig::default_ollama();
+        provider.name = name.into();
+        provider.provider_type = lr_config::ProviderType::Custom;
+        provider.provider_config = Some(json!({ "base_url": base_url }));
+        provider
+    };
+    let remote = provider("Gateway", "https://gw.example/v1");
+    let local = provider("Local", "http://localhost:8000/v1");
+    for (providers, linked) in [
+        (vec![remote.clone()], None),
+        (vec![remote, local], Some("Local")),
+    ] {
+        let bench = Bench::new(|config| config.providers = providers);
+        let args =
+            json!({ "name": "W", "llmMode": "reverse_proxy", "templateId": "reverse-custom" });
+        let created = bench.run("create_client", args).await.unwrap();
+        let binding = &created[1]["reverse_proxy"];
+        assert_eq!(binding["listen_port"], 8000);
+        assert_eq!(binding["provider_instance"].as_str(), linked);
+    }
+}
+
+/// A listener the user stopped starts with the mode when that is chosen anew.
+#[tokio::test]
+async fn choosing_the_wrapper_mode_again_ends_the_pause() {
+    let mut wrapper = reverse_client("w", true);
+    wrapper.reverse_proxy.as_mut().unwrap().paused = true;
+    let bench = Bench::new(with_clients(vec![wrapper]));
+    let paused = |bench: &Bench| {
+        let config = bench.config();
+        config.clients[0].reverse_proxy.as_ref().unwrap().paused
+    };
+    for (mode, expected) in [
+        ("reverse_proxy", true),
+        ("gateway", true),
+        ("reverse_proxy", false),
+    ] {
+        let args = json!({ "clientId": "w", "mode": mode });
+        bench.run("set_client_llm_mode", args).await.unwrap();
+        assert_eq!(paused(&bench), expected, "{mode}");
+    }
 }
 
 #[test]

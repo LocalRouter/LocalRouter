@@ -3737,6 +3737,10 @@ pub struct ClientReverseProxy {
     /// own `base_url` pointing at the new upstream.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_instance: Option<String>,
+    /// The user stopped the listener or undid the wrapping: it stays off,
+    /// also after a restart, until they start or wrap again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
 }
 
 fn default_reverse_listen_host() -> String {

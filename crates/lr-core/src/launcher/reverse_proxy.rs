@@ -258,6 +258,13 @@ impl ReverseProxyService {
         }
     }
 
+    /// Stop the listener of a client whose binding is paused, and forget why
+    /// it was not running before.
+    pub fn pause_client(&self, client_id: &str) {
+        self.stop_client(client_id);
+        self.errors.lock().remove(client_id);
+    }
+
     /// Stop every listener.
     pub fn stop_all(&self) {
         let clients: Vec<String> = self.running.lock().keys().cloned().collect();
@@ -272,8 +279,8 @@ impl ReverseProxyService {
     }
 
     /// Reconcile every listener against the current config: start listeners for
-    /// enabled reverse-proxy clients, stop the rest, and restart any whose
-    /// binding changed.
+    /// enabled reverse-proxy clients that are not paused, stop the rest, and
+    /// restart any whose binding changed.
     pub async fn sync(&self) {
         self.sync_inner(None).await;
     }
@@ -290,7 +297,7 @@ impl ReverseProxyService {
         let wanted: Vec<Client> = config
             .clients
             .iter()
-            .filter(|c| c.enabled && c.active_reverse_proxy().is_some())
+            .filter(|c| c.enabled && c.active_reverse_proxy().is_some_and(|rp| !rp.paused))
             .cloned()
             .collect();
         let wanted_ids: Vec<String> = wanted.iter().map(|c| c.id.clone()).collect();
@@ -323,11 +330,11 @@ impl ReverseProxyService {
             }
             if let Some(registry) = registry {
                 if let Some(port) = local_upstream_port(&rp.upstream_url) {
-                    if let Some(instance) = rp.provider_instance.as_deref() {
+                    if let Some(instance) = reverse_setup::instance_to_move(&config, &client) {
                         if let Err(e) = crate::control::commands_reverse_proxy::retarget_provider(
                             registry,
                             &self.config_manager,
-                            instance,
+                            &instance,
                             port,
                         )
                         .await

@@ -262,41 +262,16 @@ pub(crate) async fn bring_up(app: &AppHandle) -> anyhow::Result<()> {
             }
         }
 
-        // Inject api_key from keychain if not already in config_map
-        // (post-migration: key in keychain only; legacy: key still in JSON)
-        if !config_map.contains_key("api_key") {
-            match lr_providers::key_storage::get_provider_key(&provider_config.name) {
-                Ok(Some(api_key)) => {
-                    config_map.insert("api_key".to_string(), api_key);
-                }
-                Ok(None) => {} // No key — fine for local providers (Ollama, LMStudio, etc.)
-                Err(e) => {
-                    tracing::warn!(
-                        "Failed to retrieve API key for provider '{}' from keychain: {}",
-                        provider_config.name,
-                        e
-                    );
-                }
-            }
-        }
-
-        // Inject custom headers from keychain (they may carry credentials, so
-        // they are never written to the config file)
-        if !config_map.contains_key("custom_headers") {
-            let account = lr_providers::key_storage::custom_headers_account(&provider_config.name);
-            match lr_providers::key_storage::get_provider_key(&account) {
-                Ok(Some(headers)) => {
-                    config_map.insert("custom_headers".to_string(), headers);
-                }
-                Ok(None) => {} // No custom headers configured
-                Err(e) => {
-                    tracing::warn!(
-                        "Failed to retrieve custom headers for provider '{}' from keychain: {}",
-                        provider_config.name,
-                        e
-                    );
-                }
-            }
+        // The API key and custom headers are in the keychain, not in the
+        // config file (an older file may still hold them).
+        if let Err(e) =
+            lr_providers::key_storage::add_stored_secrets(&provider_config.name, &mut config_map)
+        {
+            tracing::warn!(
+                "Failed to read the stored secrets of provider '{}': {}",
+                provider_config.name,
+                e
+            );
         }
 
         // Create the provider instance
