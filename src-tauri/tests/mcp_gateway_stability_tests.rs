@@ -4186,3 +4186,68 @@ async fn a_log_level_set_during_startup_reaches_the_servers() {
     .await
     .expect("the server gets the level");
 }
+
+/// Resources named in `subscriptions/listen` are subscribed at their server
+/// while a stream wants them, and only those are reported as watched.
+#[tokio::test]
+async fn listen_streams_subscribe_their_resources_at_the_server() {
+    let server = MockServer::start().await;
+    subscribable_backend(&server).await;
+    mock(&server, "resources/unsubscribe", Some(json!({}))).await;
+    Mock::given(http_method("POST"))
+        .and(JsonRpcMethod("resources/subscribe"))
+        .and(wiremock::matchers::body_string_contains("db://nobody"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "jsonrpc": "2.0", "id": 1, "error": {"code": -32002, "message": "unknown"}
+        })))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let manager = Arc::new(McpServerManager::new_for_test());
+    manager.add_config(http_server("changing", "Changing", server.uri(), true));
+    let gateway = McpGateway::new(manager, GatewayConfig::default(), test_router());
+    let mut client = lr_config::Client::new_with_strategy("Test".to_string(), String::new());
+    client.mcp_permissions = allow_all();
+    gateway
+        .prepare_notification_session("listen", &client, &["changing".to_string()])
+        .await
+        .unwrap();
+    let listen = |uris: &[&str]| {
+        let uris = uris.iter().map(|uri| uri.to_string()).collect();
+        gateway.subscribe_for_listen("listen", uris, None)
+    };
+    let first = listen(&["db://nobody", "db://doc", "db://doc"]).await;
+    assert_eq!(first.uris(), ["db://doc"]);
+    let second = listen(&["db://doc"]).await;
+    let subscribed = requests_for(&server, "resources/subscribe").await;
+    assert_eq!(subscribed[1]["params"]["uri"], "db://doc");
+
+    let unsubscribed = || async {
+        let ended = requests_for(&server, "resources/unsubscribe").await;
+        ended
+            .iter()
+            .filter(|r| r["params"]["uri"] == "db://doc")
+            .count()
+    };
+    drop(first);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(unsubscribed().await, 0, "the second stream still wants it");
+    drop(second);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while unsubscribed().await == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("unsubscribed with the last stream");
+
+    client.mcp_permissions = McpPermissions::default();
+    gateway
+        .prepare_notification_session("hidden", &client, &["changing".to_string()])
+        .await
+        .unwrap();
+    let hidden = gateway
+        .subscribe_for_listen("hidden", vec!["db://doc".to_string()], None)
+        .await;
+    assert!(hidden.uris().is_empty(), "the client may not read it");
+}

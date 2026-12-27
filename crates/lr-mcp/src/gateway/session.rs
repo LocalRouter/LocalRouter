@@ -191,6 +191,10 @@ pub struct GatewaySession {
     /// `resources/subscribe` of the same URI.
     pub relay_resource_subscriptions: HashSet<(String, String)>,
 
+    /// How many open `subscriptions/listen` streams of the client hold each
+    /// resource, as `(server_id, uri)`. Shares the upstream subscription too.
+    pub listen_resource_subscriptions: HashMap<(String, String), usize>,
+
     /// MCP permissions snapshot for this client (for change detection)
     pub mcp_permissions: lr_config::McpPermissions,
 
@@ -354,6 +358,7 @@ impl GatewaySession {
             client_cwd: None,
             subscribed_resources: HashMap::new(),
             relay_resource_subscriptions: HashSet::new(),
+            listen_resource_subscriptions: HashMap::new(),
             mcp_permissions: lr_config::McpPermissions::default(),
             listing_snapshot: None,
             skills_permissions: lr_config::SkillsPermissions::default(),
@@ -728,6 +733,17 @@ impl GatewaySession {
     /// Check if subscribed to a resource
     pub fn is_subscribed(&self, uri: &str) -> bool {
         self.subscribed_resources.contains_key(uri)
+    }
+
+    /// Whether anyone still wants updates of a resource of this server: the
+    /// client's own subscription, one of its listen streams or the Push Relay.
+    pub fn holds_resource(&self, server_id: &str, uri: &str) -> bool {
+        let key = (server_id.to_string(), uri.to_string());
+        self.subscribed_resources
+            .get(uri)
+            .is_some_and(|owner| owner == server_id)
+            || self.listen_resource_subscriptions.contains_key(&key)
+            || self.relay_resource_subscriptions.contains(&key)
     }
 
     /// Get all subscribed resources for a specific server

@@ -617,15 +617,13 @@ impl McpGateway {
             }
         };
 
-        // The Push Relay still holds this resource on the same connection
-        // for an event consumer: only the client's own subscription ends.
+        // The Push Relay (for an event consumer) or a listen stream may still
+        // hold this resource on the same connection: then only this
+        // subscription ends.
         {
             let mut session_write = session.write().await;
-            if session_write
-                .relay_resource_subscriptions
-                .contains(&(server_id.clone(), uri.clone()))
-            {
-                session_write.unsubscribe_resource(&uri);
+            session_write.unsubscribe_resource(&uri);
+            if session_write.holds_resource(&server_id, &uri) {
                 return Ok(JsonRpcResponse::success(
                     request.id.unwrap_or(Value::Null),
                     json!({}),
@@ -651,21 +649,13 @@ impl McpGateway {
 
         match transports.send_request(&server_id, backend_request).await {
             Ok(response) => {
-                // Remove the subscription from session tracking
-                let mut session_write = session.write().await;
-                session_write.unsubscribe_resource(&uri);
                 tracing::info!("Unsubscribed from resource {} on server {}", uri, server_id);
                 Ok(response)
             }
-            Err(e) => {
-                // Even on error, remove from local tracking
-                let mut session_write = session.write().await;
-                session_write.unsubscribe_resource(&uri);
-                Ok(JsonRpcResponse::error(
-                    request.id.unwrap_or(Value::Null),
-                    JsonRpcError::custom(-32603, format!("Unsubscribe failed: {}", e), None),
-                ))
-            }
+            Err(e) => Ok(JsonRpcResponse::error(
+                request.id.unwrap_or(Value::Null),
+                JsonRpcError::custom(-32603, format!("Unsubscribe failed: {}", e), None),
+            )),
         }
     }
 

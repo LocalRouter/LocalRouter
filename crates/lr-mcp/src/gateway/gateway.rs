@@ -694,22 +694,19 @@ impl McpGateway {
     }
 
     /// Drop the Push Relay's hold on a resource of a session's connection,
-    /// unsubscribing upstream unless the client subscribed to it itself.
+    /// unsubscribing upstream unless the client itself still wants it.
     pub async fn relay_resource_unsubscribe(&self, session_key: &str, server_id: &str, uri: &str) {
         let Some(session) = self.get_session(session_key) else {
             return;
         };
-        let client_subscribed = {
+        let still_held = {
             let mut state = session.write().await;
             state
                 .relay_resource_subscriptions
                 .remove(&(server_id.to_string(), uri.to_string()));
-            state
-                .subscribed_resources
-                .get(uri)
-                .is_some_and(|owner| owner == server_id)
+            state.holds_resource(server_id, uri)
         };
-        if client_subscribed {
+        if still_held {
             return;
         }
         if let Err(e) = self
@@ -1590,7 +1587,7 @@ impl McpGateway {
     /// the first real request triggers this. The synthetic initialize speaks
     /// the legacy revision to backends (upstream stateless support is
     /// negotiated separately per backend).
-    async fn initialize_session_backends(
+    pub(super) async fn initialize_session_backends(
         &self,
         session: &Arc<RwLock<GatewaySession>>,
         client_meta: &crate::protocol::RequestClientMeta,
@@ -2614,7 +2611,7 @@ impl McpGateway {
             let recovered_ids: Vec<String> = recovered.iter().map(|(id, _)| id.clone()).collect();
             self.apply_log_level(session, Some(&recovered_ids)).await;
             // A new connection holds no subscriptions: re-establish the
-            // client's and the Push Relay's on it
+            // client's, its listen streams' and the Push Relay's on it
             let resubscribe: Vec<(String, String)> = {
                 let state = session.read().await;
                 let mut wanted: std::collections::BTreeSet<(String, String)> = state
@@ -2623,6 +2620,7 @@ impl McpGateway {
                     .map(|(uri, server_id)| (server_id.clone(), uri.clone()))
                     .collect();
                 wanted.extend(state.relay_resource_subscriptions.iter().cloned());
+                wanted.extend(state.listen_resource_subscriptions.keys().cloned());
                 wanted
                     .into_iter()
                     .filter(|(server_id, _)| recovered.iter().any(|(id, _)| id == server_id))
@@ -4674,6 +4672,9 @@ impl McpGateway {
             .relay_resource_subscriptions
             .retain(|(id, _)| granted.contains(id));
         state
+            .listen_resource_subscriptions
+            .retain(|(id, _), _| granted.contains(id));
+        state
             .queued_backend_recovery
             .retain(|id| granted.contains(id));
         if let Some(merged) = state.merged_capabilities.as_mut() {
@@ -5636,9 +5637,10 @@ fn resource_update_context(
             resource_name: None,
         };
     };
-    let relay_holds = state
-        .relay_resource_subscriptions
-        .contains(&(server_id.to_string(), uri.to_string()));
+    let key = (server_id.to_string(), uri.to_string());
+    let relay_holds = state.relay_resource_subscriptions.contains(&key);
+    let client_subscribed = state.subscribed_resources.contains_key(uri)
+        || state.listen_resource_subscriptions.contains_key(&key);
     let resource_name = state
         .resource_uri_mapping
         .get(uri)
@@ -5653,7 +5655,7 @@ fn resource_update_context(
                 .map(|(namespaced, _)| namespaced.clone())
         });
     super::push_relay::ResourceUpdateContext {
-        client_subscribed: state.subscribed_resources.contains_key(uri) || !relay_holds,
+        client_subscribed: client_subscribed || !relay_holds,
         resource_name,
     }
 }

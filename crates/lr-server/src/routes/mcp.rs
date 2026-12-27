@@ -1708,8 +1708,9 @@ fn subscriptions_listen_response(
         .push_relay()
         .map(|relay| relay.listen_opt_ins(client_id, session_key))
         .unwrap_or_default();
-    let notifications = accepted_opt_ins(requested, &push_opt_ins);
+    let mut notifications = accepted_opt_ins(requested, &push_opt_ins);
     let subscription_id = request.id.clone().unwrap_or(serde_json::Value::Null);
+    let gateway = state.mcp_gateway.clone();
     let mut notification_rx = state.mcp_notification_broadcast.subscribe();
     // The session stays alive while the client listens
     let session_hold = state.mcp_gateway.hold_session(session_key);
@@ -1726,6 +1727,18 @@ fn subscriptions_listen_response(
 
     let sse_stream = async_stream::stream! {
         let _session_hold = session_hold;
+        // Updates of a resource come only from a server asked for them; the
+        // acknowledgement names the URIs that worked. They end with the stream.
+        let resources = match notifications.get("resourceSubscriptions").and_then(|v| v.as_array()) {
+            Some(uris) => {
+                let uris = uris.iter().filter_map(|uri| uri.as_str().map(str::to_string)).collect();
+                gateway.subscribe_for_listen(&session_key, uris, request.params.as_ref()).await
+            }
+            None => Default::default(),
+        };
+        if let Some(accepted) = notifications.get_mut("resourceSubscriptions") {
+            *accepted = serde_json::json!(resources.uris());
+        }
         // Acknowledge the subscription first
         let ack = lr_mcp::protocol::JsonRpcNotification {
             jsonrpc: "2.0".into(),

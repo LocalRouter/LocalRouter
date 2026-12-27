@@ -552,6 +552,46 @@ async fn test_subscription_acknowledges_explicit_filter_and_request_id() {
     assert!(ack.get("result").is_none());
 }
 
+/// The acknowledgement names only the resources that are really watched.
+#[tokio::test]
+async fn test_subscription_does_not_acknowledge_resources_nobody_offers() {
+    let (base_url, secret) = start_test_server().await;
+    let mut response = reqwest::Client::new()
+        .post(&base_url)
+        .bearer_auth(&secret)
+        .header("MCP-Protocol-Version", "2026-07-28")
+        .header("Mcp-Method", "subscriptions/listen")
+        .json(
+            &json!({"jsonrpc":"2.0", "id":7, "method":"subscriptions/listen", "params":{
+                "_meta": stateless_meta(),
+                "notifications": {"resourceSubscriptions": ["file:///nobody"]}
+            }}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let text = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut text = String::new();
+        while !text.contains("acknowledged") {
+            let chunk = response.chunk().await.unwrap().unwrap();
+            text.push_str(std::str::from_utf8(&chunk).unwrap());
+        }
+        text
+    })
+    .await
+    .unwrap();
+    let data = text
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .unwrap();
+    let ack: serde_json::Value = serde_json::from_str(data).unwrap();
+    assert_eq!(
+        ack["params"]["notifications"],
+        json!({"resourceSubscriptions": []})
+    );
+}
+
 #[tokio::test]
 async fn skills_only_websocket_receives_its_session_notifications() {
     use futures_util::{SinkExt, StreamExt};
