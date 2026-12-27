@@ -105,22 +105,31 @@ pub fn get_provider_key(provider_name: &str) -> AppResult<Option<String>> {
 
 /// Add the secrets of a provider instance that are stored in the keyring to
 /// its configuration: the API key if there is none in it, or an empty one,
-/// and the custom headers if they are not mentioned.
+/// and the custom headers if they are not mentioned. One that cannot be read
+/// does not keep the other out.
 pub fn add_stored_secrets(
     provider_name: &str,
     config: &mut HashMap<String, String>,
 ) -> AppResult<()> {
-    if config.get("api_key").is_none_or(String::is_empty) {
-        if let Some(key) = get_provider_key(provider_name)? {
-            config.insert("api_key".to_string(), key);
+    let secrets = [
+        ("api_key", provider_name.to_string()),
+        ("custom_headers", custom_headers_account(provider_name)),
+    ];
+    let mut result = Ok(());
+    for (field, account) in secrets {
+        let given = match config.get(field) {
+            Some(value) => field != "api_key" || !value.is_empty(),
+            None => false,
+        };
+        if given {
+            continue;
+        }
+        match get_provider_key(&account) {
+            Ok(secret) => config.extend(secret.map(|secret| (field.to_string(), secret))),
+            Err(e) => result = Err(e),
         }
     }
-    if !config.contains_key("custom_headers") {
-        if let Some(headers) = get_provider_key(&custom_headers_account(provider_name))? {
-            config.insert("custom_headers".to_string(), headers);
-        }
-    }
-    Ok(())
+    result
 }
 
 /// Delete a provider API key from the system keyring
