@@ -8,7 +8,7 @@ import { Label } from "@/components/ui/label"
 import { Textarea } from "@/components/ui/textarea"
 import { cn } from "@/lib/utils"
 import type { McpClientWrapper, Prompt } from "@/lib/mcp-client"
-import type { PromptState } from "./index"
+import { finishRun, type PromptState } from "./panel-state"
 
 interface PromptsPanelProps {
   mcpClient: McpClientWrapper | null
@@ -31,7 +31,8 @@ export function PromptsPanel({
   const [isLoading, setIsLoading] = useState(false)
 
   // Destructure lifted state
-  const { selectedPrompt, argValues, isGetting, result, error } = promptState
+  const { selectedPrompt, argValues, result, error } = promptState
+  const isGetting = promptState.run !== null
 
   // Helper to update partial state (using functional update to avoid infinite loops)
   const updateState = useCallback(
@@ -60,20 +61,8 @@ export function PromptsPanel({
   }, [mcpClient, isConnected, updateState])
 
   useEffect(() => {
-    if (isConnected && mcpClient) {
-      fetchPrompts()
-    } else {
-      setPrompts([])
-      setFilteredPrompts([])
-      onPromptStateChange({
-        selectedPrompt: null,
-        argValues: {},
-        isGetting: false,
-        result: null,
-        error: null,
-      })
-    }
-  }, [isConnected, mcpClient, fetchPrompts, onPromptStateChange])
+    fetchPrompts()
+  }, [fetchPrompts])
 
   // Re-fetch prompts when server sends prompts/list_changed notification
   useEffect(() => {
@@ -102,23 +91,22 @@ export function PromptsPanel({
   const getPrompt = async () => {
     if (!mcpClient || !selectedPrompt) return
 
-    updateState({ isGetting: true, result: null, error: null })
+    const run = {}
+    const finish = (outcome: Partial<PromptState>) => onPromptStateChange(prev => finishRun(prev, run, outcome))
+    updateState({ run, result: null, error: null })
 
     try {
-      const response = await mcpClient.getPrompt(selectedPrompt.name, argValues)
-      updateState({ isGetting: false, result: response })
+      finish({ result: await mcpClient.getPrompt(selectedPrompt.name, argValues) })
     } catch (err) {
-      updateState({
-        isGetting: false,
-        error: err instanceof Error ? err.message : "Failed to get prompt",
-      })
+      finish({ error: err instanceof Error ? err.message : "Failed to get prompt" })
     }
   }
 
   const handlePromptSelect = (prompt: Prompt) => {
-    updateState({
+    onPromptStateChange({
       selectedPrompt: prompt,
       argValues: {},
+      run: null,
       result: null,
       error: null,
     })

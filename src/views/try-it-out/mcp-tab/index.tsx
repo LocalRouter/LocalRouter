@@ -2,7 +2,6 @@ import { useState, useEffect, useCallback, useRef, useMemo } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { listenSafe } from "@/hooks/useTauriListener"
 import { reachableGatewayUrl } from "@/lib/gateway-url"
-import { LOCALROUTER_MCP_ID } from "@/constants/localrouter-mcp"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/Card"
 import { Label } from "@/components/ui/label"
@@ -31,6 +30,21 @@ import { ElicitationPanel } from "./elicitation-panel"
 import { PushPanel } from "./push-panel"
 import { usePushTester } from "./use-push-tester"
 import {
+  NO_ELICITATION,
+  NO_PROMPT,
+  NO_RESOURCE,
+  NO_SAMPLING,
+  NO_TOOL,
+  autoApprove,
+  withResourceUpdate,
+  type ElicitationState,
+  type PromptState,
+  type ResourceState,
+  type SamplingState,
+  type ToolExecutionState,
+} from "./panel-state"
+import { requestedClient, requestedTarget } from "../initial-selection"
+import {
   createMcpClient,
   type McpClientWrapper,
   type McpConnectionState,
@@ -38,10 +52,6 @@ import {
   type CreateMessageRequest,
   type CreateMessageResult,
   type ElicitRequest,
-  type Tool,
-  type Resource,
-  type Prompt,
-  type GetPromptResult,
 } from "@/lib/mcp-client"
 
 // Types for pending requests that need user action
@@ -77,45 +87,6 @@ export interface CompletedElicitationRequest {
   timestamp: Date
   status: "submitted" | "cancelled"
   response?: Record<string, unknown>
-}
-
-// Types for tool execution state
-export interface ToolExecutionState {
-  selectedTool: Tool | null
-  formValues: Record<string, unknown>
-  isExecuting: boolean
-  result: { success: boolean; data: unknown } | null
-  error: string | null
-}
-
-// Types for resource state
-export interface ResourceState {
-  selectedResource: Resource | null
-  content: ReadResourceResult | null
-  isReading: boolean
-  error: string | null
-}
-
-// Types for prompt state
-export interface PromptState {
-  selectedPrompt: Prompt | null
-  argValues: Record<string, string>
-  isGetting: boolean
-  result: GetPromptResult | null
-  error: string | null
-}
-
-// Types for sampling state (lifted)
-export interface SamplingState {
-  completedRequests: CompletedSamplingRequest[]
-  selectedRequestId: string | null
-}
-
-// Types for elicitation state (lifted)
-export interface ElicitationState {
-  completedRequests: CompletedElicitationRequest[]
-  selectedRequestId: string | null
-  formValues: Record<string, unknown>
 }
 
 interface McpClient {
@@ -178,8 +149,9 @@ interface McpTabProps {
 export function McpTab({ innerPath, onPathChange, initialMode, initialDirectTarget, initialClientId, hideModeSwitcher, hideDirectTargetSelector }: McpTabProps) {
   const [mcpServers, setMcpServers] = useState<McpServer[]>([])
   const [skills, setSkills] = useState<SkillInfo[]>([])
-  const [mode, setMode] = useState<McpTestMode>("client")
+  const [mode, setMode] = useState<McpTestMode>(initialMode ?? "client")
   const [clients, setClients] = useState<McpClient[]>([])
+  const [listsLoaded, setListsLoaded] = useState(false)
   const [selectedClientId, setSelectedClientId] = useState<string>("")
   const [clientCredential, setClientCredential] = useState<{ clientId: string; secret: string } | null>(null)
   // Never reuse the previous client's credential while the next lookup is pending.
@@ -207,50 +179,18 @@ export function McpTab({ innerPath, onPathChange, initialMode, initialDirectTarg
   // Auto-approve settings (lifted from SamplingPanel to persist across tab switches)
   const [autoApproveSampling, setAutoApproveSampling] = useState(false)
 
-  // Sampling panel state (lifted to persist across tab switches)
-  const [samplingState, setSamplingState] = useState<SamplingState>({
-    completedRequests: [],
-    selectedRequestId: null,
-  })
-
-  // Elicitation panel state (lifted to persist across tab switches)
-  const [elicitationState, setElicitationState] = useState<ElicitationState>({
-    completedRequests: [],
-    selectedRequestId: null,
-    formValues: {},
-  })
-
-  // Tools panel state (lifted to persist across tab switches)
-  const [toolState, setToolState] = useState<ToolExecutionState>({
-    selectedTool: null,
-    formValues: {},
-    isExecuting: false,
-    result: null,
-    error: null,
-  })
+  // Panel states (lifted to persist across tab switches)
+  const [samplingState, setSamplingState] = useState<SamplingState>(NO_SAMPLING)
+  const [elicitationState, setElicitationState] = useState<ElicitationState>(NO_ELICITATION)
+  const [toolState, setToolState] = useState<ToolExecutionState>(NO_TOOL)
+  const [resourceState, setResourceState] = useState<ResourceState>(NO_RESOURCE)
+  const [promptState, setPromptState] = useState<PromptState>(NO_PROMPT)
 
   // Counters that increment when server sends list_changed notifications
   const [toolsRefreshTrigger, setToolsRefreshTrigger] = useState(0)
   const [resourcesRefreshTrigger, setResourcesRefreshTrigger] = useState(0)
   const [promptsRefreshTrigger, setPromptsRefreshTrigger] = useState(0)
   const [eventsRefreshTrigger, setEventsRefreshTrigger] = useState(0)
-
-  // Resources panel state (lifted to persist across tab switches)
-  const [resourceState, setResourceState] = useState<ResourceState>({
-    selectedResource: null,
-    content: null,
-    isReading: false,
-    error: null,
-  })
-
-  // Prompts panel state (lifted to persist across tab switches)
-  const [promptState, setPromptState] = useState<PromptState>({
-    selectedPrompt: null,
-    argValues: {},
-    isGetting: false,
-    result: null,
-    error: null,
-  })
 
   // Counter for generating unique request IDs
   const requestIdCounter = useRef(0)
@@ -275,24 +215,22 @@ export function McpTab({ innerPath, onPathChange, initialMode, initialDirectTarg
   const handleSubtabChange = (tab: string) => {
     setLocalSubtab(tab)
     onPathChange(tab)
-    // Clear notifications for the tab being viewed
-    if (tab === "resources") {
-      setResourceUpdates(new Map())
+    // The selected resource is on screen now; the marks of others stay.
+    if (tab === "resources" && resourceState.selectedResource) {
+      handleResourceViewed(resourceState.selectedResource.uri)
     }
     // Note: We don't clear pending requests when switching tabs - they need user action
   }
 
-  // Handle resource subscription update (called from mcp-client)
+  // The resource on screen. A subscription outlasts the render it was made in.
+  const viewedUri = useRef<string | null>(null)
+  viewedUri.current = activeSubtab === "resources" ? resourceState.selectedResource?.uri ?? null : null
+
+  // An update of a subscribed resource, whatever tab is open
   const handleResourceUpdate = useCallback((uri: string, content: ReadResourceResult) => {
-    // Only track updates when not viewing resources tab
-    if (activeSubtab !== "resources") {
-      setResourceUpdates(prev => {
-        const next = new Map(prev)
-        next.set(uri, content)
-        return next
-      })
-    }
-  }, [activeSubtab])
+    setResourceState(prev => withResourceUpdate(prev, uri, content))
+    if (viewedUri.current !== uri) setResourceUpdates(prev => new Map(prev).set(uri, content))
+  }, [])
 
   // Handle marking a single resource as viewed
   const handleResourceViewed = useCallback((uri: string) => {
@@ -302,6 +240,10 @@ export function McpTab({ innerPath, onPathChange, initialMode, initialDirectTarg
       return next
     })
   }, [])
+
+  // What the tab was opened for: null for nothing in particular, "" while that is not available
+  const requestedClientId = requestedClient(clients, initialMode === "client" ? initialClientId : undefined)
+  const requestedDirect = requestedTarget(mcpServers, skills, initialMode === "direct" ? initialDirectTarget : undefined)
 
   // Fetch client API key when client selection changes
   useEffect(() => {
@@ -339,27 +281,28 @@ export function McpTab({ innerPath, onPathChange, initialMode, initialDirectTarg
         setMcpServers(enabledServers)
         const enabledSkills = skillsList.filter(s => s.enabled)
         setSkills(enabledSkills)
-        // Default direct target to first server, or first skill if no servers
-        if (initialDirectTarget === `server:${LOCALROUTER_MCP_ID}`) {
-          setSelectedDirectTarget(initialDirectTarget)
-        } else if (enabledServers.length > 0) {
-          setSelectedDirectTarget(encodeDirectTarget({ type: "server", id: enabledServers[0].id }))
-        } else if (enabledSkills.length > 0) {
-          setSelectedDirectTarget(encodeDirectTarget({ type: "skill", name: enabledSkills[0].name }))
+        // Opened for no target in particular: the first server, or the first skill
+        if (requestedDirect === null) {
+          if (enabledServers.length > 0) {
+            setSelectedDirectTarget(encodeDirectTarget({ type: "server", id: enabledServers[0].id }))
+          } else if (enabledSkills.length > 0) {
+            setSelectedDirectTarget(encodeDirectTarget({ type: "skill", name: enabledSkills[0].name }))
+          }
         }
         setInternalTestToken(testToken)
         const enabledClients = clientsList.filter(c => c.enabled)
         setClients(enabledClients)
-        if (enabledClients.length > 0) {
+        if (requestedClientId === null && enabledClients.length > 0) {
           setSelectedClientId(enabledClients[0].id)
         }
+        setListsLoaded(true)
       } catch (error) {
         console.error("Failed to initialize MCP tab:", error)
       }
     }
     init()
 
-    // Listen for MCP server and skills status changes
+    // Follow which servers, skills and clients are enabled
     const lServers = listenSafe("mcp-servers-changed", () => {
       invoke<McpServer[]>("list_mcp_servers").then((servers) => {
         setMcpServers(servers.filter((s) => s.enabled))
@@ -371,39 +314,38 @@ export function McpTab({ innerPath, onPathChange, initialMode, initialDirectTarg
       })
     })
 
+    const lClients = listenSafe("clients-changed", () => {
+      invoke<McpClient[]>("list_clients").then((clientsList) => {
+        setClients(clientsList.filter(c => c.enabled))
+      }).catch(() => {})
+    })
+
     return () => {
       lServers.cleanup()
       lSkills.cleanup()
+      lClients.cleanup()
       // Cleanup: disconnect client on unmount
       doDisconnect()
     }
   }, [])
 
-  // Apply initial props once data is loaded
   useEffect(() => {
-    if (initialMode) {
-      setMode(initialMode)
-    }
-    if (initialMode === "direct" && initialDirectTarget) {
-      // Validate target exists in loaded data
-      const target = decodeDirectTarget(initialDirectTarget)
-      if (target?.type === "server" && (target.id === LOCALROUTER_MCP_ID || mcpServers.some(s => s.id === target.id))) {
-        setSelectedDirectTarget(initialDirectTarget)
-      } else if (target?.type === "skill" && skills.some(s => s.name === target.name)) {
-        setSelectedDirectTarget(initialDirectTarget)
-      } else if (target?.type === "coding_agent") {
-        // Coding agents are virtual servers — no need to validate against a list
-        setSelectedDirectTarget(initialDirectTarget)
-      }
-    }
-    if (initialMode === "client" && initialClientId && clients.length > 0) {
-      const match = clients.find(c => c.client_id === initialClientId)
-      if (match) {
-        setSelectedClientId(match.id)
-      }
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initialMode, initialDirectTarget, initialClientId, mcpServers.length, skills.length, clients.length])
+    if (initialMode) setMode(initialMode)
+  }, [initialMode])
+
+  // Never keep another client or target than the one asked for
+  useEffect(() => {
+    if (requestedClientId !== null) setSelectedClientId(requestedClientId)
+  }, [requestedClientId, initialClientId])
+  useEffect(() => {
+    if (requestedDirect !== null) setSelectedDirectTarget(requestedDirect)
+  }, [requestedDirect, initialDirectTarget])
+
+  const unavailable = !listsLoaded ? null
+    : mode === "client" && requestedClientId === "" && !selectedClientId ? "This client is disabled or no longer exists. Enable it to try it out."
+    : mode === "direct" && requestedDirect === "" && !selectedDirectTarget
+      ? `This ${initialDirectTarget?.startsWith("skill:") ? "skill" : "MCP server"} is disabled or no longer exists. Enable it to try it out.`
+      : null
 
   // Handle connection state changes from the client
   const handleStateChange = useCallback((state: McpConnectionState) => {
@@ -457,6 +399,15 @@ export function McpTab({ innerPath, onPathChange, initialMode, initialDirectTarg
     })
   }, [])
 
+  // Requests arrive while any subtab is open, mostly from a running tool
+  const autoApprovedIds = useRef(new Set<string>())
+  useEffect(() => {
+    if (!autoApproveSampling) return
+    const approved = autoApprove(pendingSamplingRequests, autoApprovedIds.current, resolveSamplingRequest)
+    if (approved.length === 0) return
+    setSamplingState(prev => ({ ...prev, completedRequests: [...approved.reverse(), ...prev.completedRequests] }))
+  }, [autoApproveSampling, pendingSamplingRequests, resolveSamplingRequest])
+
   // Callback to reject a sampling request
   const rejectSamplingRequest = useCallback((id: string, error: string) => {
     setPendingSamplingRequests((prev) => {
@@ -499,15 +450,15 @@ export function McpTab({ innerPath, onPathChange, initialMode, initialDirectTarg
       return []
     })
 
+    setSubscribedUris(new Set())
+    setResourceUpdates(new Map())
+
     // Capture and null the ref synchronously to avoid race with doConnect()
     const client = mcpClientRef.current
     mcpClientRef.current = null
     if (client) {
       await client.disconnect()
     }
-    // Clear subscription state on disconnect
-    setSubscribedUris(new Set())
-    setResourceUpdates(new Map())
   }, [])
 
   // Compute whether we have enough settings to connect
@@ -563,6 +514,20 @@ export function McpTab({ innerPath, onPathChange, initialMode, initialDirectTarg
   // Serialize config for change detection
   const connectionConfigKey = connectionConfig ? JSON.stringify(connectionConfig) : null
 
+  // Another target starts empty. A reconnect to the same one keeps the forms.
+  const lastConnectionKey = useRef<string | null>(null)
+  useEffect(() => {
+    if (!connectionConfigKey) return
+    if (lastConnectionKey.current && lastConnectionKey.current !== connectionConfigKey) {
+      setToolState(NO_TOOL)
+      setResourceState(NO_RESOURCE)
+      setPromptState(NO_PROMPT)
+      setSamplingState(NO_SAMPLING)
+      setElicitationState(NO_ELICITATION)
+    }
+    lastConnectionKey.current = connectionConfigKey
+  }, [connectionConfigKey])
+
   // Reset manuallyDisconnected when settings change (user changed mode/target)
   useEffect(() => {
     setManuallyDisconnected(false)
@@ -585,12 +550,8 @@ export function McpTab({ innerPath, onPathChange, initialMode, initialDirectTarg
       isConnectingRef.current = true
 
       try {
-        // Disconnect existing client — null ref synchronously to avoid race with doDisconnect()
-        const oldClient = mcpClientRef.current
-        mcpClientRef.current = null
-        if (oldClient) {
-          await oldClient.disconnect()
-        }
+        // Closes the previous connection and what belongs to it
+        await doDisconnect()
 
         if (aborted) return
 
@@ -759,6 +720,12 @@ export function McpTab({ innerPath, onPathChange, initialMode, initialDirectTarg
               <div className="flex items-center gap-1.5 text-sm text-muted-foreground">
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 Connecting...
+              </div>
+            )}
+            {unavailable && (
+              <div role="status" className="flex items-center gap-1.5 text-sm text-muted-foreground">
+                <AlertCircle className="h-3.5 w-3.5" />
+                {unavailable}
               </div>
             )}
             {connectionError && (

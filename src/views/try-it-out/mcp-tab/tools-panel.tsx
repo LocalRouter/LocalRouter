@@ -8,15 +8,8 @@ import { Textarea } from "@/components/ui/textarea"
 import { Label } from "@/components/ui/label"
 import { cn } from "@/lib/utils"
 import type { McpClientWrapper, Tool } from "@/lib/mcp-client"
-import type { ToolExecutionState } from "./index"
-
-interface SchemaProperty {
-  type: string
-  description?: string
-  enum?: string[]
-  default?: unknown
-  items?: SchemaProperty
-}
+import { finishRun, type ToolExecutionState } from "./panel-state"
+import { initialFormValues, type SchemaProperty } from "./tool-form"
 
 interface ToolsPanelProps {
   mcpClient: McpClientWrapper | null
@@ -39,7 +32,8 @@ export function ToolsPanel({
   const [isLoading, setIsLoading] = useState(false)
 
   // Destructure lifted state
-  const { selectedTool, formValues, isExecuting, result, error } = toolState
+  const { selectedTool, formValues, result, error } = toolState
+  const isExecuting = toolState.run !== null
 
   // Helper to update partial state (using functional update to avoid infinite loops)
   const updateState = useCallback(
@@ -68,20 +62,8 @@ export function ToolsPanel({
   }, [mcpClient, isConnected, updateState])
 
   useEffect(() => {
-    if (isConnected && mcpClient) {
-      fetchTools()
-    } else {
-      setTools([])
-      setFilteredTools([])
-      onToolStateChange({
-        selectedTool: null,
-        formValues: {},
-        isExecuting: false,
-        result: null,
-        error: null,
-      })
-    }
-  }, [isConnected, mcpClient, fetchTools, onToolStateChange])
+    fetchTools()
+  }, [fetchTools])
 
   // Re-fetch tools when server sends tools/list_changed notification
   useEffect(() => {
@@ -110,29 +92,23 @@ export function ToolsPanel({
   const executeTool = async () => {
     if (!mcpClient || !selectedTool) return
 
-    updateState({ isExecuting: true, result: null, error: null })
+    const run = {}
+    const finish = (outcome: Partial<ToolExecutionState>) => onToolStateChange(prev => finishRun(prev, run, outcome))
+    updateState({ run, result: null, error: null })
 
     try {
       const response = await mcpClient.callTool(selectedTool.name, formValues)
-      updateState({
-        isExecuting: false,
-        result: {
-          success: !response.isError,
-          data: response.content,
-        },
-      })
+      finish({ result: { success: !response.isError, data: response.content } })
     } catch (err) {
-      updateState({
-        isExecuting: false,
-        error: err instanceof Error ? err.message : "Failed to execute tool",
-      })
+      finish({ error: err instanceof Error ? err.message : "Failed to execute tool" })
     }
   }
 
   const handleToolSelect = (tool: Tool) => {
-    updateState({
+    onToolStateChange({
       selectedTool: tool,
-      formValues: {},
+      formValues: initialFormValues(tool.inputSchema),
+      run: null,
       result: null,
       error: null,
     })
@@ -143,21 +119,21 @@ export function ToolsPanel({
   }
 
   const renderFormField = (name: string, schema: SchemaProperty) => {
-    const value = formValues[name] ?? schema.default ?? ""
+    const value = formValues[name] ?? ""
 
     if (schema.enum) {
       return (
         <select
           className="flex h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm"
-          value={String(value)}
+          value={schema.enum.indexOf(formValues[name])}
           onChange={(e) =>
-            setFormValues({ ...formValues, [name]: e.target.value })
+            setFormValues({ ...formValues, [name]: schema.enum?.[Number(e.target.value)] })
           }
         >
-          <option value="">Select...</option>
-          {schema.enum.map((opt) => (
-            <option key={opt} value={opt}>
-              {opt}
+          <option value={-1}>Select...</option>
+          {schema.enum.map((opt, index) => (
+            <option key={index} value={index}>
+              {String(opt)}
             </option>
           ))}
         </select>
