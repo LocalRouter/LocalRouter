@@ -109,14 +109,16 @@ class DockerTagTests(unittest.TestCase):
 
 
 class WorkflowTests(unittest.TestCase):
-    def test_outside_actions_are_pinned_where_secrets_are(self):
-        for name in ("release.yml", "docker.yml"):
-            uses = re.findall(r"uses:\s*(\S+)", (WORKFLOWS / name).read_text())
-            outside = [action for action in uses if not action.startswith("actions/")]
-            self.assertTrue(outside)
-            for action in outside:
-                with self.subTest(workflow=name, action=action):
+    def test_outside_actions_are_pinned(self):
+        found = 0
+        for workflow in WORKFLOWS.glob("*.yml"):
+            for action in re.findall(r"uses:\s*(\S+)", workflow.read_text()):
+                if action.startswith("actions/"):
+                    continue
+                found += 1
+                with self.subTest(workflow=workflow.name, action=action):
                     self.assertRegex(action, r"@[0-9a-f]{40}$")
+        self.assertGreater(found, 0)
 
     def test_release_jobs_only_read_unless_they_ask(self):
         workflow = (WORKFLOWS / "release.yml").read_text()
