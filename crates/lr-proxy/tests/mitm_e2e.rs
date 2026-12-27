@@ -883,7 +883,12 @@ async fn non_llm_websocket_is_relayed_as_a_passthrough() {
         lr_monitor::MonitorEventType::ProxyPassthrough
     );
     let lr_monitor::MonitorEventData::ProxyPassthrough {
-        mode, host, path, ..
+        mode,
+        host,
+        path,
+        bytes_sent,
+        bytes_received,
+        ..
     } = &event.data
     else {
         panic!("expected a ProxyPassthrough event, got {:?}", event.data);
@@ -892,11 +897,128 @@ async fn non_llm_websocket_is_relayed_as_a_passthrough() {
     assert_eq!(host, HOST);
     // Query stripped — the destination is shown, its parameters are not.
     assert_eq!(path.as_deref(), Some("/telemetry/socket"));
+    // At least the masked frame that was sent and the frame that came back.
+    assert!(*bytes_sent >= Some(11), "{bytes_sent:?}");
+    assert!(*bytes_received >= Some(2), "{bytes_received:?}");
     let json = serde_json::to_string(&event.data).unwrap();
     assert!(!json.contains("hello"), "frame content leaked: {json}");
     assert!(!json.contains("secret"), "query leaked: {json}");
 
     let _ = shutdown_tx.send(());
+}
+
+/// Refuses what a policy would refuse: every request but the model `allowed`.
+struct RefusingMitm;
+#[async_trait]
+impl ProxyInterceptor for RefusingMitm {
+    fn on_connect(&self, _: &str, _: &ClientCtx) -> ConnectDecision {
+        ConnectDecision::Mitm
+    }
+    async fn on_request(&self, ex: &ObservedExchange) -> RequestAction {
+        let body = ex.request_body.as_deref().unwrap_or_default();
+        if String::from_utf8_lossy(body).contains("allowed") {
+            RequestAction::Forward
+        } else {
+            RequestAction::reject_json(403, "refused")
+        }
+    }
+    async fn on_response(&self, _: &ObservedExchange) {}
+}
+
+#[tokio::test]
+async fn an_upgrade_header_does_not_take_a_request_past_the_firewall() {
+    tls::ensure_crypto_provider();
+    let up_ca = make_ca();
+    let (leaf, key) = make_leaf(&up_ca, HOST);
+    let acceptor = TlsAcceptor::from(Arc::new(
+        ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![leaf], key)
+            .unwrap(),
+    ));
+    let upstream = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let up_port = upstream.local_addr().unwrap().port();
+    // Everything that reaches the upstream, answered with a plain 200.
+    let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let (tcp, _) = upstream.accept().await.unwrap();
+            let tls = acceptor.accept(tcp).await.unwrap();
+            let seen = seen_tx.clone();
+            let service = service_fn(move |req: Request<Incoming>| {
+                let _ = seen.send((req.uri().path().to_owned(), req.headers().clone()));
+                async move { Ok::<_, Infallible>(Response::new(Full::new(Bytes::from("{}")))) }
+            });
+            tokio::spawn(
+                hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(tls), service),
+            );
+        }
+    });
+    let dir = std::env::temp_dir().join(format!("lr-proxy-upgrade-{}", uuid::Uuid::new_v4()));
+    let ca = Arc::new(CertAuthority::load_or_create(&dir).unwrap());
+    let config = Arc::new(
+        ClientConfig::builder()
+            .with_root_certificates(client_root_store(ca.ca_pem()))
+            .with_no_client_auth(),
+    );
+    let mut roots = RootCertStore::empty();
+    roots.add(up_ca.ca_der.clone()).unwrap();
+    let manager = ProxyManager::with_upstream_roots(
+        ca,
+        Arc::new(RefusingMitm),
+        Arc::new(StaticResolver {
+            client_id: CLIENT_ID.into(),
+            secret: SECRET.into(),
+            proxy_enabled: true,
+        }),
+        roots,
+    )
+    .unwrap();
+    let listener = ProxyManager::bind("127.0.0.1", 0).await.unwrap();
+    let proxy_port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { manager.serve(listener, std::future::pending::<()>()).await });
+
+    let send = |request: String| {
+        let config = config.clone();
+        async move {
+            use base64::Engine;
+            let auth =
+                base64::engine::general_purpose::STANDARD.encode(format!("{CLIENT_ID}:{SECRET}"));
+            let mut tcp = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+            tcp.write_all(format!("CONNECT {HOST}:{up_port} HTTP/1.1\r\nProxy-Authorization: Basic {auth}\r\n\r\n").as_bytes()).await.unwrap();
+            assert!(read_connect_response(&mut tcp).await.contains("200"));
+            let mut tls = TlsConnector::from(config)
+                .connect(ServerName::try_from(HOST).unwrap(), tcp)
+                .await
+                .unwrap();
+            tls.write_all(request.as_bytes()).await.unwrap();
+            let mut status = [0u8; 12];
+            tls.read_exact(&mut status).await.unwrap();
+            String::from_utf8_lossy(&status).into_owned()
+        }
+    };
+    let post = |model: &str| {
+        let body = format!("{{\"model\":\"{model}\",\"messages\":[]}}");
+        format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: {HOST}\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    assert_eq!(send(post("denied")).await, "HTTP/1.1 403");
+    // Reading a stored response is judged too.
+    let read = format!(
+        "GET /v1/responses/resp_x HTTP/1.1\r\nHost: {HOST}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+    );
+    assert_eq!(send(read).await, "HTTP/1.1 403");
+    assert!(seen.try_recv().is_err(), "a refused request was forwarded");
+
+    assert_eq!(send(post("allowed")).await, "HTTP/1.1 200");
+    let (path, headers) = seen.recv().await.unwrap();
+    assert_eq!(path, "/v1/messages");
+    assert!(!headers.contains_key("upgrade"));
+    assert_eq!(headers["connection"], "keep-alive");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
