@@ -748,6 +748,27 @@ impl McpGateway {
             .ok_or_else(|| AppError::Mcp(format!("Server not running: {server_id}")))
     }
 
+    /// Whether `server_id` runs for a session of `client_id`. `None` when
+    /// the client has no such session; a session that is busy right now
+    /// counts as running it.
+    pub(crate) fn session_runs_server(
+        &self,
+        session_key: &str,
+        client_id: &str,
+        server_id: &str,
+    ) -> Option<bool> {
+        let session = self.get_session(session_key)?;
+        let Ok(state) = session.try_read() else {
+            return Some(true);
+        };
+        (state.client_id == client_id).then(|| {
+            state
+                .transports
+                .as_ref()
+                .is_some_and(|transports| transports.is_running(server_id))
+        })
+    }
+
     /// Deliver a notification to one session's client (its SSE / WebSocket
     /// / `subscriptions/listen` connection). Returns whether anyone listened.
     pub fn send_session_notification(

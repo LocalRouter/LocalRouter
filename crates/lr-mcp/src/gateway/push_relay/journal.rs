@@ -5,9 +5,11 @@
 //! mode reads from it from its own position: `events/poll`, `events/stream`,
 //! the fallback tools, `/events/watch`, Claude Channels and webhooks. The
 //! journal is bounded by count, total size and age; a reader whose position
-//! fell behind what was dropped is told `truncated`.
+//! fell behind what was dropped is told `truncated`. So is a reader whose
+//! events could not be received for a while: that is a gap
+//! ([`ClientJournal::mark_gap`]), which takes a sequence number of its own.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -152,6 +154,43 @@ pub struct ReadScope {
     /// update carries `{"uri": …}`; a reader without arguments (`{}`) reads
     /// the updates of every URI.
     pub args_key: Option<String>,
+    /// The session (or sessions) the reader belongs to; `None` reads the
+    /// events of every session's own servers.
+    pub sessions: Option<ReaderSessions>,
+}
+
+/// Whose events a reader gets from servers that run one process per session:
+/// those of its own session, and those left by sessions that have ended.
+#[derive(Debug, Clone, Default)]
+pub struct ReaderSessions {
+    /// Sessions the reader belongs to.
+    pub own: HashSet<String>,
+    /// The client's other live sessions, which read their own events.
+    pub others: HashSet<String>,
+    /// Servers that run one process per session.
+    pub per_session_servers: HashSet<String>,
+}
+
+impl ReaderSessions {
+    fn belongs_to_another(&self, occurrence: &Occurrence) -> bool {
+        // A resource update of a shared server also names the session whose
+        // connection it arrived on; every session may read that one.
+        occurrence
+            .origin_session
+            .as_ref()
+            .is_some_and(|origin| self.others.contains(origin))
+            && (occurrence.ingress == IngressMode::Channel
+                || self.per_session_servers.contains(&occurrence.server_id))
+    }
+}
+
+/// What a gap concerns: one event type with one set of arguments, on the
+/// shared connection (`session: None`) or on one session's own.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct GapScope {
+    pub name: String,
+    pub args_key: String,
+    pub session: Option<String>,
 }
 
 /// Canonical JSON of no arguments.
@@ -168,6 +207,24 @@ impl ReadScope {
                     key == &occurrence.args_key
                         || (occurrence.ingress == IngressMode::Resource && key == NO_ARGUMENTS)
                 }))
+            && !self
+                .sessions
+                .as_ref()
+                .is_some_and(|sessions| sessions.belongs_to_another(occurrence))
+    }
+
+    fn matches_gap(&self, gap: &GapScope) -> bool {
+        self.names
+            .as_ref()
+            .is_none_or(|names| names.contains(&gap.name))
+            && self
+                .args_key
+                .as_ref()
+                .is_none_or(|key| *key == gap.args_key)
+            && match (&self.sessions, &gap.session) {
+                (Some(sessions), Some(session)) => sessions.own.contains(session),
+                _ => true,
+            }
     }
 }
 
@@ -179,7 +236,8 @@ pub struct ReadBatch {
     pub position: u64,
     /// Where the read started after any truncation.
     pub start: u64,
-    /// Entries the reader had not seen were dropped.
+    /// Entries the reader had not seen were dropped, or events may have been
+    /// missed between its position and `position`.
     pub truncated: bool,
     /// More matching entries are waiting past `position`.
     pub has_more: bool,
@@ -210,8 +268,16 @@ pub struct ClientJournal {
     bytes: u64,
     /// Highest sequence number dropped (0 = none).
     dropped_through: u64,
+    /// Sequence number of the last gap per scope.
+    gaps: HashMap<GapScope, u64>,
+    /// Highest gap no longer remembered by scope: it counts for every scope.
+    gap_floor: u64,
     changed: watch::Sender<u64>,
 }
+
+/// Gaps remembered per journal. A reader is behind them only until its next
+/// read, so older ones matter to nobody but a client that stayed away.
+const MAX_GAPS: usize = 256;
 
 impl Default for ClientJournal {
     fn default() -> Self {
@@ -226,6 +292,8 @@ impl ClientJournal {
             next_seq: 1,
             bytes: 0,
             dropped_through: 0,
+            gaps: HashMap::new(),
+            gap_floor: 0,
             changed: watch::channel(0).0,
         }
     }
@@ -275,6 +343,49 @@ impl ClientJournal {
         seq
     }
 
+    /// Record that events of `scope` may be missing from here: a reader with
+    /// an earlier position is told `truncated` once.
+    pub fn mark_gap(&mut self, scope: GapScope) {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.set_gap(scope, seq);
+    }
+
+    /// A session starts receiving the events of `scope` on its own
+    /// connection. A gap left by a session that has ended also concerns a
+    /// reader that continues here with that session's position.
+    pub fn inherit_gap(&mut self, scope: GapScope, live: impl Fn(&str) -> bool) {
+        let inherited = self
+            .gaps
+            .iter()
+            .filter(|(gap, _)| {
+                gap.name == scope.name
+                    && gap.args_key == scope.args_key
+                    && gap.session.as_deref().is_some_and(|s| !live(s))
+            })
+            .map(|(_, seq)| *seq)
+            .max();
+        if let Some(seq) = inherited {
+            self.set_gap(scope, seq);
+        }
+    }
+
+    fn set_gap(&mut self, scope: GapScope, seq: u64) {
+        let last = self.gaps.entry(scope).or_default();
+        *last = seq.max(*last);
+        if self.gaps.len() > MAX_GAPS {
+            let oldest = self
+                .gaps
+                .iter()
+                .min_by_key(|(_, seq)| **seq)
+                .map(|(scope, _)| scope.clone());
+            if let Some(seq) = oldest.and_then(|scope| self.gaps.remove(&scope)) {
+                self.gap_floor = self.gap_floor.max(seq);
+            }
+        }
+        self.changed.send_replace(seq);
+    }
+
     /// Drop entries beyond the count, size and age bounds.
     pub fn prune(&mut self, limits: &JournalLimits) {
         let now = Instant::now();
@@ -293,7 +404,6 @@ impl ClientJournal {
     /// Read up to `limit` matching entries after position `after`. The
     /// position advances over entries that do not match, too.
     pub fn read(&self, after: u64, scope: &ReadScope, limit: usize) -> ReadBatch {
-        let truncated = after < self.dropped_through;
         let start = after.max(self.dropped_through).min(self.now());
         let mut entries = Vec::new();
         let mut position = start;
@@ -313,6 +423,13 @@ impl ClientJournal {
         if !has_more {
             position = position.max(self.now());
         }
+        // A gap past `position` is reported by the read that gets there
+        let truncated = after < self.dropped_through
+            || after < self.gap_floor
+            || self
+                .gaps
+                .iter()
+                .any(|(gap, seq)| after < *seq && *seq <= position && scope.matches_gap(gap));
         ReadBatch {
             entries,
             position,
@@ -356,7 +473,112 @@ mod tests {
         ReadScope {
             names: Some(names.iter().map(|s| s.to_string()).collect()),
             args_key: Some("{}".into()),
+            sessions: None,
         }
+    }
+
+    fn gap(name: &str, session: Option<&str>) -> GapScope {
+        GapScope {
+            name: name.into(),
+            args_key: "{}".into(),
+            session: session.map(str::to_string),
+        }
+    }
+
+    fn reader(name: &str, own: &str, others: &[&str]) -> ReadScope {
+        ReadScope {
+            sessions: Some(ReaderSessions {
+                own: HashSet::from([own.to_string()]),
+                others: others.iter().map(|s| s.to_string()).collect(),
+                per_session_servers: HashSet::from(["srv-id".to_string()]),
+            }),
+            ..scope(&[name])
+        }
+    }
+
+    #[test]
+    fn a_gap_is_reported_once_to_the_readers_it_concerns() {
+        let mut journal = ClientJournal::new();
+        let l = limits(100, 1 << 20);
+        journal.append(occurrence("srv__a", "{}", json!(1)), json!(1), &l);
+        let before = journal.now();
+        journal.mark_gap(gap("srv__a", None));
+        journal.append(occurrence("srv__a", "{}", json!(2)), json!(2), &l);
+
+        let batch = journal.read(before, &scope(&["srv__a"]), 10);
+        assert!(batch.truncated);
+        assert_eq!(batch.entries.len(), 1);
+        assert!(
+            !journal
+                .read(batch.position, &scope(&["srv__a"]), 10)
+                .truncated
+        );
+        assert!(!journal.read(before, &scope(&["srv__b"]), 10).truncated);
+        // A page that ends before the gap does not report it yet
+        let page = journal.read(0, &scope(&["srv__a"]), 1);
+        assert!(page.has_more && !page.truncated);
+        assert!(
+            journal
+                .read(page.position, &scope(&["srv__a"]), 1)
+                .truncated
+        );
+        // Gaps are bounded; one no longer remembered counts for every scope
+        for n in 0..=MAX_GAPS {
+            journal.mark_gap(gap(&format!("srv__{n}"), None));
+        }
+        assert_eq!(journal.gaps.len(), MAX_GAPS);
+        assert!(journal.read(before, &scope(&["srv__a"]), 10).truncated);
+        assert!(
+            !journal
+                .read(journal.now(), &scope(&["srv__a"]), 10)
+                .truncated
+        );
+    }
+
+    #[test]
+    fn a_session_reads_its_own_events_and_those_of_ended_sessions() {
+        let mut journal = ClientJournal::new();
+        let l = limits(100, 1 << 20);
+        let mut own = (*occurrence("srv__a", "{}", json!(1))).clone();
+        own.origin_session = Some("A".into());
+        journal.append(Arc::new(own.clone()), json!(1), &l);
+        let count = |scope: &ReadScope| journal.read(0, scope, 10).entries.len();
+        assert_eq!(count(&reader("srv__a", "A", &["B"])), 1);
+        assert_eq!(count(&reader("srv__a", "B", &["A"])), 0);
+        assert_eq!(count(&reader("srv__a", "B", &[])), 1, "A has ended");
+        assert_eq!(count(&scope(&["srv__a"])), 1);
+
+        // A shared server's resource update belongs to every session
+        own.server_id = "shared".into();
+        own.ingress = IngressMode::Resource;
+        journal.append(Arc::new(own), json!(2), &l);
+        let batch = journal.read(1, &reader("srv__a", "B", &["A"]), 10);
+        assert_eq!(batch.entries.len(), 1);
+    }
+
+    #[test]
+    fn a_gap_of_one_session_reaches_it_and_its_successor_only() {
+        let mut journal = ClientJournal::new();
+        journal.mark_gap(gap("srv__a", Some("A")));
+        assert!(
+            journal
+                .read(0, &reader("srv__a", "A", &["B"]), 10)
+                .truncated
+        );
+        assert!(
+            !journal
+                .read(0, &reader("srv__a", "B", &["A"]), 10)
+                .truncated
+        );
+        journal.inherit_gap(gap("srv__a", Some("C")), |s| s == "A");
+        assert!(
+            !journal
+                .read(0, &reader("srv__a", "C", &["A"]), 10)
+                .truncated
+        );
+        journal.inherit_gap(gap("srv__a", Some("C")), |_| false);
+        assert!(journal.read(0, &reader("srv__a", "C", &[]), 10).truncated);
+        assert!(!journal.read(0, &reader("srv__a", "B", &[]), 10).truncated);
     }
 
     #[test]

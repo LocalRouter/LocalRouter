@@ -18,13 +18,19 @@
 //! resuming from the last upstream cursor; a stream with no message within
 //! the heartbeat timeout is treated as dead. A stream the upstream confirmed
 //! and then closed with a plain result (servers bound a stream's lifetime)
-//! is reopened at once from its cursor, without backoff. Every failure is
-//! logged at WARN and kept as the subscription's `last_error`, which the
-//! server's push status shows.
+//! is reopened at once from its cursor, without backoff, unless it ended
+//! almost immediately and brought nothing. Every failure is logged at WARN
+//! and kept as the subscription's `last_error`, which the server's push
+//! status shows.
+//!
+//! Events can be missed: the upstream says `truncated`, it refuses the
+//! cursor, or it has none to resume from. The runner reports each such gap
+//! ([`GapFn`]) once it receives events again, and the relay tells readers.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -113,6 +119,9 @@ pub struct SubscriptionInfo {
 /// data, cursor?}`).
 pub type IngestFn = Arc<dyn Fn(&SubscriptionKey, Value, IngressMode) + Send + Sync>;
 
+/// Told that events of a subscription may have been missed up to now.
+pub type GapFn = Arc<dyn Fn(&SubscriptionKey) + Send + Sync>;
+
 /// Receives the push notifications of a relay-owned connection that belong
 /// to no stream: `notifications/claude/channel` and
 /// `notifications/resources/updated`.
@@ -127,6 +136,14 @@ pub trait UpstreamPort: Send + Sync {
     async fn supports_streams(&self) -> bool;
     /// Drop a connection that failed so the next use reconnects.
     async fn reset(&self) {}
+    /// The server answered a subscription with an error: the connection
+    /// itself works.
+    async fn rejected(&self) {}
+    /// Resolves when the connection this port last used is gone, and with it
+    /// every subscription the server kept for it.
+    async fn connection_lost(&self) {
+        std::future::pending().await
+    }
     /// `resources/subscribe` for a resource-update subscription.
     async fn subscribe_resource(&self, uri: &str) -> AppResult<JsonRpcResponse> {
         self.request("resources/subscribe", json!({ "uri": uri }))
@@ -305,14 +322,31 @@ fn relay_request(method: &str, params: Value, revision: ProtocolRevision) -> Jso
     request
 }
 
-/// A relay-owned connection to one upstream, connected on first use and
-/// re-connected after [`UpstreamPort::reset`].
+/// Whether any subscription on a server's relay-owned connection receives
+/// events right now.
+type HealthyFn = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// The open connection of a [`RelayConnection`].
+#[derive(Clone)]
+struct Connected {
+    transport: Arc<dyn Transport>,
+    revision: ProtocolRevision,
+    /// Tells this connection from the ones before and after it (never 0).
+    number: u64,
+}
+
+/// The relay-owned connection to one upstream, connected on first use and
+/// shared by the subscriptions to it (one [`RelayPort`] each).
 pub struct RelayConnection {
     manager: Arc<McpServerManager>,
     server_id: String,
     on_channel: ChannelFn,
     revisions: RevisionCache,
-    transport: tokio::sync::Mutex<Option<(Arc<dyn Transport>, ProtocolRevision)>>,
+    healthy: HealthyFn,
+    slot: tokio::sync::Mutex<Option<Connected>>,
+    next_number: AtomicU64,
+    /// Number of the open connection, 0 while there is none.
+    current: tokio::sync::watch::Sender<u64>,
 }
 
 impl RelayConnection {
@@ -321,18 +355,22 @@ impl RelayConnection {
         server_id: String,
         on_channel: ChannelFn,
         revisions: RevisionCache,
+        healthy: HealthyFn,
     ) -> Self {
         Self {
             manager,
             server_id,
             on_channel,
             revisions,
-            transport: tokio::sync::Mutex::new(None),
+            healthy,
+            slot: tokio::sync::Mutex::new(None),
+            next_number: AtomicU64::new(1),
+            current: tokio::sync::watch::channel(0).0,
         }
     }
 
-    async fn transport(&self) -> AppResult<(Arc<dyn Transport>, ProtocolRevision)> {
-        let mut slot = self.transport.lock().await;
+    async fn connected(&self) -> AppResult<Connected> {
+        let mut slot = self.slot.lock().await;
         if let Some(connection) = slot.as_ref() {
             return Ok(connection.clone());
         }
@@ -347,26 +385,75 @@ impl RelayConnection {
                 }
             });
         let known = self.revisions.get(&self.server_id).map(|r| *r.value());
-        let connection =
+        let (transport, revision) =
             connect_relay_upstream(&self.manager, &self.server_id, known, callback).await?;
-        self.revisions.insert(self.server_id.clone(), connection.1);
+        self.revisions.insert(self.server_id.clone(), revision);
+        let connection = Connected {
+            transport,
+            revision,
+            number: self.next_number.fetch_add(1, Ordering::Relaxed),
+        };
+        self.current.send_replace(connection.number);
         *slot = Some(connection.clone());
         Ok(connection)
     }
 
+    /// Close the open connection if `which` accepts it.
+    async fn close_if(&self, which: impl FnOnce(&Connected) -> bool) -> Option<Connected> {
+        let mut slot = self.slot.lock().await;
+        if !slot.as_ref().is_some_and(which) {
+            return None;
+        }
+        let connection = slot.take()?;
+        self.current.send_replace(0);
+        let _ = connection.transport.close().await;
+        Some(connection)
+    }
+
     pub async fn close(&self) {
-        if let Some((transport, _)) = self.transport.lock().await.take() {
-            let _ = transport.close().await;
+        self.close_if(|_| true).await;
+    }
+
+    /// Close connection `number`; a newer one stays. A failure on a legacy
+    /// connection may mean the server now wants 2026-07-28 (or the earlier
+    /// probe timed out): it is probed again next time.
+    async fn discard(&self, number: u64, which: impl FnOnce(&Connected) -> bool) {
+        let closed = self.close_if(|c| c.number == number && which(c)).await;
+        if closed.is_some_and(|c| !c.revision.is_stateless()) {
+            self.revisions.remove(&self.server_id);
         }
     }
 }
 
+/// One subscription's use of a [`RelayConnection`].
+pub struct RelayPort {
+    connection: Arc<RelayConnection>,
+    /// Number of the connection the last request went over.
+    used: AtomicU64,
+}
+
+impl RelayPort {
+    pub fn new(connection: Arc<RelayConnection>) -> Self {
+        Self {
+            connection,
+            used: AtomicU64::new(0),
+        }
+    }
+
+    async fn connected(&self) -> AppResult<Connected> {
+        let connection = self.connection.connected().await?;
+        self.used.store(connection.number, Ordering::SeqCst);
+        Ok(connection)
+    }
+}
+
 #[async_trait]
-impl UpstreamPort for RelayConnection {
+impl UpstreamPort for RelayPort {
     async fn request(&self, method: &str, params: Value) -> AppResult<JsonRpcResponse> {
-        let (transport, revision) = self.transport().await?;
-        transport
-            .send_request(relay_request(method, params, revision))
+        let connection = self.connected().await?;
+        connection
+            .transport
+            .send_request(relay_request(method, params, connection.revision))
             .await
     }
 
@@ -376,30 +463,42 @@ impl UpstreamPort for RelayConnection {
         params: Value,
         buffer: usize,
     ) -> AppResult<RpcStream> {
-        let (transport, revision) = self.transport().await?;
-        transport
-            .open_rpc_stream(relay_request(method, params, revision), buffer)
+        let connection = self.connected().await?;
+        connection
+            .transport
+            .open_rpc_stream(relay_request(method, params, connection.revision), buffer)
             .await
     }
 
     async fn supports_streams(&self) -> bool {
-        match self.transport().await {
-            Ok((transport, _)) => transport.supports_rpc_streams(),
+        match self.connected().await {
+            Ok(connection) => connection.transport.supports_rpc_streams(),
             Err(_) => true,
         }
     }
 
     async fn reset(&self) {
-        // A failure on a legacy connection may mean the server now wants
-        // 2026-07-28 (or the earlier probe timed out): probe again next time.
-        let legacy = matches!(
-            self.transport.lock().await.as_ref(),
-            Some((_, revision)) if !revision.is_stateless()
-        );
-        if legacy {
-            self.revisions.remove(&self.server_id);
-        }
-        self.close().await;
+        self.connection
+            .discard(self.used.load(Ordering::SeqCst), |_| true)
+            .await;
+    }
+
+    /// A server that refuses everything on a legacy connection may want
+    /// 2026-07-28, so it is probed again. While another subscription works
+    /// on the connection the refusal concerns this one only.
+    async fn rejected(&self) {
+        let healthy = self.connection.healthy.clone();
+        self.connection
+            .discard(self.used.load(Ordering::SeqCst), |c| {
+                !c.revision.is_stateless() && !healthy()
+            })
+            .await;
+    }
+
+    async fn connection_lost(&self) {
+        let used = self.used.load(Ordering::SeqCst);
+        let mut current = self.connection.current.subscribe();
+        let _ = current.wait_for(|number| *number != used).await;
     }
 }
 
@@ -488,10 +587,21 @@ enum RunEnd {
     Cancelled,
     /// The upstream closed an active stream normally (a final result with
     /// no error, e.g. VocalCord's `resultType: complete` at its lifetime
-    /// limit). Reopen it at once from the last cursor.
-    Completed,
+    /// limit). Reopen it at once from the last cursor, unless it was `idle`:
+    /// it ended right after it opened, without an event.
+    Completed { idle: bool },
     /// The attempt failed; reconnect after the backoff.
     Failed(String),
+    /// The server answered with a JSON-RPC error; try again after the
+    /// backoff.
+    Rejected(String),
+}
+
+/// Whether a server's answer to a request with a cursor refuses the cursor.
+/// SEP-3415 has servers report a lost position as `truncated`; those that
+/// answer with an error use invalid params or say what is wrong.
+fn refuses_cursor(error: &crate::protocol::JsonRpcError) -> bool {
+    error.code == -32602 || error.message.to_lowercase().contains("cursor")
 }
 
 /// The text of an upstream JSON-RPC error, for logs and the UI.
@@ -510,10 +620,15 @@ struct Runner {
     port: Arc<dyn UpstreamPort>,
     limits: Arc<parking_lot::RwLock<PushRelayLimits>>,
     ingest: IngestFn,
+    on_gap: GapFn,
     status: Arc<parking_lot::Mutex<SubscriptionStatus>>,
     cancel: CancellationToken,
     cursor: Option<String>,
+    /// The subscription received events (or could have) before.
+    was_connected: bool,
     backoff: Duration,
+    /// Delay before reopening a stream that ended right after it opened.
+    idle_backoff: Duration,
     seen: std::collections::VecDeque<String>,
     /// The resource this runner subscribed to upstream and has not yet
     /// unsubscribed from.
@@ -534,7 +649,38 @@ impl Runner {
         params
     }
 
-    fn deliver(&mut self, mut event: Value, mode: IngressMode) {
+    /// Whether events since the last connection cannot be asked for: the
+    /// next successful attempt starts at the upstream's "now".
+    fn resumes_blind(&self) -> bool {
+        self.was_connected && self.cursor.is_none()
+    }
+
+    fn report_gap(&self) {
+        tracing::info!(
+            "Push Relay: events of '{}' on {} ({}) may have been missed",
+            self.key.event,
+            self.server_name,
+            self.key.server_id
+        );
+        (self.on_gap)(&self.key);
+    }
+
+    /// The server refused a request. Start over without a cursor it does
+    /// not accept.
+    fn refused(
+        &mut self,
+        method: &str,
+        error: &crate::protocol::JsonRpcError,
+        sent_cursor: bool,
+    ) -> RunEnd {
+        if sent_cursor && refuses_cursor(error) {
+            self.cursor = None;
+        }
+        RunEnd::Rejected(upstream_error_text(method, error))
+    }
+
+    /// Relay an event. Returns whether it is new.
+    fn deliver(&mut self, mut event: Value, mode: IngressMode) -> bool {
         if let Some(cursor) = event.get("cursor").and_then(Value::as_str) {
             self.cursor = Some(cursor.to_string());
         }
@@ -543,7 +689,7 @@ impl Runner {
         }
         if let Some(id) = event.get("eventId").and_then(Value::as_str) {
             if self.seen.iter().any(|seen| seen == id) {
-                return;
+                return false;
             }
             self.seen.push_back(id.to_string());
             if self.seen.len() > REPLAY_WINDOW {
@@ -556,10 +702,12 @@ impl Runner {
             status.last_event_at = Some(chrono::Utc::now());
         }
         (self.ingest)(&self.key, event, mode);
+        true
     }
 
     fn mark_connected(&mut self, mode: IngressMode) {
         self.backoff = self.limits.read().upstream_reconnect_backoff_min();
+        self.was_connected = true;
         let mut status = self.status.lock();
         status.connected = true;
         status.ingress_mode = Some(mode.as_str().to_string());
@@ -577,6 +725,7 @@ impl Runner {
 
     async fn run_until_cancelled(&mut self) {
         self.backoff = self.limits.read().upstream_reconnect_backoff_min();
+        self.idle_backoff = self.backoff;
         loop {
             if self.cancel.is_cancelled() {
                 return;
@@ -593,9 +742,9 @@ impl Runner {
             } else {
                 return;
             };
-            let error = match end {
+            let (error, rejected) = match end {
                 RunEnd::Cancelled => return,
-                RunEnd::Completed => {
+                RunEnd::Completed { idle } => {
                     tracing::debug!(
                         "Push Relay: {} ({}) closed the {} stream for {}; reopening from the last cursor",
                         self.server_name,
@@ -603,9 +752,19 @@ impl Runner {
                         method,
                         self.key.event
                     );
-                    continue;
+                    if !idle {
+                        self.idle_backoff = self.limits.read().upstream_reconnect_backoff_min();
+                        continue;
+                    }
+                    let delay = jittered(self.idle_backoff);
+                    self.idle_backoff = next_backoff(self.idle_backoff, &self.limits.read());
+                    tokio::select! {
+                        _ = self.cancel.cancelled() => return,
+                        _ = tokio::time::sleep(delay) => continue,
+                    }
                 }
-                RunEnd::Failed(error) => error,
+                RunEnd::Failed(error) => (error, false),
+                RunEnd::Rejected(error) => (error, true),
             };
             let delay = jittered(self.backoff);
             tracing::warn!(
@@ -623,7 +782,11 @@ impl Runner {
                 status.last_error = Some(error);
                 status.reconnects += 1;
             }
-            self.port.reset().await;
+            if rejected {
+                self.port.rejected().await;
+            } else {
+                self.port.reset().await;
+            }
             self.backoff = next_backoff(self.backoff, &self.limits.read());
             tokio::select! {
                 _ = self.cancel.cancelled() => return,
@@ -634,8 +797,10 @@ impl Runner {
 
     /// Hold a classic resource subscription: subscribe, then re-issue the
     /// (idempotent) subscription at the resubscribe interval, which is also
-    /// how a connection that died is noticed.
+    /// how a connection that died is noticed. A new connection starts
+    /// without subscriptions, so they are issued on it at once.
     async fn resource_loop(&mut self, uri: &str) -> RunEnd {
+        let mut missed = self.resumes_blind();
         loop {
             let response = tokio::select! {
                 _ = self.cancel.cancelled() => return RunEnd::Cancelled,
@@ -645,21 +810,30 @@ impl Runner {
                 Err(e) => return RunEnd::Failed(e.to_string()),
                 Ok(response) => {
                     if let Some(error) = response.error {
-                        return RunEnd::Failed(upstream_error_text("resources/subscribe", &error));
+                        return self.refused("resources/subscribe", &error, false);
                     }
                 }
             }
             self.resource_held = Some(uri.to_string());
             self.mark_connected(IngressMode::Resource);
-            let interval = self.limits.read().resource_resubscribe();
-            tokio::select! {
-                _ = self.cancel.cancelled() => return RunEnd::Cancelled,
-                _ = tokio::time::sleep(interval) => {}
+            if missed {
+                self.report_gap();
             }
+            let interval = self.limits.read().resource_resubscribe();
+            missed = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return RunEnd::Cancelled,
+                _ = self.port.connection_lost() => true,
+                _ = tokio::time::sleep(interval) => false,
+            };
         }
     }
 
     async fn stream_once(&mut self) -> RunEnd {
+        let started = Instant::now();
+        let sent_cursor = self.cursor.is_some();
+        let resumes_blind = self.resumes_blind();
+        let mut productive = false;
         let opened = tokio::select! {
             _ = self.cancel.cancelled() => return RunEnd::Cancelled,
             opened = self.port.open_stream(
@@ -702,13 +876,23 @@ impl Runner {
                     let params = notification.params.unwrap_or(Value::Null);
                     match notification.method.as_str() {
                         "notifications/events/event" => {
-                            active = true;
                             self.mark_connected(IngressMode::Push);
-                            self.deliver(params, IngressMode::Push);
+                            if resumes_blind && !active {
+                                self.report_gap();
+                            }
+                            active = true;
+                            productive |= self.deliver(params, IngressMode::Push);
                         }
                         "notifications/events/active" | "notifications/events/heartbeat" => {
-                            active = true;
                             self.mark_connected(IngressMode::Push);
+                            let truncated = params["truncated"] == true && (sent_cursor || active);
+                            if truncated || (resumes_blind && !active) {
+                                self.report_gap();
+                            }
+                            if truncated {
+                                self.cursor = None;
+                            }
+                            active = true;
                             if let Some(cursor) = params.get("cursor").and_then(Value::as_str) {
                                 self.cursor = Some(cursor.to_string());
                             }
@@ -743,8 +927,14 @@ impl Runner {
                 }
                 RpcStreamMessage::Result(response) => {
                     return match response.error {
-                        Some(error) => RunEnd::Failed(upstream_error_text("events/stream", &error)),
-                        None if active => RunEnd::Completed,
+                        Some(error) => {
+                            self.refused("events/stream", &error, sent_cursor && !active)
+                        }
+                        None if active => RunEnd::Completed {
+                            idle: !productive
+                                && started.elapsed()
+                                    < self.limits.read().upstream_stream_min_lifetime(),
+                        },
                         None => RunEnd::Failed(
                             "upstream completed events/stream before confirming it".into(),
                         ),
@@ -755,7 +945,9 @@ impl Runner {
     }
 
     async fn poll_loop(&mut self) -> RunEnd {
+        let mut missed = self.resumes_blind();
         loop {
+            let sent = self.cursor.clone();
             let params = self.params(&[("maxEvents", json!(UPSTREAM_POLL_BATCH))]);
             let response = tokio::select! {
                 _ = self.cancel.cancelled() => return RunEnd::Cancelled,
@@ -766,19 +958,30 @@ impl Runner {
                 Err(e) => return RunEnd::Failed(e.to_string()),
             };
             if let Some(error) = response.error {
-                return RunEnd::Failed(upstream_error_text("events/poll", &error));
+                return self.refused("events/poll", &error, sent.is_some());
             }
             let result = response.result.unwrap_or(Value::Null);
             self.mark_connected(IngressMode::Poll);
+            let truncated = result["truncated"] == true && sent.is_some();
+            if truncated || missed {
+                self.report_gap();
+            }
+            missed = false;
+            if truncated {
+                self.cursor = None;
+            }
+            let mut progress = false;
             if let Some(events) = result.get("events").and_then(Value::as_array) {
                 for event in events.clone() {
-                    self.deliver(event, IngressMode::Poll);
+                    progress |= self.deliver(event, IngressMode::Poll);
                 }
             }
             if let Some(cursor) = result.get("cursor").and_then(Value::as_str) {
                 self.cursor = Some(cursor.to_string());
             }
-            if result.get("hasMore").and_then(Value::as_bool) == Some(true) {
+            // `hasMore` with neither events nor a new position would only
+            // repeat this answer
+            if result["hasMore"] == true && (progress || self.cursor != sent) {
                 continue;
             }
             let delay = self.limits.read().clamp_upstream_poll_interval(
@@ -807,7 +1010,8 @@ pub struct UpstreamHub {
     limits: Arc<parking_lot::RwLock<PushRelayLimits>>,
     ingest: IngestFn,
     on_channel: ChannelFn,
-    subscriptions: parking_lot::Mutex<HashMap<SubscriptionKey, ActiveSubscription>>,
+    on_gap: GapFn,
+    subscriptions: Arc<parking_lot::Mutex<HashMap<SubscriptionKey, ActiveSubscription>>>,
     connections: parking_lot::Mutex<HashMap<String, Arc<RelayConnection>>>,
 }
 
@@ -817,13 +1021,15 @@ impl UpstreamHub {
         limits: Arc<parking_lot::RwLock<PushRelayLimits>>,
         ingest: IngestFn,
         on_channel: ChannelFn,
+        on_gap: GapFn,
     ) -> Self {
         Self {
             gateway,
             limits,
             ingest,
             on_channel,
-            subscriptions: parking_lot::Mutex::new(HashMap::new()),
+            on_gap,
+            subscriptions: Arc::default(),
             connections: parking_lot::Mutex::new(HashMap::new()),
         }
     }
@@ -835,25 +1041,40 @@ impl UpstreamHub {
                 session_key: session_key.clone(),
                 server_id: key.server_id.clone(),
             }),
-            ConnectionScope::Shared => self
-                .connections
-                .lock()
-                .entry(key.server_id.clone())
-                .or_insert_with(|| {
-                    Arc::new(RelayConnection::new(
-                        self.gateway.server_manager.clone(),
-                        key.server_id.clone(),
-                        self.on_channel.clone(),
-                        self.gateway.backend_revision_cache.clone(),
-                    ))
-                })
-                .clone(),
+            ConnectionScope::Shared => {
+                let connection = self
+                    .connections
+                    .lock()
+                    .entry(key.server_id.clone())
+                    .or_insert_with(|| {
+                        let subscriptions = self.subscriptions.clone();
+                        let server_id = key.server_id.clone();
+                        Arc::new(RelayConnection::new(
+                            self.gateway.server_manager.clone(),
+                            key.server_id.clone(),
+                            self.on_channel.clone(),
+                            self.gateway.backend_revision_cache.clone(),
+                            Arc::new(move || {
+                                subscriptions.lock().iter().any(|(key, active)| {
+                                    key.scope == ConnectionScope::Shared
+                                        && key.server_id == server_id
+                                        && active.status.lock().connected
+                                })
+                            }),
+                        ))
+                    })
+                    .clone();
+                Arc::new(RelayPort::new(connection))
+            }
         }
     }
 
     /// Make the open subscriptions exactly `desired`: start missing ones,
     /// cancel unwanted ones, and close shared connections nothing uses.
+    /// Callers take turns (see `PushRelay::reconcile`): an older `desired`
+    /// applied late would close what a newer one opened.
     pub fn sync(&self, desired: HashMap<SubscriptionKey, SubscriptionSpec>) {
+        let mut replaced = Vec::new();
         let mut subscriptions = self.subscriptions.lock();
         subscriptions.retain(|key, active| {
             let keep = desired
@@ -861,6 +1082,9 @@ impl UpstreamHub {
                 .is_some_and(|spec| spec.modes == active.spec.modes);
             if !keep {
                 active.cancel.cancel();
+                if desired.contains_key(key) {
+                    replaced.push(key.clone());
+                }
             }
             keep
         });
@@ -885,8 +1109,11 @@ impl UpstreamHub {
                 ingest: self.ingest.clone(),
                 status: status.clone(),
                 cancel: cancel.clone(),
+                on_gap: self.on_gap.clone(),
                 cursor: None,
+                was_connected: false,
                 backoff: Duration::ZERO,
+                idle_backoff: Duration::ZERO,
                 seen: std::collections::VecDeque::new(),
                 resource_held: None,
             };
@@ -906,6 +1133,9 @@ impl UpstreamHub {
             .map(|k| k.server_id.clone())
             .collect();
         drop(subscriptions);
+        for key in &replaced {
+            (self.on_gap)(key);
+        }
         let unused: Vec<Arc<RelayConnection>> = {
             let mut connections = self.connections.lock();
             let unused = connections
@@ -1009,6 +1239,8 @@ mod tests {
         calls: parking_lot::Mutex<Vec<String>>,
         fail: parking_lot::Mutex<usize>,
         reject: bool,
+        /// Notified when the connection goes away.
+        lost: tokio::sync::Notify,
     }
 
     impl FakePort {
@@ -1057,10 +1289,108 @@ mod tests {
         async fn reset(&self) {
             self.calls.lock().push("reset".to_string());
         }
+
+        async fn rejected(&self) {
+            self.calls.lock().push("rejected".to_string());
+        }
+
+        async fn connection_lost(&self) {
+            self.lost.notified().await
+        }
+    }
+
+    type Answer<T> = Box<dyn Fn(usize) -> T + Send + Sync>;
+
+    /// A port whose n-th request or stream is answered by a closure. It
+    /// records the cursor each of them carried.
+    struct ScriptPort {
+        cursors: parking_lot::Mutex<Vec<Value>>,
+        poll: Answer<Value>,
+        stream: Option<Answer<Vec<Value>>>,
+    }
+
+    impl ScriptPort {
+        fn record(&self, params: &Value) -> usize {
+            let mut cursors = self.cursors.lock();
+            cursors.push(params["cursor"].clone());
+            cursors.len() - 1
+        }
+
+        fn polling(answer: impl Fn(usize) -> Value + Send + Sync + 'static) -> Arc<Self> {
+            Arc::new(Self {
+                cursors: Default::default(),
+                poll: Box::new(answer),
+                stream: None,
+            })
+        }
+
+        /// Each stream sends these messages and nothing more.
+        fn streaming(answer: impl Fn(usize) -> Vec<Value> + Send + Sync + 'static) -> Arc<Self> {
+            Arc::new(Self {
+                cursors: Default::default(),
+                poll: Box::new(|_| Value::Null),
+                stream: Some(Box::new(answer)),
+            })
+        }
+
+        fn cursors(&self) -> Vec<Value> {
+            self.cursors.lock().clone()
+        }
+    }
+
+    /// `{"error": ..}` or a result.
+    fn response(answer: Value) -> JsonRpcResponse {
+        match answer.get("error") {
+            Some(error) => JsonRpcResponse::error(
+                json!(1),
+                crate::protocol::JsonRpcError::custom(
+                    error["code"].as_i64().unwrap() as i32,
+                    error["message"].as_str().unwrap(),
+                    None,
+                ),
+            ),
+            None => JsonRpcResponse::success(json!(1), answer),
+        }
+    }
+
+    #[async_trait]
+    impl UpstreamPort for ScriptPort {
+        async fn request(&self, _method: &str, params: Value) -> AppResult<JsonRpcResponse> {
+            let n = self.record(&params);
+            Ok(response((self.poll)(n)))
+        }
+
+        async fn open_stream(
+            &self,
+            _method: &str,
+            params: Value,
+            _buffer: usize,
+        ) -> AppResult<RpcStream> {
+            let n = self.record(&params);
+            let (stream, sink) = RpcStream::channel(json!(1), 16, None);
+            for message in (self.stream.as_ref().unwrap())(n) {
+                match message.get("method") {
+                    Some(method) => {
+                        sink.notify(JsonRpcNotification {
+                            jsonrpc: "2.0".into(),
+                            method: method.as_str().unwrap().to_string(),
+                            params: message.get("params").cloned(),
+                        })
+                        .await;
+                    }
+                    None => sink.finish(response(message)).await,
+                }
+            }
+            Ok(stream)
+        }
+
+        async fn supports_streams(&self) -> bool {
+            self.stream.is_some()
+        }
     }
 
     fn resource_runner(
-        port: Arc<FakePort>,
+        port: Arc<dyn UpstreamPort>,
         limits: PushRelayLimits,
     ) -> (
         Runner,
@@ -1091,12 +1421,51 @@ mod tests {
             ingest: Arc::new(|_, _, _| {}),
             status: status.clone(),
             cancel: cancel.clone(),
+            on_gap: Arc::new(|_| {}),
             cursor: None,
+            was_connected: false,
             backoff: Duration::ZERO,
+            idle_backoff: Duration::ZERO,
             seen: std::collections::VecDeque::new(),
             resource_held: None,
         };
         (runner, cancel, status)
+    }
+
+    /// A runner of an event type with `mode`, and the gaps it reported.
+    fn event_runner(
+        port: Arc<ScriptPort>,
+        mode: EventDeliveryMode,
+        limits: PushRelayLimits,
+    ) -> (
+        Runner,
+        CancellationToken,
+        Arc<parking_lot::Mutex<SubscriptionStatus>>,
+        Arc<AtomicU64>,
+    ) {
+        let (mut runner, cancel, status) = resource_runner(port, limits);
+        runner.key.event = "msg".into();
+        runner.spec.resource_uri = None;
+        runner.spec.modes = vec![mode];
+        let gaps = Arc::new(AtomicU64::new(0));
+        let counted = gaps.clone();
+        runner.on_gap = Arc::new(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        (runner, cancel, status, gaps)
+    }
+
+    fn quick() -> PushRelayLimits {
+        PushRelayLimits {
+            upstream_poll_min_interval_ms: 20,
+            upstream_reconnect_backoff_min_ms: 20,
+            upstream_reconnect_backoff_max_ms: 40,
+            ..Default::default()
+        }
+    }
+
+    fn active(cursor: &str) -> Value {
+        json!({"method": "notifications/events/active", "params": {"cursor": cursor}})
     }
 
     async fn until(what: &str, mut condition: impl FnMut() -> bool) {
@@ -1203,5 +1572,144 @@ mod tests {
                 .any(|c| c.starts_with("resources/unsubscribe")),
             "nothing was subscribed, so nothing is unsubscribed"
         );
+    }
+
+    #[tokio::test]
+    async fn a_new_connection_gets_the_resource_subscription_at_once() {
+        let port = Arc::new(FakePort::default());
+        let (mut runner, cancel, status) = resource_runner(port.clone(), quick());
+        let gaps = Arc::new(AtomicU64::new(0));
+        let counted = gaps.clone();
+        runner.on_gap = Arc::new(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        let task = tokio::spawn(runner.run());
+        until("subscribed", || status.lock().connected).await;
+        assert_eq!(gaps.load(Ordering::SeqCst), 0);
+        port.lost.notify_one();
+        // The interval alone would take minutes
+        until("subscribed again", || port.calls().len() == 2).await;
+        until("gap", || gaps.load(Ordering::SeqCst) == 1).await;
+        cancel.cancel();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refusal_does_not_reset_the_connection() {
+        let port = Arc::new(FakePort {
+            reject: true,
+            ..Default::default()
+        });
+        let (runner, cancel, _) = resource_runner(port.clone(), quick());
+        let task = tokio::spawn(runner.run());
+        until("refused twice", || port.calls().len() >= 4).await;
+        cancel.cancel();
+        task.await.unwrap();
+        let calls = port.calls();
+        assert_eq!(
+            calls[..2],
+            ["resources/subscribe file:///a", "rejected"],
+            "{calls:?}"
+        );
+        assert!(!calls.contains(&"reset".to_string()), "{calls:?}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_cursor_is_dropped_and_any_other_refusal_keeps_it() {
+        let port = ScriptPort::polling(|n| match n {
+            0 => json!({"events": [], "cursor": "c0", "nextPollMs": 20}),
+            1 => json!({"error": {"code": -32603, "message": "busy"}}),
+            2 => json!({"error": {"code": -32602, "message": "Invalid params"}}),
+            _ => json!({"events": [], "cursor": "c3", "nextPollMs": 20}),
+        });
+        let (runner, cancel, _, gaps) =
+            event_runner(port.clone(), EventDeliveryMode::Poll, quick());
+        let task = tokio::spawn(runner.run());
+        until("recovered", || port.cursors().len() >= 5).await;
+        cancel.cancel();
+        task.await.unwrap();
+        assert_eq!(
+            port.cursors()[..5],
+            [
+                Value::Null,
+                json!("c0"),
+                json!("c0"),
+                Value::Null,
+                json!("c3")
+            ]
+        );
+        assert_eq!(gaps.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_truncated_answer_to_a_cursor_is_a_gap() {
+        // The first read has no cursor, so nothing can be missing from it
+        let port = ScriptPort::polling(
+            |n| json!({"events": [], "cursor": format!("c{n}"), "truncated": n <= 1, "nextPollMs": 20}),
+        );
+        let (runner, cancel, _, gaps) =
+            event_runner(port.clone(), EventDeliveryMode::Poll, quick());
+        let task = tokio::spawn(runner.run());
+        until("polled", || port.cursors().len() >= 4).await;
+        cancel.cancel();
+        task.await.unwrap();
+        assert_eq!(gaps.load(Ordering::SeqCst), 1);
+
+        let port = ScriptPort::streaming(|n| {
+            let mut first = active(&format!("s{n}"));
+            first["params"]["truncated"] = json!(n <= 1);
+            vec![first, json!({"resultType": "complete"})]
+        });
+        let limits = PushRelayLimits {
+            upstream_stream_min_lifetime_ms: 0,
+            ..quick()
+        };
+        let (runner, cancel, _, gaps) = event_runner(port.clone(), EventDeliveryMode::Push, limits);
+        let task = tokio::spawn(runner.run());
+        until("streamed", || port.cursors().len() >= 4).await;
+        cancel.cancel();
+        task.await.unwrap();
+        assert_eq!(gaps.load(Ordering::SeqCst), 1);
+        assert_eq!(port.cursors()[..3], [Value::Null, json!("s0"), json!("s1")]);
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_ends_at_once_is_not_reopened_in_a_loop() {
+        let port = ScriptPort::streaming(|_| vec![active("c"), json!({"resultType": "complete"})]);
+        let limits = PushRelayLimits {
+            upstream_reconnect_backoff_min_ms: 200,
+            upstream_reconnect_backoff_max_ms: 1_000,
+            ..Default::default()
+        };
+        let (runner, cancel, status, gaps) =
+            event_runner(port.clone(), EventDeliveryMode::Push, limits);
+        let task = tokio::spawn(runner.run());
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
+        cancel.cancel();
+        task.await.unwrap();
+        let opened = port.cursors().len();
+        assert!((2..=6).contains(&opened), "{opened} streams");
+        // Not an error: the server confirmed every one
+        assert!(status.lock().last_error.is_none());
+        assert_eq!(gaps.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn has_more_without_progress_waits_for_the_next_poll() {
+        let port = ScriptPort::polling(
+            |_| json!({"events": [], "cursor": "same", "hasMore": true, "nextPollMs": 200}),
+        );
+        let limits = PushRelayLimits {
+            upstream_poll_min_interval_ms: 200,
+            ..quick()
+        };
+        let (runner, cancel, _, _) = event_runner(port.clone(), EventDeliveryMode::Poll, limits);
+        let task = tokio::spawn(runner.run());
+        until("polled", || port.cursors().len() >= 2).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        cancel.cancel();
+        task.await.unwrap();
+        let polls = port.cursors().len();
+        assert!(polls <= 6, "{polls} polls");
     }
 }
