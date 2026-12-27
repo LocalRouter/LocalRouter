@@ -10,6 +10,7 @@
 pub mod codegen;
 pub mod models;
 pub mod scraper;
+pub mod snapshot;
 
 pub use codegen::generate_catalog_code;
 pub use scraper::fetch_modelsdev_catalog;
