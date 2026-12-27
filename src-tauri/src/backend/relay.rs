@@ -189,9 +189,12 @@ impl GatewayRelay {
         if probe.await.is_ok() {
             return Ok(());
         }
-        self.serving.abort();
-        // Waits until the old socket is closed.
-        let _ = (&mut self.serving).await;
+        // Its task was already waited for if the last attempt found no port.
+        if !self.serving.is_finished() {
+            self.serving.abort();
+            // Waits until the old socket is closed.
+            let _ = (&mut self.serving).await;
+        }
         let secret_path = self.secret_path.clone();
         *self = match Self::serve(route.clone(), self.address, secret_path.clone()).await {
             Ok(relay) => relay,
@@ -308,7 +311,6 @@ mod tests {
     async fn take_port(relay: &mut GatewayRelay) {
         relay.serving.abort();
         let _ = (&mut relay.serving).await;
-        relay.serving = tokio::spawn(async {});
     }
 
     #[tokio::test]
