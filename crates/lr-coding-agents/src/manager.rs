@@ -1329,9 +1329,8 @@ async fn spawn_direct(
     // `shell_path()` reports the *host's* login-shell PATH, which is what the
     // host-side process needs.
     //
-    // ExecutionEnv wins if it sets its own PATH, matching the previous
-    // ordering where apply_to_command ran after this. Skipping the push
-    // rather than emitting both keeps the variable from being passed twice.
+    // A PATH that ExecutionEnv sets wins. Skipping the push rather than
+    // emitting both keeps the variable from being passed twice.
     if !env.contains_key("PATH") {
         if let Some(path) = lr_utils::binary::shell_path() {
             spawn_env.push(("PATH".to_string(), path));
