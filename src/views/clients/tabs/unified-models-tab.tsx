@@ -187,6 +187,8 @@ export function UnifiedModelsTab({
   const { models, loadingProviders, isFullyLoaded } = useIncrementalModels()
 
   const mountedRef = useRef(true)
+  const shownStrategyIdRef = useRef(client.strategy_id)
+  shownStrategyIdRef.current = client.strategy_id
   // What the server has, without the edits that wait or are being saved
   const savedStrategyRef = useRef<StrategyConfig | null>(null)
   // Edits wait here until the user pauses. They belong to the strategy they
@@ -318,7 +320,7 @@ export function UnifiedModelsTab({
   /** Show what the server has after a change was refused, unless a newer edit
    *  waits: saving that settles it. */
   const showServerState = (strategyId: string) => {
-    if (!mountedRef.current || strategyId !== client.strategy_id) return
+    if (!mountedRef.current || strategyId !== shownStrategyIdRef.current) return
     if (edits.pending(strategyId) || rateLimitEdits.pending(strategyId)) return
     // Without a connection it cannot be asked again.
     if (savedStrategyRef.current?.id === strategyId) setStrategy(savedStrategyRef.current)
@@ -514,12 +516,13 @@ export function UnifiedModelsTab({
         freeTierOnly: enabled,
         freeTierFallback: null,
       })
+      rememberSaved(strategy.id, { free_tier_only: enabled })
       toast.success(enabled ? "Free-tier mode enabled" : "Free-tier mode disabled")
       onUpdate()
     } catch (error) {
       console.error("Failed to update free tier mode:", error)
       toast.error("Failed to update free tier mode")
-      loadData()
+      showServerState(strategy.id)
     }
   }, [strategy, onUpdate])
 
@@ -539,11 +542,12 @@ export function UnifiedModelsTab({
         freeTierOnly: null,
         freeTierFallback: fallback,
       })
+      rememberSaved(strategy.id, { free_tier_fallback: fallback })
       onUpdate()
     } catch (error) {
       console.error("Failed to update free tier fallback:", error)
       toast.error("Failed to update paid fallback setting")
-      loadData()
+      showServerState(strategy.id)
     }
   }, [strategy, onUpdate])
 
@@ -586,7 +590,8 @@ export function UnifiedModelsTab({
                     // regardless of any race against the follow-up
                     // strategies-changed listener or a stale prop strategy_id.
                     ++loadReqIdRef.current
-                    setStrategy(ensureAutoConfig(recovered))
+                    savedStrategyRef.current = ensureAutoConfig(recovered)
+                    setStrategy(savedStrategyRef.current)
                     toast.success("Strategy recovered")
                   } catch (e) {
                     toast.error(`Recovery failed: ${e}`)

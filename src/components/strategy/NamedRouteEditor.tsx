@@ -351,8 +351,11 @@ export function NamedRouteEditor({
             <AlertDialogCancel>Cancel</AlertDialogCancel>
             <AlertDialogAction
               onClick={() => {
-                if (confirm?.action === 'discard_draft') setEdit(null)
-                if (confirm) action(confirm)
+                if (confirm?.action === 'discard_draft')
+                  void mutate(confirm)
+                    .then(() => setEdit(null))
+                    .catch(() => {})
+                else if (confirm) action(confirm)
                 setConfirm(null)
               }}
             >
