@@ -5838,6 +5838,7 @@ dependencies = [
  "futures-util",
  "jsonschema",
  "keyring",
+ "libc",
  "lr-api-keys",
  "lr-coding-agents",
  "lr-config",
@@ -5869,6 +5870,7 @@ dependencies = [
  "urlencoding",
  "utoipa",
  "uuid",
+ "which 7.0.3",
 ]
 
 [[package]]

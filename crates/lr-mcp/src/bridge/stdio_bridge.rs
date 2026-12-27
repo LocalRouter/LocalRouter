@@ -28,8 +28,8 @@
 //! MCP 2025-11-25; see [`super::negotiation`] for why and how.
 
 use super::negotiation;
-use super::sse::SseDecoder;
 use crate::gateway::types::MCP_SESSION_ID_HEADER;
+use crate::sse_decoder::SseDecoder;
 use futures_util::StreamExt;
 use lr_api_keys::keychain_trait::{CachedKeychain, KeychainStorage};
 use lr_config::{AppConfig, Client, ConfigManager, ServerConfig};
@@ -68,6 +68,8 @@ const STREAM_BACKOFF_MIN: Duration = Duration::from_millis(250);
 const STREAM_BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// A stream that stayed up this long resets the reconnect backoff.
 const STREAM_HEALTHY_AFTER: Duration = Duration::from_secs(10);
+/// Largest single message accepted from the gateway.
+const MAX_SSE_EVENT_BYTES: usize = 64 * 1024 * 1024;
 /// Lines queued for stdout before producers wait on the writer.
 const STDOUT_QUEUE: usize = 1024;
 
@@ -658,7 +660,7 @@ impl Ctx {
     /// Relay every JSON-RPC message of an SSE body to stdout until it ends.
     /// Returns whether a response for `answer_id` was seen.
     async fn relay_sse(&self, response: reqwest::Response, answer_id: Option<&Value>) -> bool {
-        let mut decoder = SseDecoder::new();
+        let mut decoder = SseDecoder::new(MAX_SSE_EVENT_BYTES);
         let mut body = response.bytes_stream();
         let mut answered = false;
         loop {

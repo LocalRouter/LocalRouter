@@ -54,6 +54,11 @@ pub enum AppError {
     #[error("MCP upstream session expired; reconnect required")]
     McpSessionExpired,
 
+    /// An MCP server did not answer in time. Unlike a broken connection this
+    /// says nothing about its other requests, which may still be running.
+    #[error("MCP error: {0}")]
+    McpRequestTimeout(String),
+
     #[error("OAuth browser flow error: {0}")]
     OAuthBrowser(String),
 

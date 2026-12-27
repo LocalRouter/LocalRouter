@@ -178,6 +178,16 @@ async fn stop_services(app: &AppHandle) {
         )
         .await;
     }
+    if let Some(state) = app
+        .try_state::<Arc<lr_server::ServerManager>>()
+        .and_then(|server| server.get_built_state())
+    {
+        within(
+            "MCP servers of sessions",
+            Box::pin(async move { state.mcp_gateway.close_all_transports().await }),
+        )
+        .await;
+    }
     if let Some(mcp) = app.try_state::<Arc<lr_mcp::McpServerManager>>() {
         let mcp = Arc::clone(&mcp);
         within(

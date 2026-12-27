@@ -4,6 +4,7 @@
 //! (stdio processes, SSE connections, WebSocket connections) for that session.
 //! When the session ends, all transports are closed.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use dashmap::DashMap;
@@ -29,6 +30,22 @@ type FailureCallback = Arc<dyn Fn(&str, Option<&str>) + Send + Sync>;
 pub(crate) const CONNECTING: &str =
     "MCP connection is still initializing; client tools are not ready yet";
 
+/// Counts a tool call for as long as it runs, however it ends.
+struct RunningToolCall(Arc<AtomicUsize>);
+
+impl RunningToolCall {
+    fn start(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count.clone())
+    }
+}
+
+impl Drop for RunningToolCall {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 pub struct SessionTransportSet {
     pub(crate) failures: Arc<SessionFailures>,
     failure_callback: parking_lot::RwLock<Option<FailureCallback>>,
@@ -36,6 +53,9 @@ pub struct SessionTransportSet {
     /// An interrupted response has an uncertain outcome. Never replay it;
     /// rebuild the affected connection before a later client request instead.
     reconnect_required: Arc<dashmap::DashSet<String>>,
+    /// Tool calls running on each server's current connection. Replacing the
+    /// connection would end them after their side effects already happened.
+    running_tool_calls: DashMap<String, Arc<AtomicUsize>>,
     configurations: DashMap<String, (lr_config::McpServerConfig, u64)>,
 
     /// Protocol revision negotiated per backend (absent = legacy).
@@ -61,6 +81,7 @@ impl SessionTransportSet {
             failure_callback: parking_lot::RwLock::new(None),
             transports: Arc::new(DashMap::new()),
             reconnect_required: Arc::new(dashmap::DashSet::new()),
+            running_tool_calls: DashMap::new(),
             configurations: DashMap::new(),
             revisions: DashMap::new(),
             client_capabilities: parking_lot::RwLock::new(None),
@@ -174,6 +195,8 @@ impl SessionTransportSet {
     /// Insert a transport for a server.
     pub fn insert(&self, server_id: String, transport: Arc<dyn Transport>) {
         self.reconnect_required.remove(&server_id);
+        self.running_tool_calls
+            .insert(server_id.clone(), Arc::default());
         self.transports.insert(server_id, transport);
     }
 
@@ -260,7 +283,16 @@ impl SessionTransportSet {
 
         let request = self.prepare_request_for(server_id, request);
         let method = request.method.clone();
-        let result = transport.send_request(request).await;
+        let running_tool_calls = self
+            .running_tool_calls
+            .get(server_id)
+            .map(|count| count.value().clone())
+            .unwrap_or_default();
+        let result = {
+            let _running =
+                (method == "tools/call").then(|| RunningToolCall::start(&running_tool_calls));
+            transport.send_request(request).await
+        };
         // A late response from a replaced connection must not mark the new
         // connection broken (or clear its failures). Concurrent session-expiry
         // responses otherwise trigger a cascade of unnecessary reconnects.
@@ -276,7 +308,16 @@ impl SessionTransportSet {
         let _current_transport = current;
         match &result {
             Err(error) if method != "server/discover" => {
-                self.reconnect_required.insert(server_id.to_string());
+                // A server that works on a tool call may answer nothing else
+                // meanwhile. That one request timing out is no reason to end
+                // the call by reconnecting. Without a running call the server
+                // may as well hang, and only a new connection helps.
+                let busy = matches!(error, AppError::McpRequestTimeout(_))
+                    && method != "initialize"
+                    && running_tool_calls.load(Ordering::SeqCst) > 0;
+                if !busy {
+                    self.reconnect_required.insert(server_id.to_string());
+                }
                 self.record_failure(
                     server_id,
                     &method,
@@ -413,6 +454,7 @@ impl SessionTransportSet {
             .map(|(_, transport)| transport);
         self.failures.write().remove(server_id);
         self.reconnect_required.remove(server_id);
+        self.running_tool_calls.remove(server_id);
         self.revisions.remove(server_id);
         self.configurations.remove(server_id);
         transport
@@ -437,13 +479,22 @@ impl SessionTransportSet {
             .collect();
 
         self.transports.clear();
-
-        for (server_id, transport) in entries {
-            if let Err(e) = transport.close().await {
-                tracing::warn!("Error closing transport for server {}: {}", server_id, e);
-            }
-        }
+        close_transports(entries).await;
     }
+}
+
+/// Close transports at the same time: a stdio server may take seconds to exit.
+async fn close_transports(transports: Vec<(String, Arc<dyn Transport>)>) {
+    futures::future::join_all(
+        transports
+            .into_iter()
+            .map(|(server_id, transport)| async move {
+                if let Err(e) = transport.close().await {
+                    tracing::warn!("Error closing transport for server {}: {}", server_id, e);
+                }
+            }),
+    )
+    .await;
 }
 
 impl Drop for SessionTransportSet {
@@ -460,17 +511,7 @@ impl Drop for SessionTransportSet {
 
             // Use Handle::try_current to avoid panic during runtime shutdown
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    for (server_id, transport) in entries {
-                        if let Err(e) = transport.close().await {
-                            tracing::warn!(
-                                "Error closing orphaned transport for server {}: {}",
-                                server_id,
-                                e
-                            );
-                        }
-                    }
-                });
+                handle.spawn(close_transports(entries));
             }
             // If runtime is gone, transports are cleaned up by OS process exit
         }
@@ -481,7 +522,7 @@ impl Drop for SessionTransportSet {
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
 
     struct MockTransport {
         closed: AtomicBool,
@@ -777,5 +818,100 @@ mod tests {
         .await
         .unwrap();
         assert!(set.send_request("server", tool).await.is_ok());
+    }
+
+    /// Keeps tool calls running until told to stop; everything else fails
+    /// with `error`.
+    struct BusyTransport {
+        error: fn() -> AppError,
+        finish: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl Transport for BusyTransport {
+        async fn send_request(&self, request: JsonRpcRequest) -> AppResult<JsonRpcResponse> {
+            if request.method == "tools/call" {
+                self.finish.notified().await;
+                return Ok(JsonRpcResponse::success(
+                    serde_json::json!(1),
+                    serde_json::json!({}),
+                ));
+            }
+            Err((self.error)())
+        }
+        async fn is_healthy(&self) -> bool {
+            true
+        }
+        async fn close(&self) -> AppResult<()> {
+            Ok(())
+        }
+    }
+
+    /// A timed-out request does not have the connection replaced under a
+    /// tool call that is still running on it.
+    #[tokio::test]
+    async fn a_timeout_during_a_tool_call_keeps_the_connection() {
+        let read = || JsonRpcRequest::with_id(2, "resources/read".into(), None);
+        for (error, busy_reconnects) in [
+            (
+                (|| AppError::McpRequestTimeout("late".into())) as fn() -> AppError,
+                false,
+            ),
+            (|| AppError::Mcp("connection lost".into()), true),
+        ] {
+            let set = Arc::new(SessionTransportSet::new());
+            let transport = Arc::new(BusyTransport {
+                error,
+                finish: tokio::sync::Notify::new(),
+            });
+            set.insert("s1".into(), transport.clone());
+            let calling = set.clone();
+            let call = tokio::spawn(async move {
+                calling
+                    .send_request("s1", JsonRpcRequest::with_id(1, "tools/call".into(), None))
+                    .await
+            });
+            while set
+                .running_tool_calls
+                .get("s1")
+                .unwrap()
+                .load(Ordering::SeqCst)
+                == 0
+            {
+                tokio::task::yield_now().await;
+            }
+            set.send_request("s1", read()).await.unwrap_err();
+            assert_eq!(set.needs_reconnect("s1").await, busy_reconnects);
+            assert!(set.failures.read()["s1"].contains_key("resources/read"));
+
+            transport.finish.notify_one();
+            call.await.unwrap().unwrap();
+            // With nothing running, the same timeout may mean the server hangs
+            set.send_request("s1", read()).await.unwrap_err();
+            assert!(set.needs_reconnect("s1").await);
+        }
+    }
+
+    /// A cancelled tool call no longer counts as running.
+    #[tokio::test]
+    async fn a_cancelled_tool_call_is_not_running() {
+        let set = SessionTransportSet::new();
+        set.insert(
+            "s1".into(),
+            Arc::new(BusyTransport {
+                error: || AppError::McpRequestTimeout("late".into()),
+                finish: tokio::sync::Notify::new(),
+            }),
+        );
+        let call = set.send_request("s1", JsonRpcRequest::with_id(1, "tools/call".into(), None));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), call)
+                .await
+                .is_err()
+        );
+        set.send_request("s1", JsonRpcRequest::with_id(2, "prompts/get".into(), None))
+            .await
+            .unwrap_err();
+        assert!(set.needs_reconnect("s1").await);
     }
 }

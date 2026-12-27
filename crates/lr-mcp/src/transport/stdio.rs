@@ -4,6 +4,7 @@
 //! This is the most common transport type for MCP servers.
 
 use crate::protocol::{JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse};
+use crate::transport::process_tree::ProcessTree;
 use crate::transport::rpc_stream::{self, RpcStream, StreamRegistry};
 use crate::transport::Transport;
 use async_trait::async_trait;
@@ -15,9 +16,10 @@ use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{ChildStdin, ChildStdout, Command};
 use tokio::sync::{oneshot, Mutex};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 /// Normalize response ID for pending map lookup
 ///
@@ -45,8 +47,102 @@ pub type StdioRequestCallback = Arc<
         + Sync,
 >;
 
+/// The file `program` names on Windows, where only `.exe` is implied when a
+/// process is started by a bare name: `npx` and most tools installed by a
+/// package manager exist only as `.cmd`. Looked up in the PATH the server
+/// gets. A name that is not found is returned as it is, for the error of the
+/// spawn.
+#[cfg(windows)]
+fn resolve_program(
+    program: &str,
+    env: &HashMap<String, String>,
+    cwd: Option<&std::path::Path>,
+) -> String {
+    if std::path::Path::new(program).components().count() != 1 {
+        return program.to_string();
+    }
+    let path = env
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
+        .map(|(_, value)| std::ffi::OsString::from(value))
+        .or_else(|| std::env::var_os("PATH"));
+    let cwd = cwd
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_default();
+    which::which_in(program, path, cwd)
+        .ok()
+        .and_then(|found| found.into_os_string().into_string().ok())
+        .unwrap_or_else(|| program.to_string())
+}
+
 /// Largest single JSON-RPC line accepted from a child process (16 MiB).
 const MAX_STDIO_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+/// The write side of the child's stdin, one JSON-RPC message per line.
+#[derive(Clone)]
+struct StdinWriter {
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    /// Cancelled when the transport is closed: gives up unfinished writes.
+    closing: CancellationToken,
+}
+
+impl StdinWriter {
+    fn new(stdin: Option<ChildStdin>) -> Self {
+        Self {
+            stdin: Arc::new(Mutex::new(stdin)),
+            closing: CancellationToken::new(),
+        }
+    }
+
+    /// Write one message as a line.
+    ///
+    /// A server that is busy may read nothing for a while, so a message
+    /// larger than the pipe takes as long to write. The line is written by a
+    /// task of its own: neither a caller that is cancelled nor one that stops
+    /// waiting after [`super::REQUEST_TIMEOUT`] leaves half a line behind,
+    /// which would swallow the next message.
+    async fn write(&self, message: &impl serde::Serialize) -> AppResult<()> {
+        let mut line = serde_json::to_string(message)
+            .map_err(|e| AppError::Mcp(format!("Failed to serialize message: {}", e)))?;
+        line.push('\n');
+        let writer = self.clone();
+        let write = tokio::spawn(async move {
+            let write = async {
+                let mut guard = writer.stdin.lock().await;
+                let stdin = guard
+                    .as_mut()
+                    .ok_or_else(|| AppError::Mcp("Stdin not available".to_string()))?;
+                stdin
+                    .write_all(line.as_bytes())
+                    .await
+                    .map_err(|e| AppError::Mcp(format!("Failed to write to stdin: {}", e)))?;
+                stdin
+                    .flush()
+                    .await
+                    .map_err(|e| AppError::Mcp(format!("Failed to flush stdin: {}", e)))
+            };
+            writer
+                .closing
+                .run_until_cancelled(write)
+                .await
+                .unwrap_or_else(|| Err(AppError::Mcp("Transport is closed".to_string())))
+        });
+        match tokio::time::timeout(super::REQUEST_TIMEOUT, write).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(AppError::Mcp("Stdin writer stopped".to_string())),
+            Err(_) => Err(AppError::McpRequestTimeout(
+                "Request timeout: the MCP server does not read its input".to_string(),
+            )),
+        }
+    }
+
+    /// Give up unfinished writes and close the child's stdin.
+    async fn close(&self) {
+        self.closing.cancel();
+        self.stdin.lock().await.take();
+    }
+}
 
 /// STDIO transport implementation
 ///
@@ -54,12 +150,11 @@ const MAX_STDIO_LINE_BYTES: usize = 16 * 1024 * 1024;
 /// Supports concurrent requests with request/response correlation.
 /// Supports notification handling for server-initiated messages.
 pub struct StdioTransport {
-    /// Child process
-    child: Arc<RwLock<Option<Child>>>,
+    /// The server process and what it started; `None` once it was stopped
+    child: RwLock<Option<ProcessTree>>,
 
-    /// Stdin handle for sending requests
-    /// Uses Mutex instead of RwLock to support concurrent writes safely
-    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    /// Writes messages to the server's stdin
+    stdin: StdinWriter,
 
     /// Pending requests waiting for responses
     /// Maps request ID to response sender
@@ -82,7 +177,7 @@ pub struct StdioTransport {
     request_callback: Arc<RwLock<Option<StdioRequestCallback>>>,
 
     /// Background reader task handle (for cancellation)
-    reader_task: Arc<RwLock<Option<JoinHandle<()>>>>,
+    reader_task: RwLock<Option<JoinHandle<()>>>,
 
     /// Open long-lived requests (see [`Transport::open_rpc_stream`])
     streams: StreamRegistry,
@@ -164,7 +259,11 @@ impl StdioTransport {
         // sandbox they are not on our filesystem at all, so this rewrites the
         // invocation to proxy through `flatpak-spawn --host`. Outside a
         // sandbox it is a pass-through.
-        let invocation = sandbox::host_invocation(&command, env, cwd.as_deref());
+        #[cfg(windows)]
+        let program = resolve_program(&command, &env, cwd.as_deref());
+        #[cfg(not(windows))]
+        let program = command.clone();
+        let invocation = sandbox::host_invocation(&program, env, cwd.as_deref());
 
         // Spawn the child process
         let mut cmd = Command::new(&invocation.program);
@@ -173,20 +272,20 @@ impl StdioTransport {
             .envs(invocation.envs.clone())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null()) // Discard stderr to prevent pipe buffer deadlock
-            .kill_on_drop(true);
-        // Under Flatpak the working directory travels as `--directory=`; the
-        // host path is meaningless to the `flatpak-spawn` process itself.
+            .stderr(Stdio::null()); // Discard stderr to prevent pipe buffer deadlock
+                                    // Under Flatpak the working directory travels as `--directory=`; the
+                                    // host path is meaningless to the `flatpak-spawn` process itself.
         if !sandbox::current().needs_host_proxy() {
             if let Some(dir) = &cwd {
                 cmd.current_dir(dir);
             }
         }
-        let mut child = cmd.spawn().map_err(|e| {
+        let mut process = ProcessTree::spawn(&mut cmd).map_err(|e| {
             AppError::Mcp(format!("Failed to spawn MCP process '{}': {}", command, e))
         })?;
 
         // Take stdin and stdout handles
+        let child = process.child_mut();
         let stdin = child
             .stdin
             .take()
@@ -202,7 +301,7 @@ impl StdioTransport {
         let closed = Arc::new(RwLock::new(false));
         let notification_callback = Arc::new(RwLock::new(None));
         let request_callback = Arc::new(RwLock::new(None));
-        let stdin = Arc::new(Mutex::new(Some(stdin)));
+        let stdin = StdinWriter::new(Some(stdin));
         let streams: StreamRegistry = Arc::new(RwLock::new(HashMap::new()));
 
         // Start reading stdout in background
@@ -219,7 +318,7 @@ impl StdioTransport {
         );
 
         let transport = Self {
-            child: Arc::new(RwLock::new(Some(child))),
+            child: RwLock::new(Some(process)),
             stdin,
             pending,
             next_id: Arc::new(RwLock::new(1)),
@@ -228,7 +327,7 @@ impl StdioTransport {
             closed,
             notification_callback,
             request_callback,
-            reader_task: Arc::new(RwLock::new(Some(reader_task))),
+            reader_task: RwLock::new(Some(reader_task)),
             streams,
         };
 
@@ -262,7 +361,7 @@ impl StdioTransport {
         closed: Arc<RwLock<bool>>,
         notification_callback: Arc<RwLock<Option<StdioNotificationCallback>>>,
         request_callback: Arc<RwLock<Option<StdioRequestCallback>>>,
-        stdin: Arc<Mutex<Option<ChildStdin>>>,
+        stdin: StdinWriter,
         streams: StreamRegistry,
         progress: Arc<super::ProgressTimers>,
     ) -> JoinHandle<()> {
@@ -366,45 +465,16 @@ impl StdioTransport {
                                         let response = callback(request).await;
 
                                         // Send response back to the server via stdin
-                                        let mut json = match serde_json::to_string(&response) {
-                                            Ok(j) => j,
-                                            Err(e) => {
-                                                tracing::error!(
-                                                    "Failed to serialize response for request {:?}: {}",
-                                                    request_id,
-                                                    e
-                                                );
-                                                return;
-                                            }
-                                        };
-                                        json.push('\n');
-
-                                        let mut stdin_guard = stdin_clone.lock().await;
-                                        if let Some(stdin) = stdin_guard.as_mut() {
-                                            if let Err(e) = stdin.write_all(json.as_bytes()).await {
-                                                tracing::error!(
-                                                    "Failed to write response to stdin for request {:?}: {}",
-                                                    request_id,
-                                                    e
-                                                );
-                                                return;
-                                            }
-                                            if let Err(e) = stdin.flush().await {
-                                                tracing::error!(
-                                                    "Failed to flush stdin for request {:?}: {}",
-                                                    request_id,
-                                                    e
-                                                );
-                                            }
-                                            tracing::debug!(
+                                        match stdin_clone.write(&response).await {
+                                            Ok(()) => tracing::debug!(
                                                 "Sent response for server request {:?}",
                                                 request_id
-                                            );
-                                        } else {
-                                            tracing::error!(
-                                                "Stdin not available for sending response to request {:?}",
-                                                request_id
-                                            );
+                                            ),
+                                            Err(e) => tracing::error!(
+                                                "Failed to answer server request {:?}: {}",
+                                                request_id,
+                                                e
+                                            ),
                                         }
                                     });
                                 } else {
@@ -449,6 +519,29 @@ impl StdioTransport {
         id
     }
 
+    /// Tell the server that nobody waits for `request` any more, so one that
+    /// is busy does not work through stale requests later.
+    fn cancel_timed_out(&self, request: &JsonRpcRequest) {
+        // MCP forbids cancelling `initialize`
+        if request.method == "initialize" {
+            return;
+        }
+        let cancelled = JsonRpcRequest::new(
+            None,
+            "notifications/cancelled".to_string(),
+            Some(serde_json::json!({
+                "requestId": request.id,
+                "reason": "Request timed out",
+            })),
+        );
+        let stdin = self.stdin.clone();
+        tokio::spawn(async move {
+            if let Err(e) = stdin.write(&cancelled).await {
+                tracing::debug!("Could not cancel a timed-out MCP request: {}", e);
+            }
+        });
+    }
+
     /// Check if the process is still running
     pub fn is_alive(&self) -> bool {
         if *self.closed.read() {
@@ -456,30 +549,32 @@ impl StdioTransport {
         }
 
         let mut child = self.child.write();
-        if let Some(ref mut process) = *child {
-            // Check if process has exited
-            match process.try_wait() {
-                Ok(Some(_status)) => {
-                    // Process has exited
-                    false
+        let Some(process) = child.as_mut() else {
+            return false;
+        };
+        match process.has_exited() {
+            Ok(false) => true,
+            Ok(true) => {
+                // End what the process left running, right away: its id is
+                // only certain to name its group until that is empty.
+                if let Some(process) = child.take() {
+                    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                        runtime.spawn(process.stop());
+                    }
                 }
-                Ok(None) => {
-                    // Process is still running
-                    true
-                }
-                Err(e) => {
-                    tracing::error!("Error checking process status: {}", e);
-                    false
-                }
+                false
             }
-        } else {
-            false
+            Err(e) => {
+                tracing::error!("Error checking process status: {}", e);
+                false
+            }
         }
     }
 
-    /// Kill the child process and cancel the reader task
+    /// Stop the server, with every process it started, and cancel the reader
+    /// task. The server gets a moment to exit by itself when its stdin closes.
     pub async fn kill(&self) -> AppResult<()> {
-        tracing::info!("Killing MCP STDIO process");
+        tracing::info!("Stopping MCP STDIO process");
 
         *self.closed.write() = true;
 
@@ -494,70 +589,24 @@ impl StdioTransport {
         self.pending.write().clear();
         self.streams.write().clear();
 
-        // Take child out of lock temporarily
-        let child_process = {
-            let mut child = self.child.write();
-            child.take()
-        }; // Lock is dropped here
-
-        if let Some(mut process) = child_process {
-            process
-                .kill()
-                .await
-                .map_err(|e| AppError::Mcp(format!("Failed to kill MCP process: {}", e)))?;
+        self.stdin.close().await;
+        let process = self.child.write().take();
+        if let Some(process) = process {
+            process.stop().await;
         }
 
         Ok(())
     }
 }
 
-/// Write one JSON-RPC message as a line on the child's stdin.
-async fn write_message(
-    stdin: &Mutex<Option<ChildStdin>>,
-    message: &JsonRpcRequest,
-) -> AppResult<()> {
-    let mut json = serde_json::to_string(message)
-        .map_err(|e| AppError::Mcp(format!("Failed to serialize request: {}", e)))?;
-    json.push('\n');
-    let mut guard = stdin.lock().await;
-    let stdin = guard
-        .as_mut()
-        .ok_or_else(|| AppError::Mcp("Stdin not available".to_string()))?;
-    stdin
-        .write_all(json.as_bytes())
-        .await
-        .map_err(|e| AppError::Mcp(format!("Failed to write to stdin: {}", e)))?;
-    stdin
-        .flush()
-        .await
-        .map_err(|e| AppError::Mcp(format!("Failed to flush stdin: {}", e)))
-}
-
 impl Drop for StdioTransport {
     fn drop(&mut self) {
-        // The child is spawned with `kill_on_drop(true)`, so the underlying
-        // process is killed when the last `Child` clone is dropped. However,
-        // the background reader task captures its own clones of the shared
-        // `Arc<RwLock<...>>` state, so if any of those keep the inherent
-        // `Child` alive past this Drop the process would linger. We
-        // defensively `start_kill()` here too.
-        //
-        // We also abort the reader task explicitly: it would otherwise exit
-        // on its own once stdout EOFs, but aborting guarantees no lingering
-        // task survives the transport.
-        //
-        // `try_write` (not `write`) — if some other thread happens to hold
-        // the lock at drop time we'd rather skip cleanup than deadlock the
-        // dropping thread. The process kill via `kill_on_drop` still applies.
-        if let Some(mut guard) = self.reader_task.try_write() {
-            if let Some(task) = guard.take() {
-                task.abort();
-            }
-        }
-        if let Some(mut guard) = self.child.try_write() {
-            if let Some(mut child) = guard.take() {
-                let _ = child.start_kill();
-            }
+        // The process, if not stopped before, is killed when its
+        // `ProcessTree` drops with this. A write still waiting for the
+        // server and the reader hold parts of the transport: end them.
+        self.stdin.closing.cancel();
+        if let Some(task) = self.reader_task.get_mut().take() {
+            task.abort();
         }
     }
 }
@@ -578,28 +627,8 @@ impl Transport for StdioTransport {
 
         if is_notification {
             // For notifications: don't add ID, don't wait for response
-            let mut json = serde_json::to_string(&request)
-                .map_err(|e| AppError::Mcp(format!("Failed to serialize notification: {}", e)))?;
-            json.push('\n');
-
             tracing::debug!("STDIO sending notification: {}", request.method);
-
-            // Write to stdin
-            {
-                let mut stdin_guard = self.stdin.lock().await;
-                let stdin = stdin_guard
-                    .as_mut()
-                    .ok_or_else(|| AppError::Mcp("Stdin not available".to_string()))?;
-
-                stdin.write_all(json.as_bytes()).await.map_err(|e| {
-                    AppError::Mcp(format!("Failed to write notification to stdin: {}", e))
-                })?;
-
-                stdin
-                    .flush()
-                    .await
-                    .map_err(|e| AppError::Mcp(format!("Failed to flush stdin: {}", e)))?;
-            }
+            self.stdin.write(&request).await?;
 
             // Return empty success response for notifications
             return Ok(JsonRpcResponse {
@@ -635,35 +664,7 @@ impl Transport for StdioTransport {
         let _pending_guard = super::PendingRequestGuard::new(&self.pending, request_id.clone());
         let progress = self.progress.register(&request);
 
-        // Serialize request to JSON
-        let mut json = serde_json::to_string(&request).map_err(|e| {
-            self.pending.write().remove(&request_id);
-            AppError::Mcp(format!("Failed to serialize request: {}", e))
-        })?;
-
-        json.push('\n');
-
-        // Write to stdin
-        // Use Mutex to safely handle concurrent writes
-        {
-            let mut stdin_guard = self.stdin.lock().await;
-            let stdin = stdin_guard.as_mut().ok_or_else(|| {
-                self.pending.write().remove(&request_id);
-                AppError::Mcp("Stdin not available".to_string())
-            })?;
-
-            // Write and flush while holding the lock
-            // This is safe because Mutex allows holding across await points
-            stdin.write_all(json.as_bytes()).await.map_err(|e| {
-                self.pending.write().remove(&request_id);
-                AppError::Mcp(format!("Failed to write to stdin: {}", e))
-            })?;
-
-            stdin.flush().await.map_err(|e| {
-                self.pending.write().remove(&request_id);
-                AppError::Mcp(format!("Failed to flush stdin: {}", e))
-            })?;
-        }
+        self.stdin.write(&request).await?;
 
         // Wait for response: progress restarts the timeout
         let wait_start = std::time::Instant::now();
@@ -675,14 +676,14 @@ impl Transport for StdioTransport {
         )
         .await
         .ok_or_else(|| {
-            self.pending.write().remove(&request_id);
             tracing::warn!(
                 "STDIO request timeout ({:?} without progress): method={}, id={}",
                 timeout,
                 request.method,
                 request_id
             );
-            AppError::Mcp(format!("Request timeout for ID: {}", request_id))
+            self.cancel_timed_out(&request);
+            AppError::McpRequestTimeout(format!("Request timeout for ID: {}", request_id))
         })?
         .map_err(|_| {
             tracing::warn!(
@@ -743,7 +744,7 @@ impl Transport for StdioTransport {
                         "reason": "Stream closed by LocalRouter",
                     })),
                 );
-                if let Err(e) = write_message(&stdin, &cancelled).await {
+                if let Err(e) = stdin.write(&cancelled).await {
                     tracing::debug!("Could not cancel MCP stream {}: {}", wire_id, e);
                 }
             });
@@ -754,7 +755,7 @@ impl Transport for StdioTransport {
             request.method,
             wire_id
         );
-        if let Err(e) = write_message(&self.stdin, &request).await {
+        if let Err(e) = self.stdin.write(&request).await {
             self.streams.write().remove(&key);
             return Err(e);
         }
@@ -1161,11 +1162,222 @@ sleep 30"#,
         assert!(result.is_err());
     }
 
+    /// Whether a process with this id exists.
+    #[cfg(unix)]
+    fn exists(pid: i32) -> bool {
+        // SAFETY: signal 0 only checks for the process.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    /// A folder of its own for a test, removed afterwards.
+    struct TestDir(std::path::PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("lr-mcp-stdio-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Spawn a wrapper that starts `server` as its child, as `npx` does, and
+    /// wait for the child's pid.
+    #[cfg(unix)]
+    async fn wrapped_server(dir: &TestDir, server: &str) -> (StdioTransport, i32) {
+        let transport = StdioTransport::spawn_in(
+            "sh".to_string(),
+            vec![
+                "-c".to_string(),
+                format!("sh -c '{server}' & echo $! > pid.tmp; mv pid.tmp pid; wait"),
+            ],
+            HashMap::new(),
+            Some(dir.0.clone()),
+        )
+        .await
+        .unwrap();
+        for _ in 0..500 {
+            if let Ok(pid) = std::fs::read_to_string(dir.0.join("pid")) {
+                return (transport, pid.trim().parse().unwrap());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the server never started");
+    }
+
+    #[cfg(unix)]
+    async fn assert_gone(pid: i32) {
+        for _ in 0..200 {
+            if !exists(pid) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // Not left behind by the failed test either
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        panic!("the server behind the wrapper still runs");
+    }
+
+    /// The server a wrapper started ends with it, also when it ignores both
+    /// the end of its input and SIGTERM.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn closing_ends_the_server_behind_a_wrapper() {
+        for server in ["sleep 300", "trap \"\" TERM; while :; do sleep 1; done"] {
+            let dir = TestDir::new();
+            let (transport, pid) = wrapped_server(&dir, server).await;
+            assert!(exists(pid));
+            transport.kill().await.unwrap();
+            assert_gone(pid).await;
+            assert!(!transport.is_alive());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_ends_the_server_behind_a_wrapper() {
+        let dir = TestDir::new();
+        let (transport, pid) = wrapped_server(&dir, "sleep 300").await;
+        drop(transport);
+        assert_gone(pid).await;
+    }
+
+    /// A wrapper that exits first does not leave its server behind.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_server_outliving_its_wrapper_is_ended() {
+        let dir = TestDir::new();
+        let (transport, pid) = wrapped_server(&dir, "sleep 300").await;
+        let wrapper = transport.child.write().as_mut().unwrap().child_mut().id();
+        unsafe { libc::kill(wrapper.unwrap() as i32, libc::SIGKILL) };
+        while transport.is_alive() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_gone(pid).await;
+    }
+
+    /// A server that exits when its stdin closes can clean up before.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn closing_lets_the_server_clean_up() {
+        let dir = TestDir::new();
+        let transport = StdioTransport::spawn_in(
+            "sh".to_string(),
+            vec![
+                "-c".to_string(),
+                "read line; sleep 0.2; echo done > cleaned".to_string(),
+            ],
+            HashMap::new(),
+            Some(dir.0.clone()),
+        )
+        .await
+        .unwrap();
+        transport.kill().await.unwrap();
+        assert!(dir.0.join("cleaned").exists());
+    }
+
+    /// Cancelling a request while its message is half written does not run
+    /// the next message into it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancelled_write_leaves_no_partial_line() {
+        // Reads nothing at first, then reports the length of each line
+        let transport = fake_server(
+            r#"sleep 1
+read -r a
+read -r b
+printf '{"jsonrpc":"2.0","id":2,"result":{"first":%s,"second":%s}}
+' "${#a}" "$b"
+sleep 30"#,
+        )
+        .await;
+        let big = JsonRpcRequest::with_id(
+            1,
+            "tools/call".into(),
+            Some(json!({"data": "x".repeat(1024 * 1024)})),
+        );
+        let cancelled = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            transport.send_request(big),
+        )
+        .await;
+        assert!(
+            cancelled.is_err(),
+            "cancelled while the server reads nothing"
+        );
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            transport.send_request(JsonRpcRequest::with_id(5, "tools/list".into(), None)),
+        )
+        .await
+        .expect("the second request is not swallowed by the first")
+        .unwrap();
+        let result = response.result.unwrap();
+        assert!(result["first"].as_u64().unwrap() > 1024 * 1024);
+        assert_eq!(result["second"]["method"], "tools/list");
+        transport.kill().await.unwrap();
+    }
+
+    /// Closing does not wait for a server that never reads its input.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn closing_gives_up_an_unfinished_write() {
+        let transport = Arc::new(fake_server("sleep 300").await);
+        let writing = transport.clone();
+        let call = tokio::spawn(async move {
+            let params = json!({"data": "x".repeat(1024 * 1024)});
+            writing
+                .send_request(JsonRpcRequest::with_id(
+                    1,
+                    "tools/call".into(),
+                    Some(params),
+                ))
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), transport.kill())
+            .await
+            .expect("not held up by the write")
+            .unwrap();
+        assert!(call.await.unwrap().is_err());
+    }
+
+    /// `npx` exists on Windows only as `npx.cmd`, beside a shell script
+    /// without an extension that Windows cannot run.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_runs_a_cmd_file_named_without_its_extension() {
+        let dir = TestDir::new();
+        std::fs::write(dir.0.join("npx"), "#!/bin/sh\n").unwrap();
+        std::fs::write(
+            dir.0.join("npx.cmd"),
+            "@echo off\r\nset /p request=\r\necho {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"arg\":\"%1\"}}\r\n",
+        )
+        .unwrap();
+        let env = HashMap::from([("Path".to_string(), dir.0.to_str().unwrap().to_string())]);
+        let resolved = resolve_program("npx", &env, None);
+        assert!(resolved.to_lowercase().ends_with("npx.cmd"), "{resolved}");
+        let transport = StdioTransport::spawn("npx".into(), vec!["-y".into()], env)
+            .await
+            .unwrap();
+        let response = transport
+            .send_request(JsonRpcRequest::with_id(1, "tools/list".into(), None))
+            .await
+            .unwrap();
+        assert_eq!(response.result, Some(json!({"arg": "-y"})));
+        transport.kill().await.unwrap();
+    }
+
     #[tokio::test]
     async fn test_request_id_generation() {
         let transport = StdioTransport {
-            child: Arc::new(RwLock::new(None)),
-            stdin: Arc::new(Mutex::new(None)),
+            child: RwLock::new(None),
+            stdin: StdinWriter::new(None),
             pending: Arc::new(RwLock::new(HashMap::new())),
             next_id: Arc::new(RwLock::new(1)),
             wire_ids: Arc::default(),
@@ -1173,7 +1385,7 @@ sleep 30"#,
             closed: Arc::new(RwLock::new(false)),
             notification_callback: Arc::new(RwLock::new(None)),
             request_callback: Arc::new(RwLock::new(None)),
-            reader_task: Arc::new(RwLock::new(None)),
+            reader_task: RwLock::new(None),
             streams: Arc::new(RwLock::new(HashMap::new())),
         };
 

@@ -4694,6 +4694,7 @@ impl McpGateway {
             }
         }
 
+        let mut removed = Vec::new();
         for (session_key, session, (capabilities, raw)) in to_remove {
             // Remove this session, not one a request created in its place
             if self
@@ -4710,9 +4711,10 @@ impl McpGateway {
             self.end_session_state(&session_key);
             self.stdio_bridge_sessions.remove(&session_key);
             self.push_test_sessions.remove(&session_key);
-            close_session_transports(&session).await;
             tracing::info!("Removed expired gateway session: {}", session_key);
+            removed.push(session);
         }
+        futures::future::join_all(removed.iter().map(close_session_transports)).await;
 
         // Bookkeeping of keys that never got (or no longer have) a session
         let live = |key: &str| self.sessions.contains_key(key);
@@ -4720,6 +4722,14 @@ impl McpGateway {
         self.push_test_sessions.retain(|key| live(key));
         self.session_holds.prune(live);
         self.retired_capabilities.prune();
+    }
+
+    /// Close the connections of every session, for when LocalRouter exits: the
+    /// stdio servers would otherwise not be told, as they run in process
+    /// groups of their own. The sessions themselves remain.
+    pub async fn close_all_transports(&self) {
+        let sessions: Vec<_> = self.sessions.iter().map(|e| e.value().clone()).collect();
+        futures::future::join_all(sessions.iter().map(close_session_transports)).await;
     }
 
     /// Mark lists of every session of `client_id` stale. Never waits on a

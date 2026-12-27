@@ -81,7 +81,10 @@ impl WebSocketTransport {
     /// # Returns
     /// * The transport instance with established connection
     pub async fn connect(url: String, headers: HashMap<String, String>) -> AppResult<Self> {
-        tracing::info!("Connecting to MCP WebSocket server: {}", url);
+        tracing::info!(
+            "Connecting to MCP WebSocket server: {}",
+            super::url_origin(&url)
+        );
 
         // Connect to WebSocket
         let mut handshake = url
@@ -230,6 +233,8 @@ impl WebSocketTransport {
         tracing::info!("Closing MCP WebSocket connection");
 
         *self.closed.write() = true;
+        // No answer is read any more: fail the waiting requests now
+        self.pending.write().clear();
 
         // Take write handle and close it
         let write_handle = {
@@ -345,7 +350,7 @@ impl Transport for WebSocketTransport {
         .await
         .ok_or_else(|| {
             self.pending.write().remove(&request_id);
-            AppError::Mcp(format!("Request timeout for ID: {}", request_id))
+            AppError::McpRequestTimeout(format!("Request timeout for ID: {}", request_id))
         })?
         .map_err(|_| AppError::Mcp(format!("Response channel closed for ID: {}", request_id)))?;
 
