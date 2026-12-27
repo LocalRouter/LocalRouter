@@ -275,9 +275,11 @@ impl ModelProvider for GPT4AllProvider {
         Ok(PricingInfo::free())
     }
 
-    async fn complete(&self, request: CompletionRequest) -> AppResult<CompletionResponse> {
+    async fn complete(&self, mut request: CompletionRequest) -> AppResult<CompletionResponse> {
         debug!("Sending completion request to GPT4All: {}", self.base_url);
 
+        // GPT4All's server refuses `response_format`.
+        crate::chat_translate::ask_for_json(&mut request);
         let gpt4all_request = GPT4AllChatRequest {
             model: request.model.clone(),
             messages: request.messages.clone(),
@@ -349,13 +351,15 @@ impl ModelProvider for GPT4AllProvider {
 
     async fn stream_complete(
         &self,
-        request: CompletionRequest,
+        mut request: CompletionRequest,
     ) -> AppResult<Pin<Box<dyn Stream<Item = AppResult<CompletionChunk>> + Send>>> {
         debug!(
             "Sending streaming completion request to GPT4All: {}",
             self.base_url
         );
 
+        // GPT4All's server refuses `response_format`.
+        crate::chat_translate::ask_for_json(&mut request);
         let gpt4all_request = GPT4AllChatRequest {
             model: request.model.clone(),
             messages: request.messages.clone(),

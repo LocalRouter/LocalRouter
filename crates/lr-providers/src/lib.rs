@@ -126,6 +126,8 @@ mod anthropic_schema;
 pub mod batches;
 pub mod cerebras;
 mod chat_translate;
+#[cfg(test)]
+mod chat_translate_tests;
 pub mod cohere;
 pub mod deepinfra;
 pub mod documents;

@@ -128,6 +128,8 @@ struct LocalAIChatRequest {
     tools: Option<Vec<Tool>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<ToolChoice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_format: Option<serde_json::Value>,
     #[serde(default)]
     stream: bool,
 }
@@ -422,9 +424,15 @@ impl ModelProvider for LocalAIProvider {
         Ok(Box::pin(stream))
     }
 
-    async fn complete(&self, request: CompletionRequest) -> AppResult<CompletionResponse> {
+    fn enforces_json(&self) -> bool {
+        true
+    }
+
+    async fn complete(&self, mut request: CompletionRequest) -> AppResult<CompletionResponse> {
         debug!("Sending completion request to LocalAI: {}", self.base_url);
 
+        let response_format =
+            crate::chat_translate::json_setting(&mut request, |output| output.openai());
         let localai_request = LocalAIChatRequest {
             model: request.model.clone(),
             messages: request.messages.clone(),
@@ -436,6 +444,7 @@ impl ModelProvider for LocalAIProvider {
             stop: request.stop.clone(),
             tools: request.tools.clone(),
             tool_choice: request.tool_choice.clone(),
+            response_format,
             stream: false,
         };
 
@@ -496,13 +505,15 @@ impl ModelProvider for LocalAIProvider {
 
     async fn stream_complete(
         &self,
-        request: CompletionRequest,
+        mut request: CompletionRequest,
     ) -> AppResult<Pin<Box<dyn Stream<Item = AppResult<CompletionChunk>> + Send>>> {
         debug!(
             "Sending streaming completion request to LocalAI: {}",
             self.base_url
         );
 
+        let response_format =
+            crate::chat_translate::json_setting(&mut request, |output| output.openai());
         let localai_request = LocalAIChatRequest {
             model: request.model.clone(),
             messages: request.messages.clone(),
@@ -514,6 +525,7 @@ impl ModelProvider for LocalAIProvider {
             stop: request.stop,
             tools: request.tools,
             tool_choice: request.tool_choice,
+            response_format,
             stream: true,
         };
 

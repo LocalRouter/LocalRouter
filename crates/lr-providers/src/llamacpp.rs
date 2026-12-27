@@ -119,6 +119,8 @@ struct LlamaCppChatRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<ToolChoice>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    response_format: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     logprobs: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     top_logprobs: Option<u32>,
@@ -295,9 +297,15 @@ impl ModelProvider for LlamaCppProvider {
         Ok(PricingInfo::free())
     }
 
-    async fn complete(&self, request: CompletionRequest) -> AppResult<CompletionResponse> {
+    fn enforces_json(&self) -> bool {
+        true
+    }
+
+    async fn complete(&self, mut request: CompletionRequest) -> AppResult<CompletionResponse> {
         debug!("Sending completion request to llama.cpp: {}", self.base_url);
 
+        let response_format =
+            crate::chat_translate::json_setting(&mut request, |output| output.openai());
         let llamacpp_request = LlamaCppChatRequest {
             model: request.model.clone(),
             messages: request.messages.clone(),
@@ -309,6 +317,7 @@ impl ModelProvider for LlamaCppProvider {
             stop: request.stop.clone(),
             tools: request.tools.clone(),
             tool_choice: request.tool_choice.clone(),
+            response_format,
             logprobs: request.logprobs,
             top_logprobs: request.top_logprobs,
             stream: false,
@@ -373,13 +382,15 @@ impl ModelProvider for LlamaCppProvider {
 
     async fn stream_complete(
         &self,
-        request: CompletionRequest,
+        mut request: CompletionRequest,
     ) -> AppResult<Pin<Box<dyn Stream<Item = AppResult<CompletionChunk>> + Send>>> {
         debug!(
             "Sending streaming completion request to llama.cpp: {}",
             self.base_url
         );
 
+        let response_format =
+            crate::chat_translate::json_setting(&mut request, |output| output.openai());
         let llamacpp_request = LlamaCppChatRequest {
             model: request.model.clone(),
             messages: request.messages.clone(),
@@ -391,6 +402,7 @@ impl ModelProvider for LlamaCppProvider {
             stop: request.stop,
             tools: request.tools,
             tool_choice: request.tool_choice,
+            response_format,
             logprobs: None,
             top_logprobs: None,
             stream: true,

@@ -17,6 +17,7 @@ use super::{
     CompletionRequest, CompletionResponse, HealthStatus, ModelInfo, ModelProvider, PricingInfo,
     ProviderHealth, PullProgress, TokenUsage, Tool, ToolCallDelta, ToolChoice,
 };
+use crate::chat_translate::JsonOutput;
 use crate::openai_compatible::stream_usage;
 use lr_types::{AppError, AppResult};
 
@@ -104,6 +105,14 @@ struct LMStudioModelsResponse {
     data: Vec<LMStudioModel>,
 }
 
+/// LM Studio takes only JSON Schemas as `response_format`.
+fn response_format(output: JsonOutput<'_>) -> serde_json::Value {
+    match output {
+        JsonOutput::Object => JsonOutput::Schema(&serde_json::json!({ "type": "object" })).openai(),
+        schema => schema.openai(),
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct LMStudioChatRequest {
     model: String,
@@ -124,6 +133,8 @@ struct LMStudioChatRequest {
     tools: Option<Vec<Tool>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<ToolChoice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_format: Option<serde_json::Value>,
     #[serde(default)]
     stream: bool,
 }
@@ -308,9 +319,14 @@ impl ModelProvider for LMStudioProvider {
         Ok(PricingInfo::free())
     }
 
-    async fn complete(&self, request: CompletionRequest) -> AppResult<CompletionResponse> {
+    fn enforces_json(&self) -> bool {
+        true
+    }
+
+    async fn complete(&self, mut request: CompletionRequest) -> AppResult<CompletionResponse> {
         debug!("Sending completion request to LM Studio: {}", self.base_url);
 
+        let response_format = crate::chat_translate::json_setting(&mut request, response_format);
         let lmstudio_request = LMStudioChatRequest {
             model: request.model.clone(),
             messages: request.messages.clone(),
@@ -322,6 +338,7 @@ impl ModelProvider for LMStudioProvider {
             stop: request.stop.clone(),
             tools: request.tools.clone(),
             tool_choice: request.tool_choice.clone(),
+            response_format,
             stream: false,
         };
 
@@ -510,13 +527,14 @@ impl ModelProvider for LMStudioProvider {
 
     async fn stream_complete(
         &self,
-        request: CompletionRequest,
+        mut request: CompletionRequest,
     ) -> AppResult<Pin<Box<dyn Stream<Item = AppResult<CompletionChunk>> + Send>>> {
         debug!(
             "Sending streaming completion request to LM Studio: {}",
             self.base_url
         );
 
+        let response_format = crate::chat_translate::json_setting(&mut request, response_format);
         let lmstudio_request = LMStudioChatRequest {
             model: request.model.clone(),
             messages: request.messages.clone(),
@@ -528,6 +546,7 @@ impl ModelProvider for LMStudioProvider {
             stop: request.stop,
             tools: request.tools,
             tool_choice: request.tool_choice,
+            response_format,
             stream: true,
         };
 
