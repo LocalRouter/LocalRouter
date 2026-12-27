@@ -47,55 +47,69 @@ pub(crate) async fn stream_message(
         tracker.clone(),
     );
     let events = async_stream::stream! {
-            // Own the drop guard inside the stream even if no bytes are polled.
-            let mut translated=TranslatedStream::new(model.clone());
-            let mut native=false;
-            // The provider's own error event, already sent to the client.
-            let mut native_error=false;
-            let mut failure=None;
-            while let Some(result)=upstream.next().await {
-                match result {
-                    Ok(chunk)=> {
-                        tracker.lock().observe(&chunk);
-                        if let Some(raw)=chunk.extensions.as_ref().and_then(|v|v.get(lr_providers::messages::EVENT)) {
-                            native=true;
-                            let name=raw["name"].as_str().unwrap_or("error");
-                            let data=raw["data"].as_str().unwrap_or("{}");
-                            if name=="error" {
-                                native_error=true;
-                                failure=Some(broken_stream(native_error_message(data)));
-                            }
-                            yield Ok::<Event,Infallible>(Event::default().event(name).data(data));
-                        } else if !native {
-                            match translated.push(&chunk) {
-                                Ok(values)=>for value in values {yield Ok(event(value));},
-                                Err(error)=> {yield Ok(error_event(&error));failure=Some(broken_stream(error));break;}
+        let mut translated=TranslatedStream::new(model.clone());
+        let mut native=false;
+        // The provider's own error event, already sent to the client.
+        let mut native_error=false;
+        // A client may hang up on an error event, which drops this stream
+        // right there: the failure is noted before the event goes out.
+        let fail=|failure| tracker.lock().fail(failure);
+        let mut failed=false;
+        while let Some(result)=upstream.next().await {
+            match result {
+                Ok(chunk)=> {
+                    tracker.lock().observe(&chunk);
+                    if let Some(raw)=chunk.extensions.as_ref().and_then(|v|v.get(lr_providers::messages::EVENT)) {
+                        native=true;
+                        let name=raw["name"].as_str().unwrap_or("error");
+                        let data=raw["data"].as_str().unwrap_or("{}");
+                        if name=="error" {
+                            native_error=true;
+                            failed=true;
+                            fail(broken_stream(native_error_message(data)));
+                        }
+                        yield Ok::<Event,Infallible>(Event::default().event(name).data(data));
+                    } else if !native {
+                        match translated.push(&chunk) {
+                            Ok(values)=>for value in values {yield Ok(event(value));},
+                            Err(error)=> {
+                                failed=true;
+                                let event=error_event(&error);
+                                fail(broken_stream(error));
+                                yield Ok(event);
+                                break;
                             }
                         }
                     }
-                    Err(error)=> {
-                        if !native_error {yield Ok(error_event(&error.to_string()));}
-                        failure=Some(CallFailure::from(&ApiErrorResponse::from(error)));
-                        break;
-                    }
+                }
+                Err(error)=> {
+                    failed=true;
+                    let event=error_event(&error.to_string());
+                    fail(CallFailure::from(&ApiErrorResponse::from(error)));
+                    if !native_error {yield Ok(event);}
+                    break;
                 }
             }
-            if !native && failure.is_none() {
-                match translated.finish() {
-                    Ok(values)=>for value in values {yield Ok(event(value));},
-                    Err(error)=> {yield Ok(error_event(&error));failure=Some(broken_stream(error));}
+        }
+        if !native && !failed {
+            match translated.finish() {
+                Ok(values)=>for value in values {yield Ok(event(value));},
+                Err(error)=> {
+                    let event=error_event(&error);
+                    fail(broken_stream(error));
+                    yield Ok(event);
                 }
             }
-            let mut tracked=std::mem::take(&mut *tracker.lock());
-            if let Some(failure)=failure {tracked.fail(failure);}
-            on_drop.disarm();
-            // Complete local accounting even when the consumer disconnects after
-            // the terminal event, while the finalizer is awaiting local work.
-            let job=lr_types::spawn_traced(lr_router::AdmissionHandoff::hold_current(async move {
-    finalize_stream(turn.finalize_inputs(&event_id,0,true),&model,&tracked,estimate).await;
-            }));
-            if let Err(error)=job.await {tracing::warn!("Messages stream finalization failed: {error}");}
-        };
+        }
+        let tracked=std::mem::take(&mut *tracker.lock());
+        on_drop.disarm();
+        // Complete local accounting even when the consumer disconnects after
+        // the terminal event, while the finalizer is awaiting local work.
+        let job=lr_types::spawn_traced(lr_router::AdmissionHandoff::hold_current(async move {
+            finalize_stream(turn.finalize_inputs(&event_id,0,true),&model,&tracked,estimate).await;
+        }));
+        if let Err(error)=job.await {tracing::warn!("Messages stream finalization failed: {error}");}
+    };
     Ok(Sse::new(events).into_response())
 }
 
