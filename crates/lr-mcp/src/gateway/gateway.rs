@@ -5236,7 +5236,10 @@ impl McpGateway {
         self.retired_capabilities.forget(session_key);
         if let Some((_, session)) = self.sessions.remove(session_key) {
             self.end_session_state(session_key);
-            close_session_transports(&session).await;
+            // In a task of its own: a client that does not wait for the
+            // answer would otherwise cut short the exit of its servers.
+            let closing = tokio::spawn(async move { close_session_transports(&session).await });
+            let _ = closing.await;
             tracing::info!(
                 "Gateway: terminated session for session_key={}",
                 session_key

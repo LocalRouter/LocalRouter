@@ -408,8 +408,8 @@ impl McpOAuthManager {
         // Step 1: Fetch Protected Resource Metadata (RFC 9728)
         let discovery_url = build_well_known_url(base_url);
         tracing::info!(
-            "Discovering protected resource metadata at: {}",
-            discovery_url
+            "Discovering protected resource metadata of: {}",
+            crate::transport::url_origin(base_url)
         );
 
         let origin = reqwest::Url::parse(base_url)
