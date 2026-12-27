@@ -43,7 +43,6 @@
     "@tauri-apps/api": "~2.12.5",
     "@tauri-apps/plugin-dialog": "^2.7.0",
     "@tauri-apps/plugin-process": "^2.3.1",
-    "@tauri-apps/plugin-shell": "^2.3.4",
     "@tauri-apps/plugin-updater": "^2.9.0",
     "@types/dagre": "^0.7.53",
     "ai": "^6.0.35",

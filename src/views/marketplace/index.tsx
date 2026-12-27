@@ -7,7 +7,7 @@
 
 import { useState, useEffect, useRef, useCallback } from "react"
 import { invoke } from "@tauri-apps/api/core"
-import { open } from "@tauri-apps/plugin-shell"
+import { openLink } from "@/lib/open-link"
 import { toast } from "sonner"
 import {
   Search,
@@ -622,7 +622,7 @@ export function MarketplaceView({ activeSubTab, onTabChange }: MarketplaceViewPr
                                     {server.homepage && isValidHttpUrl(server.homepage) && (
                                       <button
                                         className="inline-flex items-center gap-1 text-xs text-primary hover:underline mt-2"
-                                        onClick={(e) => { e.stopPropagation(); open(server.homepage!) }}
+                                        onClick={(e) => { e.stopPropagation(); openLink(server.homepage!) }}
                                       >
                                         <ExternalLink className="h-3 w-3" />
                                         Source
@@ -683,7 +683,7 @@ export function MarketplaceView({ activeSubTab, onTabChange }: MarketplaceViewPr
                                   {skill.source_repo && isValidHttpUrl(skill.source_repo) && (
                                     <button
                                       className="inline-flex items-center gap-1 text-xs text-primary hover:underline mt-2"
-                                      onClick={(e) => { e.stopPropagation(); open(skill.source_repo) }}
+                                      onClick={(e) => { e.stopPropagation(); openLink(skill.source_repo) }}
                                     >
                                       <ExternalLink className="h-3 w-3" />
                                       Source

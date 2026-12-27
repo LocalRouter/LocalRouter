@@ -48,6 +48,7 @@ host_commands![
     await_oauth_sign_in,
     set_start_on_boot,
     get_start_on_boot,
+    open_link,
     open_path,
     reveal_path,
     open_logs_folder,
@@ -451,6 +452,26 @@ fn open_in_system(app: &AppHandle, path: &Path) -> Result<(), String> {
         .map_err(|e| format!("Failed to open path: {}", e))
 }
 
+/// Whether a link may leave the app: to the browser or the mail program.
+fn is_outside_link(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https" | "mailto"))
+}
+
+/// Open a web or mail address in the user's browser or mail program. On a
+/// phone only the plugin's Rust side can; its JavaScript side starts a program.
+#[tauri::command]
+pub async fn open_link(url: String, app: AppHandle) -> Result<(), String> {
+    use tauri_plugin_shell::ShellExt;
+
+    if !is_outside_link(&url) {
+        return Err("Only web and mail addresses can be opened".into());
+    }
+    #[allow(deprecated)]
+    app.shell()
+        .open(url, None)
+        .map_err(|e| format!("Failed to open the link: {e}"))
+}
+
 /// Open a file or folder path in the system file manager / default application
 #[tauri::command]
 pub async fn open_path(
@@ -784,6 +805,16 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_web_and_mail_addresses_leave_the_app() {
+        for url in ["https://a.example/b?c=d", "http://a.example", "mailto:a@b.example"] {
+            assert!(is_outside_link(url), "{url}");
+        }
+        for url in ["", "/etc/passwd", "file:///etc/passwd", "javascript:alert(1)", "--help"] {
+            assert!(!is_outside_link(url), "{url}");
+        }
+    }
 
     #[test]
     fn explorer_gets_a_plain_quoted_path() {

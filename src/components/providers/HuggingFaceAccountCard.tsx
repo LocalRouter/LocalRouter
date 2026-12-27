@@ -1,6 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from "react"
 import { invoke } from "@tauri-apps/api/core"
-import { open } from "@tauri-apps/plugin-shell"
+import { openLink } from "@/lib/open-link"
 import { toast } from "sonner"
 import { SignInReturn } from "@/components/servers/SignInReturn"
 import { MachineName } from "@/components/servers/ServerHostNotice"
@@ -28,7 +28,7 @@ const store = createHfAccountStore(
       invoke<HfSignInStatus>("local_models_hf_sign_in_poll", { flowId } satisfies LocalModelsHfSignInFlowParams),
     cancelSignIn: (flowId) =>
       invoke("local_models_hf_sign_in_cancel", { flowId } satisfies LocalModelsHfSignInFlowParams),
-    openBrowser: open,
+    openBrowser: openLink,
   },
   {
     onSignedIn: (account) =>
@@ -198,7 +198,7 @@ export function HuggingFaceAccountCard({ description }: HuggingFaceAccountCardPr
                   <button
                     type="button"
                     className="inline-flex items-center gap-1 underline-offset-2 hover:underline"
-                    onClick={() => open(TOKENS_URL)}
+                    onClick={() => openLink(TOKENS_URL)}
                   >
                     huggingface.co/settings/tokens <ExternalLink className="h-3 w-3" />
                   </button>

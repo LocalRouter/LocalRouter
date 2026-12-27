@@ -36,6 +36,7 @@ import type { ClaudeCodeMcpSetup, ClientPushSettings, McpServerPushStatus, Pendi
 
 import { mockClientPrivacy, mockClientSecurity, mockClientSecrets } from './mockClientPolicies'
 import { routingPolicyIssue } from '@app/components/strategy/routing-policy-status'
+import { isValidHttpUrl } from '@app/utils/url'
 import { matchesFilter } from '@app/views/monitor/monitor-events'
 import type { MonitorEventFilter, MonitorEventSummary, MonitorIntercept, SetMonitorInterceptRuleParams, SetUiStateParams, UiStateMap } from '@app/types/tauri-commands'
 // Types for mock return values - see src/types/tauri-commands.ts for full type definitions
@@ -5883,6 +5884,11 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
   // ============================================================================
   // Window & System
   // ============================================================================
+  'open_link': (args) => {
+    if (!isValidHttpUrl(String(args?.url))) throw new Error('Only HTTP and HTTPS links can be opened')
+    window.open(String(args?.url), '_blank', 'noopener,noreferrer')
+    return null
+  },
   'open_path': (args) => {
     toast.info(`Opening: ${args?.path} (demo)`)
     return null

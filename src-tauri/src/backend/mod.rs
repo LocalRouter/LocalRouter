@@ -650,6 +650,8 @@ impl Backend {
             None => true,
             Some(Ok(waiting)) => {
                 *self.sign_in.lock() = Some(waiting);
+                #[cfg(target_os = "android")]
+                crate::mobile::hold_app(&self.app);
                 true
             }
             Some(Err(e)) => {

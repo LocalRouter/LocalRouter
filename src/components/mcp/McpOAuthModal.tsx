@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { open } from '@tauri-apps/plugin-shell';
+import { openLink } from '@/lib/open-link';
 import { CheckCircle2, Loader2 } from 'lucide-react';
 import { SignInReturn } from '@/components/servers/SignInReturn';
 import { Button } from '@/components/ui/Button';
@@ -120,7 +120,7 @@ export const McpOAuthModal: React.FC<McpOAuthModalProps> = ({
 
   // The URL is also shown, so it can be opened by hand.
   const openUrl = (url: string) => {
-    open(url).catch((err) => console.error('Failed to open browser:', err));
+    openLink(url).catch((err) => console.error('Failed to open browser:', err));
   };
 
   const failure = flowStatus?.type === 'Error' ? flowStatus.message

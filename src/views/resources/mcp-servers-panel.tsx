@@ -4,7 +4,7 @@ import { LOCALROUTER_MCP_ID, LOCALROUTER_MCP_NAME } from "@/constants/localroute
 import { discoverResourceIcon, forgetResourceIcon } from '@/utils/resource-icons'
 import { useState, useEffect, useRef } from "react"
 import { invoke } from "@tauri-apps/api/core"
-import { open } from "@tauri-apps/plugin-shell"
+import { openLink } from "@/lib/open-link"
 import { listenSafe } from "@/hooks/useTauriListener"
 import { usePendingSave } from "@/hooks/use-pending-save"
 import { formChange, type FormOwner } from "@/utils/pending-save"
@@ -1382,7 +1382,7 @@ export function McpServersPanel({
                 {selectedSource.template.docsUrl && (
                   <button type="button" className="text-xs underline mt-2" onClick={() => {
                     const docsUrl = selectedSource?.type === "template" ? selectedSource.template?.docsUrl : undefined
-                    if (docsUrl) void open(docsUrl).catch(error => toast.error(`Could not open setup guide: ${error}`))
+                    if (docsUrl) void openLink(docsUrl).catch(error => toast.error(`Could not open setup guide: ${error}`))
                   }}>
                     Open official setup guide
                   </button>

@@ -4,7 +4,7 @@ import { check, Update } from "@tauri-apps/plugin-updater"
 import { relaunch } from "@tauri-apps/plugin-process"
 import { installUpdate } from "@/lib/install-update"
 import { toast } from "sonner"
-import { open } from "@tauri-apps/plugin-shell"
+import { openLink } from "@/lib/open-link"
 import { RefreshCw, Download, ExternalLink, SkipForward, Package } from "lucide-react"
 import { Button } from "@/components/ui/Button"
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/Card"
@@ -26,7 +26,7 @@ import type { InstallSourceInfo, UpdateConfig, UpdateUpdateConfigParams } from "
 function DownloadPageButton({ url }: { url?: string | null }) {
   if (!url) return null
   return (
-    <Button onClick={() => open(url).catch(() => toast.error("Failed to open the download page"))}>
+    <Button onClick={() => openLink(url).catch(() => toast.error("Failed to open the download page"))}>
       <ExternalLink className="h-4 w-4 mr-2" />
       Open Download Page
     </Button>

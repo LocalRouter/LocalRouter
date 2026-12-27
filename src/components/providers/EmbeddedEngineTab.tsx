@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { invoke } from "@tauri-apps/api/core"
-import { open } from "@tauri-apps/plugin-shell"
+import { openLink } from "@/lib/open-link"
 import { toast } from "sonner"
 import { pickPath } from "@/lib/pick-path"
 import { MachineName } from "@/components/servers/ServerHostNotice"
@@ -518,7 +518,7 @@ export function EmbeddedEngineTab({ providerType, instanceName, binaryPath }: Em
             <button
               type="button"
               className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:underline"
-              onClick={() => open(status.docs_url)}
+              onClick={() => openLink(status.docs_url)}
             >
               <ExternalLink className="h-3 w-3" /> Installation docs
             </button>

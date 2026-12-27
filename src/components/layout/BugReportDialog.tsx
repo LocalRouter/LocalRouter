@@ -2,7 +2,7 @@ import { useState, useCallback } from "react"
 import { Bug, ExternalLink, Check, Camera, FileCode } from "lucide-react"
 import { toPng } from "html-to-image"
 import { invoke } from "@tauri-apps/api/core"
-import { open } from "@tauri-apps/plugin-shell"
+import { openLink } from "@/lib/open-link"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/Button"
 import {
@@ -40,7 +40,7 @@ export function BugReportDialog() {
   }, [])
 
   const handleOpenIssue = useCallback(async () => {
-    await open("https://github.com/LocalRouter/LocalRouter/issues/new")
+    await openLink("https://github.com/LocalRouter/LocalRouter/issues/new")
   }, [])
 
   const handleCopyScreenshot = useCallback(async () => {

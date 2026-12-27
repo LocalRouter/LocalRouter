@@ -8,7 +8,6 @@
     "core:default",
     "process:default",
     "dialog:allow-open",
-    "shell:allow-open",
     "notification:default"
   ]
 }

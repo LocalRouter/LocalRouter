@@ -3966,6 +3966,11 @@ export interface ListDirParams {
 // Rust: crates/lr-core/src/control/commands.rs
 // =============================================================================
 
+/** Params for open_link */
+export interface OpenLinkParams {
+  url: string
+}
+
 /** Params for open_path */
 export interface OpenPathParams {
   path: string

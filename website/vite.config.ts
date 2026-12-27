@@ -146,7 +146,6 @@ export default defineConfig({
       "@tauri-apps/api/mocks": path.resolve(__dirname, "./src/stubs/tauri-api-mocks.ts"),
       "@tauri-apps/api/webviewWindow": path.resolve(__dirname, "./src/stubs/tauri-api-webviewWindow.ts"),
       "@tauri-apps/plugin-dialog": path.resolve(__dirname, "./src/stubs/tauri-plugin-dialog.ts"),
-      "@tauri-apps/plugin-shell": path.resolve(__dirname, "./src/stubs/tauri-plugin-shell.ts"),
       "@tauri-apps/plugin-updater": path.resolve(__dirname, "./src/stubs/tauri-plugin-updater.ts"),
       "@tauri-apps/plugin-process": path.resolve(__dirname, "./src/stubs/tauri-plugin-process.ts"),
       // Stub OpenAI client for demo mode (Try it out feature)

@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from "react"
 import { invoke } from "@tauri-apps/api/core"
-import { open } from "@tauri-apps/plugin-shell"
+import { openLink } from "@/lib/open-link"
 import { toast } from "sonner"
 import { isValidHttpUrl } from "@/utils/url"
 import {
@@ -261,7 +261,7 @@ export function MarketplaceSearchPanel({
                               className="inline-flex items-center gap-1 text-xs text-primary hover:underline mt-2"
                               onClick={(e) => {
                                 e.stopPropagation()
-                                open(server.homepage!).catch(console.error)
+                                openLink(server.homepage!).catch(console.error)
                               }}
                             >
                               <ExternalLink className="h-3 w-3" />

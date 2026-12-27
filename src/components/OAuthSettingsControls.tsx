@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback } from 'react'
 import { invoke } from '@tauri-apps/api/core'
-import { open } from '@tauri-apps/plugin-shell'
+import { openLink } from '@/lib/open-link'
 import { SignInReturn } from '@/components/servers/SignInReturn'
 import { isValidHttpUrl } from '@/utils/url'
 import Button from './ui/Button'
@@ -125,7 +125,7 @@ export function OAuthSettingsControls({
         // (which carry a user_code) instead surface the code below.
         if (!r.user_code && isValidHttpUrl(r.verification_url)) {
           try {
-            await open(r.verification_url)
+            await openLink(r.verification_url)
           } catch (e) {
             console.error('Failed to open browser:', e)
           }
@@ -278,7 +278,7 @@ export function OAuthSettingsControls({
                       type="button"
                       size="sm"
                       variant="secondary"
-                      onClick={() => result.verification_url && open(result.verification_url)}
+                      onClick={() => result.verification_url && openLink(result.verification_url)}
                     >
                       Open in Browser
                     </Button>

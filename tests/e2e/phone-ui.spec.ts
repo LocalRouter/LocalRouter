@@ -132,6 +132,32 @@ test('a phone controlling a computer has the computer’s features', async ({ pa
   await expect(page.locator('main').getByText('Coding Agents')).toBeVisible()
 })
 
+test('links leave the phone app for the browser', async ({ page }) => {
+  await asPhoneApp(page)
+  await page.goto('/demo')
+  await expect(bar(page)).toBeVisible()
+  const opened = await page.evaluate(async (module) => {
+    const { openLinksOutside } = await import(/* @vite-ignore */ module)
+    openLinksOutside()
+    const calls: unknown[] = []
+    const answer = window.__TAURI_IPC_HANDLER__!
+    window.__TAURI_IPC_HANDLER__ = (cmd: string, args: unknown) => {
+      if (cmd === 'open_link') calls.push(args)
+      return cmd === 'open_link' ? null : answer(cmd, args)
+    }
+    const page = document.createElement('div')
+    page.innerHTML = `<a href="https://a.example/sign-in?x=1" target="_blank"><b>out</b></a>
+      <a href="mailto:a@b.example" target="_blank">mail</a><a href="#here">stay</a>`
+    document.body.append(page)
+    page.querySelectorAll<HTMLElement>('b, a:not(:has(b))').forEach((link) => link.click())
+    page.remove()
+    await new Promise((resolve) => setTimeout(resolve))
+    return { calls, at: location.pathname + location.hash }
+  }, `/@fs${process.cwd()}/src/lib/open-link.ts`)
+  expect(opened.calls).toEqual([{ url: 'https://a.example/sign-in?x=1' }, { url: 'mailto:a@b.example' }])
+  expect(opened.at).toBe('/demo#here')
+})
+
 test('a stopped server is explained and can be started', async ({ page }) => {
   await asPhoneApp(page, {
     get_connection_status: {

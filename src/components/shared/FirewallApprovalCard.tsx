@@ -23,6 +23,7 @@ import { APPROVAL_TYPES } from "@/constants/approval-types"
 import { FEATURES } from "@/constants/features"
 import { isValidHttpUrl } from "@/utils/url"
 import { categoryActionLabel } from "@/components/permissions/CategoryActionButton"
+import { openLink } from "@/lib/open-link"
 import { getRequestType, isLongValue, isToolRequest, parseArguments, rawArguments, type RequestType } from "@/utils/approval-request"
 import type { DecodedSecretJwt, SafetyVerdict, CategoryActionRequired, SecretFindingSummary, PushEventApprovalDetails, RequestPreview, McpItem } from "@/types/tauri-commands"
 
@@ -691,7 +692,7 @@ function StandardApprovalCard({
               <button
                 className="text-blue-500 hover:text-blue-400 hover:underline text-left truncate font-mono text-[11px]"
                 title={marketplaceListing.homepage || marketplaceListing.source_repo || ""}
-                onClick={() => window.open(marketplaceListing.homepage || marketplaceListing.source_repo || "", "_blank", "noopener,noreferrer")}
+                onClick={() => void openLink(marketplaceListing.homepage || marketplaceListing.source_repo || "").catch(console.error)}
               >
                 {(marketplaceListing.homepage || marketplaceListing.source_repo || "").replace(/^https?:\/\//, "")}
               </button>

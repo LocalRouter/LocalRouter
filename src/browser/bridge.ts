@@ -212,8 +212,8 @@ export function createBridge(client: ControlClient, first: ServerInfo): Bridge {
     'plugin:updater|check': () => null,
     'plugin:process|restart': () => location.reload(),
     'plugin:dialog|open': unavailable,
-    'plugin:shell|open': ({ path }) => {
-      const opened = window.open(String(path), '_blank')
+    open_link: ({ url }) => {
+      const opened = window.open(String(url), '_blank')
       if (!opened) throw 'The browser blocked a new tab. Allow pop-ups for this page.'
       opened.opener = null
     },

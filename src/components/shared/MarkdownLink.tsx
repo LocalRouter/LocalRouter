@@ -1,6 +1,6 @@
 import type { AnchorHTMLAttributes, MouseEvent } from 'react'
 import type { Components } from 'react-markdown'
-import { open } from '@tauri-apps/plugin-shell'
+import { openLink } from '@/lib/open-link'
 import { isValidHttpUrl } from '@/utils/url'
 
 /**
@@ -18,7 +18,7 @@ export function MarkdownLink({ href, children, ...rest }: AnchorHTMLAttributes<H
   const handleClick = (e: MouseEvent<HTMLAnchorElement>) => {
     e.preventDefault()
     if (safe && href) {
-      void open(href).catch(() => {})
+      void openLink(href).catch(() => {})
     }
   }
 

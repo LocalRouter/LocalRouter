@@ -3,7 +3,7 @@ import { discoverResourceIcon, forgetResourceIcon, renameResourceIcon } from '@/
 import { ProviderPrivacySettings, PRIVACY_ATTESTATION_KEY } from "@/components/providers/privacy-attestation-settings"
 import { useState, useEffect, useCallback, useRef } from "react"
 import { invoke } from "@tauri-apps/api/core"
-import { open } from "@tauri-apps/plugin-shell"
+import { openLink } from "@/lib/open-link"
 import { isValidHttpUrl } from "@/utils/url"
 import { usePendingSave } from "@/hooks/use-pending-save"
 import { listenSafe } from "@/hooks/useTauriListener"
@@ -618,7 +618,7 @@ export function ProvidersPanel({
                                         variant="ghost"
                                         size="icon"
                                         className="h-6 w-6"
-                                        onClick={() => open(PROVIDER_STATUS_PAGES[selectedProvider.provider_type])}
+                                        onClick={() => openLink(PROVIDER_STATUS_PAGES[selectedProvider.provider_type])}
                                       >
                                         <ExternalLink className="h-3 w-3" />
                                       </Button>
@@ -1498,7 +1498,7 @@ export function ProvidersPanel({
                       {selectedTypeForCreate.docs_url && isValidHttpUrl(selectedTypeForCreate.docs_url) && (
                         <button
                           type="button"
-                          onClick={() => open(selectedTypeForCreate.docs_url!)}
+                          onClick={() => openLink(selectedTypeForCreate.docs_url!)}
                           className="mt-0.5 inline-flex items-center gap-1 text-xs text-blue-600 dark:text-blue-400 hover:underline focus:outline-none"
                         >
                           Official documentation
