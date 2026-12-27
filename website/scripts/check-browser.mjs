@@ -42,6 +42,11 @@ try {
   const live = await client.newPage()
   const errors = []
   live.on('pageerror', (error) => errors.push(error.message))
+  // The site promises that nothing is loaded from elsewhere.
+  const foreign = []
+  client.on('request', (request) => {
+    if (/^https?:/.test(request.url()) && !request.url().startsWith(base + '/')) foreign.push(request.url())
+  })
   await live.goto(base + '/')
   await live.getByRole('navigation').getByRole('link', { name: 'Research', exact: true }).click()
   await live.waitForURL('**/research')
@@ -65,6 +70,24 @@ try {
   await live.goto(base + '/docs/firewall/#approval-flow')
   await live.waitForFunction(() => document.querySelector('#approval-flow') !== null)
   await live.getByText('Tool Approval', { exact: true }).first().waitFor()
+  // The article scrolls, not the window: another one starts at its top.
+  for (const [route, link] of [
+    ['/docs/introduction/', (next) => next.locator('main a[href^="/docs/"]').last()],
+    ['/research/reversible-secret-redaction/', (next) => next.locator('main a[href^="/research/"]').last()],
+  ]) {
+    await live.goto(base + route)
+    const next = link(live)
+    await next.scrollIntoViewIfNeeded()
+    assert(await live.locator('main').evaluate((main) => main.scrollTop) > 0, `${route} is too short to scroll`)
+    const target = await next.getAttribute('href')
+    await next.click()
+    await live.waitForURL(`**${target}`)
+    await live.waitForFunction(() => document.querySelector('main').scrollTop === 0, undefined, { timeout: 5000 })
+  }
+  await live.goto(base + '/winxp/')
+  await live.waitForFunction(() => document.querySelector('#root').textContent.length > 0)
+  await live.waitForLoadState('networkidle')
+  assert.deepEqual(foreign, [], 'requests to other sites')
   assert.deepEqual(errors, [], 'browser runtime errors')
   console.log(`Browser checks passed: ${pages.filter((candidate) => candidate.indexable).length} pages without JavaScript, 404, client navigation metadata, demo noindex, recovery and interactive docs.`)
 } finally {
