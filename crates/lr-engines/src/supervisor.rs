@@ -221,19 +221,27 @@ struct Starting {
     result: watch::Receiver<Option<StartResult>>,
 }
 
-impl Starting {
+/// A caller waiting for a start, counted until it is dropped.
+struct Waiter(Starting);
+
+impl Waiter {
+    /// Call with the slot locked, so that the start is not taken for idle
+    /// before it is counted.
+    fn new(starting: &Starting) -> Self {
+        starting.waiting.fetch_add(1, Ordering::SeqCst);
+        Self(starting.clone())
+    }
+
     /// The start's result, or `None` when its task ended without one.
     async fn wait(mut self) -> Option<StartResult> {
-        struct Waiting(Arc<AtomicUsize>);
-        impl Drop for Waiting {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::SeqCst);
-            }
-        }
-        self.waiting.fetch_add(1, Ordering::SeqCst);
-        let _waiting = Waiting(self.waiting.clone());
-        let result = self.result.wait_for(Option::is_some).await.ok()?;
+        let result = self.0.result.wait_for(Option::is_some).await.ok()?;
         result.clone()
+    }
+}
+
+impl Drop for Waiter {
+    fn drop(&mut self) {
+        self.0.waiting.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -320,14 +328,14 @@ impl Supervisor {
     pub async fn ensure(&self, spec: LaunchSpec) -> StartResult {
         let fingerprint = spec.fingerprint();
         loop {
-            let starting = match self.running_or_start(&spec, fingerprint)? {
+            let waiter = match self.running_or_start(&spec, fingerprint)? {
                 Ok(handle) => return Ok(handle),
-                Err(starting) => starting,
+                Err(waiter) => waiter,
             };
             // A start being stopped, or with another configuration, has to
             // be over before ours begins.
-            let ours = starting.fingerprint == fingerprint && !starting.cancel.is_cancelled();
-            match starting.wait().await {
+            let ours = waiter.0.fingerprint == fingerprint && !waiter.0.cancel.is_cancelled();
+            match waiter.wait().await {
                 Some(result) if ours => return result,
                 Some(_) => {}
                 None => {
@@ -346,14 +354,14 @@ impl Supervisor {
         &self,
         spec: &LaunchSpec,
         fingerprint: u64,
-    ) -> Result<Result<EngineHandle, Starting>, EngineError> {
+    ) -> Result<Result<EngineHandle, Waiter>, EngineError> {
         let mut slots = self.slots.lock();
         let slot = slots.entry(spec.key.clone()).or_default();
         slot.label = spec.label.clone();
         if let Some(starting) = &slot.starting {
             // Its task is gone without a result once the channel is closed.
             if starting.result.has_changed().is_ok() {
-                return Ok(Err(starting.clone()));
+                return Ok(Err(Waiter::new(starting)));
             }
             slot.starting = None;
         }
@@ -395,18 +403,19 @@ impl Supervisor {
             waiting: Arc::default(),
             result,
         };
+        let waiter = Waiter::new(&starting);
         slot.starting = Some(starting.clone());
         let logs = slot.logs.clone();
-        let (spec, task_starting) = (spec.clone(), starting.clone());
+        let spec = spec.clone();
         tokio::spawn(async move {
             if let Some(old) = stale {
                 this.terminate(old).await;
             }
-            let started = this.start(&spec, &task_starting, logs).await;
-            let result = this.finish_start(&spec, &task_starting, started).await;
+            let started = this.start(&spec, &starting, logs).await;
+            let result = this.finish_start(&spec, &starting, started).await;
             let _ = done.send(Some(result));
         });
-        Ok(Err(starting))
+        Ok(Err(waiter))
     }
 
     /// Put the outcome of a start into its slot.
@@ -755,7 +764,9 @@ impl Supervisor {
                         return starting.pid.lock().map(|pid| (key.clone(), pid));
                     }
                     let running = slot.running.take()?;
-                    running.exited.store(true, Ordering::SeqCst);
+                    if running.exited.swap(true, Ordering::SeqCst) {
+                        return None; // its pid may belong to another program
+                    }
                     running.pid.map(|pid| (key.clone(), pid))
                 })
                 .collect()

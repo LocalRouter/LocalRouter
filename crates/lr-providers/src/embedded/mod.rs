@@ -374,6 +374,9 @@ impl EngineDownloads {
         let this = self.clone();
         let model = model.to_string();
         tokio::spawn(async move {
+            if !this.is_active(&model, id) {
+                return; // cancelled already
+            }
             let result = match this.supervisor.ensure(spec).await {
                 Ok(handle) => {
                     let lease = handle.lease();
@@ -413,6 +416,11 @@ impl EngineDownloads {
             }
         });
         Ok(())
+    }
+
+    /// Whether download `id` of `model` was neither cancelled nor finished.
+    fn is_active(&self, model: &str, id: uuid::Uuid) -> bool {
+        self.active.lock().get(model).is_some_and(|d| d.id == id)
     }
 
     /// Forget download `id` of `model`. Returns whether it was still active,
@@ -663,6 +671,12 @@ mod tests {
         assert!(!has_process());
         assert!(!downloads.marker("m").is_file());
         assert_eq!(downloads.error("m"), None);
+
+        // Cancelled before its engine was asked for: none is started.
+        start("60000");
+        downloads.cancel("m").await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!has_process());
 
         // Downloading again at once is not undone by the one being stopped.
         start("60000");
