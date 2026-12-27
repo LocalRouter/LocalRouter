@@ -873,11 +873,12 @@ export interface EngineStatus {
 export interface EngineProcessInfo {
   key: string
   label: string
-  state: 'running' | 'exited' | 'failed'
+  state: 'starting' | 'running' | 'exited' | 'failed'
   port: number | null
   pid: number | null
   uptime_secs: number | null
   idle_secs: number | null
+  /** Requests being answered or, while starting, waiting for the engine */
   in_flight: number
   restarts: number
   last_error: string | null
@@ -1106,7 +1107,7 @@ export interface LocalLibraryView {
  */
 export interface EmbeddedModelState {
   model: string
-  state: 'running' | 'exited' | 'failed'
+  state: 'starting' | 'running' | 'exited' | 'failed'
   port: number | null
   idle_secs: number | null
   last_error: string | null

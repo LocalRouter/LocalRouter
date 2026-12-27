@@ -924,6 +924,9 @@ impl super::EmbeddedControl for OllayaEmbeddedProvider {
         else {
             return Vec::new();
         };
+        if p.state == EngineState::Starting {
+            return Vec::new(); // no model is loaded yet
+        }
         let state = |model: String| super::EmbeddedModelState {
             model,
             state: p.state,

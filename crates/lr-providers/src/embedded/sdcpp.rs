@@ -284,9 +284,11 @@ impl SdCppEmbeddedProvider {
         if !self.supervisor.is_running(&spec.key) {
             let prefix = self.key_prefix();
             for p in self.supervisor.processes() {
-                if p.key.starts_with(&prefix) && p.key != spec.key && p.in_flight == 0 {
-                    tracing::info!("Unloading {} to load {}", p.key, spec.key);
-                    self.supervisor.stop(&p.key).await;
+                if p.key.starts_with(&prefix)
+                    && p.key != spec.key
+                    && self.supervisor.stop_if_idle(&p.key, Duration::ZERO).await
+                {
+                    tracing::info!("Unloaded {} to load {}", p.key, spec.key);
                 }
             }
         }

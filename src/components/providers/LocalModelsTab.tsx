@@ -265,7 +265,7 @@ function LibrarySection({
   }
 
   const stateBadge = (entry: LibraryEntry) => {
-    if (loading.has(entry.id)) {
+    if (loading.has(entry.id) || states[entry.id]?.state === "starting") {
       return (
         <Badge variant="info">
           <Loader2 className="mr-1 h-3 w-3 animate-spin" />
@@ -321,7 +321,7 @@ function LibrarySection({
         ) : (
           entries.map((entry) => {
             const servable = SERVABLE_KINDS.has(entry.kind)
-            const running = states[entry.id]?.state === "running"
+            const running = ["running", "starting"].includes(states[entry.id]?.state ?? "")
             const s = states[entry.id]
             return (
               <div key={entry.id} className="space-y-1 rounded-md border p-3 text-sm">

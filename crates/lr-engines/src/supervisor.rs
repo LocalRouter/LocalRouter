@@ -1,6 +1,10 @@
 //! Supervising engine processes: start on demand, wait until ready, route
 //! requests, stop when idle, clean up after crashes and app restarts.
 //!
+//! A start runs in its own task and callers only wait for it, so a caller
+//! that gives up does not throw away a model that is still loading. Only
+//! stopping the engine ends a start early.
+//!
 //! Every engine binds `127.0.0.1` on a port we pick and requires a random API
 //! key generated per launch and passed through the environment (never argv,
 //! never logged).
@@ -11,15 +15,15 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
+use tokio_util::sync::CancellationToken;
 
-use crate::process::host_command;
+use crate::process::{for_each_line, host_command, stop_tree};
 
 /// Lines of engine output kept in memory per process.
 const LOG_RING_LINES: usize = 500;
@@ -30,6 +34,8 @@ const MAX_FAILURES: usize = 3;
 const FAILURE_WINDOW: Duration = Duration::from_secs(300);
 /// Grace period between asking an engine to stop and killing it.
 const STOP_GRACE: Duration = Duration::from_secs(5);
+/// How long to wait for an engine to be gone, killing included.
+const STOP_TIMEOUT: Duration = Duration::from_secs(7);
 
 /// How the engine learns its port.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -78,7 +84,7 @@ impl LaunchSpec {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum EngineError {
     #[error("could not start {label}: {message}")]
     Spawn { label: String, message: String },
@@ -100,6 +106,9 @@ pub enum EngineError {
         count: usize,
         last: String,
     },
+    /// Somebody stopped the engine before it was ready; not a failure.
+    #[error("{label} was stopped while starting")]
+    Stopped { label: String },
 }
 
 /// A ready engine. Cheap to clone.
@@ -158,6 +167,7 @@ impl Drop for Lease {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EngineState {
+    Starting,
     Running,
     Exited,
     Failed,
@@ -173,9 +183,16 @@ pub struct EngineProcessInfo {
     pub pid: Option<u32>,
     pub uptime_secs: Option<u64>,
     pub idle_secs: Option<u64>,
+    /// Requests being answered or, while starting, waiting for the engine.
     pub in_flight: usize,
     pub restarts: usize,
     pub last_error: Option<String>,
+}
+
+/// What a stop has to wait for.
+enum Stopping {
+    Running(Running),
+    Starting(Starting),
 }
 
 struct Running {
@@ -189,14 +206,61 @@ struct Running {
     idle_timeout: Option<Duration>,
 }
 
+type StartResult = Result<EngineHandle, EngineError>;
+
+/// A start in progress. At most one per key; the task running it clears it.
+#[derive(Clone)]
+struct Starting {
+    fingerprint: u64,
+    cancel: CancellationToken,
+    /// Set once the process exists. Locked while spawning, so whoever
+    /// cancels finds either the process or a start that will not spawn one.
+    pid: Arc<Mutex<Option<u32>>>,
+    /// Callers waiting for the result.
+    waiting: Arc<AtomicUsize>,
+    result: watch::Receiver<Option<StartResult>>,
+}
+
+impl Starting {
+    /// The start's result, or `None` when its task ended without one.
+    async fn wait(mut self) -> Option<StartResult> {
+        struct Waiting(Arc<AtomicUsize>);
+        impl Drop for Waiting {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        let _waiting = Waiting(self.waiting.clone());
+        let result = self.result.wait_for(Option::is_some).await.ok()?;
+        result.clone()
+    }
+}
+
+/// `running` and `starting` are never both set.
 #[derive(Default)]
 struct Slot {
     label: String,
     running: Option<Running>,
+    starting: Option<Starting>,
     failures: Vec<Instant>,
     restarts: usize,
     last_error: Option<String>,
     logs: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl Slot {
+    /// How long the engine has been without requests, or `None` when it has
+    /// some or does not run. A start nobody waits for any more is idle.
+    fn idle_for(&self) -> Option<Duration> {
+        if let Some(starting) = &self.starting {
+            return (starting.waiting.load(Ordering::SeqCst) == 0).then_some(Duration::ZERO);
+        }
+        let running = self.running.as_ref()?;
+        let idle = running.handle.in_flight.load(Ordering::SeqCst) == 0
+            && !running.exited.load(Ordering::SeqCst);
+        idle.then(|| running.handle.last_used.lock().elapsed())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -204,11 +268,16 @@ struct PidRecord {
     key: String,
     pid: u32,
     exe: String,
+    /// Seconds since the Unix epoch. A record that has it also has a process
+    /// that leads its own process group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start_time: Option<u64>,
 }
 
 pub struct Supervisor {
+    /// For the tasks that run starts.
+    this: Weak<Self>,
     slots: Mutex<HashMap<String, Slot>>,
-    start_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     state_dir: PathBuf,
     log_dir: PathBuf,
     pid_file: PathBuf,
@@ -226,9 +295,9 @@ impl Supervisor {
             let _ = std::fs::create_dir_all(parent);
         }
         kill_orphans(&pid_file);
-        Arc::new(Self {
+        Arc::new_cyclic(|this| Self {
+            this: this.clone(),
             slots: Mutex::new(HashMap::new()),
-            start_locks: Mutex::new(HashMap::new()),
             state_dir: state_dir.to_path_buf(),
             log_dir,
             pid_file,
@@ -247,86 +316,146 @@ impl Supervisor {
 
     /// Return the running engine for `spec.key`, starting (or restarting on a
     /// changed configuration or after a crash) as needed. Concurrent callers
-    /// for the same key share one start.
-    pub async fn ensure(&self, spec: LaunchSpec) -> Result<EngineHandle, EngineError> {
-        let lock = self
-            .start_locks
-            .lock()
-            .entry(spec.key.clone())
-            .or_default()
-            .clone();
-        let _guard = lock.lock().await;
+    /// for the same key share one start, which goes on when they give up.
+    pub async fn ensure(&self, spec: LaunchSpec) -> StartResult {
         let fingerprint = spec.fingerprint();
+        loop {
+            let starting = match self.running_or_start(&spec, fingerprint)? {
+                Ok(handle) => return Ok(handle),
+                Err(starting) => starting,
+            };
+            // A start being stopped, or with another configuration, has to
+            // be over before ours begins.
+            let ours = starting.fingerprint == fingerprint && !starting.cancel.is_cancelled();
+            match starting.wait().await {
+                Some(result) if ours => return result,
+                Some(_) => {}
+                None => {
+                    return Err(EngineError::Spawn {
+                        label: spec.label,
+                        message: "the start was interrupted".to_string(),
+                    })
+                }
+            }
+        }
+    }
 
-        let stale = {
+    /// The running engine, or the start to wait for (begun here if there is
+    /// none).
+    fn running_or_start(
+        &self,
+        spec: &LaunchSpec,
+        fingerprint: u64,
+    ) -> Result<Result<EngineHandle, Starting>, EngineError> {
+        let mut slots = self.slots.lock();
+        let slot = slots.entry(spec.key.clone()).or_default();
+        slot.label = spec.label.clone();
+        if let Some(starting) = &slot.starting {
+            // Its task is gone without a result once the channel is closed.
+            if starting.result.has_changed().is_ok() {
+                return Ok(Err(starting.clone()));
+            }
+            slot.starting = None;
+        }
+        let stale = match &slot.running {
+            Some(r) if r.exited.load(Ordering::SeqCst) => {
+                // Crashed since the last request.
+                let code = *r.exit_code.lock();
+                slot.failures.push(Instant::now());
+                slot.last_error = Some(format!("exited with code {code:?}"));
+                slot.running = None;
+                None
+            }
+            Some(r) if r.fingerprint == fingerprint => {
+                // Counts as used, so it is not taken for idle before the
+                // caller has a lease.
+                *r.handle.last_used.lock() = Instant::now();
+                return Ok(Ok(r.handle.clone()));
+            }
+            _ => slot.running.take(), // configuration changed
+        };
+        slot.failures.retain(|t| t.elapsed() < FAILURE_WINDOW);
+        if slot.failures.len() >= MAX_FAILURES {
+            return Err(EngineError::TooManyFailures {
+                label: spec.label.clone(),
+                count: slot.failures.len(),
+                last: slot.last_error.clone().unwrap_or_default(),
+            });
+        }
+        let Some(this) = self.this.upgrade() else {
+            return Err(EngineError::Stopped {
+                label: spec.label.clone(),
+            });
+        };
+        let (done, result) = watch::channel(None);
+        let starting = Starting {
+            fingerprint,
+            cancel: CancellationToken::new(),
+            pid: Arc::default(),
+            waiting: Arc::default(),
+            result,
+        };
+        slot.starting = Some(starting.clone());
+        let logs = slot.logs.clone();
+        let (spec, task_starting) = (spec.clone(), starting.clone());
+        tokio::spawn(async move {
+            if let Some(old) = stale {
+                this.terminate(old).await;
+            }
+            let started = this.start(&spec, &task_starting, logs).await;
+            let result = this.finish_start(&spec, &task_starting, started).await;
+            let _ = done.send(Some(result));
+        });
+        Ok(Err(starting))
+    }
+
+    /// Put the outcome of a start into its slot.
+    async fn finish_start(
+        &self,
+        spec: &LaunchSpec,
+        starting: &Starting,
+        started: Result<Running, EngineError>,
+    ) -> StartResult {
+        let stopped = {
             let mut slots = self.slots.lock();
             let slot = slots.entry(spec.key.clone()).or_default();
-            slot.label = spec.label.clone();
-            match &slot.running {
-                Some(r) if !r.exited.load(Ordering::SeqCst) && r.fingerprint == fingerprint => {
-                    return Ok(r.handle.clone());
+            // Checked under the lock: a later stop finds `running` instead.
+            let stopped = starting.cancel.is_cancelled();
+            match started {
+                Ok(running) if stopped => Some(running),
+                Ok(running) => {
+                    let handle = running.handle.clone();
+                    if slot.last_error.is_some() || !slot.failures.is_empty() {
+                        slot.restarts += 1;
+                    }
+                    slot.running = Some(running);
+                    slot.starting = None;
+                    return Ok(handle);
                 }
-                Some(r) if r.exited.load(Ordering::SeqCst) => {
-                    // Crashed since the last request.
-                    let code = *r.exit_code.lock();
+                Err(_) if stopped => None,
+                Err(e) => {
                     slot.failures.push(Instant::now());
-                    slot.last_error = Some(format!("exited with code {code:?}"));
-                    slot.running.take();
-                    None
+                    slot.last_error = Some(e.to_string());
+                    slot.starting = None;
+                    return Err(e);
                 }
-                Some(_) => slot.running.take(), // configuration changed
-                None => None,
             }
         };
-        if let Some(old) = stale {
-            self.terminate(old).await;
+        if let Some(running) = stopped {
+            self.terminate(running).await;
         }
-
-        {
-            let mut slots = self.slots.lock();
-            let slot = slots.entry(spec.key.clone()).or_default();
-            slot.failures.retain(|t| t.elapsed() < FAILURE_WINDOW);
-            if slot.failures.len() >= MAX_FAILURES {
-                return Err(EngineError::TooManyFailures {
-                    label: spec.label.clone(),
-                    count: slot.failures.len(),
-                    last: slot.last_error.clone().unwrap_or_default(),
-                });
-            }
+        if let Some(slot) = self.slots.lock().get_mut(&spec.key) {
+            slot.starting = None;
         }
-
-        let logs = self
-            .slots
-            .lock()
-            .entry(spec.key.clone())
-            .or_default()
-            .logs
-            .clone();
-        match self.start(&spec, fingerprint, logs).await {
-            Ok(running) => {
-                let handle = running.handle.clone();
-                let mut slots = self.slots.lock();
-                let slot = slots.entry(spec.key.clone()).or_default();
-                if slot.last_error.is_some() || !slot.failures.is_empty() {
-                    slot.restarts += 1;
-                }
-                slot.running = Some(running);
-                Ok(handle)
-            }
-            Err(e) => {
-                let mut slots = self.slots.lock();
-                let slot = slots.entry(spec.key.clone()).or_default();
-                slot.failures.push(Instant::now());
-                slot.last_error = Some(e.to_string());
-                Err(e)
-            }
-        }
+        Err(EngineError::Stopped {
+            label: spec.label.clone(),
+        })
     }
 
     async fn start(
         &self,
         spec: &LaunchSpec,
-        fingerprint: u64,
+        starting: &Starting,
         logs: Arc<Mutex<VecDeque<String>>>,
     ) -> Result<Running, EngineError> {
         let spawn_err = |message: String| EngineError::Spawn {
@@ -354,7 +483,22 @@ impl Supervisor {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let mut child = cmd.spawn().map_err(|e| spawn_err(e.to_string()))?;
+        // A group of its own, so that stopping also reaches what a launcher
+        // (uv, a script) started.
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let stopped = || EngineError::Stopped {
+            label: spec.label.clone(),
+        };
+        let mut child = {
+            let mut pid = starting.pid.lock();
+            if starting.cancel.is_cancelled() {
+                return Err(stopped());
+            }
+            let child = cmd.spawn().map_err(|e| spawn_err(e.to_string()))?;
+            *pid = child.id();
+            child
+        };
         let pid = child.id();
         push_log(
             &logs,
@@ -381,11 +525,11 @@ impl Supervisor {
             let logs = logs.clone();
             let log_path = log_path.clone();
             tokio::spawn(async move {
-                let mut lines = BufReader::new(reader).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    append_log_file(&log_path, &line);
-                    push_log(&logs, line);
-                }
+                for_each_line(reader, |line| {
+                    append_log_file(&log_path, line);
+                    push_log(&logs, line.to_string());
+                })
+                .await;
             });
         }
 
@@ -405,7 +549,7 @@ impl Supervisor {
                 let status = tokio::select! {
                     status = child.wait() => status.ok(),
                     _ = kill_rx => {
-                        graceful_stop(pid, &mut child).await;
+                        stop_tree(&mut child, STOP_GRACE).await;
                         child.wait().await.ok()
                     }
                 };
@@ -416,7 +560,14 @@ impl Supervisor {
                     &logs,
                     format!("[localrouter] {label} exited (code {code:?})"),
                 );
-                remove_pid_record(&pid_file, &key);
+                // A launcher that ended by itself can leave the engine behind.
+                #[cfg(unix)]
+                if let Some(pid) = pid {
+                    crate::process::stop_group(pid, STOP_GRACE).await;
+                }
+                if let Some(pid) = pid {
+                    remove_pid_record(&pid_file, &key, pid);
+                }
             });
         }
         if let Some(pid) = pid {
@@ -426,6 +577,7 @@ impl Supervisor {
                     key: spec.key.clone(),
                     pid,
                     exe: spec.program.display().to_string(),
+                    start_time: process_start_time(pid),
                 },
             );
         }
@@ -440,7 +592,7 @@ impl Supervisor {
             },
             pid,
             started_at: Instant::now(),
-            fingerprint,
+            fingerprint: starting.fingerprint,
             kill: Some(kill_tx),
             exited: exited.clone(),
             exit_code: exit_code.clone(),
@@ -458,11 +610,22 @@ impl Supervisor {
                     tail: tail(&logs, 20),
                 });
             }
-            if let Ok(resp) = self.http.get(&url).send().await {
-                if resp.status().is_success() {
-                    push_log(&logs, format!("[localrouter] {} is ready", spec.label));
-                    return Ok(running);
+            let ready = async {
+                let resp = self.http.get(&url).send().await;
+                resp.is_ok_and(|r| r.status().is_success())
+            };
+            let ready = tokio::select! {
+                _ = starting.cancel.cancelled() => {
+                    self.terminate(running).await;
+                    return Err(stopped());
                 }
+                ready = ready => ready,
+            };
+            if ready {
+                push_log(&logs, format!("[localrouter] {} is ready", spec.label));
+                // Idle time counts from here, not from the launch.
+                *running.handle.last_used.lock() = Instant::now();
+                return Ok(running);
             }
             if Instant::now() >= deadline {
                 let tail = tail(&logs, 20);
@@ -473,7 +636,10 @@ impl Supervisor {
                     tail,
                 });
             }
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            tokio::select! {
+                _ = starting.cancel.cancelled() => {}
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+            }
         }
     }
 
@@ -481,25 +647,77 @@ impl Supervisor {
         if let Some(kill) = running.kill.take() {
             let _ = kill.send(());
         }
-        let deadline = Instant::now() + STOP_GRACE + Duration::from_secs(2);
+        let deadline = Instant::now() + STOP_TIMEOUT;
         while !running.exited.load(Ordering::SeqCst) && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
-    /// Stop one engine (e.g. the user clicked Stop or unloaded a model).
-    /// Also clears its failure history so it may start again.
+    /// Stop one engine (e.g. the user clicked Stop or unloaded a model),
+    /// also while it is still starting. Also clears its failure history so it
+    /// may start again.
     pub async fn stop(&self, key: &str) {
-        let running = {
-            let mut slots = self.slots.lock();
-            slots.get_mut(key).and_then(|slot| {
-                slot.failures.clear();
-                slot.last_error = None;
-                slot.running.take()
-            })
+        self.begin_stop(key).await;
+    }
+
+    /// [`Self::stop`] for callers that must not let anything in between: the
+    /// engine counts as stopped when this returns, and the returned future
+    /// waits for its process to be gone.
+    pub fn begin_stop(&self, key: &str) -> impl std::future::Future<Output = ()> + Send + '_ {
+        let stopping = self.take_if(key, |_| true);
+        async move {
+            if let Some(stopping) = stopping {
+                self.finish_stop(stopping).await;
+            }
+        }
+    }
+
+    /// Stop `key` only if nothing uses it and nothing did for `idle_for`.
+    /// Returns whether it was stopped.
+    pub async fn stop_if_idle(&self, key: &str, idle_for: Duration) -> bool {
+        match self.take_if(key, |slot| slot.idle_for().is_some_and(|t| t >= idle_for)) {
+            Some(stopping) => {
+                self.finish_stop(stopping).await;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Stop the process behind `handle`, unless another one has taken its
+    /// place.
+    pub async fn stop_process(&self, handle: &EngineHandle) {
+        let same = |slot: &Slot| {
+            slot.running
+                .as_ref()
+                .is_some_and(|r| r.handle.api_key == handle.api_key)
         };
-        if let Some(r) = running {
-            self.terminate(r).await;
+        if let Some(stopping) = self.take_if(&handle.key, same) {
+            self.finish_stop(stopping).await;
+        }
+    }
+
+    /// Take the process of `key` out of its slot, or cancel its start, if
+    /// `wanted` says so.
+    fn take_if(&self, key: &str, wanted: impl FnOnce(&Slot) -> bool) -> Option<Stopping> {
+        let mut slots = self.slots.lock();
+        let slot = slots.get_mut(key).filter(|slot| wanted(slot))?;
+        slot.failures.clear();
+        slot.last_error = None;
+        if let Some(starting) = &slot.starting {
+            starting.cancel.cancel();
+            return Some(Stopping::Starting(starting.clone()));
+        }
+        slot.running.take().map(Stopping::Running)
+    }
+
+    async fn finish_stop(&self, stopping: Stopping) {
+        match stopping {
+            Stopping::Running(running) => self.terminate(running).await,
+            Stopping::Starting(mut starting) => {
+                let done = starting.result.wait_for(Option::is_some);
+                let _ = tokio::time::timeout(STOP_TIMEOUT, done).await;
+            }
         }
     }
 
@@ -532,46 +750,36 @@ impl Supervisor {
             slots
                 .iter_mut()
                 .filter_map(|(key, slot)| {
+                    if let Some(starting) = &slot.starting {
+                        starting.cancel.cancel();
+                        return starting.pid.lock().map(|pid| (key.clone(), pid));
+                    }
                     let running = slot.running.take()?;
                     running.exited.store(true, Ordering::SeqCst);
                     running.pid.map(|pid| (key.clone(), pid))
                 })
                 .collect()
         };
-        if targets.is_empty() {
-            return;
-        }
-        let mut sys = sysinfo::System::new();
-        let pids: Vec<sysinfo::Pid> = targets
-            .iter()
-            .map(|(_, pid)| sysinfo::Pid::from_u32(*pid))
-            .collect();
-        let alive = |sys: &mut sysinfo::System| -> Vec<sysinfo::Pid> {
-            sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&pids), true);
-            pids.iter()
-                .copied()
-                .filter(|p| sys.process(*p).is_some())
-                .collect()
-        };
-        for pid in alive(&mut sys) {
-            if let Some(process) = sys.process(pid) {
-                // SIGTERM where supported; Windows has no graceful signal.
-                if process.kill_with(sysinfo::Signal::Term).is_none() {
-                    process.kill();
-                }
+        #[cfg(unix)]
+        {
+            use crate::process::{group_alive, signal_group};
+            for (_, pid) in &targets {
+                signal_group(*pid, libc::SIGTERM);
+            }
+            let deadline = Instant::now() + STOP_GRACE;
+            while Instant::now() < deadline && targets.iter().any(|(_, pid)| group_alive(*pid)) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            for (_, pid) in &targets {
+                signal_group(*pid, libc::SIGKILL);
             }
         }
-        let deadline = Instant::now() + STOP_GRACE;
-        while Instant::now() < deadline && !alive(&mut sys).is_empty() {
-            std::thread::sleep(Duration::from_millis(100));
+        #[cfg(windows)]
+        for (_, pid) in &targets {
+            crate::process::kill_tree_now(*pid);
         }
-        for pid in alive(&mut sys) {
-            if let Some(process) = sys.process(pid) {
-                process.kill();
-            }
-        }
-        for (key, _) in &targets {
-            remove_pid_record(&self.pid_file, key);
+        for (key, pid) in &targets {
+            remove_pid_record(&self.pid_file, key, *pid);
         }
     }
 
@@ -587,11 +795,13 @@ impl Supervisor {
         let slots = self.slots.lock();
         let mut out: Vec<EngineProcessInfo> = slots
             .iter()
-            .filter(|(_, s)| s.running.is_some() || s.last_error.is_some())
+            .filter(|(_, s)| s.running.is_some() || s.starting.is_some() || s.last_error.is_some())
             .map(|(key, s)| {
                 let running = s.running.as_ref();
                 let alive = running.is_some_and(|r| !r.exited.load(Ordering::SeqCst));
-                let state = if alive {
+                let state = if s.starting.is_some() {
+                    EngineState::Starting
+                } else if alive {
                     EngineState::Running
                 } else if s.failures.len() >= MAX_FAILURES {
                     EngineState::Failed
@@ -603,16 +813,21 @@ impl Supervisor {
                     label: s.label.clone(),
                     state,
                     port: running.filter(|_| alive).map(|r| r.handle.port),
-                    pid: running.filter(|_| alive).and_then(|r| r.pid),
+                    pid: match &s.starting {
+                        Some(starting) => *starting.pid.lock(),
+                        None => running.filter(|_| alive).and_then(|r| r.pid),
+                    },
                     uptime_secs: running
                         .filter(|_| alive)
                         .map(|r| r.started_at.elapsed().as_secs()),
                     idle_secs: running
                         .filter(|_| alive)
                         .map(|r| r.handle.last_used.lock().elapsed().as_secs()),
-                    in_flight: running
-                        .map(|r| r.handle.in_flight.load(Ordering::SeqCst))
-                        .unwrap_or(0),
+                    in_flight: match (&s.starting, running) {
+                        (Some(starting), _) => starting.waiting.load(Ordering::SeqCst),
+                        (None, Some(r)) => r.handle.in_flight.load(Ordering::SeqCst),
+                        (None, None) => 0,
+                    },
                     restarts: s.restarts,
                     last_error: s.last_error.clone(),
                 }
@@ -634,24 +849,22 @@ impl Supervisor {
     /// Stop engines idle longer than their `idle_timeout` with no requests in
     /// flight. Returns the keys stopped.
     pub async fn reap_idle(&self) -> Vec<String> {
-        let idle: Vec<String> = self
+        let candidates: Vec<(String, Duration)> = self
             .slots
             .lock()
             .iter()
-            .filter_map(|(key, s)| {
-                let r = s.running.as_ref()?;
-                let timeout = r.idle_timeout?;
-                let busy = r.handle.in_flight.load(Ordering::SeqCst) > 0;
-                let idle_for = r.handle.last_used.lock().elapsed();
-                (!busy && idle_for >= timeout && !r.exited.load(Ordering::SeqCst))
-                    .then(|| key.clone())
-            })
+            .filter_map(|(key, s)| Some((key.clone(), s.running.as_ref()?.idle_timeout?)))
             .collect();
-        for key in &idle {
-            tracing::info!("Stopping idle engine {key}");
-            self.stop(key).await;
+        let mut stopped = Vec::new();
+        for (key, timeout) in candidates {
+            // Stopping takes seconds, so each engine is judged when its turn
+            // comes.
+            if self.stop_if_idle(&key, timeout).await {
+                tracing::info!("Stopped idle engine {key}");
+                stopped.push(key);
+            }
         }
-        idle
+        stopped
     }
 
     /// Run [`Self::reap_idle`] periodically until the supervisor is dropped.
@@ -723,19 +936,12 @@ fn append_log_file(path: &Path, line: &str) {
     }
 }
 
-async fn graceful_stop(pid: Option<u32>, child: &mut tokio::process::Child) {
-    #[cfg(unix)]
-    if let Some(pid) = pid {
-        unsafe {
-            libc::kill(pid as libc::pid_t, libc::SIGTERM);
-        }
-        if tokio::time::timeout(STOP_GRACE, child.wait()).await.is_ok() {
-            return;
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = pid;
-    let _ = child.kill().await;
+/// When the process started, in seconds since the Unix epoch.
+fn process_start_time(pid: u32) -> Option<u64> {
+    let pid = sysinfo::Pid::from_u32(pid);
+    let mut sys = sysinfo::System::new();
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+    sys.process(pid).map(|p| p.start_time())
 }
 
 fn read_pid_records(path: &Path) -> Vec<PidRecord> {
@@ -765,41 +971,56 @@ fn add_pid_record(path: &Path, record: PidRecord) {
     write_pid_records(path, &records);
 }
 
-fn remove_pid_record(path: &Path, key: &str) {
+/// Remove the record of `key`, unless it is about another process by now.
+fn remove_pid_record(path: &Path, key: &str, pid: u32) {
     let _g = PID_FILE_LOCK.lock();
     let mut records = read_pid_records(path);
-    records.retain(|r| r.key != key);
+    records.retain(|r| r.key != key || r.pid != pid);
     write_pid_records(path, &records);
 }
 
 /// Kill engines recorded by a previous session that are still running. A
-/// process is only killed when both its pid and executable match the record,
-/// so a reused pid never takes down an unrelated program.
+/// process is only killed when its pid and start time match the record (its
+/// executable, for records without a start time), so a reused pid never takes
+/// down an unrelated program.
 fn kill_orphans(path: &Path) {
     let _g = PID_FILE_LOCK.lock();
-    let records = read_pid_records(path);
+    let mut records = read_pid_records(path);
     if records.is_empty() {
         return;
     }
     let mut sys = sysinfo::System::new();
-    for record in &records {
+    // Keeps the records of processes that could not be killed.
+    records.retain(|record| {
         let pid = sysinfo::Pid::from_u32(record.pid);
         sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
-        if let Some(process) = sys.process(pid) {
-            let matches = process
+        let Some(process) = sys.process(pid) else {
+            return false;
+        };
+        let matches = match record.start_time {
+            // The system derives the time from its boot time, which moves
+            // when the clock is adjusted.
+            Some(start_time) => process.start_time().abs_diff(start_time) <= 2,
+            None => process
                 .exe()
-                .is_some_and(|exe| same_executable(exe, Path::new(&record.exe)));
-            if matches {
-                tracing::warn!(
-                    "Killing orphaned engine {} (pid {})",
-                    record.key,
-                    record.pid
-                );
-                process.kill();
-            }
+                .is_some_and(|exe| same_executable(exe, Path::new(&record.exe))),
+        };
+        if !matches {
+            return false;
         }
-    }
-    write_pid_records(path, &[]);
+        tracing::warn!(
+            "Killing orphaned engine {} (pid {})",
+            record.key,
+            record.pid
+        );
+        #[cfg(unix)]
+        let killed =
+            record.start_time.is_some() && crate::process::signal_group(record.pid, libc::SIGKILL);
+        #[cfg(windows)]
+        let killed = crate::process::kill_tree_now(record.pid);
+        !killed && !process.kill()
+    });
+    write_pid_records(path, &records);
 }
 
 fn same_executable(running: &Path, recorded: &Path) -> bool {
@@ -861,9 +1082,10 @@ mod tests {
             key: key.into(),
             pid: 7,
             exe: "/x".into(),
+            start_time: None,
         };
         add_pid_record(&path, record("a"));
-        remove_pid_record(&path, "a");
+        remove_pid_record(&path, "a", 7);
         add_pid_record(&path, record("b"));
         let names: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
@@ -885,6 +1107,7 @@ mod tests {
                 key: "a".into(),
                 pid: 1,
                 exe: "/x".into(),
+                start_time: Some(1),
             },
         );
         add_pid_record(
@@ -893,6 +1116,7 @@ mod tests {
                 key: "b".into(),
                 pid: 2,
                 exe: "/y".into(),
+                start_time: None,
             },
         );
         add_pid_record(
@@ -901,12 +1125,19 @@ mod tests {
                 key: "a".into(),
                 pid: 3,
                 exe: "/x".into(),
+                start_time: Some(1),
             },
         );
         let records = read_pid_records(&path);
         assert_eq!(records.len(), 2);
         assert!(records.iter().any(|r| r.key == "a" && r.pid == 3));
-        remove_pid_record(&path, "a");
+        // The process that ended was already replaced.
+        remove_pid_record(&path, "a", 1);
+        assert_eq!(read_pid_records(&path).len(), 2);
+        remove_pid_record(&path, "a", 3);
         assert_eq!(read_pid_records(&path).len(), 1);
+        // Records written without a start time are still read.
+        std::fs::write(&path, r#"[{"key":"a","pid":1,"exe":"/x"}]"#).unwrap();
+        assert_eq!(read_pid_records(&path)[0].start_time, None);
     }
 }
