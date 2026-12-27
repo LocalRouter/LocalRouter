@@ -32,7 +32,7 @@ The one lossy edge is Claude Code Channels: a channel message carries no cursor,
 
 When a server offers several modes, LocalRouter prefers the stream, then polling. Upstream subscriptions are opened only while at least one app consumes the event type. They stay open for ten minutes after the last read, so an app that reads again within that time misses nothing; after that they close, and an app that comes back with its old cursor is told that events may be missing (`truncated`).
 
-**Servers that run per session.** Each session has its own process of a STDIO server. What such a process pushes goes to its own session, not to another window of the same client. Once that session has ended, the client's other sessions can still read what it left. A webhook or an `EventWait` command listens to the session that asked for it, and moves to another live session of the client when that one ends.
+**Servers that run per session.** Each session has its own process of a STDIO server. What such a process pushes goes to its own session, not to another window of the same client. Once that session has ended, the client's other sessions can still read what it left. An `EventWait` command listens to the session that asked for it, a webhook to the one that last subscribed or renewed it. When that session ends, they move to another live session of the client.
 
 **Resource updates.** A server that accepts resource subscriptions counts as offering push. Its event `<server>__resource.updated` carries `{"uri", "resource"}`: the URI exactly as `resources/list` shows it, and LocalRouter's name for the resource (`<server>__<name>`). An app watches one resource by passing `uri` as the event's argument (`events/stream`, `events/poll`, `events/subscribe`, or the `filter` of `EventPoll` / `EventWait`); LocalRouter then holds the upstream `resources/subscribe` for as long as some app reads it. Without a `uri`, the app reads the updates of every resource it is already subscribed to. An app that calls `resources/subscribe` itself still receives the native `notifications/resources/updated`, after the same permission as the event: Allow delivers it, Ask holds it for approval, Off drops it.
 
@@ -74,7 +74,7 @@ Each event type resolves to one of three actions, the most specific level winnin
 
 - **Allow** — the event is delivered and recorded in Monitor.
 - **Ask** — every individual event of that type is held for approval.
-- **Off** — the event type disappears for that client: it is absent from `events/list`, Channels and the fallback tools, and the upstream is not subscribed on that client's behalf. Turning a type off also ends its open streams, `EventWait` commands and webhook subscriptions.
+- **Off** — the event type disappears for that client: it is absent from `events/list`, Channels and the fallback tools, and the upstream is not subscribed on that client's behalf. Turning a type off, or denying it for the session, also ends its open streams, `EventWait` commands and webhook subscriptions.
 
 Three event types are LocalRouter's own names for push that has no MCP Events name: `channel.message` (Claude Code Channel messages), `resource.updated` (resource updates) and `channel.permission` (answers to relayed Claude Code permission prompts, below). They take the same permissions as any other event type of their server.
 

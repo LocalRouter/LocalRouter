@@ -725,10 +725,15 @@ impl McpGateway {
                 "Server {server_id} is not visible to this session"
             )));
         }
+        // A server takes no requests before it has answered its handshake
+        let ready = matches!(
+            state.server_init_status.get(server_id),
+            Some(InitStatus::Completed(_))
+        );
         state
             .transports
             .clone()
-            .filter(|transports| transports.is_running(server_id))
+            .filter(|transports| ready && transports.is_running(server_id))
             .ok_or_else(|| AppError::Mcp(format!("Server not running: {server_id}")))
     }
 
