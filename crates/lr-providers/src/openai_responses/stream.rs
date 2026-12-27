@@ -43,21 +43,36 @@ where
     let mut state = StreamState::new(provider_id, model_fallback);
     let mut buffer = String::new();
 
-    // Some compatible servers close immediately after their final data line.
-    // A final empty line flushes that frame without changing complete frames.
+    // `None` stands for the end of the stream.
     let lines = crate::sse_lines::lines(bytes_stream)
-        .chain(futures::stream::once(async { Ok(String::new()) }));
-    let stream = lines.flat_map(move |chunk_result| {
-        let events: Vec<AppResult<CompletionChunk>> = match chunk_result {
-            Ok(line) => {
+        .map(Some)
+        .chain(futures::stream::once(async { None }));
+    let stream = lines.flat_map(move |line| {
+        let events: Vec<AppResult<CompletionChunk>> = match line {
+            Some(Ok(line)) => {
                 buffer.push_str(&line);
                 buffer.push('\n');
                 drain_frames(&mut buffer, &mut state)
             }
-            Err(e) => {
+            Some(Err(e)) => {
+                state.ended = true;
                 vec![Err(AppError::Provider(
                     crate::http_client::format_stream_error(&e),
                 ))]
+            }
+            None => {
+                // Some compatible servers close immediately after their final
+                // data line. An empty line ends that frame.
+                buffer.push('\n');
+                let mut events = drain_frames(&mut buffer, &mut state);
+                if !state.ended {
+                    events.push(Err(AppError::ProviderUnavailable {
+                        status: 502,
+                        message: ENDED_EARLY.to_string(),
+                        retry_after_secs: None,
+                    }));
+                }
+                events
             }
         };
         futures::stream::iter(events)
@@ -134,11 +149,15 @@ fn drain_frames(buf: &mut String, state: &mut StreamState) -> Vec<AppResult<Comp
                 .get_or_insert_with(Default::default)
                 .insert(NATIVE_RESPONSES_SSE_EXT_KEY.to_string(), raw.clone());
         }
+        state.ended |= out.iter().any(Result::is_err);
         emitted.extend(out);
     }
 
     emitted
 }
+
+/// The error for a stream that stops without saying how the response ended.
+const ENDED_EARLY: &str = "The provider's stream ended before the response was complete";
 
 /// Key under which `responses_to_completion_chunks` stashes the raw
 /// Responses API SSE envelope JSON on each `CompletionChunk`'s
@@ -180,6 +199,8 @@ struct StreamState {
     tool_output_ids: HashMap<i64, String>,
     next_tool_index: u32,
     opening_emitted: bool,
+    /// The upstream completed the response, or an error was reported.
+    ended: bool,
 }
 
 impl StreamState {
@@ -193,6 +214,7 @@ impl StreamState {
             tool_output_ids: HashMap::new(),
             next_tool_index: 0,
             opening_emitted: false,
+            ended: false,
         }
     }
 
@@ -218,6 +240,10 @@ impl StreamState {
         env: ResponsesSseEnvelope,
         raw: &Value,
     ) -> Vec<AppResult<CompletionChunk>> {
+        self.ended |= matches!(
+            env.event_type.as_str(),
+            "response.completed" | "response.incomplete"
+        );
         // Map event by `type` discriminator. The long match below is
         // intentional — every branch matches one Responses-API event
         // we care about, all fallthrough to `ignore_other` so we
@@ -661,7 +687,8 @@ mod tests {
         let sse = concat!(
             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"é\"}\n\n",
             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"🌍\"}\r\n\r\n",
-            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"中\"}",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"中\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\"}}",
         );
         for cuts in crate::sse_lines::test_support::split_variants(sse) {
             let chunks: Vec<_> = responses_to_completion_chunks(
@@ -811,6 +838,9 @@ data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_tc\",\"output
         let sse = "event: response.output_text.delta\n\
 data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\",\"response_id\":\"resp_1\"}\n\
 \n\
+event: response.completed\n\
+data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\"}}\n\
+\n\
 ";
         let chunks: Vec<_> = collect_chunks(sse)
             .into_iter()
@@ -884,6 +914,8 @@ data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_u\",\"output\
         assert_eq!(ext["usage"]["completion_tokens"], 87);
     }
 
+    /// Translate some events of a response, without the error for a stream that
+    /// does not reach its end.
     fn translate_events(events: Vec<serde_json::Value>) -> Vec<AppResult<CompletionChunk>> {
         let wire = events
             .iter()
@@ -900,7 +932,13 @@ data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_u\",\"output\
             .build()
             .unwrap()
             .block_on(
-                responses_to_completion_chunks(bytes, "fixture".into(), "fixture".into()).collect(),
+                responses_to_completion_chunks(bytes, "fixture".into(), "fixture".into())
+                    .filter(|chunk| {
+                        futures::future::ready(!matches!(chunk, Err(AppError::ProviderUnavailable {
+                            message, ..
+                        }) if message == ENDED_EARLY))
+                    })
+                    .collect(),
             )
     }
 
@@ -1205,6 +1243,31 @@ data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"output\":[]}
             assert_eq!(last.choices[0].finish_reason.as_deref(), Some(expected));
             assert_eq!(last.usage.as_ref().unwrap().completion_tokens, 9);
         }
+    }
+
+    #[tokio::test]
+    async fn a_stream_without_an_end_is_an_error() {
+        let read = |frames: &'static str| async move {
+            let bytes = futures::stream::iter([Ok::<_, reqwest::Error>(frames)]);
+            responses_to_completion_chunks(bytes, "openai".into(), "m".into())
+                .collect::<Vec<_>>()
+                .await
+        };
+        let text = r#"data: {"type":"response.output_text.delta","delta":"Half"}"#;
+        let cut: &'static str = Box::leak(format!("{text}\n\n").into_boxed_str());
+        let out = read(cut).await;
+        assert_eq!(out.len(), 2);
+        assert!(matches!(
+            out.last().unwrap(),
+            Err(AppError::ProviderUnavailable { status: 502, .. })
+        ));
+        // No second error after the upstream's own.
+        let out = read(
+            "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"broke\"}}}\n\n",
+        )
+        .await;
+        assert_eq!(out.len(), 1);
+        assert!(out[0].is_err());
     }
 
     #[test]

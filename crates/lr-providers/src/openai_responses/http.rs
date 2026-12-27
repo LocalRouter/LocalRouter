@@ -126,3 +126,38 @@ pub async fn stream_response(
         model,
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_failed_response_is_an_error() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/responses"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "r", "status": "failed", "output": [],
+                    "error": {"code": "server_error", "message": "broke"},
+                })),
+            )
+            .mount(&server)
+            .await;
+        let request = super::super::translate_completion_request(
+            &crate::CompletionRequest::new("m", vec![]),
+            false,
+        );
+        let error = create_response_raw(
+            &crate::http_client::default_client(),
+            &server.uri(),
+            "token",
+            request,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            AppError::ProviderUnavailable { message, .. } if message == "broke"
+        ));
+    }
+}
