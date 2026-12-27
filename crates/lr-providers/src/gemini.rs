@@ -4,10 +4,12 @@
 
 use async_trait::async_trait;
 use chrono::Utc;
-use futures::{Stream, StreamExt};
+use futures::Stream;
 use reqwest_middleware::ClientWithMiddleware;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 use tracing::{debug, error, warn};
 
@@ -15,6 +17,10 @@ use super::{
     Capability, ChatMessage, ChunkChoice, ChunkDelta, CompletionChoice, CompletionChunk,
     CompletionRequest, CompletionResponse, FunctionCall, HealthStatus, ModelInfo, ModelProvider,
     PricingInfo, ProviderHealth, TokenUsage, ToolCall,
+};
+use crate::chat_translate::{
+    is_system, offers_tools, parse_lines, pieces, system_text, with_instruction, JsonOutput, Piece,
+    StreamParser,
 };
 use crate::openai_compatible::stream_usage;
 use lr_types::{AppError, AppResult};
@@ -43,6 +49,65 @@ pub struct GeminiProvider {
     client: ClientWithMiddleware,
     api_key: String,
     base_url: String,
+    calls: Arc<Mutex<RememberedCalls>>,
+}
+
+/// What Gemini sent along with its latest function calls. It wants that back
+/// with the results, and a chat client returns only the call id.
+#[derive(Default)]
+struct RememberedCalls {
+    by_id: HashMap<String, RememberedCall>,
+    oldest_first: VecDeque<String>,
+}
+
+#[derive(Clone, Default)]
+struct RememberedCall {
+    /// Gemini's own id for the call, if it gave one.
+    gemini_id: Option<String>,
+    thought_signature: Option<String>,
+}
+
+impl RememberedCalls {
+    const LIMIT: usize = 2000;
+
+    fn add(&mut self, id: String, call: RememberedCall) {
+        if self.oldest_first.len() == Self::LIMIT {
+            if let Some(oldest) = self.oldest_first.pop_front() {
+                self.by_id.remove(&oldest);
+            }
+        }
+        self.oldest_first.push_back(id.clone());
+        self.by_id.insert(id, call);
+    }
+
+    fn get(&self, id: &str) -> RememberedCall {
+        self.by_id.get(id).cloned().unwrap_or_default()
+    }
+}
+
+/// Stands in for a signature LocalRouter does not have, such as after a
+/// restart or when another model made the call
+/// (ai.google.dev/gemini-api/docs/thought-signatures).
+const NO_SIGNATURE: &str = "skip_thought_signature_validator";
+
+/// Whether the model is Gemini 3 or newer. Those refuse a function call
+/// without its thought signature, take JSON output together with tools, and
+/// take images in function results. A name without a version, such as
+/// `gemini-flash-latest`, is that of the newest model.
+fn is_gemini_3_or_newer(model: &str) -> bool {
+    gemini_version(model).is_some_and(|rest| {
+        let major: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        major.parse::<u32>().map_or(true, |major| major >= 3)
+    })
+}
+
+/// What follows `gemini-` in the name of a Gemini model. `None` for the other
+/// models of the API, such as Gemma.
+fn gemini_version(model: &str) -> Option<&str> {
+    model
+        .strip_prefix("models/")
+        .unwrap_or(model)
+        .strip_prefix("gemini-")
 }
 
 /// Most requests `batchEmbedContents` accepts in one call.
@@ -127,6 +192,7 @@ impl GeminiProvider {
             client: crate::http_client::default_client(),
             api_key,
             base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
+            calls: Arc::default(),
         }
     }
 
@@ -136,6 +202,7 @@ impl GeminiProvider {
             client: crate::http_client::default_client(),
             api_key,
             base_url,
+            calls: Arc::default(),
         }
     }
 
@@ -155,101 +222,241 @@ impl GeminiProvider {
         Ok(Self::new(api_key))
     }
 
-    /// Convert OpenAI messages to Gemini format, returning (system_instruction, contents)
+    fn remembered(&self, call_id: &str) -> RememberedCall {
+        self.calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(call_id)
+    }
+
+    /// Convert OpenAI messages to Gemini's contents, without the system
+    /// messages, which have a field of their own.
     fn convert_messages_to_gemini(
         &self,
+        model: &str,
         messages: &[ChatMessage],
-    ) -> (Option<GeminiContent>, Vec<GeminiContent>) {
-        let mut gemini_contents = Vec::new();
-        let mut system_instruction = None;
+    ) -> AppResult<Vec<GeminiContent>> {
+        let gemini_3 = is_gemini_3_or_newer(model);
+        let mut contents = Vec::new();
+        // Ids and names of the calls that tool messages answer.
+        let mut calls: Vec<(&str, &str)> = Vec::new();
+        let mut messages = messages.iter().filter(|msg| !is_system(msg)).peekable();
 
-        for msg in messages {
+        while let Some(msg) = messages.next() {
             match msg.role.as_str() {
-                "system" => {
-                    // Use Gemini's systemInstruction field
-                    system_instruction = Some(GeminiContent {
-                        role: "user".to_string(),
-                        parts: vec![GeminiPart::Text {
-                            text: msg.content.as_text(),
-                        }],
-                    });
-                }
                 "tool" => {
-                    // Tool response message - convert to user role with FunctionResponse
-                    if let Some(_tool_call_id) = &msg.tool_call_id {
-                        let tool_name = msg.name.clone().unwrap_or_else(|| "unknown".to_string());
-                        let response_data: serde_json::Value = serde_json::from_str(
-                            &msg.content.as_text(),
-                        )
-                        .unwrap_or_else(|_| serde_json::json!({"result": msg.content.as_text()}));
-
-                        gemini_contents.push(GeminiContent {
-                            role: "user".to_string(),
-                            parts: vec![GeminiPart::FunctionResponse {
-                                function_response: GeminiFunctionResponse {
-                                    name: tool_name,
-                                    response: response_data,
-                                },
-                            }],
-                        });
+                    // The results of parallel calls are one turn, in the
+                    // order of the calls.
+                    let mut results = vec![self.function_response(gemini_3, &calls, msg)?];
+                    while let Some(msg) = messages.next_if(|msg| msg.role == "tool") {
+                        results.push(self.function_response(gemini_3, &calls, msg)?);
                     }
+                    results.sort_by_key(|result| result.position);
+                    let (responses, images): (Vec<_>, Vec<_>) = results
+                        .into_iter()
+                        .map(|result| (result.response, result.images))
+                        .unzip();
+                    contents.push(GeminiContent {
+                        role: Some("user".to_string()),
+                        parts: responses
+                            .into_iter()
+                            .chain(images.into_iter().flatten())
+                            .collect(),
+                    });
                 }
                 "assistant" => {
-                    // Check if this assistant message has tool calls
-                    if let Some(tool_calls) = &msg.tool_calls {
-                        let mut parts = Vec::new();
-
-                        let text_content = msg.content.as_text();
-                        if !text_content.is_empty() {
-                            parts.push(GeminiPart::Text { text: text_content });
-                        }
-
-                        for tool_call in tool_calls {
-                            let args: serde_json::Value =
-                                serde_json::from_str(&tool_call.function.arguments)
-                                    .unwrap_or(serde_json::json!({}));
-
-                            parts.push(GeminiPart::FunctionCall {
-                                function_call: GeminiFunctionCall {
-                                    name: tool_call.function.name.clone(),
-                                    args,
-                                },
-                            });
-                        }
-
-                        gemini_contents.push(GeminiContent {
-                            role: "model".to_string(),
-                            parts,
-                        });
-                    } else {
-                        gemini_contents.push(GeminiContent {
-                            role: "model".to_string(),
-                            parts: vec![GeminiPart::Text {
-                                text: msg.content.as_text(),
-                            }],
+                    let tool_calls = msg.tool_calls.as_deref().unwrap_or_default();
+                    let mut parts = message_parts(&msg.content)?;
+                    if !tool_calls.is_empty() {
+                        parts.retain(|part| part.text.as_deref() != Some(""));
+                        calls = tool_calls
+                            .iter()
+                            .map(|call| (call.id.as_str(), call.function.name.as_str()))
+                            .collect();
+                    }
+                    for (index, tool_call) in tool_calls.iter().enumerate() {
+                        let remembered = self.remembered(&tool_call.id);
+                        parts.push(GeminiPart {
+                            function_call: Some(GeminiFunctionCall {
+                                id: remembered.gemini_id,
+                                name: tool_call.function.name.clone(),
+                                args: serde_json::from_str(&tool_call.function.arguments)
+                                    .ok()
+                                    .filter(serde_json::Value::is_object)
+                                    .unwrap_or_else(|| serde_json::json!({})),
+                            }),
+                            // Of parallel calls only the first has one.
+                            thought_signature: remembered.thought_signature.or_else(|| {
+                                (gemini_3 && index == 0).then(|| NO_SIGNATURE.to_string())
+                            }),
+                            ..GeminiPart::default()
                         });
                     }
-                }
-                "user" => {
-                    gemini_contents.push(GeminiContent {
-                        role: "user".to_string(),
-                        parts: vec![GeminiPart::Text {
-                            text: msg.content.as_text(),
-                        }],
+                    contents.push(GeminiContent {
+                        role: Some("model".to_string()),
+                        parts,
                     });
                 }
-                _ => {
-                    gemini_contents.push(GeminiContent {
-                        role: "user".to_string(),
-                        parts: vec![GeminiPart::Text {
-                            text: msg.content.as_text(),
-                        }],
-                    });
-                }
+                _ => contents.push(GeminiContent {
+                    role: Some("user".to_string()),
+                    parts: message_parts(&msg.content)?,
+                }),
             }
         }
 
-        (system_instruction, gemini_contents)
+        Ok(contents)
+    }
+
+    /// The result of one of `calls`. Gemini matches results by function name,
+    /// which a tool message does not have to have.
+    fn function_response(
+        &self,
+        gemini_3: bool,
+        calls: &[(&str, &str)],
+        msg: &ChatMessage,
+    ) -> AppResult<FunctionResult> {
+        let call_id = msg.tool_call_id.as_deref().ok_or_else(|| {
+            AppError::InvalidParams("Tool message missing tool_call_id".to_string())
+        })?;
+        let position = calls.iter().position(|(id, _)| *id == call_id);
+        let name = position
+            .map(|position| calls[position].1)
+            .or(msg.name.as_deref())
+            .unwrap_or("unknown");
+        let text = msg.content.as_text();
+        let response = match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(value) if value.is_object() => value,
+            Ok(value) => serde_json::json!({ "result": value }),
+            Err(_) => serde_json::json!({ "result": text }),
+        };
+        let mut images: Vec<GeminiPart> = message_parts(&msg.content)?
+            .into_iter()
+            .filter(|part| part.inline_data.is_some())
+            .collect();
+        // Gemini 3 takes the images of a result inside it, older models only
+        // next to the results.
+        let nested = if gemini_3 && !images.is_empty() {
+            Some(std::mem::take(&mut images))
+        } else {
+            None
+        };
+        Ok(FunctionResult {
+            position: position.unwrap_or(usize::MAX),
+            response: GeminiPart {
+                function_response: Some(GeminiFunctionResponse {
+                    id: self.remembered(call_id).gemini_id,
+                    name: name.to_string(),
+                    response,
+                    parts: nested,
+                }),
+                ..GeminiPart::default()
+            },
+            images,
+        })
+    }
+
+    /// The body for `generateContent` and `streamGenerateContent`.
+    fn chat_request(&self, request: &CompletionRequest) -> AppResult<GeminiRequest> {
+        let mut system = system_text(&request.messages, "Gemini")?;
+
+        // Before Gemini 3, JSON output cannot be set together with tools, and
+        // the API's other models do not have the setting.
+        let mut output = JsonOutput::of(request.response_format.as_ref());
+        if let Some(json) = output {
+            let native = is_gemini_3_or_newer(&request.model)
+                || (gemini_version(&request.model).is_some() && !offers_tools(request));
+            if !native {
+                system = Some(with_instruction(system, &json.instruction()));
+                output = None;
+            }
+        }
+
+        let tools = request
+            .tools
+            .as_ref()
+            .filter(|tools| !tools.is_empty())
+            .map(|tools| {
+                vec![GeminiTool {
+                    function_declarations: tools
+                        .iter()
+                        .map(|t| GeminiFunctionDeclaration {
+                            name: t.function.name.clone(),
+                            description: t.function.description.clone().unwrap_or_default(),
+                            parameters_json_schema: json_schema(&t.function.parameters),
+                        })
+                        .collect(),
+                }]
+            });
+
+        let tool_config = request.tool_choice.as_ref().map(|tc| {
+            let (mode, names) = match tc {
+                super::ToolChoice::Auto(s) => match s.as_str() {
+                    "none" => ("NONE".to_string(), None),
+                    "required" => ("ANY".to_string(), None),
+                    _ => ("AUTO".to_string(), None),
+                },
+                super::ToolChoice::Specific { function, .. } => {
+                    ("ANY".to_string(), Some(vec![function.name.clone()]))
+                }
+            };
+            GeminiToolConfig {
+                function_calling_config: GeminiFunctionCallingConfig {
+                    mode,
+                    allowed_function_names: names,
+                },
+            }
+        });
+
+        Ok(GeminiRequest {
+            contents: self.convert_messages_to_gemini(&request.model, &request.messages)?,
+            system_instruction: system.map(|text| GeminiContent {
+                role: Some("user".to_string()),
+                parts: vec![GeminiPart::text(text)],
+            }),
+            generation_config: Some(GeminiGenerationConfig {
+                temperature: request.temperature,
+                max_output_tokens: request.max_tokens,
+                top_p: request.top_p,
+                top_k: request.top_k,
+                stop_sequences: request.stop.clone(),
+                seed: request.seed,
+                response_mime_type: output.map(|_| "application/json"),
+                response_json_schema: match output {
+                    Some(JsonOutput::Schema(schema)) => json_schema(schema),
+                    _ => None,
+                },
+            }),
+            tools,
+            tool_config,
+        })
+    }
+
+    /// Send a chat request to `method` and return the successful response.
+    async fn send_chat(
+        &self,
+        request: &CompletionRequest,
+        method: &str,
+    ) -> AppResult<reqwest::Response> {
+        let model = request
+            .model
+            .strip_prefix("models/")
+            .unwrap_or(&request.model);
+        let url = format!("{}/models/{model}:{method}", self.base_url);
+        debug!("Sending chat request to Gemini: {url}");
+
+        let response = self
+            .client
+            .post(&url)
+            .header(API_KEY_HEADER, &self.api_key)
+            .json(&self.chat_request(request)?)
+            .send()
+            .await
+            .map_err(|e| crate::http_client::transport_error("Gemini request failed", e))?;
+
+        if !response.status().is_success() {
+            return Err(crate::http_client::provider_error("Gemini", response).await);
+        }
+        Ok(response)
     }
 
     /// Get model pricing information
@@ -472,137 +679,36 @@ impl ModelProvider for GeminiProvider {
         Ok(self.get_model_pricing(model))
     }
 
+    fn enforces_json(&self) -> bool {
+        true
+    }
+
     async fn complete(&self, request: CompletionRequest) -> AppResult<CompletionResponse> {
-        let model_name = if request.model.starts_with("models/") {
-            request.model.clone()
-        } else {
-            format!("models/{}", request.model)
-        };
-
-        let url = format!("{}/{}:generateContent", self.base_url, model_name);
-        debug!("Sending completion request to Gemini: {}", url);
-
-        let (system_instruction, gemini_contents) =
-            self.convert_messages_to_gemini(&request.messages);
-
-        // Convert tools from OpenAI format to Gemini format
-        let tools = request.tools.as_ref().map(|openai_tools| {
-            vec![GeminiTool {
-                function_declarations: openai_tools
-                    .iter()
-                    .map(|t| GeminiFunctionDeclaration {
-                        name: t.function.name.clone(),
-                        description: t.function.description.clone().unwrap_or_default(),
-                        parameters: t.function.parameters.clone(),
-                    })
-                    .collect(),
-            }]
-        });
-
-        // Convert tool_choice to Gemini toolConfig
-        let tool_config = request.tool_choice.as_ref().map(|tc| {
-            let (mode, names) = match tc {
-                super::ToolChoice::Auto(s) => match s.as_str() {
-                    "none" => ("NONE".to_string(), None),
-                    "required" => ("ANY".to_string(), None),
-                    _ => ("AUTO".to_string(), None),
-                },
-                super::ToolChoice::Specific { function, .. } => {
-                    ("ANY".to_string(), Some(vec![function.name.clone()]))
-                }
-            };
-            GeminiToolConfig {
-                function_calling_config: GeminiFunctionCallingConfig {
-                    mode,
-                    allowed_function_names: names,
-                },
-            }
-        });
-
-        let gemini_request = GeminiRequest {
-            contents: gemini_contents,
-            system_instruction,
-            generation_config: Some(GeminiGenerationConfig {
-                temperature: request.temperature,
-                max_output_tokens: request.max_tokens,
-                top_p: request.top_p,
-                top_k: request.top_k,
-                stop_sequences: request.stop.clone(),
-                seed: request.seed,
-            }),
-            tools,
-            tool_config,
-        };
-
-        let response = self
-            .client
-            .post(&url)
-            .header(API_KEY_HEADER, &self.api_key)
-            .json(&gemini_request)
-            .send()
-            .await
-            .map_err(|e| crate::http_client::transport_error("Gemini request failed", e))?;
-
-        if !response.status().is_success() {
-            return Err(crate::http_client::provider_error("Gemini", response).await);
-        }
-
-        let gemini_response: GeminiResponse = response
+        let response: GeminiResponse = self
+            .send_chat(&request, "generateContent")
+            .await?
             .json()
             .await
             .map_err(|e| AppError::Provider(format!("Failed to parse Gemini response: {}", e)))?;
 
-        // Convert Gemini response to OpenAI format
-        if gemini_response.candidates.is_empty() {
-            return Err(AppError::Provider(
-                "No candidates in Gemini response".to_string(),
-            ));
-        }
+        let usage = response
+            .usage_metadata
+            .as_ref()
+            .map(GeminiUsageMetadata::to_token_usage)
+            .unwrap_or(TokenUsage {
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                total_tokens: 0,
+                prompt_tokens_details: None,
+                completion_tokens_details: None,
+            });
+        let mut answer = GeminiAnswer::new(self.calls.clone());
+        let part = answer
+            .read(response)?
+            .ok_or_else(|| AppError::Provider("No candidates in Gemini response".to_string()))?;
 
-        let candidate = &gemini_response.candidates[0];
-
-        // Extract text content
-        let content = candidate
-            .content
-            .parts
-            .iter()
-            .filter_map(|p| match p {
-                GeminiPart::Text { text } => Some(text.clone()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("");
-
-        // Extract function calls (tool calls)
-        let mut tool_calls = Vec::new();
-        for (idx, part) in candidate.content.parts.iter().enumerate() {
-            if let GeminiPart::FunctionCall { function_call } = part {
-                tool_calls.push(ToolCall {
-                    id: format!("call_gemini_{}", idx),
-                    tool_type: "function".to_string(),
-                    function: FunctionCall {
-                        name: function_call.name.clone(),
-                        arguments: serde_json::to_string(&function_call.args).unwrap_or_default(),
-                    },
-                });
-            }
-        }
-
-        // Determine finish reason
-        let finish_reason = if !tool_calls.is_empty() {
-            "tool_calls"
-        } else {
-            match candidate.finish_reason.as_deref() {
-                Some("STOP") => "stop",
-                Some("MAX_TOKENS") => "length",
-                Some("SAFETY") => "content_filter",
-                _ => "stop",
-            }
-        };
-
-        let usage = gemini_response.usage_metadata.as_ref();
-
-        let completion_response = CompletionResponse {
+        debug!("Completion successful, tokens: {}", usage.total_tokens);
+        Ok(CompletionResponse {
             id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
             object: "chat.completion".to_string(),
             created: Utc::now().timestamp(),
@@ -610,266 +716,48 @@ impl ModelProvider for GeminiProvider {
             provider: self.name().to_string(),
             choices: vec![CompletionChoice {
                 index: 0,
+                finish_reason: Some(
+                    part.finish_reason
+                        .unwrap_or_else(|| answer.finish_reason("STOP"))
+                        .to_string(),
+                ),
                 message: ChatMessage {
                     annotations: None,
                     role: "assistant".to_string(),
-                    content: super::ChatMessageContent::Text(content),
-                    tool_calls: if tool_calls.is_empty() {
-                        None
-                    } else {
-                        Some(tool_calls)
-                    },
+                    content: super::ChatMessageContent::Text(part.text),
+                    tool_calls: (!part.tool_calls.is_empty()).then_some(part.tool_calls),
                     tool_call_id: None,
                     name: None,
-                    reasoning_content: None,
+                    reasoning_content: (!part.reasoning.is_empty()).then_some(part.reasoning),
                 },
-                finish_reason: Some(finish_reason.to_string()),
                 logprobs: None, // Gemini does not support logprobs
             }],
-            usage: usage
-                .map(GeminiUsageMetadata::to_token_usage)
-                .unwrap_or(TokenUsage {
-                    prompt_tokens: 0,
-                    completion_tokens: 0,
-                    total_tokens: 0,
-                    prompt_tokens_details: None,
-                    completion_tokens_details: None,
-                }),
+            usage,
             system_fingerprint: None,
             service_tier: None,
             extensions: None,
             routellm_win_rate: None,
             request_usage_entries: None,
-        };
-
-        debug!(
-            "Completion successful, tokens: {}",
-            completion_response.usage.total_tokens
-        );
-        Ok(completion_response)
+        })
     }
 
     async fn stream_complete(
         &self,
         request: CompletionRequest,
     ) -> AppResult<Pin<Box<dyn Stream<Item = AppResult<CompletionChunk>> + Send>>> {
-        let model_name = if request.model.starts_with("models/") {
-            request.model.clone()
-        } else {
-            format!("models/{}", request.model)
-        };
-
-        let url = format!(
-            "{}/{}:streamGenerateContent?alt=sse",
-            self.base_url, model_name
-        );
-        debug!("Sending streaming completion request to Gemini: {}", url);
-
-        let (system_instruction, gemini_contents) =
-            self.convert_messages_to_gemini(&request.messages);
-
-        // Convert tools from OpenAI format to Gemini format
-        let tools = request.tools.as_ref().map(|openai_tools| {
-            vec![GeminiTool {
-                function_declarations: openai_tools
-                    .iter()
-                    .map(|t| GeminiFunctionDeclaration {
-                        name: t.function.name.clone(),
-                        description: t.function.description.clone().unwrap_or_default(),
-                        parameters: t.function.parameters.clone(),
-                    })
-                    .collect(),
-            }]
-        });
-
-        // Convert tool_choice to Gemini toolConfig
-        let tool_config = request.tool_choice.as_ref().map(|tc| {
-            let (mode, names) = match tc {
-                super::ToolChoice::Auto(s) => match s.as_str() {
-                    "none" => ("NONE".to_string(), None),
-                    "required" => ("ANY".to_string(), None),
-                    _ => ("AUTO".to_string(), None),
-                },
-                super::ToolChoice::Specific { function, .. } => {
-                    ("ANY".to_string(), Some(vec![function.name.clone()]))
-                }
-            };
-            GeminiToolConfig {
-                function_calling_config: GeminiFunctionCallingConfig {
-                    mode,
-                    allowed_function_names: names,
-                },
-            }
-        });
-
-        let gemini_request = GeminiRequest {
-            contents: gemini_contents,
-            system_instruction,
-            generation_config: Some(GeminiGenerationConfig {
-                temperature: request.temperature,
-                max_output_tokens: request.max_tokens,
-                top_p: request.top_p,
-                top_k: request.top_k,
-                stop_sequences: request.stop.clone(),
-                seed: request.seed,
-            }),
-            tools,
-            tool_config,
-        };
-
         let response = self
-            .client
-            .post(&url)
-            .header(API_KEY_HEADER, &self.api_key)
-            .json(&gemini_request)
-            .send()
-            .await
-            .map_err(|e| {
-                crate::http_client::transport_error("Gemini streaming request failed", e)
-            })?;
-
-        if !response.status().is_success() {
-            return Err(crate::http_client::provider_error("Gemini", response).await);
-        }
-
-        let model = request.model.clone();
-        let stream = crate::sse_lines::line_batches(response.bytes_stream());
-
-        let converted_stream = stream.flat_map(move |result| {
-            let model = model.clone();
-
-            let chunks: Vec<AppResult<CompletionChunk>> = match result {
-                Ok(lines) => {
-                    let mut parsed_chunks = Vec::new();
-
-                    for line in lines {
-                        if line.trim().is_empty() {
-                            continue;
-                        }
-
-                        if let Some(json_str) = line.strip_prefix("data: ") {
-                            if json_str.trim() == "[DONE]" {
-                                continue;
-                            }
-
-                            match serde_json::from_str::<GeminiResponse>(json_str) {
-                                Ok(gemini_chunk) => {
-                                    // Every chunk repeats `usageMetadata` with
-                                    // running totals; `usage_once_at_end`
-                                    // keeps the last one.
-                                    let usage = gemini_chunk
-                                        .usage_metadata
-                                        .as_ref()
-                                        .map(GeminiUsageMetadata::to_token_usage);
-
-                                    if gemini_chunk.candidates.is_empty() {
-                                        if usage.is_some() {
-                                            parsed_chunks.push(Ok(CompletionChunk {
-                                                id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
-                                                object: "chat.completion.chunk".to_string(),
-                                                created: Utc::now().timestamp(),
-                                                model: model.clone(),
-                                                choices: vec![],
-                                                extensions: None,
-                                                usage,
-                                                provider: None,
-                                            }));
-                                        }
-                                        continue;
-                                    }
-
-                                    let candidate = &gemini_chunk.candidates[0];
-
-                                    let content = candidate
-                                        .content
-                                        .parts
-                                        .iter()
-                                        .filter_map(|p| match p {
-                                            GeminiPart::Text { text } => Some(text.clone()),
-                                            _ => None,
-                                        })
-                                        .collect::<Vec<_>>()
-                                        .join("");
-
-                                    let mut tool_call_deltas = Vec::new();
-                                    for (idx, part) in candidate.content.parts.iter().enumerate() {
-                                        if let GeminiPart::FunctionCall { function_call } = part {
-                                            tool_call_deltas.push(super::ToolCallDelta {
-                                                index: idx as u32,
-                                                id: Some(format!("call_gemini_{}", idx)),
-                                                tool_type: Some("function".to_string()),
-                                                function: Some(super::FunctionCallDelta {
-                                                    name: Some(function_call.name.clone()),
-                                                    arguments: Some(
-                                                        serde_json::to_string(&function_call.args)
-                                                            .unwrap_or_default(),
-                                                    ),
-                                                }),
-                                            });
-                                        }
-                                    }
-
-                                    let has_tool_calls = !tool_call_deltas.is_empty();
-                                    let finish_reason = if has_tool_calls
-                                        && candidate.finish_reason.is_some()
-                                    {
-                                        Some("tool_calls".to_string())
-                                    } else {
-                                        match candidate.finish_reason.as_deref() {
-                                            Some("STOP") => Some("stop".to_string()),
-                                            Some("MAX_TOKENS") => Some("length".to_string()),
-                                            Some("SAFETY") => Some("content_filter".to_string()),
-                                            _ => None,
-                                        }
-                                    };
-
-                                    parsed_chunks.push(Ok(CompletionChunk {
-                                        id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
-                                        object: "chat.completion.chunk".to_string(),
-                                        created: Utc::now().timestamp(),
-                                        model: model.clone(),
-                                        choices: vec![ChunkChoice {
-                                            index: 0,
-                                            delta: ChunkDelta {
-                                                annotations: None,
-                                                role: Some("assistant".to_string()),
-                                                content: if !content.is_empty() {
-                                                    Some(content)
-                                                } else {
-                                                    None
-                                                },
-                                                tool_calls: if tool_call_deltas.is_empty() {
-                                                    None
-                                                } else {
-                                                    Some(tool_call_deltas)
-                                                },
-                                                reasoning_content: None,
-                                            },
-                                            finish_reason,
-                                        }],
-                                        extensions: None,
-                                        usage,
-                                        provider: None,
-                                    }));
-                                }
-                                Err(e) => {
-                                    error!("Failed to parse Gemini stream chunk: {}", e);
-                                }
-                            }
-                        }
-                    }
-
-                    parsed_chunks
-                }
-                Err(e) => vec![Err(AppError::Provider(
-                    crate::http_client::format_stream_error(&e),
-                ))],
-            };
-
-            futures::stream::iter(chunks)
-        });
-
-        Ok(stream_usage::usage_once_at_end(converted_stream))
+            .send_chat(&request, "streamGenerateContent?alt=sse")
+            .await?;
+        let parser = GeminiStreamParser {
+            id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
+            model: request.model,
+            answer: GeminiAnswer::new(self.calls.clone()),
+            next_tool_index: 0,
+        };
+        let lines = crate::sse_lines::line_batches(response.bytes_stream());
+        // Every chunk repeats `usageMetadata` with running totals;
+        // `usage_once_at_end` keeps the last one.
+        Ok(stream_usage::usage_once_at_end(parse_lines(lines, parser)))
     }
 
     fn supports_feature(&self, feature: &str) -> bool {
@@ -1128,7 +1016,7 @@ struct GeminiModel {
     output_token_limit: Option<u32>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize)]
 struct GeminiRequest {
     contents: Vec<GeminiContent>,
     #[serde(rename = "systemInstruction", skip_serializing_if = "Option::is_none")]
@@ -1170,46 +1058,124 @@ struct GeminiTool {
 struct GeminiFunctionDeclaration {
     name: String,
     description: String,
-    parameters: serde_json::Value,
+    /// Takes JSON Schema as clients and MCP servers write it; `parameters`
+    /// takes only OpenAPI's part of it and refuses the rest.
+    #[serde(
+        rename = "parametersJsonSchema",
+        skip_serializing_if = "Option::is_none"
+    )]
+    parameters_json_schema: Option<serde_json::Value>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct GeminiContent {
-    role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    role: Option<String>,
+    /// Absent when an answer ended without any.
+    #[serde(default)]
     parts: Vec<GeminiPart>,
 }
 
+/// One of its fields has the content; parts of other kinds have none of them.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct GeminiPart {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inline_data: Option<GeminiBlob>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    function_call: Option<GeminiFunctionCall>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    function_response: Option<GeminiFunctionResponse>,
+    /// The text is a summary of the model's thinking.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thought: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thought_signature: Option<String>,
+}
+
+impl GeminiPart {
+    fn text(text: String) -> Self {
+        Self {
+            text: Some(text),
+            ..Self::default()
+        }
+    }
+}
+
+/// The parts of a message in order: at least one, as Gemini requires.
+fn message_parts(content: &super::ChatMessageContent) -> AppResult<Vec<GeminiPart>> {
+    if !content.has_images() {
+        return Ok(vec![GeminiPart::text(content.as_text())]);
+    }
+    pieces(content)?
+        .into_iter()
+        .map(|piece| {
+            Ok(match piece {
+                Piece::Text(text) => GeminiPart::text(text.to_string()),
+                Piece::Image(image) => {
+                    let (mime_type, data) = image.inline("Gemini")?;
+                    GeminiPart {
+                        inline_data: Some(GeminiBlob {
+                            mime_type,
+                            data: data.to_string(),
+                        }),
+                        ..GeminiPart::default()
+                    }
+                }
+            })
+        })
+        .collect()
+}
+
+/// A result ready to be put among those of the same turn.
+struct FunctionResult {
+    /// Of its call among the calls of the turn before.
+    position: usize,
+    response: GeminiPart,
+    images: Vec<GeminiPart>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(untagged)]
-enum GeminiPart {
-    Text {
-        text: String,
-    },
-    FunctionCall {
-        #[serde(rename = "functionCall")]
-        function_call: GeminiFunctionCall,
-    },
-    FunctionResponse {
-        #[serde(rename = "functionResponse")]
-        function_response: GeminiFunctionResponse,
-    },
+#[serde(rename_all = "camelCase")]
+struct GeminiBlob {
+    mime_type: String,
+    data: String,
 }
 
 /// Gemini function call (from model)
 #[derive(Debug, Serialize, Deserialize)]
 struct GeminiFunctionCall {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
     name: String,
+    /// Absent when the function takes no arguments.
+    #[serde(default)]
     args: serde_json::Value,
 }
 
 /// Gemini function response (from user)
 #[derive(Debug, Serialize, Deserialize)]
 struct GeminiFunctionResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
     name: String,
+    /// Always an object.
     response: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parts: Option<Vec<GeminiPart>>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+/// A schema for one of Gemini's JSON Schema fields. An empty one says
+/// nothing, and is left out.
+fn json_schema(schema: &serde_json::Value) -> Option<serde_json::Value> {
+    let mut schema = schema.as_object()?.clone();
+    schema.remove("$schema");
+    (!schema.is_empty()).then_some(serde_json::Value::Object(schema))
+}
+
+#[derive(Debug, Serialize)]
 struct GeminiGenerationConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
@@ -1223,6 +1189,10 @@ struct GeminiGenerationConfig {
     stop_sequences: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     seed: Option<i64>,
+    #[serde(rename = "responseMimeType", skip_serializing_if = "Option::is_none")]
+    response_mime_type: Option<&'static str>,
+    #[serde(rename = "responseJsonSchema", skip_serializing_if = "Option::is_none")]
+    response_json_schema: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1232,13 +1202,240 @@ struct GeminiResponse {
     candidates: Vec<GeminiCandidate>,
     #[serde(rename = "usageMetadata")]
     usage_metadata: Option<GeminiUsageMetadata>,
+    #[serde(rename = "promptFeedback", default)]
+    prompt_feedback: Option<GeminiPromptFeedback>,
+    /// Set when a stream that has started fails.
+    #[serde(default)]
+    error: Option<GeminiError>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct GeminiPromptFeedback {
+    /// Why Gemini refused the prompt. There is no candidate then.
+    #[serde(rename = "blockReason", default)]
+    block_reason: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct GeminiError {
+    #[serde(default)]
+    code: u16,
+    #[serde(default)]
+    message: String,
+}
+
+impl GeminiError {
+    fn into_app_error(self) -> AppError {
+        let message = format!("Gemini stream error ({}): {}", self.code, self.message);
+        match self.code {
+            429 => AppError::RateLimitExceeded,
+            status @ 400..=499 => AppError::ProviderStatus { status, message },
+            status => AppError::ProviderUnavailable {
+                status: if status == 0 { 500 } else { status },
+                message,
+                retry_after_secs: None,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 struct GeminiCandidate {
+    /// Absent when an answer was stopped before it had any.
+    #[serde(default)]
     content: GeminiContent,
     #[serde(rename = "finishReason")]
     finish_reason: Option<String>,
+}
+
+/// Reads an answer, whole or in the pieces a stream sends.
+struct GeminiAnswer {
+    calls: Arc<Mutex<RememberedCalls>>,
+    called_tools: bool,
+}
+
+/// What one piece of an answer adds to it.
+struct AnswerPart {
+    text: String,
+    reasoning: String,
+    tool_calls: Vec<ToolCall>,
+    /// OpenAI's, once the answer has ended.
+    finish_reason: Option<&'static str>,
+}
+
+impl GeminiAnswer {
+    fn new(calls: Arc<Mutex<RememberedCalls>>) -> Self {
+        Self {
+            calls,
+            called_tools: false,
+        }
+    }
+
+    fn finish_reason(&self, reason: &str) -> &'static str {
+        let reason = match reason {
+            "MAX_TOKENS" => "length",
+            "SAFETY"
+            | "RECITATION"
+            | "PROHIBITED_CONTENT"
+            | "BLOCKLIST"
+            | "SPII"
+            | "IMAGE_SAFETY"
+            | "IMAGE_PROHIBITED_CONTENT"
+            | "IMAGE_RECITATION" => "content_filter",
+            _ => "stop",
+        };
+        crate::chat_translate::finish_reason(reason, self.called_tools)
+    }
+
+    /// `None` when the response has no candidate, as the last one of a stream
+    /// that only reports usage.
+    fn read(&mut self, response: GeminiResponse) -> AppResult<Option<AnswerPart>> {
+        if let Some(error) = response.error {
+            return Err(error.into_app_error());
+        }
+        let Some(candidate) = response.candidates.into_iter().next() else {
+            let blocked = response
+                .prompt_feedback
+                .and_then(|feedback| feedback.block_reason);
+            return match blocked {
+                Some(reason) => Err(AppError::ProviderStatus {
+                    status: 400,
+                    message: format!(
+                        "Gemini blocked the prompt under its content policy: {reason}"
+                    ),
+                }),
+                None => Ok(None),
+            };
+        };
+
+        let mut answer = AnswerPart {
+            text: String::new(),
+            reasoning: String::new(),
+            tool_calls: Vec::new(),
+            finish_reason: None,
+        };
+        for part in candidate.content.parts {
+            if let Some(call) = part.function_call {
+                let id = format!("call_{}", uuid::Uuid::new_v4().simple());
+                if call.id.is_some() || part.thought_signature.is_some() {
+                    self.calls
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .add(
+                            id.clone(),
+                            RememberedCall {
+                                gemini_id: call.id,
+                                thought_signature: part.thought_signature,
+                            },
+                        );
+                }
+                answer.tool_calls.push(ToolCall {
+                    id,
+                    tool_type: "function".to_string(),
+                    function: FunctionCall {
+                        name: call.name,
+                        arguments: if call.args.is_null() {
+                            "{}".to_string()
+                        } else {
+                            call.args.to_string()
+                        },
+                    },
+                });
+            } else if let Some(text) = part.text {
+                if part.thought == Some(true) {
+                    answer.reasoning.push_str(&text);
+                } else {
+                    answer.text.push_str(&text);
+                }
+            }
+        }
+        self.called_tools |= !answer.tool_calls.is_empty();
+        answer.finish_reason = candidate
+            .finish_reason
+            .as_deref()
+            .map(|reason| self.finish_reason(reason));
+        Ok(Some(answer))
+    }
+}
+
+/// Converts the events of one stream to OpenAI chunks.
+struct GeminiStreamParser {
+    id: String,
+    model: String,
+    answer: GeminiAnswer,
+    next_tool_index: u32,
+}
+
+impl GeminiStreamParser {
+    fn chunk(&mut self, response: GeminiResponse) -> AppResult<Option<CompletionChunk>> {
+        let usage = response
+            .usage_metadata
+            .as_ref()
+            .map(GeminiUsageMetadata::to_token_usage);
+        let part = self.answer.read(response)?;
+        if part.is_none() && usage.is_none() {
+            return Ok(None);
+        }
+        let choices = part.map(|part| {
+            let tool_calls: Vec<super::ToolCallDelta> = part
+                .tool_calls
+                .into_iter()
+                .map(|call| {
+                    // Gemini sends each call whole.
+                    let index = self.next_tool_index;
+                    self.next_tool_index += 1;
+                    super::ToolCallDelta {
+                        index,
+                        id: Some(call.id),
+                        tool_type: Some(call.tool_type),
+                        function: Some(super::FunctionCallDelta {
+                            name: Some(call.function.name),
+                            arguments: Some(call.function.arguments),
+                        }),
+                    }
+                })
+                .collect();
+            ChunkChoice {
+                index: 0,
+                delta: ChunkDelta {
+                    annotations: None,
+                    role: Some("assistant".to_string()),
+                    content: (!part.text.is_empty()).then_some(part.text),
+                    tool_calls: (!tool_calls.is_empty()).then_some(tool_calls),
+                    reasoning_content: (!part.reasoning.is_empty()).then_some(part.reasoning),
+                },
+                finish_reason: part.finish_reason.map(str::to_string),
+            }
+        });
+        Ok(Some(CompletionChunk {
+            id: self.id.clone(),
+            object: "chat.completion.chunk".to_string(),
+            created: Utc::now().timestamp(),
+            model: self.model.clone(),
+            choices: choices.into_iter().collect(),
+            extensions: None,
+            usage,
+            provider: None,
+        }))
+    }
+}
+
+impl StreamParser for GeminiStreamParser {
+    fn line(&mut self, line: &str) -> Vec<AppResult<CompletionChunk>> {
+        let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+            return Vec::new();
+        };
+        if data == "[DONE]" {
+            return Vec::new();
+        }
+        match serde_json::from_str(data) {
+            Ok(response) => self.chunk(response).transpose().into_iter().collect(),
+            Err(e) => {
+                error!("Failed to parse Gemini stream chunk: {}", e);
+                Vec::new()
+            }
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1373,8 +1570,6 @@ mod tests {
             "transport error still echoes the URL: {err}"
         );
     }
-    use crate::{ChatMessageContent, FunctionCall, ToolCall};
-
     #[test]
     fn test_provider_name() {
         let provider = GeminiProvider::new("test-key".to_string());
@@ -1406,298 +1601,481 @@ mod tests {
         assert_eq!(pricing.output_cost_per_1k, 0.0);
     }
 
-    #[test]
-    fn test_convert_messages() {
-        let provider = GeminiProvider::new("test-key".to_string());
-        let messages = vec![
-            ChatMessage {
-                annotations: None,
-                role: "system".to_string(),
-                content: ChatMessageContent::Text("You are helpful".to_string()),
-                tool_calls: None,
-                tool_call_id: None,
-                name: None,
-                reasoning_content: None,
-            },
-            ChatMessage {
-                annotations: None,
-                role: "user".to_string(),
-                content: ChatMessageContent::Text("Hello".to_string()),
-                tool_calls: None,
-                tool_call_id: None,
-                name: None,
-                reasoning_content: None,
-            },
-            ChatMessage {
-                annotations: None,
-                role: "assistant".to_string(),
-                content: ChatMessageContent::Text("Hi there!".to_string()),
-                tool_calls: None,
-                tool_call_id: None,
-                name: None,
-                reasoning_content: None,
-            },
-        ];
+    use crate::openai_compatible::stream_usage::test_support::*;
+    use serde_json::json;
 
-        let (system_instruction, gemini_contents) = provider.convert_messages_to_gemini(&messages);
-
-        // System message should be extracted as system_instruction
-        assert!(system_instruction.is_some());
-        match &system_instruction.unwrap().parts[0] {
-            GeminiPart::Text { text } => {
-                assert!(text.contains("You are helpful"));
-            }
-            _ => panic!("Expected Text part in system_instruction"),
-        }
-        assert_eq!(gemini_contents.len(), 2);
-        assert_eq!(gemini_contents[0].role, "user");
-        match &gemini_contents[0].parts[0] {
-            GeminiPart::Text { text } => {
-                assert_eq!(text, "Hello");
-            }
-            _ => panic!("Expected Text part"),
-        }
-        assert_eq!(gemini_contents[1].role, "model");
+    fn message(value: serde_json::Value) -> ChatMessage {
+        serde_json::from_value(value).unwrap()
     }
 
-    #[test]
-    fn test_convert_messages_with_tool_calls() {
-        let provider = GeminiProvider::new("test-key".to_string());
-        let messages = vec![
-            ChatMessage {
-                annotations: None,
-                role: "user".to_string(),
-                content: ChatMessageContent::Text("What's the weather?".to_string()),
-                tool_calls: None,
-                tool_call_id: None,
-                name: None,
-                reasoning_content: None,
-            },
-            ChatMessage {
-                annotations: None,
-                role: "assistant".to_string(),
-                content: ChatMessageContent::Text("".to_string()),
-                tool_calls: Some(vec![ToolCall {
-                    id: "call_123".to_string(),
-                    tool_type: "function".to_string(),
-                    function: FunctionCall {
-                        name: "get_weather".to_string(),
-                        arguments: r#"{"location":"San Francisco"}"#.to_string(),
-                    },
-                }]),
-                tool_call_id: None,
-                name: None,
-                reasoning_content: None,
-            },
-        ];
-
-        let (_system_instruction, gemini_contents) = provider.convert_messages_to_gemini(&messages);
-
-        assert_eq!(gemini_contents.len(), 2);
-        assert_eq!(gemini_contents[0].role, "user");
-        assert_eq!(gemini_contents[1].role, "model");
-
-        // Check that the assistant message has a FunctionCall part
-        assert_eq!(gemini_contents[1].parts.len(), 1);
-        match &gemini_contents[1].parts[0] {
-            GeminiPart::FunctionCall { function_call } => {
-                assert_eq!(function_call.name, "get_weather");
-                assert_eq!(
-                    function_call.args,
-                    serde_json::json!({"location": "San Francisco"})
-                );
-            }
-            _ => panic!("Expected FunctionCall part"),
-        }
+    fn user(content: impl Into<serde_json::Value>) -> ChatMessage {
+        message(json!({"role": "user", "content": content.into()}))
     }
 
-    #[test]
-    fn test_convert_messages_with_tool_response() {
-        let provider = GeminiProvider::new("test-key".to_string());
-        let messages = vec![
-            ChatMessage {
-                annotations: None,
-                role: "user".to_string(),
-                content: ChatMessageContent::Text("What's the weather?".to_string()),
-                tool_calls: None,
-                tool_call_id: None,
-                name: None,
-                reasoning_content: None,
-            },
-            ChatMessage {
-                annotations: None,
-                role: "assistant".to_string(),
-                content: ChatMessageContent::Text("".to_string()),
-                tool_calls: Some(vec![ToolCall {
-                    id: "call_123".to_string(),
-                    tool_type: "function".to_string(),
-                    function: FunctionCall {
-                        name: "get_weather".to_string(),
-                        arguments: r#"{"location":"San Francisco"}"#.to_string(),
-                    },
-                }]),
-                tool_call_id: None,
-                name: None,
-                reasoning_content: None,
-            },
-            ChatMessage {
-                annotations: None,
-                role: "tool".to_string(),
-                content: ChatMessageContent::Text(
-                    r#"{"temperature":72,"conditions":"sunny"}"#.to_string(),
-                ),
-                tool_calls: None,
-                tool_call_id: Some("call_123".to_string()),
-                name: Some("get_weather".to_string()),
-                reasoning_content: None,
-            },
-        ];
-
-        let (_system_instruction, gemini_contents) = provider.convert_messages_to_gemini(&messages);
-
-        assert_eq!(gemini_contents.len(), 3);
-
-        // Check that the tool message was converted to user role with FunctionResponse
-        assert_eq!(gemini_contents[2].role, "user");
-        assert_eq!(gemini_contents[2].parts.len(), 1);
-        match &gemini_contents[2].parts[0] {
-            GeminiPart::FunctionResponse { function_response } => {
-                assert_eq!(function_response.name, "get_weather");
-                assert_eq!(
-                    function_response.response,
-                    serde_json::json!({"temperature": 72, "conditions": "sunny"})
-                );
-            }
-            _ => panic!("Expected FunctionResponse part"),
-        }
-    }
-
-    #[test]
-    fn test_parse_response_with_function_call() {
-        use serde_json::json;
-
-        // Create a mock Gemini response with a function call
-        let gemini_response = GeminiResponse {
-            candidates: vec![GeminiCandidate {
-                content: GeminiContent {
-                    role: "model".to_string(),
-                    parts: vec![GeminiPart::FunctionCall {
-                        function_call: GeminiFunctionCall {
-                            name: "get_weather".to_string(),
-                            args: json!({"location": "San Francisco", "unit": "celsius"}),
-                        },
-                    }],
-                },
-                finish_reason: Some("STOP".to_string()),
-            }],
-            usage_metadata: Some(GeminiUsageMetadata {
-                prompt_token_count: 10,
-                candidates_token_count: 5,
-                total_token_count: 15,
-                thoughts_token_count: None,
-                cached_content_token_count: None,
-            }),
-        };
-
-        // Simulate parsing logic from complete() method
-        let candidate = &gemini_response.candidates[0];
-
-        // Extract text content
-        let content = candidate
-            .content
-            .parts
+    /// An assistant turn that makes `calls`, given as `(id, name)`.
+    fn calling(calls: &[(&str, &str)]) -> ChatMessage {
+        let calls: Vec<_> = calls
             .iter()
-            .filter_map(|p| match p {
-                GeminiPart::Text { text } => Some(text.clone()),
-                _ => None,
+            .map(|(id, name)| {
+                json!({"id": id, "type": "function",
+                       "function": {"name": name, "arguments": "{\"q\":1}"}})
             })
-            .collect::<Vec<_>>()
-            .join("");
+            .collect();
+        message(json!({"role": "assistant", "content": null, "tool_calls": calls}))
+    }
 
-        // Extract function calls (tool calls)
-        let mut tool_calls = Vec::new();
-        for (idx, part) in candidate.content.parts.iter().enumerate() {
-            if let GeminiPart::FunctionCall { function_call } = part {
-                tool_calls.push(ToolCall {
-                    id: format!("call_gemini_{}", idx),
-                    tool_type: "function".to_string(),
-                    function: FunctionCall {
-                        name: function_call.name.clone(),
-                        arguments: serde_json::to_string(&function_call.args).unwrap_or_default(),
-                    },
-                });
-            }
-        }
+    fn result(id: &str, content: impl Into<serde_json::Value>) -> ChatMessage {
+        message(json!({"role": "tool", "tool_call_id": id, "content": content.into()}))
+    }
 
-        // Verify
-        assert_eq!(content, ""); // No text content
-        assert_eq!(tool_calls.len(), 1);
-        assert_eq!(tool_calls[0].function.name, "get_weather");
+    fn request(model: &str, messages: Vec<ChatMessage>) -> CompletionRequest {
+        CompletionRequest::new(model, messages)
+    }
+
+    fn body_of(provider: &GeminiProvider, request: &CompletionRequest) -> serde_json::Value {
+        serde_json::to_value(provider.chat_request(request).unwrap()).unwrap()
+    }
+
+    fn body(request: &CompletionRequest) -> serde_json::Value {
+        body_of(&GeminiProvider::new("k".into()), request)
+    }
+
+    fn with_tool(
+        mut request: CompletionRequest,
+        parameters: serde_json::Value,
+    ) -> CompletionRequest {
+        request.tools = Some(vec![serde_json::from_value(json!({
+            "type": "function",
+            "function": {"name": "lookup", "parameters": parameters},
+        }))
+        .unwrap()]);
+        request
+    }
+
+    const PIXEL: &str = "data:image/png;base64,AAAA";
+
+    #[test]
+    fn messages_become_contents() {
+        let body = body(&request(
+            "gemini-2.5-flash",
+            vec![
+                message(json!({"role": "system", "content": "A"})),
+                user("hi"),
+                message(json!({"role": "assistant", "content": "hello"})),
+                message(json!({"role": "system", "content": "B"})),
+                message(json!({"role": "developer", "content": "C"})),
+                user("bye"),
+            ],
+        ));
         assert_eq!(
-            tool_calls[0].function.arguments,
-            r#"{"location":"San Francisco","unit":"celsius"}"#
+            body["systemInstruction"]["parts"],
+            json!([{"text": "A\n\nB\n\nC"}])
+        );
+        assert_eq!(
+            body["contents"],
+            json!([
+                {"role": "user", "parts": [{"text": "hi"}]},
+                {"role": "model", "parts": [{"text": "hello"}]},
+                {"role": "user", "parts": [{"text": "bye"}]},
+            ])
         );
     }
 
     #[test]
-    fn test_parse_response_with_text_and_function_call() {
-        use serde_json::json;
-
-        // Create a mock Gemini response with both text and function call
-        let gemini_response = GeminiResponse {
-            candidates: vec![GeminiCandidate {
-                content: GeminiContent {
-                    role: "model".to_string(),
-                    parts: vec![
-                        GeminiPart::Text {
-                            text: "Let me check the weather for you.".to_string(),
-                        },
-                        GeminiPart::FunctionCall {
-                            function_call: GeminiFunctionCall {
-                                name: "get_weather".to_string(),
-                                args: json!({"location": "San Francisco"}),
-                            },
-                        },
-                    ],
-                },
-                finish_reason: Some("STOP".to_string()),
-            }],
-            usage_metadata: None,
+    fn images_are_sent_in_place() {
+        let provider = GeminiProvider::new("k".into());
+        let picture = |url: &str| {
+            user(json!([
+                {"type": "text", "text": "What is"},
+                {"type": "image_url", "image_url": {"url": url}},
+                {"type": "text", "text": "this?"},
+            ]))
         };
+        assert_eq!(
+            body(&request("gemini-2.5-flash", vec![picture(PIXEL)]))["contents"][0]["parts"],
+            json!([
+                {"text": "What is"},
+                {"inlineData": {"mimeType": "image/png", "data": "AAAA"}},
+                {"text": "this?"},
+            ])
+        );
+        let remote = request(
+            "gemini-2.5-flash",
+            vec![picture("https://example.com/a.png")],
+        );
+        assert!(matches!(
+            provider.chat_request(&remote),
+            Err(AppError::UnsupportedInput(message)) if message.contains("URL")
+        ));
+    }
 
-        let candidate = &gemini_response.candidates[0];
+    #[test]
+    fn results_of_parallel_calls_are_one_turn_in_call_order() {
+        let body = body(&request(
+            "gemini-2.5-flash",
+            vec![
+                user("hi"),
+                calling(&[("c1", "weather"), ("c2", "count"), ("c3", "note")]),
+                result("c3", "plain"),
+                result("c1", "{\"t\":20}"),
+                result("c2", "[1,2]"),
+            ],
+        ));
+        let contents = body["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), 3);
+        assert_eq!(
+            contents[2],
+            json!({"role": "user", "parts": [
+                {"functionResponse": {"name": "weather", "response": {"t": 20}}},
+                {"functionResponse": {"name": "count", "response": {"result": [1, 2]}}},
+                {"functionResponse": {"name": "note", "response": {"result": "plain"}}},
+            ]})
+        );
+        // Signatures are not required before Gemini 3.
+        assert!(contents[1]["parts"][0].get("thoughtSignature").is_none());
+    }
 
-        // Extract text content
-        let content = candidate
-            .content
-            .parts
-            .iter()
-            .filter_map(|p| match p {
-                GeminiPart::Text { text } => Some(text.clone()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("");
+    #[test]
+    fn an_image_in_a_result_goes_where_the_model_takes_it() {
+        let messages = vec![
+            user("hi"),
+            calling(&[("c1", "screenshot")]),
+            result(
+                "c1",
+                json!([
+                    {"type": "text", "text": "done"},
+                    {"type": "image_url", "image_url": {"url": PIXEL}},
+                ]),
+            ),
+        ];
+        let image = json!({"inlineData": {"mimeType": "image/png", "data": "AAAA"}});
+        let old = body(&request("gemini-2.5-pro", messages.clone()));
+        assert_eq!(
+            old["contents"][2]["parts"],
+            json!([
+                {"functionResponse": {"name": "screenshot", "response": {"result": "done"}}},
+                image,
+            ])
+        );
+        let new = body(&request("gemini-3-pro-preview", messages));
+        assert_eq!(
+            new["contents"][2]["parts"],
+            json!([{"functionResponse": {
+                "name": "screenshot", "response": {"result": "done"}, "parts": [image],
+            }}])
+        );
+    }
 
-        // Extract function calls
-        let mut tool_calls = Vec::new();
-        for (idx, part) in candidate.content.parts.iter().enumerate() {
-            if let GeminiPart::FunctionCall { function_call } = part {
-                tool_calls.push(ToolCall {
-                    id: format!("call_gemini_{}", idx),
-                    tool_type: "function".to_string(),
-                    function: FunctionCall {
-                        name: function_call.name.clone(),
-                        arguments: serde_json::to_string(&function_call.args).unwrap_or_default(),
-                    },
-                });
+    #[test]
+    fn a_result_without_its_call_id_is_refused() {
+        let provider = GeminiProvider::new("k".into());
+        let orphan = message(json!({"role": "tool", "content": "x"}));
+        assert!(matches!(
+            provider.chat_request(&request("gemini-2.5-pro", vec![orphan])),
+            Err(AppError::InvalidParams(_))
+        ));
+    }
+
+    #[test]
+    fn gemini_3_gets_a_signature_on_the_first_call_of_each_turn() {
+        for model in [
+            "gemini-3-pro-preview",
+            "models/gemini-4-flash",
+            "gemini-flash-latest",
+        ] {
+            let body = body(&request(
+                model,
+                vec![
+                    user("hi"),
+                    calling(&[("c1", "a"), ("c2", "b")]),
+                    result("c1", "1"),
+                    result("c2", "2"),
+                    calling(&[("c3", "a")]),
+                    result("c3", "3"),
+                ],
+            ));
+            let signature = |turn: usize, part: usize| {
+                body["contents"][turn]["parts"][part].get("thoughtSignature")
+            };
+            assert_eq!(signature(1, 0), Some(&json!(NO_SIGNATURE)), "{model}");
+            assert_eq!(signature(1, 1), None);
+            assert_eq!(signature(3, 0), Some(&json!(NO_SIGNATURE)));
+        }
+        assert!(!is_gemini_3_or_newer("gemma-3-27b-it"));
+        assert!(!is_gemini_3_or_newer("gemini-2.5-flash"));
+    }
+
+    #[test]
+    fn tool_schemas_are_sent_as_json_schema() {
+        let schema = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {"q": {"type": ["string", "null"], "const": "x"}},
+            "additionalProperties": false,
+        });
+        let declaration = |parameters| {
+            body(&with_tool(
+                request("gemini-2.5-pro", vec![user("hi")]),
+                parameters,
+            ))["tools"][0]["function_declarations"][0]
+                .clone()
+        };
+        let sent = declaration(schema.clone());
+        let mut expected = schema;
+        expected.as_object_mut().unwrap().remove("$schema");
+        assert_eq!(sent["parametersJsonSchema"], expected);
+        assert!(sent.get("parameters").is_none());
+        for empty in [json!({}), json!(null)] {
+            assert!(declaration(empty).get("parametersJsonSchema").is_none());
+        }
+    }
+
+    #[test]
+    fn json_output_is_set_or_asked_for() {
+        let schema = json!({"type": "object", "properties": {"n": {"type": "integer"}}});
+        let formats = [
+            crate::ResponseFormat::JsonObject {
+                format_type: "json_object".into(),
+            },
+            crate::ResponseFormat::JsonSchema {
+                format_type: "json_schema".into(),
+                schema: schema.clone(),
+            },
+        ];
+        for (format, sent_schema) in formats.into_iter().zip([None, Some(&schema)]) {
+            let mut plain = request("gemini-2.5-pro", vec![user("hi")]);
+            plain.response_format = Some(format);
+            let mut tools_3 = with_tool(plain.clone(), json!({"type": "object"}));
+            let tools_2 = tools_3.clone();
+            tools_3.model = "gemini-3-pro-preview".into();
+            for request in [&plain, &tools_3] {
+                let body = body(request);
+                assert_eq!(
+                    body["generationConfig"]["responseMimeType"],
+                    "application/json"
+                );
+                assert_eq!(
+                    body["generationConfig"].get("responseJsonSchema"),
+                    sent_schema
+                );
+                assert!(body.get("systemInstruction").is_none());
+            }
+            let mut gemma = plain.clone();
+            gemma.model = "gemma-3-27b-it".into();
+            for request in [&tools_2, &gemma] {
+                let body = body(request);
+                assert!(body["generationConfig"].get("responseMimeType").is_none());
+                let system = body["systemInstruction"]["parts"][0]["text"]
+                    .as_str()
+                    .unwrap();
+                assert!(system.contains("JSON"));
+                assert_eq!(system.contains(&schema.to_string()), sent_schema.is_some());
             }
         }
+    }
 
-        // Verify both text and tool calls are extracted
-        assert_eq!(content, "Let me check the weather for you.");
-        assert_eq!(tool_calls.len(), 1);
-        assert_eq!(tool_calls[0].function.name, "get_weather");
+    fn call_part(name: &str, signature: Option<&str>) -> serde_json::Value {
+        let mut part = json!({"functionCall": {"name": name, "id": format!("g-{name}")}});
+        if let Some(signature) = signature {
+            part["thoughtSignature"] = signature.into();
+        }
+        part
+    }
+
+    async fn streamed(events: &[serde_json::Value]) -> (GeminiProvider, Vec<CompletionChunk>) {
+        let events: Vec<String> = events.iter().map(ToString::to_string).collect();
+        let events: Vec<&str> = events.iter().map(String::as_str).collect();
+        let server = sse_server("/models/gemini-3-pro:streamGenerateContent", sse(&events)).await;
+        let provider = GeminiProvider::with_base_url("k".into(), server.uri());
+        let stream = provider
+            .stream_complete(stream_request("gemini-3-pro"))
+            .await
+            .unwrap();
+        let chunks = collect(stream).await;
+        (provider, chunks)
+    }
+
+    #[tokio::test]
+    async fn streamed_calls_get_ids_and_indexes_of_their_own() {
+        let (provider, chunks) = streamed(&[
+            json!({"candidates": [{"content": {"role": "model", "parts": [
+                {"text": "thinking", "thought": true},
+                call_part("a", Some("sig-a")),
+                call_part("b", None),
+            ]}}]}),
+            json!({"candidates": [{"content": {"parts": [call_part("c", None)]}}]}),
+            // The last event has no parts at all.
+            json!({"candidates": [{"content": {"role": "model"}, "finishReason": "STOP"}]}),
+        ])
+        .await;
+        let calls: Vec<_> = chunks
+            .iter()
+            .flat_map(|chunk| &chunk.choices)
+            .flat_map(|choice| choice.delta.tool_calls.iter().flatten())
+            .collect();
+        assert_eq!(
+            calls.iter().map(|call| call.index).collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+        let ids: std::collections::HashSet<_> =
+            calls.iter().map(|call| call.id.clone().unwrap()).collect();
+        assert_eq!(ids.len(), 3);
+        assert_eq!(
+            calls[0].function.as_ref().unwrap().arguments.as_deref(),
+            Some("{}")
+        );
+        assert_eq!(finish_reasons(&chunks), ["tool_calls"]);
+        assert_eq!(content(&chunks), "");
+        assert_eq!(
+            chunks[0].choices[0].delta.reasoning_content.as_deref(),
+            Some("thinking")
+        );
+        assert!(chunks.iter().all(|chunk| chunk.id == chunks[0].id));
+
+        // The next request returns what Gemini sent with the calls.
+        let id = |index: usize| calls[index].id.as_deref().unwrap();
+        let next = body_of(
+            &provider,
+            &request(
+                "gemini-3-pro",
+                vec![
+                    user("hi"),
+                    calling(&[(id(0), "a"), (id(1), "b")]),
+                    result(id(0), "1"),
+                    result(id(1), "2"),
+                ],
+            ),
+        );
+        assert_eq!(next["contents"][1]["parts"][0]["thoughtSignature"], "sig-a");
+        assert_eq!(next["contents"][1]["parts"][1]["functionCall"]["id"], "g-b");
+        assert!(next["contents"][1]["parts"][1]
+            .get("thoughtSignature")
+            .is_none());
+        assert_eq!(
+            next["contents"][2]["parts"][1]["functionResponse"]["id"],
+            "g-b"
+        );
+    }
+
+    #[test]
+    fn only_the_latest_calls_are_remembered() {
+        let mut calls = RememberedCalls::default();
+        for index in 0..=RememberedCalls::LIMIT {
+            calls.add(
+                index.to_string(),
+                RememberedCall {
+                    gemini_id: Some(index.to_string()),
+                    thought_signature: None,
+                },
+            );
+        }
+        assert_eq!(calls.by_id.len(), RememberedCalls::LIMIT);
+        assert!(calls.get("0").gemini_id.is_none());
+        assert_eq!(calls.get("1").gemini_id.as_deref(), Some("1"));
+    }
+
+    async fn completed(response: serde_json::Value) -> AppResult<CompletionResponse> {
+        let server = stream_server(
+            "/models/gemini-2.5-pro:generateContent",
+            response.to_string(),
+            "application/json",
+        )
+        .await;
+        GeminiProvider::with_base_url("k".into(), server.uri())
+            .complete(request("gemini-2.5-pro", vec![user("hi")]))
+            .await
+    }
+
+    #[tokio::test]
+    async fn an_answer_is_read_whole() {
+        let answer = completed(json!({"candidates": [{
+            "content": {"role": "model", "parts": [
+                {"text": "Let me "}, {"executableCode": {"code": "1"}}, {"text": "look."},
+                {"functionCall": {"name": "a", "args": {"q": 1}}},
+                {"functionCall": {"name": "a", "args": {"q": 2}}},
+            ]},
+            "finishReason": "STOP",
+        }]}))
+        .await
+        .unwrap();
+        let choice = &answer.choices[0];
+        assert_eq!(choice.message.content.as_text(), "Let me look.");
+        assert_eq!(choice.finish_reason.as_deref(), Some("tool_calls"));
+        let calls = choice.message.tool_calls.as_ref().unwrap();
+        assert_eq!(calls[1].function.arguments, "{\"q\":2}");
+        assert_ne!(calls[0].id, calls[1].id);
+    }
+
+    #[tokio::test]
+    async fn finish_reasons_are_translated() {
+        let calling = json!({"parts": [{"functionCall": {"name": "a"}}]});
+        for (reason, content, finish) in [
+            (json!("STOP"), json!({}), "stop"),
+            (json!("MAX_TOKENS"), json!({}), "length"),
+            (json!("MAX_TOKENS"), calling.clone(), "length"),
+            (json!("SAFETY"), json!({}), "content_filter"),
+            (json!("PROHIBITED_CONTENT"), json!({}), "content_filter"),
+            (json!("RECITATION"), json!({}), "content_filter"),
+            (json!("OTHER"), json!({}), "stop"),
+            (json!(null), json!({}), "stop"),
+            (json!(null), calling, "tool_calls"),
+        ] {
+            let answer = completed(json!({"candidates": [{
+                "content": content, "finishReason": reason,
+            }]}))
+            .await
+            .unwrap();
+            assert_eq!(
+                answer.choices[0].finish_reason.as_deref(),
+                Some(finish),
+                "{reason}"
+            );
+        }
+        // Stopped before there was any content.
+        let answer = completed(json!({"candidates": [{"finishReason": "SAFETY"}]}))
+            .await
+            .unwrap();
+        assert_eq!(
+            answer.choices[0].finish_reason.as_deref(),
+            Some("content_filter")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_blocked_prompt_says_why() {
+        let error = completed(json!({"promptFeedback": {"blockReason": "SAFETY"}}))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, AppError::ProviderStatus { status: 400, message }
+                if message.contains("SAFETY")),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_error_in_a_stream_ends_it() {
+        use futures::StreamExt;
+
+        let text = json!({"candidates": [{"content": {"parts": [{"text": "Hel"}]}}]}).to_string();
+        let failed = json!({"error": {"code": 503, "message": "overloaded"}}).to_string();
+        let server = sse_server(
+            "/models/gemini-2.5-pro:streamGenerateContent",
+            sse(&[&text, &failed]),
+        )
+        .await;
+        let items: Vec<_> = GeminiProvider::with_base_url("k".into(), server.uri())
+            .stream_complete(stream_request("gemini-2.5-pro"))
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        assert_eq!(items.len(), 2);
+        assert!(items[0].is_ok());
+        assert!(matches!(
+            &items[1],
+            Err(AppError::ProviderUnavailable { status: 503, .. })
+        ));
     }
 
     // Integration tests (require valid API key)
@@ -1736,7 +2114,7 @@ mod tests {
             messages: vec![ChatMessage {
                 annotations: None,
                 role: "user".to_string(),
-                content: ChatMessageContent::Text("Say hello in one word".to_string()),
+                content: crate::ChatMessageContent::Text("Say hello in one word".to_string()),
                 tool_calls: None,
                 tool_call_id: None,
                 name: None,
