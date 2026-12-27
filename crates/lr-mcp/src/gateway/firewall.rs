@@ -419,6 +419,8 @@ pub const ADMIN_MCP_SERVER_ID: &str = "_localrouter_admin";
 
 #[derive(Clone)]
 struct ActiveIntercept {
+    /// Tells this rule from every other one set since start.
+    serial: u64,
     rule: InterceptRule,
     owner: Option<InterceptOwner>,
 }
@@ -432,6 +434,15 @@ struct InterceptOwner {
 }
 
 impl ActiveIntercept {
+    fn new(rule: InterceptRule, owner: Option<InterceptOwner>) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self {
+            serial: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            rule,
+            owner,
+        }
+    }
+
     fn active(&self) -> bool {
         self.owner
             .as_ref()
@@ -1370,7 +1381,7 @@ impl Clone for FirewallManager {
 impl FirewallManager {
     /// Set the active monitor intercept rule (or clear with `None`).
     pub fn set_intercept_rule(&self, rule: Option<InterceptRule>) {
-        *self.intercept_rule.write() = rule.map(|rule| ActiveIntercept { rule, owner: None });
+        *self.intercept_rule.write() = rule.map(|rule| ActiveIntercept::new(rule, None));
     }
 
     /// Get the current monitor intercept rule.
@@ -1403,15 +1414,15 @@ impl FirewallManager {
         }
         let id = Uuid::new_v4().to_string();
         let now = Instant::now();
-        *active = Some(ActiveIntercept {
+        *active = Some(ActiveIntercept::new(
             rule,
-            owner: Some(InterceptOwner {
+            Some(InterceptOwner {
                 client_id: client_id.into(),
                 id: id.clone(),
                 started: now,
                 expires: now + Duration::from_secs(seconds),
             }),
-        });
+        ));
         Ok(id)
     }
 
@@ -1544,24 +1555,35 @@ impl FirewallManager {
     /// Returns `true` if the active rule matches, meaning the caller should
     /// override `Allow` → `Ask` to force a firewall popup.
     pub fn should_intercept(&self, client_id: &str, request_category: InterceptCategory) -> bool {
+        self.matching_intercept(client_id, request_category)
+            .is_some()
+    }
+
+    /// The active rule that makes [`Self::should_intercept`] true, as a
+    /// number no other rule has.
+    pub fn matching_intercept(
+        &self,
+        client_id: &str,
+        request_category: InterceptCategory,
+    ) -> Option<u64> {
         // Never intercept the internal test client (Try It Out UI)
         if client_id == "internal-test" {
-            return false;
+            return None;
         }
 
         let guard = self.intercept_rule.read();
-        let Some(active) = guard.as_ref().filter(|entry| entry.active()) else {
-            return false;
-        };
+        let active = guard.as_ref().filter(|entry| entry.active())?;
         let rule = &active.rule;
 
         // Client filter: empty = all clients
         if !rule.client_ids.is_empty() && !rule.client_ids.iter().any(|id| id == client_id) {
-            return false;
+            return None;
         }
 
         // Category filter
-        rule.categories.contains(&request_category)
+        rule.categories
+            .contains(&request_category)
+            .then_some(active.serial)
     }
 }
 
