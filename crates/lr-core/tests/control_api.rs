@@ -164,7 +164,17 @@ fn a_ui_in_another_process_controls_the_core() {
         let info = limited.info().await.unwrap();
         assert_eq!(info.grants, [Grant::Read, Grant::Monitor]);
         assert_eq!(ok(&limited, "list_clients", json!({})).await[0]["name"], "Elsewhere");
-        for command in ["create_client", "get_config", "create_control_token"] {
+        ok(&limited, "replay_list", json!({})).await;
+        for command in [
+            "create_client",
+            "get_config",
+            "create_control_token",
+            // Seeing recorded requests is not deleting them.
+            "replay_delete",
+            "replay_save_dataset",
+            "clear_monitor_events",
+            "clear_response_cache",
+        ] {
             assert!(
                 matches!(
                     limited.invoke(command, &json!({})).await,

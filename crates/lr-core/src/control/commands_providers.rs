@@ -159,6 +159,7 @@ pub async fn create_provider_instance(
     provider_type: String,
     config: HashMap<String, String>,
 ) -> Result<(), String> {
+    lr_providers::key_storage::check_provider_name(&instance_name)?;
     if let Some(existing) = registry.existing_single_instance(&provider_type) {
         return Err(format!(
             "This provider is already added as '{existing}'. Local providers can be added once."
@@ -358,6 +359,7 @@ pub async fn rename_provider_instance(
     if new_name.is_empty() {
         return Err("Provider name cannot be empty".to_string());
     }
+    lr_providers::key_storage::check_provider_name(&new_name)?;
 
     // Check new name doesn't conflict
     let instances = registry.list_providers();
