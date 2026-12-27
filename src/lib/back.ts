@@ -39,11 +39,13 @@ const MAX_HISTORY = 50
 
 /**
  * The places to go back to after moving from `from` to `to`. Moving to the
- * last one, as a view's own "Back" button does, is a step back.
+ * last one, as a view's own "Back" button does, is a step back. A place that
+ * only opens the add dialog of its page is none to go back to.
  */
-export function nextHistory<Place extends object>(history: Place[], from: Place, to: Place): Place[] {
+export function nextHistory<Place extends { subTab?: string | null }>(history: Place[], from: Place, to: Place): Place[] {
   const last = history[history.length - 1]
   if (last && JSON.stringify(last) === JSON.stringify(to)) return history.slice(0, -1)
+  if (from.subTab?.match(/^(providers\/)?add\//)) return history
   return [...history, from].slice(-MAX_HISTORY)
 }
 

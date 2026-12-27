@@ -14,7 +14,7 @@ const DEMO_SERVERS = [
     vendor: "Anthropic",
     description: "Read, write, and manage local files with secure sandboxing",
     available_transports: ["stdio"],
-    remotes: [] as { transport_type: string; url: string }[],
+    remotes: [] as { transport: string; url: string }[],
     homepage: "https://github.com/modelcontextprotocol/servers/tree/main/src/filesystem",
   },
   {
@@ -22,7 +22,7 @@ const DEMO_SERVERS = [
     vendor: "GitHub",
     description: "Official GitHub MCP server for repository management, issues, PRs, and Actions",
     available_transports: ["stdio", "sse"],
-    remotes: [{ transport_type: "sse", url: "https://mcp.github.com/sse" }],
+    remotes: [{ transport: "sse", url: "https://mcp.github.com/sse" }],
     homepage: "https://github.com/modelcontextprotocol/servers/tree/main/src/github",
   },
   {
@@ -30,7 +30,7 @@ const DEMO_SERVERS = [
     vendor: "Community",
     description: "Connect to PostgreSQL databases for schema introspection and read-only queries",
     available_transports: ["stdio"],
-    remotes: [] as { transport_type: string; url: string }[],
+    remotes: [] as { transport: string; url: string }[],
     homepage: null,
   },
 ]

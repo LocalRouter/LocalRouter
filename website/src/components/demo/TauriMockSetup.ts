@@ -1,5 +1,6 @@
 import type { ApprovalRequest } from '@app/browser/approvals'
 import type { AdminMcpAccess } from "@/types/tauri-commands"
+import type { CacheStatus, MarketplaceConfig, MarketplacePreviewSkillFileParams, McpServerListing, SkillFilePreview, SkillListing } from '@app/types/tauri-commands'
 /**
  * Tauri Mock Setup for Website Demo
  *
@@ -4955,16 +4956,22 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
     toast.success('Registry URL reset (demo)')
     return null
   },
-  'marketplace_get_config': () => mockData.marketplaceConfig,
-  'marketplace_get_cache_status': () => ({
-    mcp_servers_cached: 25,
-    skills_cached: 15,
-    last_refresh: new Date().toISOString(),
+  'marketplace_get_config': (): MarketplaceConfig => mockData.marketplaceConfig,
+  'marketplace_get_cache_status': (): CacheStatus => ({
+    mcp_last_refresh: new Date().toISOString(),
+    skills_last_refresh: new Date().toISOString(),
+    mcp_cached_queries: 4,
+    skills_cached_sources: 2,
+  }),
+  'marketplace_preview_skill_file': (args: MarketplacePreviewSkillFileParams): SkillFilePreview => ({
+    content: args.path === 'SKILL.md'
+      ? `---\nname: ${args.skillName}\n---\n\n# ${args.skillName}\n\nDemo content.\n`
+      : `# ${args.path} of ${args.skillName} (demo)\n`,
+    truncated: false,
   }),
   'marketplace_is_skill_from_marketplace': () => false,
-  'marketplace_search_mcp_servers': (args) => {
-    // McpServerListing format matches the actual interface
-    const allServers = [
+  'marketplace_search_mcp_servers': (args): McpServerListing[] => {
+    const allServers: McpServerListing[] = [
       {
         name: 'GitHub',
         description: 'Official GitHub MCP server for repository management, issues, PRs, and Actions',
@@ -4972,10 +4979,10 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
         homepage: 'https://github.com/modelcontextprotocol/servers/tree/main/src/github',
         vendor: 'GitHub',
         packages: [
-          { registry: 'npm', name: '@modelcontextprotocol/server-github', version: '0.6.2', runtime: 'node', license: 'MIT' },
+          { registry: 'npm', name: '@modelcontextprotocol/server-github', version: '0.6.2', runtime: 'node', args: [], env: {} },
         ],
         remotes: [
-          { transport_type: 'sse', url: 'https://mcp.github.com/sse' },
+          { transport: 'sse', url: 'https://mcp.github.com/sse' },
         ],
         available_transports: ['stdio', 'sse'],
         install_hint: 'npx -y @modelcontextprotocol/server-github',
@@ -4987,10 +4994,10 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
         homepage: 'https://github.com/modelcontextprotocol/servers/tree/main/src/slack',
         vendor: 'Slack',
         packages: [
-          { registry: 'npm', name: '@modelcontextprotocol/server-slack', version: '0.6.2', runtime: 'node', license: 'MIT' },
+          { registry: 'npm', name: '@modelcontextprotocol/server-slack', version: '0.6.2', runtime: 'node', args: [], env: {} },
         ],
         remotes: [
-          { transport_type: 'sse', url: 'https://mcp.slack.com/sse' },
+          { transport: 'sse', url: 'https://mcp.slack.com/sse' },
         ],
         available_transports: ['stdio', 'sse'],
         install_hint: 'npx -y @modelcontextprotocol/server-slack',
@@ -5002,7 +5009,7 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
         homepage: 'https://github.com/modelcontextprotocol/servers/tree/main/src/filesystem',
         vendor: 'Anthropic',
         packages: [
-          { registry: 'npm', name: '@modelcontextprotocol/server-filesystem', version: '0.6.2', runtime: 'node', license: 'MIT' },
+          { registry: 'npm', name: '@modelcontextprotocol/server-filesystem', version: '0.6.2', runtime: 'node', args: [], env: {} },
         ],
         remotes: [],
         available_transports: ['stdio'],
@@ -5015,7 +5022,7 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
         homepage: 'https://github.com/modelcontextprotocol/servers/tree/main/src/postgres',
         vendor: 'Community',
         packages: [
-          { registry: 'npm', name: '@modelcontextprotocol/server-postgres', version: '0.6.2', runtime: 'node', license: 'MIT' },
+          { registry: 'npm', name: '@modelcontextprotocol/server-postgres', version: '0.6.2', runtime: 'node', args: [], env: {} },
         ],
         remotes: [],
         available_transports: ['stdio'],
@@ -5028,7 +5035,7 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
         homepage: 'https://github.com/modelcontextprotocol/servers/tree/main/src/puppeteer',
         vendor: 'Community',
         packages: [
-          { registry: 'npm', name: '@modelcontextprotocol/server-puppeteer', version: '0.6.2', runtime: 'node', license: 'MIT' },
+          { registry: 'npm', name: '@modelcontextprotocol/server-puppeteer', version: '0.6.2', runtime: 'node', args: [], env: {} },
         ],
         remotes: [],
         available_transports: ['stdio'],
@@ -5041,7 +5048,7 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
         homepage: 'https://github.com/modelcontextprotocol/servers/tree/main/src/brave-search',
         vendor: 'Brave',
         packages: [
-          { registry: 'npm', name: '@modelcontextprotocol/server-brave-search', version: '0.6.2', runtime: 'node', license: 'MIT' },
+          { registry: 'npm', name: '@modelcontextprotocol/server-brave-search', version: '0.6.2', runtime: 'node', args: [], env: {} },
         ],
         remotes: [],
         available_transports: ['stdio'],
@@ -5056,10 +5063,9 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
       (s.vendor || '').toLowerCase().includes(query)
     )
   },
-  'marketplace_search_skills': (args) => {
-    // SkillListing format matches the actual interface
+  'marketplace_search_skills': (args): SkillListing[] => {
     const baseUrl = 'https://github.com/localrouter/skills/blob/main'
-    const allSkills = [
+    const allSkills: SkillListing[] = [
       {
         name: 'web-search-pro',
         description: 'Advanced web search with multiple engines (Google, Bing, DuckDuckGo)',

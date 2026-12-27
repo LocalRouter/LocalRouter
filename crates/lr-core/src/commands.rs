@@ -268,6 +268,7 @@ pub static TABLE: &[CommandSpec] = command_table! {
         crate::control::commands_marketplace::marketplace_clear_skills_cache,
         crate::control::commands_marketplace::marketplace_search_mcp_servers,
         crate::control::commands_marketplace::marketplace_search_skills,
+        crate::control::commands_marketplace::marketplace_preview_skill_file,
         crate::control::commands_marketplace::marketplace_is_skill_from_marketplace,
         crate::control::commands_marketplace::marketplace_get_pending_install,
         crate::control::commands_marketplace::marketplace_list_pending_installs,

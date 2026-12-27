@@ -24,9 +24,10 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 
 import { buildMcpAuthUpdate, getMcpAuthMethod, retainedMcpTransportHeaders, type McpAuthMethod, type McpAuthConfig, type OAuthEndpoints } from "@/utils/mcp-auth-update"
 import { joinCommand, resolveMcpCreateTransport, resolveTemplateCommand } from "@/utils/mcp-create-transport"
+import { listingTransport, parseAddRequest } from "@/utils/mcp-add-request"
 import { resolveMcpTemplateUrl } from "@/utils/mcp-template-url"
 import { Checkbox } from "@/components/ui/checkbox"
-import type { McpOAuthDiscovery, DiscoverMcpOAuthEndpointsParams, UpdateMcpServerParams } from "@/types/tauri-commands"
+import type { McpOAuthDiscovery, DiscoverMcpOAuthEndpointsParams, McpServerListing, UpdateMcpServerParams } from "@/types/tauri-commands"
 import { Input } from "@/components/ui/Input"
 import {
   Dialog,
@@ -52,7 +53,7 @@ import { McpAuthFields } from "@/components/mcp/McpAuthFields"
 import { McpOAuthModal } from "@/components/mcp/McpOAuthModal"
 import { McpConnectionTest } from "@/components/mcp/McpConnectionTest"
 import { CustomMcpDiscovery } from "@/components/mcp/CustomMcpDiscovery"
-import { MarketplaceSearchPanel, McpServerListing } from "@/components/add-resource"
+import { MarketplaceSearchPanel } from "@/components/add-resource"
 import ServiceIcon from "@/components/ServiceIcon"
 import { McpTab } from "@/views/try-it-out/mcp-tab"
 import { cn } from "@/lib/utils"
@@ -333,28 +334,22 @@ export function McpServersPanel({
     }
   }, [])
 
-  // Handle initial add template from navigation
+  // Open the add dialog for what another page asked for
   useEffect(() => {
-    if (initialAddTemplateId) {
-      const template = MCP_SERVER_TEMPLATES.find((t: McpServerTemplate) => t.id === initialAddTemplateId)
+    if (!initialAddTemplateId) return
+    const request = parseAddRequest(initialAddTemplateId)
+    if ("listing" in request) {
+      handleSelectMarketplaceMcp(request.listing)
+      setShowCreateModal(true)
+    } else {
+      const template = MCP_SERVER_TEMPLATES.find((t: McpServerTemplate) => t.id === request.templateId)
       if (template) {
+        handleSelectTemplate(template)
         setShowCreateModal(true)
-        setSelectedSource({ type: "template", template })
-        setDialogPage("configure")
-        setServerName(template.name)
-        setTransportType(template.transport)
-        if (template.transport === "Stdio") {
-          setCommand([template.command, ...(template.args || [])].join(" "))
-          setUrl("")
-        } else {
-          setUrl(template.url || "")
-          setCommand("")
-        }
-        setAuthMethod(template.authMethod === "oauth_browser" ? "oauth_browser" : "none")
-
-        setTemplateFieldValues(initialTemplateFieldValues(template))
       }
     }
+    // The same can then be asked for again.
+    onSelect(null)
   }, [initialAddTemplateId])
 
   // Reset detail tab when selection changes
@@ -422,6 +417,7 @@ export function McpServersPanel({
   }
 
   const handleSelectTemplate = (template: McpServerTemplate) => {
+    resetForm()
     setSelectedSource({ type: "template", template })
     setServerName(template.name)
     setTransportType(template.transport)
@@ -448,28 +444,18 @@ export function McpServersPanel({
   }
 
   const handleSelectMarketplaceMcp = (listing: McpServerListing) => {
+    resetForm()
+    setDialogTab("marketplace")
     setSelectedSource({ type: "marketplace", listing })
     setServerName(listing.name)
 
-    // Pre-populate form based on listing
-    if (listing.available_transports.includes("stdio") && !(serverOnPhone && listing.remotes.length > 0)) {
-      setTransportType("Stdio")
-      if (listing.packages.length > 0) {
-        const pkg = listing.packages[0]
-        if (pkg.runtime === "node" || pkg.registry === "npm") {
-          setCommand(`npx -y ${pkg.name}`)
-        } else if (pkg.runtime === "python" || pkg.registry === "pypi") {
-          setCommand(`uvx ${pkg.name}`)
-        }
-      }
-      setUrl("")
-    } else if (listing.remotes.length > 0) {
-      setTransportType("Sse")
-      setUrl(listing.remotes[0].url)
-      setCommand("")
+    const transport = listingTransport(listing, serverOnPhone)
+    if (transport) {
+      setTransportType(transport.transport)
+      setCommand(transport.command)
+      setUrl(transport.url)
     }
 
-    setAuthMethod("none")
     setDialogPage("configure")
   }
 

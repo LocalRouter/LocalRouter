@@ -4,7 +4,8 @@
 //! Downloads skill files via raw.githubusercontent.com URLs.
 
 use crate::types::{
-    tokenize_name, MarketplaceCache, MarketplaceError, SkillFileInfo, SkillListing,
+    tokenize_name, MarketplaceCache, MarketplaceError, SkillFileInfo, SkillFilePreview,
+    SkillListing,
 };
 use lr_config::MarketplaceSkillSource;
 use parking_lot::RwLock;
@@ -23,6 +24,8 @@ type SkillMemoryCache = HashMap<String, (Instant, Vec<SkillListing>)>;
 const MAX_SKILL_FILE_BYTES: usize = 16 * 1024 * 1024;
 /// Most bytes one skill install may download in total.
 const MAX_SKILL_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
+/// Most bytes of a skill file that a preview shows.
+const MAX_SKILL_PREVIEW_BYTES: usize = 256 * 1024;
 /// Most files one skill may list besides `SKILL.md`. Each is a separate
 /// request, so this also bounds the requests one install can make.
 const MAX_SKILL_FILES: usize = 1000;
@@ -522,6 +525,49 @@ impl SkillSourcesClient {
         info!("Downloaded skill '{}' to {:?}", listing.name, target_dir);
 
         Ok(())
+    }
+
+    /// The start of one file of a skill, named by its path in the listing:
+    /// the listing alone decides which addresses are fetched.
+    pub async fn preview_file(
+        &self,
+        listing: &SkillListing,
+        path: &str,
+    ) -> Result<SkillFilePreview, MarketplaceError> {
+        let url = if path == "SKILL.md" {
+            &listing.skill_md_url
+        } else {
+            &listing
+                .files
+                .iter()
+                .find(|file| file.path == path)
+                .ok_or_else(|| {
+                    MarketplaceError::SkillSourceError(format!(
+                        "The skill '{}' has no file '{path}'",
+                        listing.name
+                    ))
+                })?
+                .url
+        };
+        let mut response = self.http_client.get(url).send().await?.error_for_status()?;
+        let mut bytes = Vec::new();
+        while bytes.len() <= MAX_SKILL_PREVIEW_BYTES {
+            let Some(chunk) = response.chunk().await? else {
+                break;
+            };
+            bytes.extend_from_slice(&chunk);
+        }
+        let truncated = bytes.len() > MAX_SKILL_PREVIEW_BYTES;
+        bytes.truncate(MAX_SKILL_PREVIEW_BYTES);
+        if bytes.contains(&0) {
+            return Err(MarketplaceError::SkillSourceError(format!(
+                "'{path}' is not a text file"
+            )));
+        }
+        Ok(SkillFilePreview {
+            content: String::from_utf8_lossy(&bytes).into_owned(),
+            truncated,
+        })
     }
 
     async fn download_file(

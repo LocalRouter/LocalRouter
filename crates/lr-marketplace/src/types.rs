@@ -227,6 +227,15 @@ pub struct SkillFileInfo {
     pub url: String,
 }
 
+/// The content of a skill file, shown before the skill is installed
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SkillFilePreview {
+    pub content: String,
+
+    /// Whether the file goes on after `content`
+    pub truncated: bool,
+}
+
 /// User-provided config for MCP server installation
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpInstallConfig {
