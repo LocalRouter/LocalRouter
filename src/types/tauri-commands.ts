@@ -4894,6 +4894,14 @@ export interface SecretFindingSummary {
 }
 
 /**
+ * The resource or prompt an approval is about, where it is not a tool.
+ * Rust: crates/lr-mcp/src/gateway/firewall.rs - McpItem enum
+ */
+export type McpItem =
+  | { kind: "resource"; uri: string }
+  | { kind: "prompt"; name: string }
+
+/**
  * Read-only beginning of a request too large to edit in an approval popup
  * (model approvals of request bodies the HTTPS proxy streams).
  * Rust: crates/lr-mcp/src/gateway/firewall.rs - RequestPreview struct

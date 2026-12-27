@@ -1340,3 +1340,11 @@ async fn a_long_summary_with_accents_is_shown_in_the_monitor() {
     };
     assert_eq!(preview, format!("a{}...", "é".repeat(4999)));
 }
+
+#[test]
+fn long_summaries_are_shortened_between_characters() {
+    let long = format!("a{}", "\u{e9}".repeat(6000));
+    let preview = crate::summary_preview(&long);
+    assert_eq!(preview, format!("a{}...", "\u{e9}".repeat(4999)));
+    assert_eq!(crate::summary_preview("short"), "short");
+}

@@ -210,55 +210,6 @@ impl Drop for RpcStream {
     }
 }
 
-/// Splits an SSE byte stream into the `data` payloads of its events.
-#[derive(Default)]
-pub(crate) struct SseEventSplitter {
-    buffer: Vec<u8>,
-}
-
-/// Largest SSE event accepted before a terminator (matches the other paths).
-pub(crate) const MAX_SSE_EVENT_BYTES: usize = 16 * 1024 * 1024;
-
-impl SseEventSplitter {
-    /// Append a chunk and return the `data` of every complete event.
-    pub(crate) fn push(&mut self, chunk: &[u8]) -> AppResult<Vec<String>> {
-        self.buffer.extend_from_slice(chunk);
-        let mut events = Vec::new();
-        loop {
-            let boundary = self
-                .buffer
-                .windows(2)
-                .position(|w| w == b"\n\n")
-                .map(|i| (i, 2))
-                .into_iter()
-                .chain(
-                    self.buffer
-                        .windows(4)
-                        .position(|w| w == b"\r\n\r\n")
-                        .map(|i| (i, 4)),
-                )
-                .min_by_key(|(i, _)| *i);
-            let Some((end, delimiter)) = boundary else {
-                break;
-            };
-            let raw: Vec<u8> = self.buffer.drain(..end + delimiter).collect();
-            let event = String::from_utf8_lossy(&raw);
-            let data = event
-                .lines()
-                .filter_map(|line| line.strip_prefix("data:").map(str::trim_start))
-                .collect::<Vec<_>>()
-                .join("\n");
-            if !data.is_empty() {
-                events.push(data);
-            }
-        }
-        if self.buffer.len() > MAX_SSE_EVENT_BYTES {
-            return Err(AppError::Mcp("MCP SSE event exceeds 16 MiB".into()));
-        }
-        Ok(events)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,21 +296,5 @@ mod tests {
         assert!(blocked.is_err(), "second send must wait for the consumer");
         stream.next().await.unwrap().unwrap();
         assert!(sink.notify(tagged(json!(1))).await);
-    }
-
-    #[test]
-    fn splitter_handles_split_chunks_and_crlf() {
-        let mut splitter = SseEventSplitter::default();
-        assert!(splitter
-            .push(b"event: message\ndata: {\"a\"")
-            .unwrap()
-            .is_empty());
-        assert_eq!(splitter.push(b":1}\n\n").unwrap(), vec!["{\"a\":1}"]);
-        assert_eq!(
-            splitter
-                .push(b"data: one\r\n\r\n: comment\n\ndata: two\n\n")
-                .unwrap(),
-            vec!["one", "two"]
-        );
     }
 }

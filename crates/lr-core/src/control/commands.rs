@@ -20,7 +20,6 @@
 //!
 //! Note: Unimplemented commands show a toast warning in demo mode.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -1134,8 +1133,8 @@ pub fn get_home_dir() -> Result<String, String> {
 
 /// Detect which MCP-related runtimes are available on the system.
 ///
-/// Checks for `npx`, `uvx`, and `docker` using the resolved shell PATH
-/// (which on macOS includes the user's login shell PATH).
+/// Looks for `npx`, `uvx` and `docker` where the user's terminal would find
+/// them. They are not run: on Windows `npx` is a script, not a program.
 #[derive(Serialize, Clone)]
 pub struct AvailableRuntimes {
     pub npx: bool,
@@ -1145,25 +1144,12 @@ pub struct AvailableRuntimes {
 
 #[command]
 pub fn detect_available_runtimes() -> AvailableRuntimes {
-    let env = lr_mcp::manager::shell_env();
-
-    fn is_available(cmd: &str, env: &HashMap<String, String>) -> bool {
-        let mut command = std::process::Command::new(cmd);
-        command.arg("--version");
-        command.stdout(std::process::Stdio::null());
-        command.stderr(std::process::Stdio::null());
-        // Clear inherited env vars and set only our resolved PATH
-        command.env_clear();
-        for (k, v) in env {
-            command.env(k, v);
-        }
-        command.status().map(|s| s.success()).unwrap_or(false)
-    }
+    let is_available = |program| lr_utils::binary::find_binary(program).is_some();
 
     AvailableRuntimes {
-        npx: is_available("npx", &env),
-        uvx: is_available("uvx", &env),
-        docker: is_available("docker", &env),
+        npx: is_available("npx"),
+        uvx: is_available("uvx"),
+        docker: is_available("docker"),
     }
 }
 
@@ -3171,6 +3157,7 @@ pub async fn debug_trigger_firewall_popup(
             is_push_event_request: debug_session.push_event_details.is_some(),
             push_event_details: debug_session.push_event_details,
             request_preview: None,
+            mcp_item: None,
         };
 
         firewall_manager.insert_pending(request_id.clone(), session);

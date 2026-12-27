@@ -46,6 +46,11 @@ pub trait VirtualMcpServer: Send + Sync {
         session_denied: bool,
     ) -> VirtualFirewallResult;
 
+    /// Replace loose names in the arguments an approval popup shows by those
+    /// of what the call will really use. A permanent answer is stored for the
+    /// name shown.
+    fn name_what_is_asked(&self, _arguments: &mut Value) {}
+
     /// Handle a tool call. Receives cloned state (owned) — can't hold session lock across await.
     async fn handle_tool_call(
         &self,

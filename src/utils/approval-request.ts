@@ -1,6 +1,8 @@
 /** What an approval is about and what it shows, without a UI. */
 
-export type RequestType = "marketplace" | "skill" | "model" | "tool" | "guardrail" | "free_tier_fallback" | "auto_router" | "secret_scan" | "push_event"
+import type { McpItem } from "@/types/tauri-commands"
+
+export type RequestType = "marketplace" | "skill" | "model" | "tool" | McpItem["kind"] | "guardrail" | "free_tier_fallback" | "auto_router" | "secret_scan" | "push_event"
 
 /** `server_name` of a tool that LocalRouter offers itself. That of an MCP
  *  server is its id, which it cannot choose, unlike the names of its tools.
@@ -18,12 +20,14 @@ export function getRequestType(details: {
   is_auto_router_request?: boolean
   is_secret_scan_request?: boolean
   is_push_event_request?: boolean
+  mcp_item?: McpItem | null
 }): RequestType {
   if (details.is_push_event_request) return "push_event"
   if (details.is_secret_scan_request) return "secret_scan"
   if (details.is_auto_router_request) return "auto_router"
   if (details.is_free_tier_fallback) return "free_tier_fallback"
   if (details.is_guardrail_request) return "guardrail"
+  if (details.mcp_item) return details.mcp_item.kind
   if (details.is_model_request) return "model"
   if (details.server_name === MARKETPLACE_SERVER) return "marketplace"
   if (details.server_name === SKILLS_SERVER) return "skill"
@@ -32,7 +36,7 @@ export function getRequestType(details: {
 
 /** Whether the arguments of a tool are what is decided about. */
 export function isToolRequest(type: RequestType): boolean {
-  return type === "tool" || type === "skill" || type === "marketplace"
+  return type === "tool" || type === "resource" || type === "prompt" || type === "skill" || type === "marketplace"
 }
 
 /** Parse JSON arguments into key-value pairs for display */

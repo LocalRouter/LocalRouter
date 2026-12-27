@@ -25,7 +25,7 @@ use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use regex::Regex;
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
 use search::{SNIPPET_BATCH_MAX_LEN, SNIPPET_MAX_LEN};
@@ -69,6 +69,9 @@ static WORD_SPLIT_RE: Lazy<Regex> =
 
 pub struct ContentStore {
     conn: Arc<Mutex<Connection>>,
+    /// Labels and sizes of the sources added with [`Self::index_bounded`],
+    /// oldest first.
+    bounded: Mutex<VecDeque<(String, usize)>>,
     /// Optional embedding service for hybrid (FTS5 + vector) search.
     #[cfg(feature = "vector")]
     embedding_service: Mutex<Option<Arc<lr_embeddings::EmbeddingService>>>,
@@ -96,6 +99,7 @@ impl ContentStore {
         Self::init_schema(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            bounded: Mutex::default(),
             #[cfg(feature = "vector")]
             embedding_service: Mutex::new(None),
             #[cfg(feature = "vector")]
@@ -125,6 +129,7 @@ impl ContentStore {
         Self::init_schema(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            bounded: Mutex::default(),
             #[cfg(feature = "vector")]
             embedding_service: Mutex::new(None),
             #[cfg(feature = "vector")]
@@ -362,6 +367,36 @@ impl ContentStore {
         self.index_vectors(label, &chunks);
 
         Ok(())
+    }
+
+    /// Index content that comes in without end, such as tool responses.
+    /// Sources added this way hold at most `max_bytes` of text together: the
+    /// oldest are deleted to make room. The newest always stays.
+    pub fn index_bounded(
+        &self,
+        label: &str,
+        content: &str,
+        max_bytes: usize,
+    ) -> Result<IndexResult, ContextError> {
+        let result = self.index(label, content)?;
+        let outdated: Vec<String> = {
+            let mut bounded = self.bounded.lock();
+            bounded.retain(|(existing, _)| existing != label);
+            bounded.push_back((label.to_string(), content.len()));
+            let mut total: usize = bounded.iter().map(|(_, bytes)| bytes).sum();
+            let mut outdated = Vec::new();
+            while total > max_bytes && bounded.len() > 1 {
+                if let Some((oldest, bytes)) = bounded.pop_front() {
+                    total -= bytes;
+                    outdated.push(oldest);
+                }
+            }
+            outdated
+        };
+        for label in outdated {
+            self.delete(&label)?;
+        }
+        Ok(result)
     }
 
     /// Batch-index multiple items under a shared root path.
@@ -749,6 +784,9 @@ impl ContentStore {
 
     /// Delete a source by label. Returns true if a source was deleted.
     pub fn delete(&self, label: &str) -> Result<bool, ContextError> {
+        self.bounded
+            .lock()
+            .retain(|(existing, _)| existing != label);
         let conn = self.conn.lock();
         conn.execute(
             "DELETE FROM chunks WHERE source_id IN (SELECT CAST(id AS TEXT) FROM sources WHERE label = ?1)",
@@ -1212,6 +1250,31 @@ mod tests {
                 assert!(read.content.contains(&format!("word{thread}x{i}")));
             }
         }
+    }
+
+    #[test]
+    fn bounded_sources_give_way_to_newer_ones() {
+        let store = ContentStore::new().unwrap();
+        store.index("catalog", &"kept ".repeat(20)).unwrap();
+        for n in 1..=3 {
+            store
+                .index_bounded(&format!("tool:{n}"), &"x".repeat(40), 100)
+                .unwrap();
+        }
+        assert!(store.read("tool:1", None, None).is_err());
+        assert!(store.read("tool:2", None, None).is_ok());
+        assert!(store.read("tool:3", None, None).is_ok());
+        // Deleted sources take no room
+        store.delete("tool:3").unwrap();
+        store.index_bounded("tool:4", &"y".repeat(40), 100).unwrap();
+        assert!(store.read("tool:2", None, None).is_ok());
+        // The newest stays, whatever its size, and other sources are left alone
+        store
+            .index_bounded("tool:5", &"z".repeat(500), 100)
+            .unwrap();
+        assert!(store.read("tool:4", None, None).is_err());
+        assert!(store.read("tool:5", None, None).is_ok());
+        assert!(store.read("catalog", None, None).is_ok());
     }
 
     #[test]

@@ -916,24 +916,24 @@ impl McpServerManager {
         config: &McpServerConfig,
         headers: &mut HashMap<String, String>,
     ) -> AppResult<()> {
-        self.apply_auth_headers_with(server_id, config, headers, false)
+        self.apply_auth_headers_with(server_id, config, headers, None)
             .await
     }
 
     /// Build a callback that re-resolves a server's auth headers after a
-    /// 401, forcing a browser-OAuth token refresh (the stored token was
-    /// rejected even if it looks unexpired).
+    /// 401, replacing the browser-OAuth token that was rejected even if it
+    /// looks unexpired.
     fn auth_refresher(&self, server_id: &str) -> crate::transport::sse::AuthRefresher {
         let manager = self.clone();
         let server_id = server_id.to_string();
-        Arc::new(move |force_refresh| {
+        Arc::new(move |rejected: Option<String>| {
             let manager = manager.clone();
             let server_id = server_id.clone();
             Box::pin(async move {
                 let config = manager
                     .get_config(&server_id)
                     .ok_or_else(|| AppError::Mcp(format!("Server not found: {}", server_id)))?;
-                if !force_refresh
+                if rejected.is_none()
                     && !matches!(
                         config.auth_config,
                         Some(lr_config::McpAuthConfig::OAuthBrowser { .. })
@@ -943,19 +943,20 @@ impl McpServerManager {
                 }
                 let mut headers = HashMap::new();
                 manager
-                    .apply_auth_headers_with(&server_id, &config, &mut headers, force_refresh)
+                    .apply_auth_headers_with(&server_id, &config, &mut headers, rejected.as_deref())
                     .await?;
                 Ok(headers)
             })
         })
     }
 
+    /// `rejected` is the `Authorization` header the server refused, if any.
     async fn apply_auth_headers_with(
         &self,
         server_id: &str,
         config: &McpServerConfig,
         headers: &mut HashMap<String, String>,
-        force_refresh: bool,
+        rejected: Option<&str>,
     ) -> AppResult<()> {
         let Some(auth_config) = &config.auth_config else {
             return Ok(());
@@ -1059,7 +1060,9 @@ impl McpServerManager {
                     .form(&form_params)
                     .send()
                     .await
-                    .map_err(|e| AppError::Mcp(format!("OAuth token request failed: {}", e)))?;
+                    .map_err(|e| {
+                        AppError::Mcp(format!("OAuth token request failed: {}", e.without_url()))
+                    })?;
 
                 if !token_response.status().is_success() {
                     let status = token_response.status();
@@ -1097,9 +1100,10 @@ impl McpServerManager {
                         ))
                     }
                 };
-                let token = if force_refresh {
+                let token = if let Some(rejected) = rejected {
+                    let rejected = rejected.strip_prefix("Bearer ").unwrap_or(rejected);
                     self.oauth_manager
-                        .refresh_browser_token(&config.id, auth, resource_url)
+                        .refresh_browser_token(&config.id, auth, resource_url, rejected)
                         .await?
                 } else {
                     self.oauth_manager
@@ -1494,16 +1498,17 @@ impl McpServerManager {
             Ok::<(), AppError>(())
         };
         let result = tokio::time::timeout(std::time::Duration::from_secs(20), probe).await;
+        let elapsed = start.elapsed();
         transports.close_all().await;
         match result {
             Ok(Ok(())) => (
                 HealthStatus::Ready,
-                Some(start.elapsed().as_millis() as u64),
+                Some(elapsed.as_millis() as u64),
                 Some("MCP handshake verified; client sessions connect independently".into()),
             ),
             Ok(Err(error)) => (
                 HealthStatus::Unhealthy,
-                Some(start.elapsed().as_millis() as u64),
+                Some(elapsed.as_millis() as u64),
                 Some(format!("Authenticated MCP health check failed: {error}")),
             ),
             Err(_) => (

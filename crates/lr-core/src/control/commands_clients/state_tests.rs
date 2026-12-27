@@ -458,6 +458,7 @@ impl Held {
                 is_push_event_request: false,
                 push_event_details: None,
                 request_preview: None,
+                mcp_item: None,
             },
         );
     }

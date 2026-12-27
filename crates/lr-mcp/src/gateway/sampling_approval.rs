@@ -241,24 +241,12 @@ impl SamplingApprovalManager {
                 .rev()
                 .map(|msg| {
                     let content = match &msg.content {
-                        crate::protocol::SamplingContent::Text(text) => {
-                            if text.len() > 200 {
-                                format!("{}...", &text[..200])
-                            } else {
-                                text.clone()
-                            }
-                        }
+                        crate::protocol::SamplingContent::Text(text) => preview(text),
                         crate::protocol::SamplingContent::Structured(v) => {
                             // Try to extract text from structured content
                             v.get("text")
                                 .and_then(|t| t.as_str())
-                                .map(|s| {
-                                    if s.len() > 200 {
-                                        format!("{}...", &s[..200])
-                                    } else {
-                                        s.to_string()
-                                    }
-                                })
+                                .map(preview)
                                 .unwrap_or_else(|| "[structured content]".to_string())
                         }
                     };
@@ -315,6 +303,15 @@ impl SamplingApprovalManager {
     /// Get the number of pending requests
     pub fn pending_count(&self) -> usize {
         self.pending.len()
+    }
+}
+
+/// The first characters of a message, for the popup.
+fn preview(text: &str) -> String {
+    const MAX_CHARS: usize = 200;
+    match text.char_indices().nth(MAX_CHARS) {
+        Some((end, _)) => format!("{}...", &text[..end]),
+        None => text.to_string(),
     }
 }
 
@@ -403,6 +400,45 @@ mod tests {
             response_sender: None,
         };
         assert!(session.is_expired());
+    }
+
+    #[tokio::test]
+    async fn details_shorten_long_messages_between_characters() {
+        let manager = SamplingApprovalManager::new(120);
+        let long = format!("a{}", "\u{e9}".repeat(250));
+        let mut request = make_test_request();
+        let message = |content| SamplingMessage {
+            role: "user".to_string(),
+            content,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        };
+        request.messages = vec![
+            message(SamplingContent::Text(long.clone())),
+            message(SamplingContent::Structured(
+                serde_json::json!({ "type": "text", "text": long }),
+            )),
+            message(SamplingContent::Text("\u{e9}".repeat(200))),
+        ];
+        let waiting = manager.clone();
+        let handle = tokio::spawn(async move {
+            waiting
+                .request_approval("req-long".into(), "server-1".into(), request, None)
+                .await
+        });
+        while manager.pending_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        let previews = manager.get_details("req-long").unwrap().messages_preview;
+        let shortened = format!("a{}...", "\u{e9}".repeat(199));
+        assert_eq!(previews[0].content, shortened);
+        assert_eq!(previews[1].content, shortened);
+        assert_eq!(previews[2].content, "\u{e9}".repeat(200));
+
+        manager.cancel("req-long").unwrap();
+        assert!(handle.await.unwrap().is_err());
     }
 
     #[tokio::test]

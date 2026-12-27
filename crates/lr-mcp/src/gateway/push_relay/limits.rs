@@ -49,6 +49,17 @@ pub struct PushRelayLimits {
     pub upstream_heartbeat_timeout_secs: u64,
     /// Interval of `notifications/events/heartbeat` sent to clients.
     pub downstream_heartbeat_secs: u64,
+    /// An upstream stream that ends normally before this, without an event,
+    /// is reopened after a delay instead of at once.
+    pub upstream_stream_min_lifetime_ms: u64,
+    /// How long upstream subscriptions stay open for a consumer that reads
+    /// from a cursor: after a poll, and after a stream or a watch ended.
+    pub demand_lease_ms: u64,
+    /// Such leases per client session (and per client for watches). The one
+    /// that would end first gives way.
+    pub max_leases_per_session: usize,
+    /// Open `/events/watch` connections per client.
+    pub max_watches_per_client: usize,
     /// Concurrent `events/stream` requests per client session.
     pub max_streams_per_session: usize,
     /// Ceiling on events per `events/poll` page.
@@ -108,6 +119,10 @@ impl Default for PushRelayLimits {
             upstream_reconnect_backoff_max_ms: 60_000,
             upstream_heartbeat_timeout_secs: 90,
             downstream_heartbeat_secs: 30,
+            upstream_stream_min_lifetime_ms: 5_000,
+            demand_lease_ms: 10 * 60 * 1_000,
+            max_leases_per_session: 64,
+            max_watches_per_client: 64,
             max_streams_per_session: 64,
             poll_max_events: 500,
             poll_default_events: 50,
@@ -155,6 +170,14 @@ impl PushRelayLimits {
 
     pub fn upstream_reconnect_backoff_max(&self) -> Duration {
         Duration::from_millis(self.upstream_reconnect_backoff_max_ms)
+    }
+
+    pub fn upstream_stream_min_lifetime(&self) -> Duration {
+        Duration::from_millis(self.upstream_stream_min_lifetime_ms)
+    }
+
+    pub fn demand_lease(&self) -> Duration {
+        Duration::from_millis(self.demand_lease_ms)
     }
 
     pub fn upstream_heartbeat_timeout(&self) -> Duration {

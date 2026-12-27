@@ -9,7 +9,8 @@
 use crate::protocol::{
     JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, StreamingChunk,
 };
-use crate::transport::rpc_stream::{self, RpcStream, SseEventSplitter, StreamRegistry};
+use crate::sse_decoder::SseDecoder;
+use crate::transport::rpc_stream::{self, RpcStream, StreamRegistry};
 use crate::transport::Transport;
 use async_trait::async_trait;
 use futures_util::{Stream, StreamExt};
@@ -24,6 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 /// Cancel the background stream when connection setup fails or is cancelled.
 struct ConnectingStream(Option<JoinHandle<()>>);
@@ -85,15 +87,88 @@ pub(crate) fn resolve_endpoint(base_url: &str, endpoint: &str) -> Option<String>
     }
 }
 
+/// Largest SSE event accepted from a server, which controls how much it
+/// sends before it ends one.
+const MAX_SSE_EVENT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Delays between attempts to open the persistent stream.
+const RECONNECT_DELAY_MIN: Duration = Duration::from_secs(1);
+const RECONNECT_DELAY_MAX: Duration = Duration::from_secs(60);
+/// A stream that stayed up this long reconnects without a growing delay.
+const STREAM_HEALTHY_AFTER: Duration = Duration::from_secs(10);
+
+/// Paces reopening an event stream: one that keeps ending early is reopened
+/// less and less often.
+#[derive(Default)]
+struct StreamPace {
+    /// Streams in a row that ended before [`STREAM_HEALTHY_AFTER`]
+    short_streams: u32,
+}
+
+impl StreamPace {
+    /// How long to wait after a stream that was open for `lasted`.
+    fn delay_after(&mut self, lasted: Duration) -> Duration {
+        self.short_streams = if lasted >= STREAM_HEALTHY_AFTER {
+            0
+        } else {
+            self.short_streams.saturating_add(1)
+        };
+        reconnect_delay(self.short_streams)
+    }
+}
+
+/// The delay before attempt `attempt` + 1, doubling from
+/// [`RECONNECT_DELAY_MIN`] up to [`RECONNECT_DELAY_MAX`].
+fn reconnect_delay(attempt: u32) -> Duration {
+    RECONNECT_DELAY_MIN
+        .saturating_mul(2u32.saturating_pow(attempt.saturating_sub(1)))
+        .min(RECONNECT_DELAY_MAX)
+}
+
+/// The media type of a response, lowercase and without parameters.
+fn media_type(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let value = headers.get(reqwest::header::CONTENT_TYPE)?.to_str().ok()?;
+    let media_type = value.split(';').next().unwrap_or_default();
+    Some(media_type.trim().to_ascii_lowercase())
+}
+
+fn is_event_stream(headers: &reqwest::header::HeaderMap) -> bool {
+    media_type(headers).as_deref() == Some("text/event-stream")
+}
+
+/// A failed exchange with the server as an error for clients, the health
+/// status and the log. A `reqwest` error names the full URL, which can carry
+/// the server's credential.
+fn http_error(what: &str, error: reqwest::Error) -> AppError {
+    let timed_out = error.is_timeout();
+    let message = format!("{what}: {}", error.without_url());
+    if timed_out {
+        AppError::McpRequestTimeout(message)
+    } else {
+        AppError::Mcp(message)
+    }
+}
+
+/// The `Authorization` header among the headers a request is sent with.
+fn authorization_of(headers: &HashMap<String, String>) -> String {
+    headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        .map(|(_, value)| value.clone())
+        .unwrap_or_default()
+}
+
 /// Notification callback type for SSE transport
 pub type SseNotificationCallback = Arc<dyn Fn(JsonRpcNotification) + Send + Sync>;
 
-/// Resolve current auth before a request (`false`), or force a refresh after
-/// an HTTP 401 (`true`). Long-lived connections must observe saved expiry and
-/// browser reauthentication rather than retaining their original bearer token.
+/// Resolve current auth before a request (`None`), or replace the credentials
+/// the server refused with an HTTP 401: the `Authorization` header that
+/// request was sent with (empty if it had none). Long-lived connections must
+/// observe saved expiry and browser reauthentication rather than retaining
+/// their original bearer token.
 pub type AuthRefresher = Arc<
     dyn Fn(
-            bool,
+            Option<String>,
         )
             -> Pin<Box<dyn std::future::Future<Output = AppResult<HashMap<String, String>>> + Send>>
         + Send
@@ -164,6 +239,10 @@ pub struct SseTransport {
     /// Open long-lived requests (see [`Transport::open_rpc_stream`]). Legacy
     /// servers may deliver their messages on the GET stream.
     streams: StreamRegistry,
+
+    /// Cancelled when the transport is closed: ends the readers of open
+    /// long-lived requests answered in their POST body.
+    closing: CancellationToken,
 }
 
 /// Derive the standard MCP HTTP headers for an outgoing POST (SEP-2243).
@@ -294,16 +373,11 @@ impl SseTransport {
         &self,
         response: reqwest::Response,
     ) -> AppResult<Option<JsonRpcResponse>> {
-        let is_sse = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.starts_with("text/event-stream"));
-        if !is_sse {
+        if !is_event_stream(response.headers()) {
             let text = response
                 .text()
                 .await
-                .map_err(|e| AppError::Mcp(format!("Failed to read MCP response: {e}")))?;
+                .map_err(|e| http_error("Failed to read MCP response", e))?;
             // Legacy servers sometimes send SSE framing without an SSE content
             // type; others acknowledge the POST with a plain-text body such as
             // "Accepted" (the TypeScript SDK's SSEServerTransport answers
@@ -319,40 +393,19 @@ impl SseTransport {
                 .map(Some)
                 .map_err(|e| AppError::Mcp(format!("Invalid MCP JSON response: {e}")));
         }
+        // A legacy HTTP+SSE server, or one that only accepted the request,
+        // answers on the persistent stream, whatever this body is.
+        let answers_elsewhere = response.status() == reqwest::StatusCode::ACCEPTED
+            || self.message_endpoint.read().is_some();
         let mut stream = response.bytes_stream();
-        let mut buffer = Vec::new();
+        let mut decoder = SseDecoder::new(MAX_SSE_EVENT_BYTES);
         while let Some(chunk) = stream.next().await {
-            buffer.extend_from_slice(
-                &chunk.map_err(|e| AppError::Mcp(format!("MCP response stream failed: {e}")))?,
-            );
-            if buffer.len() > 16 * 1024 * 1024 {
-                return Err(AppError::Mcp("MCP SSE event exceeds 16 MiB".into()));
-            }
-            loop {
-                let boundary = buffer
-                    .windows(2)
-                    .position(|w| w == b"\n\n")
-                    .map(|i| (i, 2))
-                    .or_else(|| {
-                        buffer
-                            .windows(4)
-                            .position(|w| w == b"\r\n\r\n")
-                            .map(|i| (i, 4))
-                    });
-                let Some((end, delimiter_len)) = boundary else {
-                    break;
-                };
-                let event = String::from_utf8(buffer.drain(..end + delimiter_len).collect())
-                    .map_err(|e| AppError::Mcp(format!("Invalid SSE UTF-8: {e}")))?;
-                let data = event
-                    .lines()
-                    .filter_map(|line| line.strip_prefix("data:").map(str::trim_start))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                if data.is_empty() {
+            let chunk = chunk.map_err(|e| http_error("MCP response stream failed", e))?;
+            for event in decoder.feed(&chunk).map_err(AppError::Mcp)? {
+                if event.data.trim().is_empty() {
                     continue;
                 }
-                match serde_json::from_str::<crate::protocol::JsonRpcMessage>(&data)
+                match serde_json::from_str::<JsonRpcMessage>(&event.data)
                     .map_err(|e| AppError::Mcp(format!("Invalid MCP SSE message: {e}")))?
                 {
                     crate::protocol::JsonRpcMessage::Response(response) => {
@@ -400,7 +453,7 @@ impl SseTransport {
                                     Err(e) => tracing::warn!(
                                         "Failed to answer server→client request {:?}: {}",
                                         request_id,
-                                        e
+                                        e.without_url()
                                     ),
                                 }
                             });
@@ -409,32 +462,13 @@ impl SseTransport {
                 }
             }
         }
-        Ok(None)
-    }
-
-    /// Parse SSE event and extract event type and data
-    ///
-    /// SSE events have the format:
-    /// ```text
-    /// event: endpoint
-    /// data: /messages
-    /// ```
-    ///
-    /// Returns (event_type, data) where either can be None if not present.
-    fn parse_sse_event(sse_text: &str) -> (Option<String>, Option<String>) {
-        let mut event_type = None;
-        let mut data = None;
-
-        for line in sse_text.lines() {
-            let line = line.trim();
-            if line.starts_with("event:") {
-                event_type = Some(line.strip_prefix("event:").unwrap_or("").trim().to_string());
-            } else if line.starts_with("data:") {
-                data = Some(line.strip_prefix("data:").unwrap_or("").trim().to_string());
-            }
+        if answers_elsewhere {
+            return Ok(None);
         }
-
-        (event_type, data)
+        Err(AppError::Mcp(
+            "MCP server closed the response stream before answering; the outcome is unknown"
+                .to_string(),
+        ))
     }
 
     /// Create a new SSE transport
@@ -459,7 +493,7 @@ impl SseTransport {
         auth_refresher: Option<AuthRefresher>,
     ) -> AppResult<Self> {
         let auth_refresher = Arc::new(RwLock::new(auth_refresher));
-        tracing::info!("Connecting to MCP SSE server: {}", url);
+        tracing::info!("Connecting to MCP SSE server: {}", super::url_origin(&url));
 
         // Use shared HTTP client with connection pooling
         let client = HTTP_CLIENT.clone();
@@ -546,16 +580,7 @@ impl SseTransport {
         let failure_detail = last_error.read().clone().unwrap_or_else(|| {
             "GET event stream did not return response headers before the connection deadline".into()
         });
-        let mut display_url = reqwest::Url::parse(&url).ok();
-        if let Some(url) = display_url.as_mut() {
-            let _ = url.set_username("");
-            let _ = url.set_password(None);
-            url.set_query(None);
-            url.set_fragment(None);
-        }
-        let display_url = display_url
-            .as_ref()
-            .map_or("<invalid URL>", |url| url.as_str());
+        let display_url = super::url_origin(&url);
 
         if is_closed && !is_ready {
             // Stream task gave up (exhausted reconnect attempts or permanent error)
@@ -594,6 +619,7 @@ impl SseTransport {
             request_callback,
             stream_task: Arc::new(RwLock::new(stream_task.0.take())),
             streams,
+            closing: CancellationToken::new(),
         };
 
         tracing::info!("MCP SSE transport connected successfully with persistent stream");
@@ -608,7 +634,9 @@ impl SseTransport {
     /// - Responses → pending request handlers
     /// - Notifications → notification callback
     ///
-    /// Uses exponential backoff for reconnection with a maximum of 10 attempts.
+    /// Uses exponential backoff for reconnection, and gives up after 10 failed
+    /// attempts in a row. A stream that opens but ends early is no failure
+    /// (POST requests work without it), it only delays the next attempt.
     async fn sse_stream_task(
         url: String,
         headers: SharedHeaders,
@@ -627,16 +655,18 @@ impl SseTransport {
         streams: StreamRegistry,
         progress: Arc<super::ProgressTimers>,
     ) {
-        tracing::info!("Starting persistent SSE stream task for: {}", url);
+        tracing::info!(
+            "Starting persistent SSE stream task for: {}",
+            super::url_origin(&url)
+        );
 
         const MAX_RECONNECT_ATTEMPTS: u32 = 10;
-        const BASE_DELAY_SECS: u64 = 1;
-        const MAX_DELAY_SECS: u64 = 60;
 
-        let mut reconnect_attempts = 0u32;
+        // Attempts in a row that opened no stream
+        let mut failed_attempts = 0u32;
+        let mut pace = StreamPace::default();
         let mut was_connected = false;
         let mut auth_refreshed = false;
-        let mut utf8_buffer = Vec::new(); // Buffer for incomplete UTF-8 sequences
 
         loop {
             // Check if closed
@@ -646,7 +676,7 @@ impl SseTransport {
             }
 
             // Check reconnection limit
-            if reconnect_attempts >= MAX_RECONNECT_ATTEMPTS {
+            if failed_attempts >= MAX_RECONNECT_ATTEMPTS {
                 tracing::error!(
                     "SSE stream exceeded maximum reconnection attempts ({}), giving up",
                     MAX_RECONNECT_ATTEMPTS
@@ -659,7 +689,9 @@ impl SseTransport {
             let mut request = client.get(&url);
 
             // Add headers
-            for (key, value) in headers.read().clone() {
+            let request_headers = headers.read().clone();
+            let sent_authorization = authorization_of(&request_headers);
+            for (key, value) in request_headers {
                 request = request.header(key, value);
             }
             request = request.header("Accept", "text/event-stream");
@@ -685,19 +717,16 @@ impl SseTransport {
                     };
                     let detail = format!("GET event stream {category}: {}", e.without_url());
                     *last_error.write() = Some(detail.clone());
-                    reconnect_attempts += 1;
-                    let delay = std::cmp::min(
-                        BASE_DELAY_SECS * 2u64.saturating_pow(reconnect_attempts - 1),
-                        MAX_DELAY_SECS,
-                    );
+                    failed_attempts += 1;
+                    let delay = reconnect_delay(failed_attempts);
                     tracing::warn!(
-                        "Failed to connect to SSE stream (attempt {}/{}): {}. Retrying in {}s",
-                        reconnect_attempts,
+                        "Failed to connect to SSE stream (attempt {}/{}): {}. Retrying in {:?}",
+                        failed_attempts,
                         MAX_RECONNECT_ATTEMPTS,
                         detail,
                         delay
                     );
-                    tokio::time::sleep(Duration::from_secs(delay)).await;
+                    tokio::time::sleep(delay).await;
                     continue;
                 }
             };
@@ -727,7 +756,7 @@ impl SseTransport {
                 {
                     tracing::info!(
                         "Server at {} doesn't support GET SSE stream (405). Transport will use inline responses only. Server-initiated notifications won't be received.",
-                        url
+                        super::url_origin(&url)
                     );
                     *stream_ready.write() = true;
                     break;
@@ -745,7 +774,7 @@ impl SseTransport {
                     let refresher = auth_refresher.read().clone();
                     if let Some(refresher) = refresher {
                         auth_refreshed = true;
-                        if let Ok(new_headers) = refresher(true).await {
+                        if let Ok(new_headers) = refresher(Some(sent_authorization)).await {
                             headers.write().extend(new_headers);
                             continue;
                         }
@@ -773,24 +802,35 @@ impl SseTransport {
                     break;
                 }
 
-                reconnect_attempts += 1;
-                let delay = std::cmp::min(
-                    BASE_DELAY_SECS * 2u64.saturating_pow(reconnect_attempts - 1),
-                    MAX_DELAY_SECS,
-                );
+                failed_attempts += 1;
+                let delay = reconnect_delay(failed_attempts);
                 tracing::warn!(
-                    "SSE stream returned error status: {} (attempt {}/{}). Retrying in {}s",
+                    "SSE stream returned error status: {} (attempt {}/{}). Retrying in {:?}",
                     status,
-                    reconnect_attempts,
+                    failed_attempts,
                     MAX_RECONNECT_ATTEMPTS,
                     delay
                 );
-                tokio::time::sleep(Duration::from_secs(delay)).await;
+                tokio::time::sleep(delay).await;
                 continue;
             }
 
-            // Reset reconnection counter on successful connection
-            reconnect_attempts = 0;
+            // An info page: the server has no event stream, as with a 405. An
+            // absent type is let pass, for legacy servers that omit it.
+            if let Some(other) =
+                media_type(response.headers()).filter(|kind| kind != "text/event-stream")
+            {
+                tracing::info!(
+                    "Server at {} answers GET with {} instead of an event stream. Transport will use inline responses only. Server-initiated notifications won't be received.",
+                    super::url_origin(&url),
+                    other
+                );
+                *last_error.write() = None;
+                *stream_ready.write() = true;
+                break;
+            }
+
+            failed_attempts = 0;
             auth_refreshed = false;
             *last_error.write() = None;
             *stream_ready.write() = true;
@@ -799,15 +839,11 @@ impl SseTransport {
                 notify_catalogs_changed(&notification_callback);
             }
             was_connected = true;
-            utf8_buffer.clear();
+            let connected_at = tokio::time::Instant::now();
 
             // Read SSE events
             let mut stream = response.bytes_stream();
-            let mut buffer = String::new();
-            // The server controls how much it sends before a blank line; cap
-            // the pending-event buffer so a misbehaving server cannot grow
-            // memory without bound (the inline POST path has the same cap).
-            const MAX_PENDING_EVENT_BYTES: usize = 16 * 1024 * 1024;
+            let mut decoder = SseDecoder::new(MAX_SSE_EVENT_BYTES);
 
             while let Some(chunk_result) = stream.next().await {
                 // Check if closed
@@ -815,224 +851,161 @@ impl SseTransport {
                     break;
                 }
 
-                match chunk_result {
-                    Ok(chunk) => {
-                        if buffer.len() + utf8_buffer.len() + chunk.len() > MAX_PENDING_EVENT_BYTES
-                        {
-                            tracing::error!(
-                                "MCP SSE event from {} exceeds {} MiB without a terminator; dropping stream",
-                                url,
-                                MAX_PENDING_EVENT_BYTES / (1024 * 1024)
+                let chunk = match chunk_result {
+                    Ok(chunk) => chunk,
+                    Err(e) => {
+                        tracing::warn!("Error reading SSE stream: {}", e.without_url());
+                        break;
+                    }
+                };
+                let events = match decoder.feed(&chunk) {
+                    Ok(events) => events,
+                    Err(e) => {
+                        tracing::error!(
+                            "Dropping the event stream of {}: {}",
+                            super::url_origin(&url),
+                            e
+                        );
+                        break;
+                    }
+                };
+                for event in events {
+                    // Handle "endpoint" event (MCP SSE transport spec)
+                    if event.event.as_deref() == Some("endpoint") {
+                        // Resolve against the configured URL; only a
+                        // same-origin endpoint may receive our POSTs.
+                        match resolve_endpoint(&url, event.data.trim()) {
+                            Some(endpoint_url) => {
+                                tracing::info!("Received MCP endpoint event");
+                                *message_endpoint.write() = Some(endpoint_url);
+                            }
+                            None => {
+                                tracing::warn!(
+                                    "Ignoring MCP endpoint event: not on the same origin as {}",
+                                    super::url_origin(&url)
+                                );
+                            }
+                        }
+                        continue;
+                    }
+
+                    let Ok(message) = serde_json::from_str::<JsonRpcMessage>(&event.data) else {
+                        continue;
+                    };
+                    match message {
+                        JsonRpcMessage::Response(response) => {
+                            // Find pending request using normalized ID
+                            let id_str = Self::normalize_response_id(&response.id);
+                            let pending_keys: Vec<String> =
+                                pending.read().keys().cloned().collect();
+                            tracing::info!(
+                                "SSE transport received response: id={}, pending_keys={:?}",
+                                id_str,
+                                pending_keys
                             );
-                            break;
-                        }
-                        // Proper UTF-8 handling: append chunk to byte buffer and decode
-                        utf8_buffer.extend_from_slice(&chunk);
-
-                        // Try to decode as much valid UTF-8 as possible
-                        match String::from_utf8(utf8_buffer.clone()) {
-                            Ok(text) => {
-                                buffer.push_str(&text);
-                                utf8_buffer.clear();
-                            }
-                            Err(e) => {
-                                // Partial UTF-8 sequence at the end
-                                let valid_up_to = e.utf8_error().valid_up_to();
-                                if valid_up_to > 0 {
-                                    // Decode the valid portion
-                                    let valid_text =
-                                        String::from_utf8_lossy(&utf8_buffer[..valid_up_to]);
-                                    buffer.push_str(&valid_text);
-                                    // Keep the incomplete sequence for next chunk
-                                    utf8_buffer = utf8_buffer[valid_up_to..].to_vec();
+                            let sender = pending.write().remove(&id_str);
+                            if let Some(sender) = sender {
+                                if sender.send(response).is_err() {
+                                    tracing::warn!(
+                                        "Failed to send response to pending request: {}",
+                                        id_str
+                                    );
                                 }
-                                // If valid_up_to is 0, we have an invalid sequence at the start
-                                // Skip one byte and try again
-                                if valid_up_to == 0 && !utf8_buffer.is_empty() {
-                                    tracing::warn!("Invalid UTF-8 byte in SSE stream, skipping");
-                                    utf8_buffer.remove(0);
-                                }
+                            } else if let Some(stream) =
+                                rpc_stream::take_stream_for_response(&streams, &response)
+                            {
+                                stream.finish(response).await;
+                            } else {
+                                tracing::warn!(
+                                    "Received response for unknown request ID: {} (pending_keys={:?})",
+                                    id_str,
+                                    pending_keys
+                                );
                             }
                         }
+                        JsonRpcMessage::Notification(notification) => {
+                            progress.observe(&notification.method, notification.params.as_ref());
+                            if let Some(stream) =
+                                rpc_stream::stream_for_notification(&streams, &notification)
+                            {
+                                if !stream.notify(notification).await {
+                                    streams.write().retain(|_, s| !s.is_closed());
+                                }
+                            } else if let Some(callback) = notification_callback.read().clone() {
+                                callback(notification);
+                            }
+                        }
+                        JsonRpcMessage::Request(request) => {
+                            // Handle server→client request (sampling, elicitation, etc.)
+                            tracing::info!(
+                                "Received server→client request: method={}, id={:?}",
+                                request.method,
+                                request.id
+                            );
 
-                        // Process complete SSE events (separated by \n\n)
-                        while let Some(event_end) = buffer.find("\n\n") {
-                            let event_text = buffer[..event_end].to_string();
-                            buffer = buffer[event_end + 2..].to_string();
+                            let callback = request_callback.read().clone();
+                            if let Some(callback) = callback {
+                                // Determine POST URL for sending response back
+                                let post_url = message_endpoint
+                                    .read()
+                                    .clone()
+                                    .unwrap_or_else(|| url.clone());
+                                let response_client = client.clone();
+                                let response_headers = headers.read().clone();
+                                let response_session = session_id.read().clone();
+                                let response_version = negotiated_version.read().clone();
 
-                            // Parse SSE event type and data
-                            let (event_type, event_data) = Self::parse_sse_event(&event_text);
+                                tokio::spawn(async move {
+                                    let request_id = request.id.clone();
+                                    let response = callback(request).await;
 
-                            // Handle "endpoint" event (MCP SSE transport spec)
-                            if event_type.as_deref() == Some("endpoint") {
-                                if let Some(endpoint_path) = event_data {
-                                    // Resolve against the configured URL; only a
-                                    // same-origin endpoint may receive our POSTs.
-                                    match resolve_endpoint(&url, &endpoint_path) {
-                                        Some(endpoint_url) => {
-                                            tracing::info!(
-                                                "Received MCP endpoint event: {} -> {}",
-                                                endpoint_path,
-                                                endpoint_url
-                                            );
-                                            *message_endpoint.write() = Some(endpoint_url);
-                                        }
-                                        None => {
-                                            tracing::warn!(
-                                                "Ignoring MCP endpoint event {:?}: not on the same origin as {}",
-                                                endpoint_path,
-                                                url
-                                            );
-                                        }
+                                    // POST response back to the server
+                                    let mut req_builder = response_client
+                                        .post(&post_url)
+                                        .json(&response)
+                                        .header("Accept", "application/json, text/event-stream");
+                                    for (key, value) in &response_headers {
+                                        req_builder = req_builder.header(key, value);
                                     }
-                                }
-                                continue;
-                            }
 
-                            // Parse SSE data as JSON
-                            if let Ok(json_str) = Self::parse_sse_response(&event_text) {
-                                // Try to parse as JSON-RPC message
-                                if let Ok(message) =
-                                    serde_json::from_str::<JsonRpcMessage>(&json_str)
-                                {
-                                    match message {
-                                        JsonRpcMessage::Response(response) => {
-                                            // Find pending request using normalized ID
-                                            let id_str = Self::normalize_response_id(&response.id);
-                                            let pending_keys: Vec<String> =
-                                                pending.read().keys().cloned().collect();
-                                            tracing::info!(
-                                                "SSE transport received response: id={}, pending_keys={:?}",
-                                                id_str,
-                                                pending_keys
-                                            );
-                                            let sender = pending.write().remove(&id_str);
-                                            if let Some(sender) = sender {
-                                                if sender.send(response).is_err() {
-                                                    tracing::warn!("Failed to send response to pending request: {}", id_str);
-                                                }
-                                            } else if let Some(stream) =
-                                                rpc_stream::take_stream_for_response(
-                                                    &streams, &response,
-                                                )
-                                            {
-                                                stream.finish(response).await;
-                                            } else {
+                                    if let Some(id) = response_session {
+                                        req_builder = req_builder.header("Mcp-Session-Id", id);
+                                    }
+                                    if let Some(version) = response_version {
+                                        req_builder =
+                                            req_builder.header("MCP-Protocol-Version", version);
+                                    }
+                                    match req_builder.send().await {
+                                        Ok(resp) => {
+                                            if !resp.status().is_success() {
                                                 tracing::warn!(
-                                                    "Received response for unknown request ID: {} (pending_keys={:?})",
-                                                    id_str,
-                                                    pending_keys
+                                                    "Failed to POST server→client response (status={}): request_id={:?}",
+                                                    resp.status(),
+                                                    request_id
                                                 );
-                                            }
-                                        }
-                                        JsonRpcMessage::Notification(notification) => {
-                                            progress.observe(
-                                                &notification.method,
-                                                notification.params.as_ref(),
-                                            );
-                                            if let Some(stream) =
-                                                rpc_stream::stream_for_notification(
-                                                    &streams,
-                                                    &notification,
-                                                )
-                                            {
-                                                if !stream.notify(notification).await {
-                                                    streams.write().retain(|_, s| !s.is_closed());
-                                                }
-                                            } else if let Some(callback) =
-                                                notification_callback.read().clone()
-                                            {
-                                                callback(notification);
-                                            }
-                                        }
-                                        JsonRpcMessage::Request(request) => {
-                                            // Handle server→client request (sampling, elicitation, etc.)
-                                            tracing::info!(
-                                                "Received server→client request: method={}, id={:?}",
-                                                request.method,
-                                                request.id
-                                            );
-
-                                            let callback = request_callback.read().clone();
-                                            if let Some(callback) = callback {
-                                                // Determine POST URL for sending response back
-                                                let post_url = message_endpoint
-                                                    .read()
-                                                    .clone()
-                                                    .unwrap_or_else(|| url.clone());
-                                                let response_client = client.clone();
-                                                let response_headers = headers.read().clone();
-                                                let response_session = session_id.read().clone();
-                                                let response_version =
-                                                    negotiated_version.read().clone();
-
-                                                tokio::spawn(async move {
-                                                    let request_id = request.id.clone();
-                                                    let response = callback(request).await;
-
-                                                    // POST response back to the server
-                                                    let mut req_builder = response_client
-                                                        .post(&post_url)
-                                                        .json(&response)
-                                                        .header(
-                                                            "Accept",
-                                                            "application/json, text/event-stream",
-                                                        );
-                                                    for (key, value) in &response_headers {
-                                                        req_builder =
-                                                            req_builder.header(key, value);
-                                                    }
-
-                                                    if let Some(id) = response_session {
-                                                        req_builder = req_builder
-                                                            .header("Mcp-Session-Id", id);
-                                                    }
-                                                    if let Some(version) = response_version {
-                                                        req_builder = req_builder.header(
-                                                            "MCP-Protocol-Version",
-                                                            version,
-                                                        );
-                                                    }
-                                                    match req_builder.send().await {
-                                                        Ok(resp) => {
-                                                            if !resp.status().is_success() {
-                                                                tracing::warn!(
-                                                                    "Failed to POST server→client response (status={}): request_id={:?}",
-                                                                    resp.status(),
-                                                                    request_id
-                                                                );
-                                                            } else {
-                                                                tracing::debug!(
-                                                                    "Sent server→client response: request_id={:?}",
-                                                                    request_id
-                                                                );
-                                                            }
-                                                        }
-                                                        Err(e) => {
-                                                            tracing::error!(
-                                                                "Failed to POST server→client response: request_id={:?}, error={}",
-                                                                request_id,
-                                                                e
-                                                            );
-                                                        }
-                                                    }
-                                                });
                                             } else {
                                                 tracing::debug!(
-                                                    "Received server→client request but no callback set: method={}",
-                                                    request.method
+                                                    "Sent server→client response: request_id={:?}",
+                                                    request_id
                                                 );
                                             }
                                         }
+                                        Err(e) => {
+                                            tracing::error!(
+                                                "Failed to POST server→client response: request_id={:?}, error={}",
+                                                request_id,
+                                                e.without_url()
+                                            );
+                                        }
                                     }
-                                }
+                                });
+                            } else {
+                                tracing::debug!(
+                                    "Received server→client request but no callback set: method={}",
+                                    request.method
+                                );
                             }
                         }
-                    }
-                    Err(e) => {
-                        tracing::warn!("Error reading SSE stream: {}", e);
-                        *stream_ready.write() = false;
-                        break;
                     }
                 }
             }
@@ -1044,24 +1017,19 @@ impl SseTransport {
                 break;
             }
 
-            // Connection lost - mark not ready and reconnect after delay
-            *stream_ready.write() = false;
-            reconnect_attempts += 1;
-            let delay = std::cmp::min(
-                BASE_DELAY_SECS * 2u64.saturating_pow(reconnect_attempts - 1),
-                MAX_DELAY_SECS,
-            );
-            tracing::info!(
-                "SSE stream connection lost, reconnecting in {}s (attempt {}/{})",
-                delay,
-                reconnect_attempts,
-                MAX_RECONNECT_ATTEMPTS
-            );
-            tokio::time::sleep(Duration::from_secs(delay)).await;
+            // Connection lost - reconnect after a delay
+            let delay = pace.delay_after(connected_at.elapsed());
+            tracing::info!("SSE stream connection lost, reconnecting in {:?}", delay);
+            tokio::time::sleep(delay).await;
         }
 
-        if *closed.read() {
-            pending.write().clear();
+        // Nothing is read from this stream any more, so a request waiting
+        // for its answer here would wait in vain. Requests answered in their
+        // POST body do not listen to this.
+        pending.write().clear();
+        // The same goes for the long-lived requests of a legacy server
+        if message_endpoint.read().is_some() {
+            streams.write().clear();
         }
         tracing::info!("SSE stream task terminated");
     }
@@ -1108,12 +1076,13 @@ impl SseTransport {
         *self.auth_refresher.write() = Some(refresher);
     }
 
-    /// Resolve current credentials before sending, or force a refresh after 401.
-    async fn resolve_auth(&self, force: bool) -> AppResult<bool> {
+    /// Resolve current credentials before sending, or replace the ones refused
+    /// with a 401 (see [`AuthRefresher`]).
+    async fn resolve_auth(&self, rejected: Option<String>) -> AppResult<bool> {
         let Some(refresher) = self.auth_refresher.read().clone() else {
             return Ok(false);
         };
-        let new_headers = refresher(force).await?;
+        let new_headers = refresher(rejected).await?;
         self.headers.write().extend(new_headers);
         Ok(true)
     }
@@ -1121,6 +1090,14 @@ impl SseTransport {
     /// Check if the transport is healthy
     pub fn is_healthy(&self) -> bool {
         !*self.closed.read()
+    }
+
+    /// Whether the server can still send something on the persistent stream.
+    fn has_event_stream(&self) -> bool {
+        self.stream_task
+            .read()
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
     }
 
     /// Close the transport
@@ -1133,6 +1110,12 @@ impl SseTransport {
             task.abort();
             tracing::debug!("SSE stream task aborted");
         }
+        // The aborted task never runs its cleanup: wake the requests waiting
+        // for an answer on the stream, and end the open long-lived requests
+        // with an error.
+        self.pending.write().clear();
+        self.closing.cancel();
+        self.streams.write().clear();
 
         Ok(())
     }
@@ -1159,7 +1142,7 @@ impl Transport for SseTransport {
         // Long-lived transports must not retain a token after its saved expiry.
         // This also handles servers that return authentication errors inside
         // HTTP 200 tool results instead of issuing an HTTP 401 challenge.
-        self.resolve_auth(false).await?;
+        self.resolve_auth(None).await?;
 
         // Check if this is a notification (no ID, starts with "notifications/")
         // Notifications are fire-and-forget - no response expected
@@ -1198,7 +1181,7 @@ impl Transport for SseTransport {
             let post_response = req_builder
                 .send()
                 .await
-                .map_err(|e| AppError::Mcp(format!("Failed to send notification: {}", e)))?;
+                .map_err(|e| http_error("Failed to send notification", e))?;
 
             // Check status but don't wait for response body
             if !post_response.status().is_success() {
@@ -1245,7 +1228,7 @@ impl Transport for SseTransport {
         );
 
         // Create oneshot channel for response
-        let (tx, rx) = oneshot::channel();
+        let (tx, mut rx) = oneshot::channel();
 
         // Register pending request
         self.pending.write().insert(request_id.clone(), tx);
@@ -1285,9 +1268,10 @@ impl Transport for SseTransport {
 
             // Add custom headers
             let headers = self.headers.read().clone();
+            let sent_authorization = authorization_of(&headers);
             tracing::debug!(
-                "SSE POST request: url={}, method={}, header_names={:?}",
-                post_url,
+                "SSE POST request: server={}, method={}, header_names={:?}",
+                super::url_origin(&post_url),
                 request.method,
                 headers.keys().collect::<Vec<_>>()
             );
@@ -1298,12 +1282,12 @@ impl Transport for SseTransport {
             let response = req_builder.send().await.map_err(|e| {
                 // Remove from pending on error
                 self.pending.write().remove(&request_id);
-                AppError::Mcp(format!("Failed to send request: {}", e))
+                http_error("Failed to send request", e)
             })?;
 
             if response.status() == reqwest::StatusCode::UNAUTHORIZED
                 && !auth_refreshed
-                && self.resolve_auth(true).await?
+                && self.resolve_auth(Some(sent_authorization)).await?
             {
                 auth_refreshed = true;
                 continue;
@@ -1321,9 +1305,9 @@ impl Transport for SseTransport {
             let headers = post_response.headers().clone();
             let body = post_response.text().await.unwrap_or_default();
             tracing::error!(
-                "SSE POST request failed: status={}, url={}, method={}, header_names={:?}, body={}",
+                "SSE POST request failed: status={}, server={}, method={}, header_names={:?}, body={}",
                 status,
-                post_url,
+                super::url_origin(&post_url),
                 request.method,
                 headers.keys().collect::<Vec<_>>(),
                 body
@@ -1361,8 +1345,22 @@ impl Transport for SseTransport {
             return Ok(response);
         }
 
-        // No inline response - wait for response from SSE stream; progress
-        // restarts the timeout
+        // The server only accepted the request. Its answer would come on the
+        // persistent stream, which some servers do not have. One that ended
+        // may have delivered the answer before.
+        if !self.has_event_stream() {
+            if let Ok(mut response) = rx.try_recv() {
+                self.record_negotiated_version(&request, &response);
+                response.id = original_request_id.unwrap_or(Value::Null);
+                return Ok(response);
+            }
+            return Err(AppError::Mcp(
+                "MCP server accepted the request without answering it and has no event stream to answer on; the outcome is unknown"
+                    .to_string(),
+            ));
+        }
+
+        // Wait for the response on the stream; progress restarts the timeout
         tracing::info!(
             "SSE transport waiting for SSE stream response (internal_id={}, timeout={:?})",
             request_id,
@@ -1381,7 +1379,7 @@ impl Transport for SseTransport {
                 "SSE transport timeout waiting for response (internal_id={})",
                 request_id
             );
-            AppError::Mcp("Request timeout waiting for response".to_string())
+            AppError::McpRequestTimeout("Request timeout waiting for response".to_string())
         })?
         .map_err(|e| {
             tracing::error!(
@@ -1413,7 +1411,7 @@ impl Transport for SseTransport {
             return Err(AppError::Mcp("Transport is closed".to_string()));
         }
 
-        self.resolve_auth(false).await?;
+        self.resolve_auth(None).await?;
 
         // Generate unique request ID
         let request_id = {
@@ -1450,20 +1448,20 @@ impl Transport for SseTransport {
             }
 
             // Add headers
-            for (key, value) in self.headers.read().clone() {
+            let headers = self.headers.read().clone();
+            let sent_authorization = authorization_of(&headers);
+            for (key, value) in headers {
                 req_builder = req_builder.header(key, value);
             }
             req_builder = req_builder.header("Accept", "text/event-stream");
 
-            let response = req_builder.send().await.map_err(|e| {
-                AppError::Mcp(format!(
-                    "Failed to send streaming request: {}",
-                    e.without_url()
-                ))
-            })?;
+            let response = req_builder
+                .send()
+                .await
+                .map_err(|e| http_error("Failed to send streaming request", e))?;
             if response.status() == reqwest::StatusCode::UNAUTHORIZED
                 && !auth_refreshed
-                && self.resolve_auth(true).await?
+                && self.resolve_auth(Some(sent_authorization)).await?
             {
                 auth_refreshed = true;
                 continue;
@@ -1484,70 +1482,46 @@ impl Transport for SseTransport {
 
         // Create async stream from response
         let mut byte_stream = response.bytes_stream();
-        let mut buffer = String::new();
-        let mut utf8_buffer = Vec::new(); // Buffer for incomplete UTF-8 sequences
+        let mut decoder = SseDecoder::new(MAX_SSE_EVENT_BYTES);
         let mut chunk_index = 0u32;
 
         let stream = async_stream::stream! {
             loop {
                 match byte_stream.next().await {
                     Some(Ok(chunk)) => {
-                        // Proper UTF-8 handling: append chunk to byte buffer and decode
-                        utf8_buffer.extend_from_slice(&chunk);
-
-                        // Try to decode as much valid UTF-8 as possible
-                        match String::from_utf8(utf8_buffer.clone()) {
-                            Ok(text) => {
-                                buffer.push_str(&text);
-                                utf8_buffer.clear();
-                            }
+                        let events = match decoder.feed(&chunk) {
+                            Ok(events) => events,
                             Err(e) => {
-                                // Partial UTF-8 sequence at the end
-                                let valid_up_to = e.utf8_error().valid_up_to();
-                                if valid_up_to > 0 {
-                                    let valid_text = String::from_utf8_lossy(&utf8_buffer[..valid_up_to]);
-                                    buffer.push_str(&valid_text);
-                                    utf8_buffer = utf8_buffer[valid_up_to..].to_vec();
-                                }
-                                if valid_up_to == 0 && !utf8_buffer.is_empty() {
-                                    tracing::warn!("Invalid UTF-8 byte in streaming response, skipping");
-                                    utf8_buffer.remove(0);
-                                }
+                                yield Err(AppError::Mcp(e));
+                                return;
                             }
-                        }
-
-                        // Process complete SSE events
-                        while let Some(event_end) = buffer.find("\n\n") {
-                            let event_text = buffer[..event_end].to_string();
-                            buffer = buffer[event_end + 2..].to_string();
-
-                            // Parse SSE event
-                            if let Ok(json_str) = Self::parse_sse_response(&event_text) {
-                                // Try to parse as StreamingChunk
-                                if let Ok(chunk) = serde_json::from_str::<StreamingChunk>(&json_str) {
-                                    let is_final = chunk.is_final;
-                                    yield Ok(chunk);
-
-                                    if is_final {
-                                        return;
-                                    }
-                                    chunk_index += 1;
-                                } else {
-                                    // Fallback: wrap as chunk
-                                    let data: Value = serde_json::from_str(&json_str).unwrap_or(serde_json::json!(null));
-                                    yield Ok(StreamingChunk::new(
-                                        Value::Number(request_id.into()),
-                                        chunk_index,
-                                        false,
-                                        data,
-                                    ));
-                                    chunk_index += 1;
-                                }
+                        };
+                        for event in events {
+                            if event.data.trim().is_empty() {
+                                continue;
                             }
+                            if let Ok(chunk) = serde_json::from_str::<StreamingChunk>(&event.data) {
+                                let is_final = chunk.is_final;
+                                yield Ok(chunk);
+
+                                if is_final {
+                                    return;
+                                }
+                            } else {
+                                // Fallback: wrap as chunk
+                                let data: Value = serde_json::from_str(&event.data).unwrap_or(Value::Null);
+                                yield Ok(StreamingChunk::new(
+                                    Value::Number(request_id.into()),
+                                    chunk_index,
+                                    false,
+                                    data,
+                                ));
+                            }
+                            chunk_index += 1;
                         }
                     }
                     Some(Err(e)) => {
-                        yield Err(AppError::Mcp(format!("Stream error: {}", e)));
+                        yield Err(http_error("Stream error", e));
                         return;
                     }
                     None => {
@@ -1570,7 +1544,7 @@ impl Transport for SseTransport {
         if *self.closed.read() {
             return Err(AppError::Mcp("Transport is closed".to_string()));
         }
-        self.resolve_auth(false).await?;
+        self.resolve_auth(None).await?;
 
         let original_id = request.id.clone().unwrap_or(Value::Null);
         let wire_id = self.next_request_id();
@@ -1604,21 +1578,20 @@ impl Transport for SseTransport {
             for (key, value) in &param_headers {
                 builder = builder.header(key, value);
             }
-            for (key, value) in self.headers.read().clone() {
+            let headers = self.headers.read().clone();
+            let sent_authorization = authorization_of(&headers);
+            for (key, value) in headers {
                 builder = builder.header(key, value);
             }
             let response = match builder.send().await {
                 Ok(response) => response,
                 Err(e) => {
                     self.streams.write().remove(&key);
-                    return Err(AppError::Mcp(format!(
-                        "Failed to send streaming request: {}",
-                        e.without_url()
-                    )));
+                    return Err(http_error("Failed to send streaming request", e));
                 }
             };
             if response.status() == reqwest::StatusCode::UNAUTHORIZED && !auth_refreshed {
-                match self.resolve_auth(true).await {
+                match self.resolve_auth(Some(sent_authorization)).await {
                     Ok(true) => {
                         auth_refreshed = true;
                         continue;
@@ -1651,17 +1624,11 @@ impl Transport for SseTransport {
             )));
         }
 
-        let is_sse = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.starts_with("text/event-stream"));
-
-        if !is_sse {
+        if !is_event_stream(response.headers()) {
             let text = response
                 .text()
                 .await
-                .map_err(|e| AppError::Mcp(format!("Failed to read MCP response: {e}")))?;
+                .map_err(|e| http_error("Failed to read MCP response", e))?;
             if let Some(json) = Self::inline_response_json(&text) {
                 self.streams.write().remove(&key);
                 let response: JsonRpcResponse = serde_json::from_str(&json)
@@ -1670,7 +1637,11 @@ impl Transport for SseTransport {
                 return Ok(stream);
             }
             // Acknowledged only: a legacy server answers on the GET stream,
-            // which routes through the registry.
+            // which routes through the registry. Without that stream only
+            // what it already delivered is left to read.
+            if !self.has_event_stream() {
+                self.streams.write().remove(&key);
+            }
             let streams = self.streams.clone();
             stream.set_cancel(Box::new(move || {
                 streams.write().remove(&key);
@@ -1685,18 +1656,19 @@ impl Transport for SseTransport {
         let session_id = self.session_id.clone();
         let negotiated_version = self.negotiated_version.clone();
         let task_key = key.clone();
-        let reader = tokio::spawn(async move {
+        let closing = self.closing.clone();
+        let read = async move {
             let mut body = response.bytes_stream();
-            let mut splitter = SseEventSplitter::default();
+            let mut decoder = SseDecoder::new(MAX_SSE_EVENT_BYTES);
             while let Some(chunk) = body.next().await {
                 let Ok(chunk) = chunk else {
                     break;
                 };
-                let Ok(events) = splitter.push(&chunk) else {
+                let Ok(events) = decoder.feed(&chunk) else {
                     break;
                 };
-                for data in events {
-                    let Ok(message) = serde_json::from_str::<JsonRpcMessage>(&data) else {
+                for event in events {
+                    let Ok(message) = serde_json::from_str::<JsonRpcMessage>(&event.data) else {
                         tracing::debug!("Ignoring unparseable event on MCP stream");
                         continue;
                     };
@@ -1748,7 +1720,10 @@ impl Transport for SseTransport {
                                 post = post.header("MCP-Protocol-Version", version);
                             }
                             if let Err(e) = post.send().await {
-                                tracing::warn!("Failed to answer MCP server request: {}", e);
+                                tracing::warn!(
+                                    "Failed to answer MCP server request: {}",
+                                    e.without_url()
+                                );
                             }
                         }
                     }
@@ -1757,6 +1732,10 @@ impl Transport for SseTransport {
             // The body ended without a final result: dropping the sinks ends
             // the consumer's stream with an error.
             streams.write().remove(&task_key);
+        };
+        // Closing the transport drops the reader and with it its sink
+        let reader = tokio::spawn(async move {
+            let _ = closing.run_until_cancelled(read).await;
         });
         let streams = self.streams.clone();
         let abort = reader.abort_handle();
@@ -1787,6 +1766,8 @@ impl Transport for SseTransport {
         let next_id = self.next_id.clone();
         let task = tokio::spawn(async move {
             let mut was_connected = false;
+            let mut failed_attempts = 0u32;
+            let mut pace = StreamPace::default();
             loop {
                 if *closed.read() {
                     return;
@@ -1832,54 +1813,29 @@ impl Transport for SseTransport {
                     }
                     Ok(response) if response.status().is_client_error() => return, // unsupported
                     _ => {
-                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        failed_attempts = failed_attempts.saturating_add(1);
+                        tokio::time::sleep(reconnect_delay(failed_attempts)).await;
                         continue;
                     }
                 };
-                if !response
-                    .headers()
-                    .get(reqwest::header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    .is_some_and(|v| v.starts_with("text/event-stream"))
-                {
+                failed_attempts = 0;
+                if !is_event_stream(response.headers()) {
                     return;
                 }
                 if was_connected {
                     notify_catalogs_changed(&callback);
                 }
                 was_connected = true;
+                let connected_at = tokio::time::Instant::now();
                 let mut stream = response.bytes_stream();
-                let mut buffer = Vec::new();
+                let mut decoder = SseDecoder::new(MAX_SSE_EVENT_BYTES);
                 while let Some(Ok(chunk)) = stream.next().await {
-                    buffer.extend_from_slice(&chunk);
-                    if buffer.len() > 16 * 1024 * 1024 {
+                    let Ok(events) = decoder.feed(&chunk) else {
                         return;
-                    }
-                    loop {
-                        let boundary = buffer
-                            .windows(2)
-                            .position(|w| w == b"\n\n")
-                            .map(|i| (i, 2))
-                            .or_else(|| {
-                                buffer
-                                    .windows(4)
-                                    .position(|w| w == b"\r\n\r\n")
-                                    .map(|i| (i, 4))
-                            });
-                        let Some((end, size)) = boundary else {
-                            break;
-                        };
-                        let event = String::from_utf8_lossy(
-                            &buffer.drain(..end + size).collect::<Vec<_>>(),
-                        )
-                        .to_string();
-                        let data = event
-                            .lines()
-                            .filter_map(|line| line.strip_prefix("data:").map(str::trim_start))
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        if let Ok(crate::protocol::JsonRpcMessage::Notification(notification)) =
-                            serde_json::from_str(&data)
+                    };
+                    for event in events {
+                        if let Ok(JsonRpcMessage::Notification(notification)) =
+                            serde_json::from_str(&event.data)
                         {
                             if let Some(callback) = callback.read().clone() {
                                 callback(notification);
@@ -1887,7 +1843,7 @@ impl Transport for SseTransport {
                         }
                     }
                 }
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                tokio::time::sleep(pace.delay_after(connected_at.elapsed())).await;
             }
         });
         *self.stream_task.write() = Some(task);
@@ -2023,7 +1979,7 @@ mod tests {
         });
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = calls.clone();
-        let refresher: AuthRefresher = Arc::new(move |_force| {
+        let refresher: AuthRefresher = Arc::new(move |_rejected| {
             counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Box::pin(async {
                 Ok(HashMap::from([(
@@ -2178,10 +2134,11 @@ mod tests {
         let transport = SseTransport::connect(url, headers).await.unwrap();
         let refreshes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let refresh_count = refreshes.clone();
-        transport.set_auth_refresher(Arc::new(move |force| {
-            if !force {
+        transport.set_auth_refresher(Arc::new(move |rejected: Option<String>| {
+            let Some(rejected) = rejected else {
                 return Box::pin(async { Ok(HashMap::new()) });
-            }
+            };
+            assert_eq!(rejected, "Bearer stale");
             refresh_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Box::pin(async {
                 Ok(HashMap::from([(
@@ -2219,9 +2176,9 @@ mod tests {
         .unwrap();
         let resolutions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = resolutions.clone();
-        transport.set_auth_refresher(Arc::new(move |force| {
+        transport.set_auth_refresher(Arc::new(move |rejected| {
             assert!(
-                !force,
+                rejected.is_none(),
                 "expiry must be handled before the upstream rejects it"
             );
             count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2253,10 +2210,11 @@ mod tests {
         .unwrap();
         let refreshes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = refreshes.clone();
-        transport.set_auth_refresher(Arc::new(move |force| {
-            if !force {
+        transport.set_auth_refresher(Arc::new(move |rejected: Option<String>| {
+            let Some(rejected) = rejected else {
                 return Box::pin(async { Ok(HashMap::new()) });
-            }
+            };
+            assert_eq!(rejected, "Bearer stale");
             count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Box::pin(async {
                 Ok(HashMap::from([(
@@ -2289,8 +2247,8 @@ mod tests {
     async fn failed_refresh_does_not_loop() {
         let (url, rejected) = spawn_token_checking_server().await;
         let transport = SseTransport::connect(url, HashMap::new()).await.unwrap();
-        transport.set_auth_refresher(Arc::new(|force| {
-            if !force {
+        transport.set_auth_refresher(Arc::new(|rejected| {
+            if rejected.is_none() {
                 return Box::pin(async { Ok(HashMap::new()) });
             }
             Box::pin(async {
@@ -2936,6 +2894,7 @@ mod tests {
             request_callback: Arc::new(RwLock::new(None)),
             stream_task: Arc::new(RwLock::new(None)),
             streams: Arc::new(RwLock::new(HashMap::new())),
+            closing: CancellationToken::new(),
         };
 
         assert_eq!(transport.next_request_id(), 1);
@@ -3285,5 +3244,434 @@ mod tests {
         assert_reserved_key_never_sent(&received, 2);
         transport.disconnect().await.unwrap();
         task.abort();
+    }
+
+    /// Serve `app` on a free port; its origin and the task to abort.
+    async fn serve(app: axum::Router) -> (String, JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (origin, task)
+    }
+
+    fn event_stream<S>(stream: S) -> axum::response::Response
+    where
+        S: Stream<Item = String> + Send + 'static,
+    {
+        use axum::response::IntoResponse;
+        let stream = stream.map(Ok::<_, std::convert::Infallible>);
+        (
+            [("Content-Type", "text/event-stream")],
+            axum::body::Body::from_stream(stream),
+        )
+            .into_response()
+    }
+
+    /// Fails the test if `answer` takes longer than it should.
+    async fn promptly<F: std::future::Future>(answer: F) -> F::Output {
+        tokio::time::timeout(Duration::from_secs(3), answer)
+            .await
+            .expect("no prompt answer")
+    }
+
+    /// The Python SDK ends lines with CRLF. Its legacy server names the URL
+    /// to POST to, and answers, only on the event stream.
+    #[tokio::test]
+    async fn legacy_sse_server_works_with_every_line_ending() {
+        use axum::{routing::get, routing::post, Json, Router};
+        for separator in ["\n", "\r\n", "\r"] {
+            let (messages, _) = tokio::sync::broadcast::channel::<String>(16);
+            let outgoing = messages.clone();
+            let app = Router::new()
+                .route(
+                    "/sse",
+                    get(move || {
+                        let mut incoming = messages.subscribe();
+                        async move {
+                            event_stream(async_stream::stream! {
+                                let endpoint =
+                                    ["event: endpoint", "data: /messages", "", ""].join(separator);
+                                // Cut inside the final line ending
+                                let (head, tail) = endpoint.split_at(endpoint.len() - 1);
+                                yield head.to_string();
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                                yield tail.to_string();
+                                while let Ok(message) = incoming.recv().await {
+                                    yield ["event: message", &format!("data: {message}"), "", ""]
+                                        .join(separator);
+                                }
+                            })
+                        }
+                    }),
+                )
+                .route(
+                    "/messages",
+                    post(move |Json(request): Json<JsonRpcRequest>| async move {
+                        let answer = json!({"jsonrpc":"2.0","id":request.id,"result":{"ok":true}});
+                        outgoing.send(answer.to_string()).unwrap();
+                        axum::http::StatusCode::ACCEPTED
+                    }),
+                );
+            let (origin, server) = serve(app).await;
+            let transport = SseTransport::connect(format!("{origin}/sse"), HashMap::new())
+                .await
+                .unwrap();
+            promptly(async {
+                while transport.message_endpoint.read().is_none() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            let response = promptly(transport.send_request(JsonRpcRequest::with_id(
+                1,
+                "tools/list".into(),
+                None,
+            )))
+            .await
+            .unwrap();
+            assert_eq!(response.result, Some(json!({"ok": true})), "{separator:?}");
+            transport.disconnect().await.unwrap();
+            server.abort();
+        }
+    }
+
+    /// Nothing can answer a tool call once the server ended the response
+    /// without a result, so it fails instead of using up its long budget.
+    #[tokio::test]
+    async fn a_call_left_unanswered_by_the_server_fails_promptly() {
+        use axum::{http::StatusCode, response::IntoResponse, routing::get, Router};
+        for (accepted, reason) in [(false, "closed the response stream"), (true, "accepted")] {
+            let app = Router::new().route(
+                "/mcp",
+                get(|| async { StatusCode::METHOD_NOT_ALLOWED }).post(move || async move {
+                    if accepted {
+                        return StatusCode::ACCEPTED.into_response();
+                    }
+                    event_stream(futures_util::stream::iter([
+                        "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n\n"
+                            .to_string(),
+                    ]))
+                }),
+            );
+            let (origin, server) = serve(app).await;
+            let transport = SseTransport::connect(format!("{origin}/mcp"), HashMap::new())
+                .await
+                .unwrap();
+            let error = promptly(transport.send_request(JsonRpcRequest::with_id(
+                1,
+                "tools/call".into(),
+                None,
+            )))
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains(reason), "{error}");
+            assert!(error.contains("outcome is unknown"), "{error}");
+            transport.disconnect().await.unwrap();
+            server.abort();
+        }
+    }
+
+    /// An answer on the event stream counts although the stream ended before
+    /// the server acknowledged the request.
+    #[tokio::test]
+    async fn an_answer_ahead_of_its_acknowledgement_is_not_lost() {
+        use axum::{routing::get, routing::post, Json, Router};
+        let (messages, _) = tokio::sync::broadcast::channel::<String>(4);
+        let outgoing = messages.clone();
+        let app = Router::new()
+            .route(
+                "/sse",
+                get(move || {
+                    let mut incoming = messages.subscribe();
+                    async move {
+                        event_stream(async_stream::stream! {
+                            yield "event: endpoint\ndata: /messages\n\n".to_string();
+                            if let Ok(message) = incoming.recv().await {
+                                yield format!("data: {message}\n\n");
+                            }
+                        })
+                    }
+                }),
+            )
+            .route(
+                "/messages",
+                post(move |Json(request): Json<JsonRpcRequest>| async move {
+                    let answer = json!({"jsonrpc":"2.0","id":request.id,"result":{"ok":true}});
+                    outgoing.send(answer.to_string()).unwrap();
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    axum::http::StatusCode::ACCEPTED
+                }),
+            );
+        let (origin, server) = serve(app).await;
+        let transport = SseTransport::connect(format!("{origin}/sse"), HashMap::new())
+            .await
+            .unwrap();
+        promptly(async {
+            while transport.message_endpoint.read().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let request = JsonRpcRequest::with_id(1, "tools/call".into(), None);
+        let response = promptly(transport.send_request(request)).await.unwrap();
+        assert_eq!(response.result, Some(json!({"ok": true})));
+        assert!(!transport.has_event_stream());
+        server.abort();
+    }
+
+    /// Long-lived requests answered on the event stream of a legacy server
+    /// end with it, and one that is only acknowledged ends at once when there
+    /// is no event stream.
+    #[tokio::test]
+    async fn long_lived_requests_end_with_the_event_stream_that_answers_them() {
+        use axum::{http::StatusCode, routing::get, routing::post, Router};
+        let end = Arc::new(tokio::sync::Notify::new());
+        let ending = end.clone();
+        let app = Router::new()
+            .route(
+                "/sse",
+                get(move || async move {
+                    event_stream(async_stream::stream! {
+                        yield "event: endpoint\ndata: /messages\n\n".to_string();
+                        ending.notified().await;
+                    })
+                }),
+            )
+            .route("/messages", post(|| async { StatusCode::ACCEPTED }))
+            .route(
+                "/mcp",
+                get(|| async { StatusCode::METHOD_NOT_ALLOWED })
+                    .post(|| async { StatusCode::ACCEPTED }),
+            );
+        let (origin, server) = serve(app).await;
+        let request = || JsonRpcRequest::with_id(1, "events/stream".into(), None);
+
+        let legacy = SseTransport::connect(format!("{origin}/sse"), HashMap::new())
+            .await
+            .unwrap();
+        promptly(async {
+            while legacy.message_endpoint.read().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let mut stream = legacy.open_rpc_stream(request(), 4).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), stream.next())
+                .await
+                .is_err(),
+            "open as long as the event stream is"
+        );
+        end.notify_one();
+        assert!(promptly(stream.next()).await.unwrap().is_err());
+
+        let post_only = SseTransport::connect(format!("{origin}/mcp"), HashMap::new())
+            .await
+            .unwrap();
+        promptly(async {
+            while post_only.has_event_stream() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let mut stream = post_only.open_rpc_stream(request(), 4).await.unwrap();
+        assert!(promptly(stream.next()).await.unwrap().is_err());
+        server.abort();
+    }
+
+    /// Closing the transport fails everything still waiting for the server,
+    /// whether its answer was due on the GET stream or in the POST body.
+    #[tokio::test]
+    async fn disconnect_ends_waiting_requests_and_open_streams() {
+        use axum::{response::IntoResponse, routing::get, Json, Router};
+        let app = Router::new().route(
+            "/mcp",
+            get(|| async { event_stream(futures_util::stream::pending()) }).post(
+                |Json(request): Json<JsonRpcRequest>| async move {
+                    if request.method == "body/stream" {
+                        return event_stream(futures_util::stream::pending());
+                    }
+                    axum::http::StatusCode::ACCEPTED.into_response()
+                },
+            ),
+        );
+        let (origin, server) = serve(app).await;
+        let transport = Arc::new(
+            SseTransport::connect(format!("{origin}/mcp"), HashMap::new())
+                .await
+                .unwrap(),
+        );
+        let mut streams = Vec::new();
+        for method in ["body/stream", "get/stream"] {
+            let request = JsonRpcRequest::with_id(1, method.into(), None);
+            streams.push((method, transport.open_rpc_stream(request, 4).await.unwrap()));
+        }
+        let calling = transport.clone();
+        let call = tokio::spawn(async move {
+            calling
+                .send_request(JsonRpcRequest::with_id(2, "tools/call".into(), None))
+                .await
+        });
+        // Long enough for the call to be accepted and wait for its answer
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!call.is_finished());
+
+        transport.disconnect().await.unwrap();
+        assert!(promptly(call).await.unwrap().is_err());
+        for (method, mut stream) in streams {
+            let end = promptly(stream.next()).await.expect("an error comes first");
+            assert!(end.is_err(), "{method}");
+        }
+        server.abort();
+    }
+
+    /// Counts GET requests answered with `body` of `content_type`.
+    async fn serve_get(
+        content_type: &'static str,
+        body: &'static str,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>, JoinHandle<()>) {
+        use axum::{routing::get, Json, Router};
+        let gets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = gets.clone();
+        let app = Router::new().route(
+            "/mcp",
+            get(move || {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move { ([("Content-Type", content_type)], body) }
+            })
+            .post(|Json(request): Json<JsonRpcRequest>| async move {
+                Json(json!({"jsonrpc":"2.0","id":request.id,"result":{}}))
+            }),
+        );
+        let (origin, server) = serve(app).await;
+        (format!("{origin}/mcp"), gets, server)
+    }
+
+    /// A page is no event stream: the server is used without one, and its
+    /// catalogs are not reported as changed over and over.
+    #[tokio::test]
+    async fn an_info_page_on_get_is_not_read_as_an_event_stream() {
+        let (url, gets, server) = serve_get("text/html; charset=utf-8", "<p>MCP</p>").await;
+        let transport = SseTransport::connect(url, HashMap::new()).await.unwrap();
+        let notices = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = notices.clone();
+        transport.set_notification_callback(Arc::new(move |_| {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(gets.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(notices.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(transport.is_healthy());
+        transport
+            .send_request(JsonRpcRequest::with_id(1, "tools/list".into(), None))
+            .await
+            .unwrap();
+        transport.disconnect().await.unwrap();
+        server.abort();
+    }
+
+    /// Streams that end at once are reopened less and less often, and are no
+    /// reason to give up a server whose POST requests work.
+    #[tokio::test]
+    async fn short_event_streams_are_reopened_with_growing_delays() {
+        let (url, gets, server) = serve_get("Text/Event-Stream", ": hello\n\n").await;
+        let transport = SseTransport::connect(url, HashMap::new()).await.unwrap();
+        // After 0, 1 and 3 seconds; the next would be after 7
+        tokio::time::sleep(Duration::from_millis(4500)).await;
+        assert_eq!(gets.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert!(transport.is_healthy());
+        transport.disconnect().await.unwrap();
+        server.abort();
+    }
+
+    /// The same for the notification stream of a 2026-07-28 server.
+    #[tokio::test]
+    async fn short_notification_streams_are_reopened_with_growing_delays() {
+        use axum::{routing::post, Router};
+        let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = opened.clone();
+        let app = Router::new().route(
+            "/mcp",
+            post(move || {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { event_stream(futures_util::stream::iter([": hello\n\n".to_string()])) }
+            }),
+        );
+        let (origin, server) = serve(app).await;
+        let transport = SseTransport::connect(format!("{origin}/mcp"), HashMap::new())
+            .await
+            .unwrap();
+        transport.set_protocol_revision(crate::protocol::ProtocolRevision::V2026_07_28);
+        // After 0, 1, 3 and 7 seconds; every 2 seconds would be one more
+        tokio::time::sleep(Duration::from_millis(8500)).await;
+        assert_eq!(opened.load(std::sync::atomic::Ordering::SeqCst), 4);
+        assert!(transport.is_healthy());
+        transport.disconnect().await.unwrap();
+        server.abort();
+    }
+
+    #[test]
+    fn only_short_streams_slow_down_reopening() {
+        let mut pace = StreamPace::default();
+        let seconds: Vec<_> = [0, 9, 1, 10, 0, 0]
+            .map(|lasted| pace.delay_after(Duration::from_secs(lasted)).as_secs())
+            .into();
+        assert_eq!(seconds, [1, 2, 4, 1, 1, 2]);
+    }
+
+    #[test]
+    fn reconnect_delay_doubles_up_to_its_limit() {
+        let seconds: Vec<_> = [0, 1, 2, 3, 6, 7, 8, u32::MAX]
+            .map(|attempt| reconnect_delay(attempt).as_secs())
+            .into();
+        assert_eq!(seconds, [1, 1, 2, 4, 32, 60, 60, 60]);
+    }
+
+    /// Errors reach clients and the health status, which may not show the
+    /// server's URL: it can carry a credential.
+    #[tokio::test]
+    async fn failed_posts_do_not_name_the_url() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/secret-path/mcp?token=query-secret",
+            listener.local_addr().unwrap()
+        );
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = [0; 1024];
+                let read = socket.read(&mut request).await.unwrap_or(0);
+                // POST connections are dropped unanswered
+                if request[..read].starts_with(b"GET") {
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                }
+            }
+        });
+        let transport = SseTransport::connect(url, HashMap::new()).await.unwrap();
+        let request = |id| {
+            let method = if id {
+                "tools/list"
+            } else {
+                "notifications/initialized"
+            };
+            JsonRpcRequest::new(id.then(|| json!(1)), method.into(), None)
+        };
+        let mut errors = vec![
+            transport.send_request(request(true)).await.unwrap_err(),
+            transport.send_request(request(false)).await.unwrap_err(),
+        ];
+        errors.extend(transport.stream_request(request(true)).await.err());
+        errors.extend(transport.open_rpc_stream(request(true), 1).await.err());
+        assert_eq!(errors.len(), 4);
+        for error in errors {
+            let error = error.to_string();
+            assert!(!error.contains("secret"), "{error}");
+        }
+        server.abort();
     }
 }

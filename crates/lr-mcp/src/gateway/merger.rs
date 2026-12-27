@@ -285,26 +285,6 @@ pub fn build_gateway_instructions(ctx: &InstructionsContext) -> Option<String> {
     Some(inst)
 }
 
-/// Slugify a server name for use as an XML tag (e.g., "My MCP Server" -> "my-mcp-server")
-fn slugify(name: &str) -> String {
-    let mut slug = String::with_capacity(name.len());
-    let mut last_was_separator = true; // avoid leading dash
-    for ch in name.chars() {
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch.to_ascii_lowercase());
-            last_was_separator = false;
-        } else if !last_was_separator {
-            slug.push('-');
-            last_was_separator = true;
-        }
-    }
-    // trim trailing dash
-    if slug.ends_with('-') {
-        slug.pop();
-    }
-    slug
-}
-
 /// Build the header line based on what's available.
 fn build_header(inst: &mut String, mcp_server_count: usize, has_virtual: bool) {
     if mcp_server_count == 0 && !has_virtual {

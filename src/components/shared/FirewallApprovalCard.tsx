@@ -24,7 +24,7 @@ import { FEATURES } from "@/constants/features"
 import { isValidHttpUrl } from "@/utils/url"
 import { categoryActionLabel } from "@/components/permissions/CategoryActionButton"
 import { getRequestType, isLongValue, isToolRequest, parseArguments, rawArguments, type RequestType } from "@/utils/approval-request"
-import type { DecodedSecretJwt, SafetyVerdict, CategoryActionRequired, SecretFindingSummary, PushEventApprovalDetails, RequestPreview } from "@/types/tauri-commands"
+import type { DecodedSecretJwt, SafetyVerdict, CategoryActionRequired, SecretFindingSummary, PushEventApprovalDetails, RequestPreview, McpItem } from "@/types/tauri-commands"
 
 export type ApprovalAction = "deny" | "deny_session" | "deny_always" | "block_categories" | "allow_once" | "redact_once" | "replace_secrets" | "allow_session" | "allow_1_minute" | "allow_1_hour" | "allow_permanent" | "allow_categories" | "deny_1_hour" | "disable_client"
 
@@ -38,6 +38,8 @@ const TYPE_ICONS: Record<RequestType, ReactNode> = {
   secret_scan: <FEATURES.secretScanning.icon className={`h-5 w-5 ${FEATURES.secretScanning.color}`} />,
   push_event: <FEATURES.pushRelay.icon className={`h-5 w-5 ${FEATURES.pushRelay.color}`} />,
   tool: <McpIcon className="h-5 w-5 text-blue-500" />,
+  resource: <McpIcon className="h-5 w-5 text-blue-500" />,
+  prompt: <McpIcon className="h-5 w-5 text-blue-500" />,
 }
 
 /** Get header icon, title, and description for a request type */
@@ -88,6 +90,8 @@ export interface FirewallApprovalCardProps {
   oneShotOnly?: boolean
   /** What a coding agent passes to the tool, as JSON; shown in full. */
   codingAgentInput?: string
+  /** The resource or prompt this is about, where it is not a tool. */
+  mcpItem?: McpItem | null
   isModelRequest?: boolean
   isGuardrailRequest?: boolean
   isFreeTierFallback?: boolean
@@ -167,6 +171,7 @@ export function FirewallApprovalCard({
   argumentsPreview,
   oneShotOnly,
   codingAgentInput,
+  mcpItem,
   isModelRequest,
   isGuardrailRequest,
   isFreeTierFallback,
@@ -221,6 +226,7 @@ export function FirewallApprovalCard({
       argumentsPreview={argumentsPreview}
       oneShotOnly={oneShotOnly}
       codingAgentInput={codingAgentInput}
+      mcpItem={mcpItem}
       isModelRequest={isModelRequest}
       isGuardrailRequest={isGuardrailRequest}
       isFreeTierFallback={isFreeTierFallback}
@@ -460,6 +466,7 @@ function StandardApprovalCard({
   argumentsPreview,
   oneShotOnly,
   codingAgentInput,
+  mcpItem,
   isModelRequest,
   isGuardrailRequest,
   isFreeTierFallback,
@@ -551,6 +558,7 @@ function StandardApprovalCard({
     is_free_tier_fallback: isFreeTierFallback,
     is_auto_router_request: isAutoRouterRequest,
     is_secret_scan_request: isSecretScanRequest,
+    mcp_item: mcpItem,
   })
   const parsedArgs = isCodingAgentTool ? [] : parseArguments(argumentsPreview || "")
   const parsedInput = parseArguments(codingAgentInput || "")
@@ -558,7 +566,7 @@ function StandardApprovalCard({
   const skillName = parsedArgs.find(({ key }) => key === "name" || key === "skill")?.value
   // One-shot approvals, and requests shown as a read-only preview (too large to edit here),
   // cannot be modified.
-  const canEdit = !oneShotOnly && !requestPreview && requestType !== "marketplace" && requestType !== "guardrail" && requestType !== "free_tier_fallback" && requestType !== "secret_scan"
+  const canEdit = !oneShotOnly && !requestPreview && requestType !== "marketplace" && requestType !== "resource" && requestType !== "guardrail" && requestType !== "free_tier_fallback" && requestType !== "secret_scan"
   // Each marketplace install is asked about, so no longer approval is offered.
   const allowOnceOnly = oneShotOnly || requestType === "marketplace"
   const disabled = !onAction || submitting || savingPolicy
@@ -663,8 +671,8 @@ function StandardApprovalCard({
             </>
           ) : (
             <>
-              <span className="text-muted-foreground">Tool:</span>
-              <code className={`font-mono bg-muted px-1 py-0.5 rounded ${isCodingAgentTool ? "break-words min-w-0" : "truncate"}`}>
+              <span className="text-muted-foreground">{requestType === "resource" ? "Resource:" : requestType === "prompt" ? "Prompt:" : "Tool:"}</span>
+              <code className={`font-mono bg-muted px-1 py-0.5 rounded ${isCodingAgentTool ? "break-words min-w-0" : "truncate"}`} title={toolName}>
                 {toolName}
               </code>
               {!isCodingAgentTool && (

@@ -36,7 +36,6 @@
 //! ```
 
 pub mod negotiation;
-mod sse;
 mod stdio_bridge;
 
 pub use stdio_bridge::{

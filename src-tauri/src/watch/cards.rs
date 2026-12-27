@@ -636,6 +636,10 @@ fn firewall(request: &ApprovalRequest, details: &Value, state: &State) -> About 
         "free_tier_fallback"
     } else if is("is_guardrail_request") {
         "guardrail"
+    } else if details["mcp_item"]["kind"] == "resource" {
+        "resource"
+    } else if details["mcp_item"]["kind"] == "prompt" {
+        "prompt"
     } else if is("is_model_request") {
         "model"
     } else if server_id == "_marketplace" {

@@ -646,7 +646,13 @@ pub(crate) fn build_tray_menu(app: &AppHandle, update_available: bool) -> Vec<Tr
                 } else if approval.is_auto_router_request {
                     format!("❔ Auto Router — {}", approval.client_name)
                 } else {
-                    format!("❔ Tool: \"{}\" — {}", name_display, approval.client_name)
+                    use lr_mcp::gateway::firewall::McpItem;
+                    let kind = match &approval.mcp_item {
+                        None => "Tool",
+                        Some(McpItem::Resource { .. }) => "Resource",
+                        Some(McpItem::Prompt { .. }) => "Prompt",
+                    };
+                    format!("❔ {kind}: \"{}\" — {}", name_display, approval.client_name)
                 };
 
                 menu_builder =

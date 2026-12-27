@@ -6,6 +6,7 @@
 //! - WebSocket: Bidirectional WebSocket connection
 
 pub mod param_headers;
+mod process_tree;
 pub mod rpc_stream;
 pub mod session_transport_set;
 pub mod sse;
@@ -25,6 +26,21 @@ use lr_types::errors::AppResult;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+
+/// What logs and errors say of a server's URL: its origin. User info, path
+/// and query can each carry the server's credential.
+pub(crate) fn url_origin(url: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(url) if url.has_host() => {
+            let host = url.host_str().unwrap_or_default();
+            match url.port() {
+                Some(port) => format!("{}://{host}:{port}", url.scheme()),
+                None => format!("{}://{host}", url.scheme()),
+            }
+        }
+        _ => "<invalid URL>".to_string(),
+    }
+}
 
 /// Remove request bookkeeping on every exit path, including cancellation of
 /// the caller's future while it is writing or waiting for a response.
@@ -342,6 +358,20 @@ mod timeout_tests {
     use super::*;
     use serde_json::json;
     use std::time::Duration;
+
+    #[test]
+    fn url_origin_leaves_out_everything_that_can_be_secret() {
+        for (url, origin) in [
+            (
+                "https://user:pw@mcp.example.com/secret-path/mcp?api_key=k#f",
+                "https://mcp.example.com",
+            ),
+            ("wss://[::1]:9/s?token=t", "wss://[::1]:9"),
+            ("not a url", "<invalid URL>"),
+        ] {
+            assert_eq!(url_origin(url), origin);
+        }
+    }
 
     #[test]
     fn tool_calls_get_the_long_budget_and_other_requests_the_short_one() {

@@ -19,7 +19,7 @@ use lr_types::{AppError, AppResult};
 use super::gateway::McpGateway;
 use super::router::{broadcast_request, separate_results};
 use super::session::GatewaySession;
-use super::types::{parse_namespace, slugify, InitStatus};
+use super::types::{parse_namespace, slugify, InitStatus, ResourceTarget};
 
 /// The literal text of a URI template before its first expression
 /// (`file:///logs/{date}` → `file:///logs/`). `None` for an empty prefix,
@@ -60,17 +60,25 @@ pub(crate) fn server_for_templated_uri<'a>(
 }
 
 impl McpGateway {
-    /// `(server id, original name)` of the resource `name` or `uri` refers
-    /// to, or `None` when no allowed server owns it.
+    /// The resource `name` or `uri` refers to, or `None` when no allowed
+    /// server owns it.
     pub(crate) async fn resolve_resource_target(
         &self,
         session: &Arc<RwLock<GatewaySession>>,
         name: Option<&str>,
         uri: Option<&str>,
-    ) -> AppResult<Option<(String, String)>> {
+    ) -> AppResult<Option<ResourceTarget>> {
         let lookup = |state: &GatewaySession| {
             name.and_then(|n| state.resource_mapping.get(n).cloned())
-                .or_else(|| uri.and_then(|u| state.resource_uri_mapping.get(u).cloned()))
+                .or_else(|| {
+                    let uri = uri?;
+                    let (server_id, original_name) = state.resource_uri_mapping.get(uri)?.clone();
+                    Some(ResourceTarget {
+                        server_id,
+                        original_name,
+                        uri: Some(uri.to_string()),
+                    })
+                })
         };
         let (resource_servers, transports) = {
             let state = session.read().await;
@@ -121,7 +129,11 @@ impl McpGateway {
                     .is_some_and(|config| slugify(&config.name) == prefix)
             });
             if let Some(owner) = owner {
-                return Ok(Some((owner.clone(), original)));
+                return Ok(Some(ResourceTarget {
+                    server_id: owner.clone(),
+                    original_name: original,
+                    uri: uri.map(str::to_string),
+                }));
             }
         }
 
@@ -142,7 +154,11 @@ impl McpGateway {
             .await
             .resource_uri_mapping
             .insert(uri.to_string(), (owner.clone(), uri.to_string()));
-        Ok(Some((owner, uri.to_string())))
+        Ok(Some(ResourceTarget {
+            server_id: owner,
+            original_name: uri.to_string(),
+            uri: Some(uri.to_string()),
+        }))
     }
 
     /// The server whose `resources/templates/list` has the template that

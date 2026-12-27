@@ -397,16 +397,13 @@ impl CodingAgentManager {
         .await?;
         session.process = Some(agent_process(spawned));
 
-        let session_arc = Arc::new(Mutex::new(session));
-        {
+        let session_arc = {
             // No check for the limit may see the session twice or not at all.
             let _admission = self.admission.lock().await;
-            self.sessions.insert(
-                session_id.clone(),
-                (client_id.to_string(), session_arc.clone()),
-            );
+            let session = self.insert_session(session);
             drop(starting);
-        }
+            session
+        };
 
         spawn_output_reader(session_arc, self.change_tx.clone());
         self.drop_old_sessions().await;
@@ -1013,6 +1010,42 @@ impl CodingAgentManager {
             Some(agent_session_id),
         )
         .await
+    }
+
+    /// Keep a session under its own id, owned by its client.
+    #[doc(hidden)]
+    pub fn insert_session(&self, session: CodingSession) -> Arc<Mutex<CodingSession>> {
+        let id = session.id.clone();
+        let owner = session.client_id.clone();
+        let session = Arc::new(Mutex::new(session));
+        self.sessions.insert(id, (owner, session.clone()));
+        session
+    }
+
+    /// Whether `requested` lets the agent do more than the mode its session
+    /// has now. A session busy with another call counts as raised; one this
+    /// client does not have does not, as the call itself fails.
+    pub fn raises_permission_mode(
+        &self,
+        session_id: &str,
+        client_id: &str,
+        requested: CodingPermissionMode,
+    ) -> bool {
+        fn freedom(mode: CodingPermissionMode) -> u8 {
+            match mode {
+                CodingPermissionMode::Plan => 0,
+                CodingPermissionMode::Supervised => 1,
+                CodingPermissionMode::Auto => 2,
+            }
+        }
+        let Ok(session) = self.get_session(session_id, client_id) else {
+            return false;
+        };
+        let raised = match session.try_lock() {
+            Ok(session) => freedom(requested) > freedom(session.config.permission_mode),
+            Err(_) => true,
+        };
+        raised
     }
 
     /// Get a session, validating client ownership.
@@ -1854,6 +1887,42 @@ mod direct_cli_tests {
             .list_sessions("client", Some(CodingAgentType::Codex), Some(2))
             .await
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_mode_is_raised_when_it_frees_the_agent() {
+        use CodingPermissionMode::{Auto, Plan, Supervised};
+        let manager = CodingAgentManager::new(CodingAgentsConfig::default());
+        for (current, requested, raised) in [
+            (Plan, Plan, false),
+            (Plan, Supervised, true),
+            (Plan, Auto, true),
+            (Supervised, Plan, false),
+            (Supervised, Auto, true),
+            (Auto, Supervised, false),
+            (Auto, Auto, false),
+        ] {
+            manager.insert_session(CodingSession::new(
+                "session".to_string(),
+                CodingAgentType::ClaudeCode,
+                "client".to_string(),
+                PathBuf::new(),
+                cfg(current, None),
+                "test".to_string(),
+                10,
+            ));
+            assert_eq!(
+                manager.raises_permission_mode("session", "client", requested),
+                raised,
+                "{current:?} to {requested:?}"
+            );
+        }
+        assert!(!manager.raises_permission_mode("session", "other", Auto));
+        assert!(!manager.raises_permission_mode("absent", "client", Auto));
+
+        let session = manager.get_session("session", "client").unwrap();
+        let _busy = session.lock().await;
+        assert!(manager.raises_permission_mode("session", "client", Plan));
     }
 
     #[tokio::test]

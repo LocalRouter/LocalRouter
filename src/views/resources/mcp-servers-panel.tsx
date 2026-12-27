@@ -514,12 +514,13 @@ export function McpServersPanel({
         template?.defaultScopes, headers,
       ) ?? null
 
-      const newServer = await invoke<{ id: string }>("create_mcp_server", {
+      const newServer = await invoke<{ id: string; name: string }>("create_mcp_server", {
         name: serverName || null, transport: transportType, transportConfig, authConfig,
       })
 
       void discoverResourceIcon(`mcp:${newServer.id}`, transportType === "Sse" ? url : undefined)
-      toast.success("MCP server created")
+      // Numbered if another server has the same tool prefix
+      toast.success(`MCP server created as "${newServer.name}"`)
       await loadServersOnly()
       setShowCreateModal(false)
       resetForm()

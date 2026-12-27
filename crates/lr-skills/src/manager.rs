@@ -236,6 +236,15 @@ impl SkillManager {
         Some((snapshot[idx].clone(), kind))
     }
 
+    /// The skill a call names: the one of exactly that name (enabled or
+    /// not), else the closest enabled one. Whoever decides about access and
+    /// whoever reads the skill both resolve its name with this.
+    pub fn resolve(&self, name: &str) -> Option<(SkillDefinition, crate::fuzzy::MatchKind)> {
+        self.get(name)
+            .map(|skill| (skill, crate::fuzzy::MatchKind::Exact))
+            .or_else(|| self.find_closest(name))
+    }
+
     /// Get all skill definitions (for MCP tool generation)
     pub fn get_all(&self) -> Arc<Vec<SkillDefinition>> {
         self.snapshot()

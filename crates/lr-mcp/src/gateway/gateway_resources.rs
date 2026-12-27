@@ -12,7 +12,11 @@ use super::router::{broadcast_request, separate_results};
 use super::session::GatewaySession;
 use super::types::*;
 
+use super::firewall::McpItem;
 use super::gateway::McpGateway;
+use super::gateway_tools::{
+    is_cancelled, request_cancelled, unless_cancelled, FirewallDecisionResult,
+};
 
 impl McpGateway {
     /// Handle resources/list request
@@ -271,6 +275,7 @@ impl McpGateway {
         session: Arc<RwLock<GatewaySession>>,
         request: JsonRpcRequest,
     ) -> AppResult<JsonRpcResponse> {
+        let cancellation = self.track_request(&session, request.id.as_ref()).await;
         // Missing-resource error code differs per revision:
         // -32002 (legacy) vs -32602 (2026-07-28, JSON-RPC Invalid Params)
         let not_found_code = session
@@ -300,7 +305,11 @@ impl McpGateway {
                 JsonRpcError::invalid_params("Missing resource name or URI"),
             ));
         }
-        let (server_id, original_name) = match self
+        let ResourceTarget {
+            server_id,
+            original_name,
+            uri: target_uri,
+        } = match self
             .resolve_resource_target(&session, resource_name, uri_param)
             .await?
         {
@@ -320,24 +329,16 @@ impl McpGateway {
             }
         };
 
+        // The URI permissions are checked for is the one that is read
+        let uri = uri_param.map(str::to_string).or(target_uri);
+
         // Resource permissions are keyed by URI
         let permitted = {
             let session_read = session.read().await;
-            let uri = params
-                .get("uri")
-                .and_then(|u| u.as_str())
-                .map(str::to_string)
-                .or_else(|| {
-                    session_read
-                        .resource_uri_mapping
-                        .iter()
-                        .find(|(_, (sid, orig))| *sid == server_id && *orig == original_name)
-                        .map(|(uri, _)| uri.clone())
-                });
-            match uri {
+            match &uri {
                 Some(uri) => session_read
                     .mcp_permissions
-                    .resolve_resource(&server_id, &uri)
+                    .resolve_resource(&server_id, uri)
                     .is_enabled(),
                 None => session_read
                     .mcp_permissions
@@ -361,17 +362,54 @@ impl McpGateway {
             ));
         }
 
-        // Transform request based on routing method
+        // MCP reads a resource by its URI. `name` is LocalRouter's own
+        // addition and goes no further: it would also become the `Mcp-Name`
+        // header, which must name the URI. Only a name without a known URI
+        // is passed on, without its namespace.
         let mut transformed_request = request.clone();
-        if resource_name.is_some() {
-            // Routed by namespaced name - strip namespace from name parameter
-            if let Some(params) = transformed_request.params.as_mut() {
-                if let Some(obj) = params.as_object_mut() {
+        if let Some(obj) = transformed_request
+            .params
+            .as_mut()
+            .and_then(Value::as_object_mut)
+        {
+            match &uri {
+                Some(uri) => {
+                    obj.remove("name");
+                    obj.insert("uri".to_string(), json!(uri));
+                }
+                None => {
                     obj.insert("name".to_string(), json!(original_name));
                 }
             }
         }
-        // If routed by URI, leave parameters unchanged - backend will handle its own URIs
+
+        let item = McpItem::Resource {
+            uri: uri.clone().unwrap_or_else(|| original_name.clone()),
+        };
+        let shown = uri.as_deref().or(resource_name).unwrap_or_default();
+        let decision = unless_cancelled(
+            &cancellation,
+            self.check_firewall_mcp_item(&session, &server_id, shown, item, &request),
+        )
+        .await;
+        match decision {
+            None => return Ok(request_cancelled(request.id)),
+            Some(Err(e)) => return Err(e),
+            Some(Ok(FirewallDecisionResult::Blocked(response))) => return Ok(response),
+            // There is nothing to edit in it
+            Some(Ok(_)) => {}
+        }
+
+        // A client cancellation reaches the server from here on
+        let pending_guard = super::session::PendingCallGuard::track(
+            &session,
+            transformed_request.id.as_ref(),
+            &server_id,
+        )
+        .await;
+        if is_cancelled(&cancellation) {
+            return Ok(request_cancelled(transformed_request.id));
+        }
 
         // Emit pending monitor event for resource read
         let (mon_client_id, mon_client_name, mon_session_id) = {
@@ -382,9 +420,11 @@ impl McpGateway {
                 s.monitor_session_id.clone(),
             )
         };
-        let mon_uri = resource_name
-            .map(|n| n.to_string())
-            .unwrap_or_else(|| original_name.clone());
+        let mon_uri = uri
+            .as_deref()
+            .or(resource_name)
+            .unwrap_or_default()
+            .to_string();
         let mon_event_id = self.emit_monitor_event(
             lr_monitor::MonitorEventType::McpResourceRead,
             mon_client_id,
@@ -413,13 +453,6 @@ impl McpGateway {
 
         let start = std::time::Instant::now();
 
-        // Route to server; a client cancellation reaches it meanwhile
-        let pending_guard = super::session::PendingCallGuard::track(
-            &session,
-            transformed_request.id.as_ref(),
-            &server_id,
-        )
-        .await;
         let result = transports
             .send_request(&server_id, transformed_request)
             .await;
@@ -494,7 +527,7 @@ impl McpGateway {
             .resolve_resource_target(&session, None, Some(&uri))
             .await?
         {
-            Some((server_id, _)) => server_id,
+            Some(target) => target.server_id,
             None => {
                 return Ok(JsonRpcResponse::error(
                     request.id.unwrap_or(Value::Null),
@@ -610,15 +643,13 @@ impl McpGateway {
             }
         };
 
-        // The Push Relay still holds this resource on the same connection
-        // for an event consumer: only the client's own subscription ends.
+        // The Push Relay (for an event consumer) or a listen stream may still
+        // hold this resource on the same connection: then only this
+        // subscription ends.
         {
             let mut session_write = session.write().await;
-            if session_write
-                .relay_resource_subscriptions
-                .contains(&(server_id.clone(), uri.clone()))
-            {
-                session_write.unsubscribe_resource(&uri);
+            session_write.unsubscribe_resource(&uri);
+            if session_write.holds_resource(&server_id, &uri) {
                 return Ok(JsonRpcResponse::success(
                     request.id.unwrap_or(Value::Null),
                     json!({}),
@@ -644,21 +675,13 @@ impl McpGateway {
 
         match transports.send_request(&server_id, backend_request).await {
             Ok(response) => {
-                // Remove the subscription from session tracking
-                let mut session_write = session.write().await;
-                session_write.unsubscribe_resource(&uri);
                 tracing::info!("Unsubscribed from resource {} on server {}", uri, server_id);
                 Ok(response)
             }
-            Err(e) => {
-                // Even on error, remove from local tracking
-                let mut session_write = session.write().await;
-                session_write.unsubscribe_resource(&uri);
-                Ok(JsonRpcResponse::error(
-                    request.id.unwrap_or(Value::Null),
-                    JsonRpcError::custom(-32603, format!("Unsubscribe failed: {}", e), None),
-                ))
-            }
+            Err(e) => Ok(JsonRpcResponse::error(
+                request.id.unwrap_or(Value::Null),
+                JsonRpcError::custom(-32603, format!("Unsubscribe failed: {}", e), None),
+            )),
         }
     }
 

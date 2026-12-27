@@ -11,6 +11,7 @@ test('the names of a tool do not decide what an approval is about', () => {
   expect(getRequestType({ server_name: '_marketplace' })).toBe('marketplace')
   expect(getRequestType({ server_name: '_skills' })).toBe('skill')
   expect(getRequestType({ server_name: 'skill-provider', is_model_request: true })).toBe('model')
+  expect(getRequestType({ server_name: MCP_SERVER, mcp_item: { kind: 'resource', uri: 'file:///a' } })).toBe('resource')
 })
 
 test('arguments that are no complete object are shown as they are', () => {

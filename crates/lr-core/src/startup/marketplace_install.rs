@@ -37,8 +37,12 @@ pub fn wire(
                         .map_err(|e| format!("Invalid install config: {}", e))?;
 
                     // Create server config
-                    let server_config = create_mcp_server_config(&listing, &install_config)
+                    let mut server_config = create_mcp_server_config(&listing, &install_config)
                         .map_err(|e| e.to_string())?;
+                    server_config.name = lr_config::unique_mcp_server_name(
+                        &server_config.name,
+                        config_mgr.get().mcp_servers.iter().map(|s| s.name.as_str()),
+                    );
                     let server_id = server_config.id.clone();
                     let server_name = server_config.name.clone();
 

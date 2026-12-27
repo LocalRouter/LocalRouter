@@ -51,7 +51,7 @@ Parameters:
 
 Returns a `sessionId` and `status: "active"`. The session runs asynchronously — the tool returns immediately.
 
-This is the only tool that triggers a gateway permission check (Allow/Ask/Off).
+This tool triggers a gateway permission check (Allow/Ask/Off), as does **Say** when it raises the session's permission mode.
 
 <!-- @entry coding-agents-tool-say -->
 
@@ -129,5 +129,5 @@ Coding agent access is controlled per-client:
 
 Permission behavior:
 - **Allow** — Client can start sessions freely, no gateway prompt
-- **Ask** — Gateway prompts the user on session creation (start tool), then free interaction
+- **Ask** — Gateway prompts the user on session creation (start tool), then free interaction. A message that raises the session's permission mode (`plan`, then `supervised`, then `auto`) prompts again
 - **Off** — Client has no access to coding agents

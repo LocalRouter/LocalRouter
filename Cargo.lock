@@ -5845,6 +5845,7 @@ dependencies = [
  "futures-util",
  "jsonschema",
  "keyring",
+ "libc",
  "lr-api-keys",
  "lr-coding-agents",
  "lr-config",
@@ -5869,6 +5870,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "shell-words",
+ "tempfile",
  "tokio",
  "tokio-tungstenite 0.21.0",
  "tokio-util",
@@ -5876,6 +5878,7 @@ dependencies = [
  "urlencoding",
  "utoipa",
  "uuid",
+ "which 7.0.3",
 ]
 
 [[package]]

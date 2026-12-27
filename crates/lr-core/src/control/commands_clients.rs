@@ -2421,6 +2421,16 @@ pub(crate) fn reevaluate_pending_approvals(
                 ),
             });
             (result, Some(InterceptCategory::Llm))
+        } else if let Some(item) = &info.mcp_item {
+            // The Monitor never holds the reading of a resource or prompt
+            let result = check_needs_approval(&FirewallCheckContext::McpItem {
+                permissions: &client.mcp_permissions,
+                server_id: &info.server_name,
+                item,
+                session_approved: false,
+                session_denied: false,
+            });
+            (result, None)
         } else {
             // Tools. LocalRouter's own servers have permissions of their own
             match info.server_name.as_str() {
@@ -2642,7 +2652,7 @@ async fn update_auto_router_permission(
 
 /// Apply a permanent permission update to a client for an MCP/skill tool.
 ///
-/// Dispatches based on virtual server ID:
+/// A resource or prompt is set as such. Otherwise dispatches based on virtual server ID:
 /// - `_skills`: extracts skill name from arguments, updates `skills_permissions.tools`
 /// - `_marketplace`: updates `marketplace_permission` directly
 /// - `_coding_agents`: updates `coding_agent_permission` directly
@@ -2652,7 +2662,15 @@ fn apply_tool_permission_to_client(
     info: &lr_mcp::gateway::firewall::PendingApprovalInfo,
     permission: PermissionState,
 ) {
-    if info.server_name == "_skills" {
+    if let Some(item) = &info.mcp_item {
+        tracing::info!(
+            "Set permission to {:?}: {:?} of {}",
+            permission,
+            item,
+            info.server_name
+        );
+        item.set_permission(&mut client.mcp_permissions, &info.server_name, permission);
+    } else if info.server_name == "_skills" {
         if let Some(skill_name) = requested_skill(info) {
             let key = format!("{}__{}", skill_name, info.tool_name);
             client
@@ -4807,6 +4825,7 @@ mod tests {
             is_push_event_request: false,
             push_event_details: None,
             request_preview: None,
+            mcp_item: None,
         }
     }
 
@@ -5191,6 +5210,77 @@ mod tests {
             Some(&PermissionState::Allow),
             "When tool_name has no __, should use the full name as the original"
         );
+    }
+
+    /// "Allow always" for a resource sets that resource, not a tool of its
+    /// name, and answers the other popups about it.
+    #[tokio::test]
+    async fn answers_about_resources_apply_to_the_resource() {
+        use lr_mcp::gateway::firewall::{FirewallApprovalAction, FirewallManager, McpItem};
+        use lr_server::state::*;
+        let item = McpItem::Resource {
+            uri: "file:///skill__a".to_string(),
+        };
+        let mut client = test_client("c1");
+        client.mcp_permissions.global = PermissionState::Ask;
+        let mut info = make_info("c1", "file:///skill__a", "srv-uuid", None);
+        info.mcp_item = Some(item.clone());
+        apply_tool_permission_to_client(&mut client, &info, PermissionState::Allow);
+        assert!(client.mcp_permissions.tools.is_empty());
+        assert_eq!(
+            client
+                .mcp_permissions
+                .resolve_resource("srv-uuid", "file:///skill__a"),
+            PermissionState::Allow
+        );
+
+        let firewall = Arc::new(FirewallManager::new(30));
+        let ask = |item: McpItem| {
+            let firewall = firewall.clone();
+            tokio::spawn(async move {
+                firewall
+                    .request_mcp_item_approval(
+                        "c1".into(),
+                        "test".into(),
+                        "file:///skill__a".into(),
+                        "srv-uuid".into(),
+                        item,
+                        "{}".into(),
+                        None,
+                    )
+                    .await
+                    .unwrap()
+                    .action
+            })
+        };
+        let allowed = ask(item);
+        ask(McpItem::Resource {
+            uri: "file:///other".to_string(),
+        });
+        while firewall.list_pending().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let config = ConfigManager::new(
+            lr_config::AppConfig {
+                clients: vec![client],
+                ..Default::default()
+            },
+            dir.path().join("settings.yaml"),
+        );
+        reevaluate_pending_approvals(
+            &AppHandle::new(tokio::runtime::Handle::current()),
+            &firewall,
+            &config,
+            &ModelApprovalTracker::default(),
+            &GuardrailApprovalTracker::default(),
+            &GuardrailDenialTracker::default(),
+            &FreeTierApprovalTracker::default(),
+            &AutoRouterApprovalTracker::default(),
+        );
+        assert_eq!(allowed.await.unwrap(), FirewallApprovalAction::AllowOnce);
+        let left = firewall.list_pending();
+        assert_eq!(left.len(), 1, "the other resource still asks");
     }
 
     #[test]

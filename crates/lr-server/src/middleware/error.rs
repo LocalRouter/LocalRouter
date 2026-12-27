@@ -202,7 +202,9 @@ impl From<AppError> for ApiErrorResponse {
             AppError::ApiKey(msg) => {
                 ApiErrorResponse::unauthorized(format!("API key error: {}", msg))
             }
-            AppError::Mcp(msg) => ApiErrorResponse::bad_gateway(format!("MCP error: {}", msg)),
+            AppError::Mcp(msg) | AppError::McpRequestTimeout(msg) => {
+                ApiErrorResponse::bad_gateway(format!("MCP error: {}", msg))
+            }
             AppError::Storage(msg) => {
                 ApiErrorResponse::internal_error(format!("Storage error: {}", msg))
             }

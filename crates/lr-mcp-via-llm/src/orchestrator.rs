@@ -1741,7 +1741,7 @@ async fn execute_resource_read(gw_client: &GatewayClient<'_>, name: &str) -> Str
     // Try reading as an MCP resource first (by namespaced name)
     match gw_client.read_resource(name).await {
         Ok(content) => content,
-        Err(_) => {
+        Err(failure) => {
             // Exact match failed — try fuzzy matching against available resources
             let resource_names = match gw_client.list_resources().await {
                 Ok(names) => names,
@@ -1763,6 +1763,10 @@ async fn execute_resource_read(gw_client: &GatewayClient<'_>, name: &str) -> Str
             match lr_types::fuzzy::find_best_match(name, &candidates) {
                 Some((idx, match_kind)) => {
                     let resolved = &resource_names[idx];
+                    if resolved == name {
+                        // It exists, so it was refused or failed
+                        return format!("Error reading resource '{name}': {failure}");
+                    }
                     match gw_client.read_resource(resolved).await {
                         Ok(content) => {
                             if matches!(match_kind, lr_types::fuzzy::MatchKind::Exact) {

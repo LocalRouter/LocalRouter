@@ -1764,7 +1764,7 @@ async fn execute_resource_read_background(
         Err(_) => return Err(format!("resources/read '{}' timed out", name)),
     };
 
-    if response.error.is_none() {
+    let Some(failure) = response.error else {
         let result = response.result.unwrap_or(json!({}));
         if let Some(contents) = result.get("contents").and_then(|c| c.as_array()) {
             let texts: Vec<String> = contents
@@ -1780,7 +1780,7 @@ async fn execute_resource_read_background(
             }
         }
         return Ok(orchestrator::content_to_string(&result));
-    }
+    };
 
     // Exact match failed — try fuzzy matching via resources/list
     let list_request = JsonRpcRequest {
@@ -1841,6 +1841,13 @@ async fn execute_resource_read_background(
     match lr_types::fuzzy::find_best_match(name, &candidates) {
         Some((idx, match_kind)) => {
             let resolved = &resource_names[idx];
+            if resolved == name {
+                // It exists, so it was refused or failed
+                return Err(format!(
+                    "Error reading resource '{}': {}",
+                    name, failure.message
+                ));
+            }
             let retry_response = match tokio::time::timeout(
                 orchestrator::tool_timeout(permissions)?,
                 read_resource(resolved.clone(), allowed_servers, roots),

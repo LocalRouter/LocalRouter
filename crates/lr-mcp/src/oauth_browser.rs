@@ -8,7 +8,6 @@
 //! while maintaining backward compatibility with the original MCP OAuth API.
 
 use crate::oauth::McpOAuthManager;
-use chrono::{DateTime, Duration, Utc};
 use lr_api_keys::{CachedKeychain, KeychainStorage};
 use lr_config::McpAuthConfig;
 use lr_oauth::browser::{FlowId, OAuthFlowConfig, OAuthFlowManager, OAuthFlowResult};
@@ -20,9 +19,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::{error, info};
 
-/// Flow timeout in seconds (5 minutes)
-const FLOW_TIMEOUT_SECS: i64 = 300;
-
 /// Manager for browser-based OAuth flows
 pub struct McpOAuthBrowserManager {
     /// Unified OAuth flow manager
@@ -31,9 +27,11 @@ pub struct McpOAuthBrowserManager {
     /// OAuth manager for token storage/refresh
     oauth_manager: Arc<McpOAuthManager>,
 
+    /// Where the client secrets of servers are stored
+    keychain: CachedKeychain,
+
     /// Map server_id -> flow_id for tracking active flows
-    #[allow(clippy::type_complexity)]
-    server_flows: Arc<RwLock<HashMap<String, (FlowId, DateTime<Utc>)>>>,
+    server_flows: Arc<RwLock<HashMap<String, FlowId>>>,
 }
 
 /// Result of starting a browser OAuth flow
@@ -76,7 +74,8 @@ impl McpOAuthBrowserManager {
     /// Create a new OAuth browser manager
     pub fn new(keychain: CachedKeychain, oauth_manager: Arc<McpOAuthManager>) -> Self {
         Self {
-            flow_manager: Arc::new(OAuthFlowManager::new(keychain)),
+            flow_manager: Arc::new(OAuthFlowManager::new(keychain.clone())),
+            keychain,
             oauth_manager,
             server_flows: Arc::new(RwLock::new(HashMap::new())),
         }
@@ -121,12 +120,20 @@ impl McpOAuthBrowserManager {
             }
         };
 
-        // Check if flow already in progress
-        if self.server_flows.read().contains_key(server_id) {
-            return Err(AppError::Mcp(format!(
-                "OAuth flow already in progress for server: {}",
-                server_id
-            )));
+        // Only a flow the user can still complete stands in the way. One that
+        // ended without its UI asking again (closed, or it gave up) does not.
+        let existing = self.server_flows.read().get(server_id).copied();
+        if let Some(flow_id) = existing {
+            if matches!(
+                self.flow_manager.poll_status(flow_id),
+                Ok(OAuthFlowResult::Pending { .. } | OAuthFlowResult::ExchangingToken)
+            ) {
+                return Err(AppError::Mcp(format!(
+                    "OAuth flow already in progress for server: {}",
+                    server_id
+                )));
+            }
+            self.forget_flow(server_id, flow_id);
         }
 
         // Parse port from redirect URI
@@ -156,7 +163,7 @@ impl McpOAuthBrowserManager {
             client_secret_ref, ..
         } = auth_config
         {
-            CachedKeychain::auto()?
+            self.keychain
                 .get(lr_config::MCP_KEYRING_SERVICE, client_secret_ref)?
                 .filter(|secret| !secret.is_empty())
         } else {
@@ -189,7 +196,7 @@ impl McpOAuthBrowserManager {
         // Track flow_id for this server
         self.server_flows
             .write()
-            .insert(server_id.to_string(), (start_result.flow_id, Utc::now()));
+            .insert(server_id.to_string(), start_result.flow_id);
 
         // Return in MCP format (unchanged public API)
         Ok(OAuthBrowserFlowResult {
@@ -197,6 +204,15 @@ impl McpOAuthBrowserManager {
             redirect_uri,
             state: start_result.state,
         })
+    }
+
+    /// Stop tracking `flow_id`, unless a newer flow of the server took its
+    /// place.
+    fn forget_flow(&self, server_id: &str, flow_id: FlowId) {
+        let mut server_flows = self.server_flows.write();
+        if server_flows.get(server_id) == Some(&flow_id) {
+            server_flows.remove(server_id);
+        }
     }
 
     /// Parse port from redirect URI
@@ -224,24 +240,18 @@ impl McpOAuthBrowserManager {
     /// # Returns
     /// * Current flow status
     pub fn poll_flow_status(&self, server_id: &str) -> AppResult<OAuthBrowserFlowStatus> {
-        let server_flows = self.server_flows.read();
-        let (flow_id, started_at) = server_flows
+        let flow_id = self
+            .server_flows
+            .read()
             .get(server_id)
+            .copied()
             .ok_or_else(|| AppError::Mcp(format!("No active flow for server: {}", server_id)))?;
 
-        // Check for timeout
-        let elapsed = Utc::now() - *started_at;
-        if elapsed > Duration::seconds(FLOW_TIMEOUT_SECS) {
-            return Ok(OAuthBrowserFlowStatus::Timeout);
-        }
-
-        // Get flow result from unified manager
-        let result = self.flow_manager.poll_status(*flow_id)?;
-
-        // Convert to MCP format
-        match result {
-            OAuthFlowResult::Pending { .. } => Ok(OAuthBrowserFlowStatus::Pending),
-            OAuthFlowResult::ExchangingToken => Ok(OAuthBrowserFlowStatus::Pending),
+        // The flow manager decides when a flow timed out
+        let status = match self.flow_manager.poll_status(flow_id)? {
+            OAuthFlowResult::Pending { .. } | OAuthFlowResult::ExchangingToken => {
+                return Ok(OAuthBrowserFlowStatus::Pending);
+            }
             OAuthFlowResult::Success { tokens } => {
                 // Update OAuth manager's token cache
                 if let Err(e) = self.oauth_manager.update_token_cache(
@@ -251,39 +261,18 @@ impl McpOAuthBrowserManager {
                 ) {
                     error!("Failed to update token cache: {}", e);
                 }
-
-                // Clean up flow tracking
-                drop(server_flows);
-                self.server_flows.write().remove(server_id);
-
-                Ok(OAuthBrowserFlowStatus::Success {
+                OAuthBrowserFlowStatus::Success {
                     expires_in: tokens.expires_in.unwrap_or(3600),
-                })
+                }
             }
-            OAuthFlowResult::Error { message } => {
-                // Clean up flow tracking
-                drop(server_flows);
-                self.server_flows.write().remove(server_id);
-
-                Ok(OAuthBrowserFlowStatus::Error { message })
-            }
-            OAuthFlowResult::Timeout => {
-                // Clean up flow tracking
-                drop(server_flows);
-                self.server_flows.write().remove(server_id);
-
-                Ok(OAuthBrowserFlowStatus::Timeout)
-            }
-            OAuthFlowResult::Cancelled => {
-                // Clean up flow tracking
-                drop(server_flows);
-                self.server_flows.write().remove(server_id);
-
-                Ok(OAuthBrowserFlowStatus::Error {
-                    message: "Flow cancelled".to_string(),
-                })
-            }
-        }
+            OAuthFlowResult::Error { message } => OAuthBrowserFlowStatus::Error { message },
+            OAuthFlowResult::Timeout => OAuthBrowserFlowStatus::Timeout,
+            OAuthFlowResult::Cancelled => OAuthBrowserFlowStatus::Error {
+                message: "Flow cancelled".to_string(),
+            },
+        };
+        self.forget_flow(server_id, flow_id);
+        Ok(status)
     }
 
     /// Cancel an active OAuth browser flow
@@ -293,7 +282,7 @@ impl McpOAuthBrowserManager {
     pub fn cancel_flow(&self, server_id: &str) -> AppResult<()> {
         let mut server_flows = self.server_flows.write();
 
-        if let Some((flow_id, _)) = server_flows.remove(server_id) {
+        if let Some(flow_id) = server_flows.remove(server_id) {
             self.flow_manager.cancel_flow(flow_id)?;
             info!("Cancelled OAuth flow for server: {}", server_id);
             Ok(())
@@ -336,6 +325,89 @@ impl McpOAuthBrowserManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    /// A manager whose sign-ins time out after `timeout`, without network or
+    /// system keychain, and the config of a server that signs in with it.
+    fn manager_with_timeout(timeout: Duration) -> (McpOAuthBrowserManager, McpAuthConfig) {
+        let keychain = CachedKeychain::new(Arc::new(lr_api_keys::MockKeychain::new()));
+        let manager = McpOAuthBrowserManager {
+            flow_manager: Arc::new(OAuthFlowManager::with_timeout(keychain.clone(), timeout)),
+            oauth_manager: Arc::new(McpOAuthManager::new_with_keychain(keychain.clone())),
+            keychain,
+            server_flows: Arc::default(),
+        };
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let auth = McpAuthConfig::OAuthBrowser {
+            client_id: "client".into(),
+            client_secret_ref: "secret".into(),
+            auth_url: "https://auth.invalid/authorize".into(),
+            token_url: "https://auth.invalid/token".into(),
+            scopes: vec![],
+            redirect_uri: format!("http://localhost:{port}/callback"),
+            issuer: None,
+        };
+        (manager, auth)
+    }
+
+    /// Start a sign-in, waiting for the callback port if the previous one is
+    /// only just closing it.
+    async fn start(manager: &McpOAuthBrowserManager, auth: &McpAuthConfig) {
+        for _ in 0..100 {
+            match manager.start_browser_flow("srv", auth, None).await {
+                Ok(_) => return,
+                Err(e) => assert!(!e.to_string().contains("already in progress"), "{e}"),
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the callback port was never released");
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_can_be_started_again_after_it_timed_out() {
+        let (manager, auth) = manager_with_timeout(Duration::from_millis(100));
+        start(&manager, &auth).await;
+        let again = manager.start_browser_flow("srv", &auth, None).await;
+        assert!(
+            again
+                .unwrap_err()
+                .to_string()
+                .contains("already in progress"),
+            "a live sign-in is not replaced"
+        );
+
+        // The dialog polls until it hears of the timeout, and stops
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !matches!(
+                manager.poll_flow_status("srv").unwrap(),
+                OAuthBrowserFlowStatus::Timeout
+            ) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the flow times out");
+        start(&manager, &auth).await;
+
+        // Nobody polls this one: the UI is gone
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        start(&manager, &auth).await;
+    }
+
+    #[test]
+    fn a_late_poll_does_not_drop_a_newer_flow() {
+        let (manager, _) = manager_with_timeout(Duration::from_secs(300));
+        let newer = FlowId::new();
+        manager.server_flows.write().insert("srv".into(), newer);
+        manager.forget_flow("srv", FlowId::new());
+        assert_eq!(manager.server_flows.read().get("srv"), Some(&newer));
+        manager.forget_flow("srv", newer);
+        assert!(manager.server_flows.read().is_empty());
+    }
 
     #[test]
     fn test_parse_port() {

@@ -190,6 +190,14 @@ pub struct McpGateway {
     /// Open streams that keep their session alive ([`Self::hold_session`]).
     pub(crate) session_holds: Arc<super::session_lifecycle::SessionHolds>,
 
+    /// The client each session belongs to, readable while the session is
+    /// locked. An entry counts only while `sessions` has the key.
+    session_owners: Arc<DashMap<String, String>>,
+
+    /// Client requests in progress that a client can cancel before they reach
+    /// a server.
+    pub(crate) running_requests: Arc<super::session_lifecycle::RunningRequests>,
+
     /// Per-client list-cache invalidation counters.
     pub(crate) cache_epochs: Arc<super::session_lifecycle::CacheEpochs>,
 
@@ -283,6 +291,8 @@ impl McpGateway {
             snapshot_recorder: Arc::new(SnapshotRecorder::new()),
             push_stream_sinks: Arc::new(super::push_relay::PushStreamSinks::default()),
             session_holds: Arc::default(),
+            session_owners: Arc::default(),
+            running_requests: Arc::default(),
             cache_epochs: Arc::default(),
             retired_capabilities: Arc::default(),
         }
@@ -673,22 +683,19 @@ impl McpGateway {
     }
 
     /// Drop the Push Relay's hold on a resource of a session's connection,
-    /// unsubscribing upstream unless the client subscribed to it itself.
+    /// unsubscribing upstream unless the client itself still wants it.
     pub async fn relay_resource_unsubscribe(&self, session_key: &str, server_id: &str, uri: &str) {
         let Some(session) = self.get_session(session_key) else {
             return;
         };
-        let client_subscribed = {
+        let still_held = {
             let mut state = session.write().await;
             state
                 .relay_resource_subscriptions
                 .remove(&(server_id.to_string(), uri.to_string()));
-            state
-                .subscribed_resources
-                .get(uri)
-                .is_some_and(|owner| owner == server_id)
+            state.holds_resource(server_id, uri)
         };
-        if client_subscribed {
+        if still_held {
             return;
         }
         if let Err(e) = self
@@ -723,6 +730,27 @@ impl McpGateway {
             .clone()
             .filter(|transports| transports.is_running(server_id))
             .ok_or_else(|| AppError::Mcp(format!("Server not running: {server_id}")))
+    }
+
+    /// Whether `server_id` runs for a session of `client_id`. `None` when
+    /// the client has no such session; a session that is busy right now
+    /// counts as running it.
+    pub(crate) fn session_runs_server(
+        &self,
+        session_key: &str,
+        client_id: &str,
+        server_id: &str,
+    ) -> Option<bool> {
+        let session = self.get_session(session_key)?;
+        let Ok(state) = session.try_read() else {
+            return Some(true);
+        };
+        (state.client_id == client_id).then(|| {
+            state
+                .transports
+                .as_ref()
+                .is_some_and(|transports| transports.is_running(server_id))
+        })
     }
 
     /// Deliver a notification to one session's client (its SSE / WebSocket
@@ -1198,6 +1226,8 @@ impl McpGateway {
             allowed_servers.len()
         );
 
+        self.check_session_owner(session_key, client_id)?;
+
         // For initialize requests, always start with a fresh session.
         // This prevents lock contention with any previous task that may still
         // be running on the old session (e.g., from a replaced SSE connection).
@@ -1222,6 +1252,10 @@ impl McpGateway {
         let session: Arc<RwLock<GatewaySession>> = self
             .get_or_create_session(session_key, client_id, allowed_servers, roots)
             .await?;
+
+        // A request in progress keeps its session alive, however long the
+        // tool runs or the user takes to answer an approval.
+        let _hold = (!method.starts_with("notifications/")).then(|| self.hold_session(session_key));
 
         // Build a synthetic Client for virtual server state updates
         let mut synthetic_client = {
@@ -1380,6 +1414,9 @@ impl McpGateway {
                     }
                     if let Some(request_id) = params.get("requestId") {
                         let request_id_str = super::session::pending_request_key(request_id);
+                        // Ends a wait for approval, and keeps a call that has
+                        // not reached its server from being sent
+                        self.running_requests.cancel(session_key, &request_id_str);
 
                         let server_id = {
                             let session_read = session.read().await;
@@ -1428,8 +1465,20 @@ impl McpGateway {
                 }
             }
 
+            // Upstream servers get the client's own roots while none are
+            // configured, so a change of those is theirs to know
+            if method == "notifications/roots/list_changed" {
+                let transports = {
+                    let state = session.read().await;
+                    state.transports.clone().filter(|_| state.roots.is_empty())
+                };
+                if let Some(transports) = transports {
+                    notify_roots_changed(transports);
+                }
+            }
+
             // notifications/initialized is already sent to servers during handle_initialize.
-            // Other notifications are silently consumed.
+            // Other notifications concern only the gateway or nobody.
             return Ok(JsonRpcResponse {
                 jsonrpc: "2.0".to_string(),
                 id: Value::Null,
@@ -1548,7 +1597,7 @@ impl McpGateway {
     /// the first real request triggers this. The synthetic initialize speaks
     /// the legacy revision to backends (upstream stateless support is
     /// negotiated separately per backend).
-    async fn initialize_session_backends(
+    pub(super) async fn initialize_session_backends(
         &self,
         session: &Arc<RwLock<GatewaySession>>,
         client_meta: &crate::protocol::RequestClientMeta,
@@ -1765,6 +1814,22 @@ impl McpGateway {
         ))
     }
 
+    /// Refuse a session key that belongs to another client: a session's
+    /// tools, subscriptions and server connections are its own client's. Never
+    /// waits for the session, so `initialize` can replace a stuck one.
+    fn check_session_owner(&self, session_key: &str, client_id: &str) -> AppResult<()> {
+        if self.sessions.contains_key(session_key)
+            && self
+                .session_owners
+                .get(session_key)
+                .is_none_or(|owner| owner.value() != client_id)
+        {
+            tracing::warn!("Refused an MCP session key that belongs to another client");
+            return Err(AppError::Mcp("Unknown or expired MCP session".to_string()));
+        }
+        Ok(())
+    }
+
     /// Get or create a session
     ///
     /// `session_key` is used as the DashMap key (UUID for SSE, client_id for non-SSE).
@@ -1779,6 +1844,7 @@ impl McpGateway {
         // Check if session exists (clone the Arc out: holding the DashMap
         // entry across the awaits below would block the shard)
         let existing = self.sessions.get(session_key).map(|s| s.value().clone());
+        self.check_session_owner(session_key, client_id)?;
         // A session rebuilt in place keeps the client's capabilities: the
         // client initialized once and will not again, and passthrough
         // sampling / elicitation need them.
@@ -1850,13 +1916,23 @@ impl McpGateway {
         // Two first requests for one key may race here: the first insert
         // wins and both use its session (otherwise the loser would run on an
         // orphan, starting its own set of upstream processes).
-        match self.sessions.entry(session_key.to_string()) {
-            dashmap::mapref::entry::Entry::Occupied(existing) => Ok(existing.get().clone()),
-            dashmap::mapref::entry::Entry::Vacant(slot) => {
-                slot.insert(session.clone());
-                Ok(session)
+        let session = {
+            // Locked before `sessions`, as in `cleanup_expired_sessions`
+            let mut owner = self
+                .session_owners
+                .entry(session_key.to_string())
+                .or_default();
+            match self.sessions.entry(session_key.to_string()) {
+                dashmap::mapref::entry::Entry::Occupied(existing) => existing.get().clone(),
+                dashmap::mapref::entry::Entry::Vacant(slot) => {
+                    *owner = client_id.to_string();
+                    slot.insert(session.clone());
+                    session
+                }
             }
-        }
+        };
+        self.check_session_owner(session_key, client_id)?;
+        Ok(session)
     }
 
     /// Register request callbacks on per-session transports.
@@ -2227,13 +2303,15 @@ impl McpGateway {
                         .get("name")
                         .and_then(Value::as_str)
                         .and_then(|name| state.resource_mapping.get(name))
+                        .map(|target| &target.server_id)
                         .or_else(|| {
                             params
                                 .get("uri")
                                 .and_then(Value::as_str)
                                 .and_then(|uri| state.resource_uri_mapping.get(uri))
+                                .map(|(id, _)| id)
                         });
-                    let Some((id, _)) = mapped else {
+                    let Some(id) = mapped else {
                         return;
                     };
                     self.server_manager.get_config(id).map(|c| slugify(&c.name))
@@ -2405,21 +2483,18 @@ impl McpGateway {
                 state.session_key.clone(),
                 state.client_mode,
                 state.client_cwd.clone(),
-                {
-                    let mut caps = state
+                self.upstream_capabilities(state.client_capabilities_raw.clone().or_else(|| {
+                    state
                         .client_capabilities
                         .as_ref()
-                        .and_then(|c| serde_json::to_value(c).ok())
-                        .unwrap_or_else(|| json!({}));
-                    crate::protocol::declare_events_extension(&mut caps);
-                    declare_roots(&mut caps);
-                    caps
-                },
+                        .and_then(|caps| serde_json::to_value(caps).ok())
+                })),
             )
         };
         let Some(transports) = transports else {
             return;
         };
+        transports.set_client_capabilities(capabilities.clone());
         let timeout = Duration::from_secs(self.config.server_timeout_seconds.max(15));
         {
             let mut state = session.write().await;
@@ -2550,8 +2625,17 @@ impl McpGateway {
         }
         if changed {
             self.observe_upstream_capabilities(&transports, &recovered);
+            {
+                // Aside: a server slow to take it must not hold up the request
+                // this recovery is for
+                let recovered: Vec<String> = recovered.iter().map(|(id, _)| id.clone()).collect();
+                let (gateway, session) = (self.clone(), session.clone());
+                tokio::spawn(
+                    async move { gateway.apply_log_level(&session, Some(&recovered)).await },
+                );
+            }
             // A new connection holds no subscriptions: re-establish the
-            // client's and the Push Relay's on it
+            // client's, its listen streams' and the Push Relay's on it
             let resubscribe: Vec<(String, String)> = {
                 let state = session.read().await;
                 let mut wanted: std::collections::BTreeSet<(String, String)> = state
@@ -2560,6 +2644,7 @@ impl McpGateway {
                     .map(|(uri, server_id)| (server_id.clone(), uri.clone()))
                     .collect();
                 wanted.extend(state.relay_resource_subscriptions.iter().cloned());
+                wanted.extend(state.listen_resource_subscriptions.keys().cloned());
                 wanted
                     .into_iter()
                     .filter(|(server_id, _)| recovered.iter().any(|(id, _)| id == server_id))
@@ -2618,186 +2703,29 @@ impl McpGateway {
                 None => continue,
             };
 
-            // Weak: the session owns the transport that owns this callback
-            let session_weak = Arc::downgrade(session);
-            let transport_weak = Arc::downgrade(&transport);
-            let set_weak = Arc::downgrade(transport_set);
-            let server_id_clone = server_id.clone();
-            let broadcast_clone = self.notification_broadcast.clone();
-            let push_relay = self.push_relay.clone();
-            let server_manager = self.server_manager.clone();
-            let snapshot_recorder = self.snapshot_recorder.clone();
-            let forwarded_requests = self.forwarded_requests.clone();
-
+            let worker = UpstreamNotifications {
+                session: Arc::downgrade(session),
+                transport: Arc::downgrade(&transport),
+                transports: Arc::downgrade(transport_set),
+                server_id: server_id.clone(),
+                broadcast: self.notification_broadcast.clone(),
+                push_relay: self.push_relay.clone(),
+                server_manager: self.server_manager.clone(),
+                snapshot_recorder: self.snapshot_recorder.clone(),
+                forwarded_requests: self.forwarded_requests.clone(),
+            };
+            // One worker per connection keeps a server's notifications in the
+            // order it sent them. It ends with the callback, which the
+            // transport owns.
+            let (sender, mut queue) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                while let Some(notification) = queue.recv().await {
+                    worker.handle(notification).await;
+                }
+            });
             let callback: NotificationCallback =
                 Arc::new(move |notification: JsonRpcNotification| {
-                    let forwarded_requests = forwarded_requests.clone();
-                    let session_weak = session_weak.clone();
-                    let transport_weak = transport_weak.clone();
-                    let set_weak = set_weak.clone();
-                    let server_id_inner = server_id_clone.clone();
-                    let broadcast_inner = broadcast_clone.clone();
-                    let push_relay = push_relay.clone();
-                    let server_manager = server_manager.clone();
-                    let snapshot_recorder = snapshot_recorder.clone();
-
-                    tokio::spawn(async move {
-                        let (Some(session_inner), Some(transport), Some(set)) = (
-                            session_weak.upgrade(),
-                            transport_weak.upgrade(),
-                            set_weak.upgrade(),
-                        ) else {
-                            return;
-                        };
-                        if !set
-                            .get(&server_id_inner)
-                            .is_some_and(|current| Arc::ptr_eq(&current, &transport))
-                        {
-                            return;
-                        }
-                        if !session_inner
-                            .read()
-                            .await
-                            .requested_servers
-                            .contains(&server_id_inner)
-                        {
-                            return;
-                        }
-                        let method = notification.method.as_str();
-                        // The upstream cancelled a request it sent: a forwarded one
-                        // is cancelled at the client under the id the client saw
-                        if method == "notifications/cancelled" {
-                            let key = session_inner.read().await.session_key.clone();
-                            if forwarded_requests.cancel_from_upstream(
-                                &key,
-                                &server_id_inner,
-                                &notification,
-                            ) {
-                                return;
-                            }
-                        }
-                        if method == super::push_relay::EVENTS_LIST_CHANGED_NOTIFICATION {
-                            let (transports, init) = {
-                                let state = session_inner.read().await;
-                                let init = match state.server_init_status.get(&server_id_inner) {
-                                    Some(InitStatus::Completed(init)) => Some(init.clone()),
-                                    _ => None,
-                                };
-                                (state.transports.clone(), init)
-                            };
-                            if let (Some(transports), Some(init)) = (transports, init) {
-                                spawn_capability_observation(
-                                    server_manager,
-                                    snapshot_recorder,
-                                    transports,
-                                    server_id_inner.clone(),
-                                    init,
-                                );
-                            }
-                        }
-                        let is_resource_update =
-                            method == super::push_relay::RESOURCE_UPDATED_NOTIFICATION;
-                        if method == super::push_relay::CLAUDE_CHANNEL_NOTIFICATION
-                            || method == super::push_relay::CLAUDE_CHANNEL_PERMISSION_NOTIFICATION
-                            || is_resource_update
-                            || method.starts_with(super::push_relay::EVENTS_NOTIFICATION_PREFIX)
-                        {
-                            let service = push_relay.read().clone();
-                            if let Some(service) = service {
-                                let (session_key, client_id, resource) = {
-                                    let state = session_inner.read().await;
-                                    let resource = is_resource_update.then(|| {
-                                        resource_update_context(
-                                            &state,
-                                            &server_id_inner,
-                                            &notification,
-                                        )
-                                    });
-                                    (state.session_key.clone(), state.client_id.clone(), resource)
-                                };
-                                if service.on_upstream_notification(UpstreamPushNotification {
-                                    server_id: server_id_inner.clone(),
-                                    session_key,
-                                    client_id,
-                                    notification: notification.clone(),
-                                    resource,
-                                }) {
-                                    return;
-                                }
-                            }
-                        }
-                        match notification.method.as_str() {
-                            "notifications/tools/list_changed" => {
-                                tracing::info!(
-                                    "Received tools/list_changed notification from server: {}",
-                                    server_id_inner
-                                );
-                                {
-                                    let mut session_write = session_inner.write().await;
-                                    session_write.cache_ttl_manager.record_invalidation();
-                                    session_write.cached_tools = None;
-                                }
-                            }
-                            "notifications/resources/list_changed" => {
-                                tracing::info!(
-                                    "Received resources/list_changed notification from server: {}",
-                                    server_id_inner
-                                );
-                                {
-                                    let mut session_write = session_inner.write().await;
-                                    session_write.cache_ttl_manager.record_invalidation();
-                                    session_write.cached_resources = None;
-                                }
-                            }
-                            "notifications/prompts/list_changed" => {
-                                tracing::info!(
-                                    "Received prompts/list_changed notification from server: {}",
-                                    server_id_inner
-                                );
-                                {
-                                    let mut session_write = session_inner.write().await;
-                                    session_write.cache_ttl_manager.record_invalidation();
-                                    session_write.cached_prompts = None;
-                                }
-                            }
-                            other_method => {
-                                tracing::debug!(
-                                    "Received notification from server {}: {}",
-                                    server_id_inner,
-                                    other_method
-                                );
-                            }
-                        }
-
-                        // Forward to the client of this session only: the transport
-                        // belongs to the session, so progress tokens, log messages and
-                        // resource updates are this client's own and pass through unchanged.
-                        if let Some(broadcast) = broadcast_inner.as_ref() {
-                            let session_key = session_inner.read().await.session_key.clone();
-                            let payload = (
-                                super::types::session_server_notification_key(
-                                    &session_key,
-                                    &server_id_inner,
-                                ),
-                                notification,
-                            );
-                            match broadcast.send(payload) {
-                                Ok(receiver_count) => {
-                                    tracing::debug!(
-                                        "Forwarded notification from server {} to {} client(s)",
-                                        server_id_inner,
-                                        receiver_count
-                                    );
-                                }
-                                Err(_) => {
-                                    tracing::trace!(
-                                        "No clients subscribed to notifications from server {}",
-                                        server_id_inner
-                                    );
-                                }
-                            }
-                        }
-                    });
+                    let _ = sender.send(notification);
                 });
 
             transport.set_notification_callback(callback);
@@ -2944,21 +2872,13 @@ impl McpGateway {
             "ping" if !session.read().await.protocol_revision.is_stateless() => Ok(
                 JsonRpcResponse::success(request.id.unwrap_or(Value::Null), json!({})),
             ),
-            "logging/setLevel" | "ping" => {
-                // Removed in 2026-07-28: stateless peers set the log level
-                // per request via _meta and have no ping. Legacy peers keep
-                // the old broadcast behavior.
-                if session.read().await.protocol_revision.is_stateless() {
-                    return Ok(JsonRpcResponse::error(
-                        request.id.unwrap_or(Value::Null),
-                        JsonRpcError::method_not_found(&request.method),
-                    ));
-                }
-                // These are broadcast but we don't merge results
-                self.broadcast_and_return_first(session, request).await
+            "logging/setLevel" if !session.read().await.protocol_revision.is_stateless() => {
+                self.handle_set_log_level(session, request).await
             }
             _ => {
-                // Return JSON-RPC error for unknown methods
+                // Return JSON-RPC error for unknown methods. ping and
+                // logging/setLevel were removed in 2026-07-28: stateless peers
+                // set the log level per request via _meta and have no ping.
                 Ok(JsonRpcResponse::error(
                     request.id.unwrap_or(Value::Null),
                     JsonRpcError::method_not_found(&request.method),
@@ -2983,19 +2903,19 @@ impl McpGateway {
             "completion/complete" => self.handle_completion_complete(session, request).await,
 
             // Server→client requests: a client sending one is not an MCP flow
-            "sampling/createMessage" | "elicitation/create" => Ok(JsonRpcResponse::error(
-                request.id.unwrap_or(Value::Null),
-                JsonRpcError::custom(
-                    -32601,
-                    format!(
-                        "{} is a request MCP servers send to clients; the LocalRouter gateway does not accept it from clients",
-                        request.method
+            "sampling/createMessage" | "elicitation/create" | "elicitation/requestInput" => {
+                Ok(JsonRpcResponse::error(
+                    request.id.unwrap_or(Value::Null),
+                    JsonRpcError::custom(
+                        -32601,
+                        format!(
+                            "{} is a request MCP servers send to clients; the LocalRouter gateway does not accept it from clients",
+                            request.method
+                        ),
+                        None,
                     ),
-                    None,
-                ),
-            )),
-
-            "elicitation/requestInput" => self.handle_elicitation_request(session, request).await,
+                ))
+            }
 
             "roots/list" => self.handle_roots_list(session, request).await,
 
@@ -3056,78 +2976,6 @@ impl McpGateway {
         ))
     }
 
-    /// Handle elicitation/requestInput
-    async fn handle_elicitation_request(
-        &self,
-        session: Arc<RwLock<GatewaySession>>,
-        request: JsonRpcRequest,
-    ) -> AppResult<JsonRpcResponse> {
-        // Check elicitation permission
-        let elicitation_permission = session.read().await.mcp_elicitation_permission.clone();
-
-        if matches!(elicitation_permission, lr_config::PermissionState::Off) {
-            return Ok(JsonRpcResponse::error(
-                request.id.unwrap_or(Value::Null),
-                JsonRpcError::custom(
-                    -32601,
-                    "Elicitation is disabled for this client".to_string(),
-                    None,
-                ),
-            ));
-        }
-
-        // Parse elicitation request from params
-        let elicitation_req: crate::protocol::ElicitationRequest = match request.params.as_ref() {
-            Some(params) => serde_json::from_value(params.clone()).map_err(|e| {
-                AppError::InvalidParams(format!("Invalid elicitation request: {}", e))
-            })?,
-            None => {
-                return Ok(JsonRpcResponse::error(
-                    request.id.unwrap_or(Value::Null),
-                    JsonRpcError::invalid_params(
-                        "Missing params for elicitation request".to_string(),
-                    ),
-                ));
-            }
-        };
-
-        // Get the server ID that initiated this request
-        // Note: In the MCP spec, elicitation/requestInput is sent BY servers TO clients,
-        // not the other way around. This handler exists for cases where a client explicitly
-        // sends this request to the gateway (uncommon). For proper backend→client elicitation,
-        // the notification callback mechanism should be used instead.
-        //
-        // Try to get server_id from params, fall back to "_gateway" to indicate
-        // the request came through the unified gateway rather than a specific backend.
-        let server_id = request
-            .params
-            .as_ref()
-            .and_then(|p| p.get("server_id"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| "_gateway".to_string());
-
-        // Request input from user via elicitation manager
-        match self
-            .elicitation_manager
-            .request_input(
-                server_id,
-                elicitation_req,
-                None, // Use default timeout
-            )
-            .await
-        {
-            Ok(response) => Ok(JsonRpcResponse::success(
-                request.id.unwrap_or(Value::Null),
-                serde_json::to_value(response)?,
-            )),
-            Err(e) => Ok(JsonRpcResponse::error(
-                request.id.unwrap_or(Value::Null),
-                JsonRpcError::custom(-32603, format!("Elicitation failed: {}", e), None),
-            )),
-        }
-    }
-
     /// Handle completion/complete request
     ///
     /// Forwards argument auto-completion requests to the appropriate upstream server.
@@ -3177,7 +3025,7 @@ impl McpGateway {
             let owner = self
                 .resolve_resource_target(&session, None, Some(uri))
                 .await?
-                .map(|(server_id, _)| server_id);
+                .map(|target| target.server_id);
             let permitted = match &owner {
                 Some(server_id) => session
                     .read()
@@ -3371,6 +3219,7 @@ impl McpGateway {
                 gateway
                     .spawn_backend_recovery(&background_session, vec![])
                     .await;
+                gateway.apply_log_level(&background_session, None).await;
             });
             state.initialization_abort = Some(task.abort_handle());
         }
@@ -3563,6 +3412,32 @@ impl McpGateway {
         ))
     }
 
+    /// What the gateway declares to a session's servers, given what the client
+    /// declared (`None` for nothing). LocalRouter itself answers for much of
+    /// it: MCP Events and roots for every client, sampling and elicitation
+    /// unless they are turned off.
+    fn upstream_capabilities(&self, client: Option<Value>) -> Value {
+        let mut capabilities = client.filter(Value::is_object).unwrap_or_else(|| json!({}));
+        // Events-aware servers pick the delivery modes they offer from this
+        crate::protocol::declare_events_extension(&mut capabilities);
+        declare_roots(&mut capabilities);
+        let sampling = !matches!(*self.live_sampling.read(), lr_config::SamplingBehavior::Off);
+        let elicitation = !matches!(
+            *self.live_elicitation_mode.read(),
+            lr_config::ElicitationMode::Off
+        );
+        if let Some(declared) = capabilities.as_object_mut() {
+            for (name, offered) in [("sampling", sampling), ("elicitation", elicitation)] {
+                if offered {
+                    declared.entry(name).or_insert_with(|| json!({}));
+                } else {
+                    declared.remove(name);
+                }
+            }
+        }
+        capabilities
+    }
+
     async fn initialize_backends(
         &self,
         session: Arc<RwLock<GatewaySession>>,
@@ -3625,6 +3500,16 @@ impl McpGateway {
             .create_transports_in(&allowed_servers, start_timeout, client_cwd.as_deref())
             .await;
         let transport_set = Arc::new(transport_set);
+        // Stateless backends get the capabilities in `_meta` on every request
+        // instead of an initialize, also those that connect later.
+        let upstream_capabilities = self.upstream_capabilities(
+            request
+                .params
+                .as_ref()
+                .and_then(|params| params.get("capabilities"))
+                .cloned(),
+        );
+        transport_set.set_client_capabilities(upstream_capabilities.clone());
         let started_servers = {
             let mut state = session.write().await;
             let mut started = transport_set.running_server_ids();
@@ -3747,73 +3632,13 @@ impl McpGateway {
         // Use only the successfully started servers for broadcast
         let servers_to_initialize = started_servers;
 
-        // Filter client capabilities based on global gateway settings before broadcasting
         let broadcast_request_msg = {
-            let sampling_behavior = self.live_sampling.read().clone();
-            let elicitation_mode = self.live_elicitation_mode.read().clone();
-            let mut modified_request = request.clone();
-
-            // LocalRouter consumes MCP Events for every client (the Push
-            // Relay translates them), so upstreams are told it supports them
-            // whatever the downstream client declared. Events-aware servers
-            // pick the delivery modes they offer from this declaration.
-            if let Some(params) = modified_request
-                .params
-                .as_mut()
-                .and_then(Value::as_object_mut)
-            {
-                let caps = params
-                    .entry("capabilities".to_string())
-                    .or_insert_with(|| json!({}));
-                crate::protocol::declare_events_extension(caps);
-                declare_roots(caps);
+            let mut request = request.clone();
+            if let Some(params) = request.params.as_mut().and_then(Value::as_object_mut) {
+                params.insert("capabilities".to_string(), upstream_capabilities);
             }
-
-            if let Some(ref mut params) = modified_request.params {
-                if let Some(caps) = params.get_mut("capabilities") {
-                    // Remove sampling capability if behavior is Off
-                    if matches!(sampling_behavior, lr_config::SamplingBehavior::Off) {
-                        if let Some(obj) = caps.as_object_mut() {
-                            obj.remove("sampling");
-                        }
-                    } else if !caps.as_object().is_some_and(|o| o.contains_key("sampling")) {
-                        // Ensure sampling capability exists if permission is Allow/Ask
-                        if let Some(obj) = caps.as_object_mut() {
-                            obj.insert("sampling".to_string(), serde_json::json!({}));
-                        }
-                    }
-
-                    // Remove elicitation capability if mode is Off
-                    if matches!(elicitation_mode, lr_config::ElicitationMode::Off) {
-                        if let Some(obj) = caps.as_object_mut() {
-                            obj.remove("elicitation");
-                        }
-                    } else {
-                        // For Direct mode, always advertise even if client doesn't support it
-                        // For Passthrough mode, ensure it's present if client declared support
-                        if !caps
-                            .as_object()
-                            .is_some_and(|o| o.contains_key("elicitation"))
-                        {
-                            if let Some(obj) = caps.as_object_mut() {
-                                obj.insert("elicitation".to_string(), serde_json::json!({}));
-                            }
-                        }
-                    }
-                }
-            }
-            modified_request
+            request
         };
-
-        // Declare the (filtered) client capabilities to stateless backends:
-        // they travel in `_meta` on every request instead of an initialize.
-        if let Some(caps) = broadcast_request_msg
-            .params
-            .as_ref()
-            .and_then(|p| p.get("capabilities"))
-        {
-            transport_set.set_client_capabilities(caps.clone());
-        }
 
         // Probe backends for 2026-07-28 stateless support (server/discover)
         // before falling back to the legacy initialize handshake. Backends
@@ -4594,62 +4419,101 @@ impl McpGateway {
         instructions
     }
 
-    /// Broadcast and return first successful response (for ping, logging/setLevel)
-    async fn broadcast_and_return_first(
+    /// Handle `logging/setLevel`: the level is the session's. Servers that
+    /// connect later get it too, so the client need not wait for them.
+    async fn handle_set_log_level(
         &self,
         session: Arc<RwLock<GatewaySession>>,
         request: JsonRpcRequest,
     ) -> AppResult<JsonRpcResponse> {
-        let (mut allowed_servers, transports) = {
-            let session_read = session.read().await;
-            (
-                session_read.allowed_servers.clone(),
-                session_read
-                    .transports
-                    .clone()
-                    .ok_or_else(|| AppError::Mcp("Session not initialized".into()))?,
-            )
+        const LEVELS: [&str; 8] = [
+            "debug",
+            "info",
+            "notice",
+            "warning",
+            "error",
+            "critical",
+            "alert",
+            "emergency",
+        ];
+        let id = request.id.unwrap_or(Value::Null);
+        let level = request
+            .params
+            .as_ref()
+            .and_then(|params| params.get("level"))
+            .and_then(Value::as_str)
+            .filter(|level| LEVELS.contains(level));
+        let Some(level) = level else {
+            return Ok(JsonRpcResponse::error(
+                id,
+                JsonRpcError::invalid_params(format!(
+                    "'level' must be one of: {}",
+                    LEVELS.join(", ")
+                )),
+            ));
         };
-
-        // ping and logging/setLevel were removed in 2026-07-28: don't send
-        // them to stateless backends (they would only answer
-        // method_not_found and pollute their logs).
-        if matches!(request.method.as_str(), "ping" | "logging/setLevel") {
-            allowed_servers.retain(|server_id| !transports.revision(server_id).is_stateless());
-            if allowed_servers.is_empty() {
-                // Nothing legacy to forward to; acknowledge locally.
-                return Ok(JsonRpcResponse::success(
-                    request.id.unwrap_or(Value::Null),
-                    json!({}),
-                ));
-            }
+        let connected = {
+            let mut state = session.write().await;
+            state.upstream_log_level = Some(level.to_string());
+            !state.initialization_pending
+        };
+        if connected {
+            self.apply_log_level(&session, None).await;
         }
+        Ok(JsonRpcResponse::success(id, json!({})))
+    }
 
-        let timeout = Duration::from_secs(self.config.server_timeout_seconds);
-        let max_retries = self.config.max_retry_attempts;
-
+    /// Send the level the client chose to its connected servers (to `only`
+    /// these, when given) that offer logging. The stateless revision has no
+    /// `logging/setLevel`.
+    async fn apply_log_level(
+        &self,
+        session: &Arc<RwLock<GatewaySession>>,
+        only: Option<&[String]>,
+    ) {
+        let (level, transports, servers) = {
+            let state = session.read().await;
+            let (Some(level), Some(transports)) =
+                (state.upstream_log_level.clone(), state.transports.clone())
+            else {
+                return;
+            };
+            let servers: Vec<String> = state
+                .allowed_servers
+                .iter()
+                .filter(|id| only.is_none_or(|only| only.contains(id)))
+                .filter(|id| !transports.revision(id).is_stateless())
+                .filter(|id| {
+                    matches!(
+                        state.server_init_status.get(*id),
+                        Some(InitStatus::Completed(init)) if init.capabilities.logging.is_some()
+                    )
+                })
+                .cloned()
+                .collect();
+            (level, transports, servers)
+        };
+        if servers.is_empty() {
+            return;
+        }
+        let request = JsonRpcRequest::new(
+            Some(json!("_log_level")),
+            "logging/setLevel".to_string(),
+            Some(json!({ "level": level })),
+        );
         let results = broadcast_request(
-            &allowed_servers,
-            request.clone(),
+            &servers,
+            request,
             &transports,
-            timeout,
-            max_retries,
+            Duration::from_secs(self.config.server_timeout_seconds),
+            self.config.max_retry_attempts,
         )
         .await;
-
-        let (successes, _failures) = separate_results(results);
-
-        if successes.is_empty() {
-            return Err(AppError::Mcp("All servers failed".to_string()));
+        for (server_id, result) in results {
+            if let Err(e) = result {
+                tracing::warn!("Server {server_id} did not take the log level: {e}");
+            }
         }
-
-        // Return first successful result
-        let (_, value) = successes.into_iter().next().unwrap();
-
-        Ok(JsonRpcResponse::success(
-            request.id.unwrap_or(Value::Null),
-            value,
-        ))
     }
 
     /// Cleanup expired sessions (call periodically from background task).
@@ -4676,6 +4540,7 @@ impl McpGateway {
             }
         }
 
+        let mut removed = Vec::new();
         for (session_key, session, (capabilities, raw)) in to_remove {
             // Remove this session, not one a request created in its place
             if self
@@ -4692,16 +4557,26 @@ impl McpGateway {
             self.end_session_state(&session_key);
             self.stdio_bridge_sessions.remove(&session_key);
             self.push_test_sessions.remove(&session_key);
-            close_session_transports(&session).await;
             tracing::info!("Removed expired gateway session: {}", session_key);
+            removed.push(session);
         }
+        futures::future::join_all(removed.iter().map(close_session_transports)).await;
 
         // Bookkeeping of keys that never got (or no longer have) a session
         let live = |key: &str| self.sessions.contains_key(key);
         self.stdio_bridge_sessions.retain(|key| live(key));
         self.push_test_sessions.retain(|key| live(key));
+        self.session_owners.retain(|key, _| live(key));
         self.session_holds.prune(live);
         self.retired_capabilities.prune();
+    }
+
+    /// Close the connections of every session, for when LocalRouter exits: the
+    /// stdio servers would otherwise not be told, as they run in process
+    /// groups of their own. The sessions themselves remain.
+    pub async fn close_all_transports(&self) {
+        let sessions: Vec<_> = self.sessions.iter().map(|e| e.value().clone()).collect();
+        futures::future::join_all(sessions.iter().map(close_session_transports)).await;
     }
 
     /// Mark lists of every session of `client_id` stale. Never waits on a
@@ -4808,7 +4683,7 @@ impl McpGateway {
         state.tool_mapping.retain(|_, (id, _)| granted.contains(id));
         state
             .resource_mapping
-            .retain(|_, (id, _)| granted.contains(id));
+            .retain(|_, target| granted.contains(&target.server_id));
         state
             .resource_uri_mapping
             .retain(|_, (id, _)| granted.contains(id));
@@ -4822,6 +4697,9 @@ impl McpGateway {
             .relay_resource_subscriptions
             .retain(|(id, _)| granted.contains(id));
         state
+            .listen_resource_subscriptions
+            .retain(|(id, _), _| granted.contains(id));
+        state
             .queued_backend_recovery
             .retain(|id| granted.contains(id));
         if let Some(merged) = state.merged_capabilities.as_mut() {
@@ -4832,6 +4710,13 @@ impl McpGateway {
         for id in removed {
             self.forwarded_requests
                 .cancel_server(&state.session_key, &id);
+            let of_server = |name: &String| {
+                [format!("resource:{id}:"), format!("prompt:{id}:")]
+                    .iter()
+                    .any(|start| name.starts_with(start))
+            };
+            state.firewall_session_approvals.retain(|n| !of_server(n));
+            state.firewall_session_denials.retain(|n| !of_server(n));
             if let Some(config) = self.server_manager.get_config(&id) {
                 let slug = slugify(&config.name);
                 let named = format!("{slug}__");
@@ -5208,7 +5093,10 @@ impl McpGateway {
         self.retired_capabilities.forget(session_key);
         if let Some((_, session)) = self.sessions.remove(session_key) {
             self.end_session_state(session_key);
-            close_session_transports(&session).await;
+            // In a task of its own: a client that does not wait for the
+            // answer would otherwise cut short the exit of its servers.
+            let closing = tokio::spawn(async move { close_session_transports(&session).await });
+            let _ = closing.await;
             tracing::info!(
                 "Gateway: terminated session for session_key={}",
                 session_key
@@ -5730,6 +5618,10 @@ fn roots_result(roots: &[crate::protocol::Root]) -> Value {
 fn notify_roots_changed(transports: Arc<SessionTransportSet>) {
     tokio::spawn(async move {
         for server_id in transports.running_server_ids() {
+            // The stateless revision has no such notification
+            if transports.revision(&server_id).is_stateless() {
+                continue;
+            }
             let notification =
                 JsonRpcRequest::new(None, "notifications/roots/list_changed".to_string(), None);
             if let Err(e) = transports.send_request(&server_id, notification).await {
@@ -5776,9 +5668,10 @@ fn resource_update_context(
             resource_name: None,
         };
     };
-    let relay_holds = state
-        .relay_resource_subscriptions
-        .contains(&(server_id.to_string(), uri.to_string()));
+    let key = (server_id.to_string(), uri.to_string());
+    let relay_holds = state.relay_resource_subscriptions.contains(&key);
+    let client_subscribed = state.subscribed_resources.contains_key(uri)
+        || state.listen_resource_subscriptions.contains_key(&key);
     let resource_name = state
         .resource_uri_mapping
         .get(uri)
@@ -5787,11 +5680,13 @@ fn resource_update_context(
             state
                 .resource_mapping
                 .iter()
-                .find(|(_, (owner, name))| owner == server_id && name == original)
+                .find(|(_, target)| {
+                    target.server_id == server_id && target.original_name == *original
+                })
                 .map(|(namespaced, _)| namespaced.clone())
         });
     super::push_relay::ResourceUpdateContext {
-        client_subscribed: state.subscribed_resources.contains_key(uri) || !relay_holds,
+        client_subscribed: client_subscribed || !relay_holds,
         resource_name,
     }
 }
@@ -5833,6 +5728,172 @@ fn spawn_capability_observation(
             }
         }
     });
+}
+
+/// Handles what one server connection of a session reports, in order. Weak
+/// references: the session owns the transport that owns the callback feeding it.
+struct UpstreamNotifications {
+    session: std::sync::Weak<RwLock<GatewaySession>>,
+    transport: std::sync::Weak<dyn crate::transport::Transport>,
+    transports: std::sync::Weak<SessionTransportSet>,
+    server_id: String,
+    broadcast: Option<Arc<tokio::sync::broadcast::Sender<(String, JsonRpcNotification)>>>,
+    push_relay: Arc<parking_lot::RwLock<Option<Arc<dyn PushRelayService>>>>,
+    server_manager: Arc<McpServerManager>,
+    snapshot_recorder: Arc<SnapshotRecorder>,
+    forwarded_requests: super::server_requests::ForwardedRequests,
+}
+
+impl UpstreamNotifications {
+    /// Invalidate what the notification outdates and pass it on to the
+    /// session's client.
+    async fn handle(&self, notification: JsonRpcNotification) {
+        let (Some(session), Some(transport), Some(set)) = (
+            self.session.upgrade(),
+            self.transport.upgrade(),
+            self.transports.upgrade(),
+        ) else {
+            return;
+        };
+        if !set
+            .get(&self.server_id)
+            .is_some_and(|current| Arc::ptr_eq(&current, &transport))
+        {
+            return;
+        }
+        if !session
+            .read()
+            .await
+            .requested_servers
+            .contains(&self.server_id)
+        {
+            return;
+        }
+        let method = notification.method.as_str();
+        // The upstream cancelled a request it sent: a forwarded one
+        // is cancelled at the client under the id the client saw
+        if method == "notifications/cancelled" {
+            let key = session.read().await.session_key.clone();
+            if self
+                .forwarded_requests
+                .cancel_from_upstream(&key, &self.server_id, &notification)
+            {
+                return;
+            }
+        }
+        if method == super::push_relay::EVENTS_LIST_CHANGED_NOTIFICATION {
+            let (transports, init) = {
+                let state = session.read().await;
+                let init = match state.server_init_status.get(&self.server_id) {
+                    Some(InitStatus::Completed(init)) => Some(init.clone()),
+                    _ => None,
+                };
+                (state.transports.clone(), init)
+            };
+            if let (Some(transports), Some(init)) = (transports, init) {
+                spawn_capability_observation(
+                    self.server_manager.clone(),
+                    self.snapshot_recorder.clone(),
+                    transports,
+                    self.server_id.clone(),
+                    init,
+                );
+            }
+        }
+        let is_resource_update = method == super::push_relay::RESOURCE_UPDATED_NOTIFICATION;
+        if method == super::push_relay::CLAUDE_CHANNEL_NOTIFICATION
+            || method == super::push_relay::CLAUDE_CHANNEL_PERMISSION_NOTIFICATION
+            || is_resource_update
+            || method.starts_with(super::push_relay::EVENTS_NOTIFICATION_PREFIX)
+        {
+            let service = self.push_relay.read().clone();
+            if let Some(service) = service {
+                let (session_key, client_id, resource) = {
+                    let state = session.read().await;
+                    let resource = is_resource_update
+                        .then(|| resource_update_context(&state, &self.server_id, &notification));
+                    (state.session_key.clone(), state.client_id.clone(), resource)
+                };
+                if service.on_upstream_notification(UpstreamPushNotification {
+                    server_id: self.server_id.clone(),
+                    session_key,
+                    client_id,
+                    notification: notification.clone(),
+                    resource,
+                }) {
+                    return;
+                }
+            }
+        }
+        match notification.method.as_str() {
+            "notifications/tools/list_changed" => {
+                tracing::info!(
+                    "Received tools/list_changed notification from server: {}",
+                    self.server_id
+                );
+                {
+                    let mut session_write = session.write().await;
+                    session_write.cache_ttl_manager.record_invalidation();
+                    session_write.cached_tools = None;
+                }
+            }
+            "notifications/resources/list_changed" => {
+                tracing::info!(
+                    "Received resources/list_changed notification from server: {}",
+                    self.server_id
+                );
+                {
+                    let mut session_write = session.write().await;
+                    session_write.cache_ttl_manager.record_invalidation();
+                    session_write.cached_resources = None;
+                }
+            }
+            "notifications/prompts/list_changed" => {
+                tracing::info!(
+                    "Received prompts/list_changed notification from server: {}",
+                    self.server_id
+                );
+                {
+                    let mut session_write = session.write().await;
+                    session_write.cache_ttl_manager.record_invalidation();
+                    session_write.cached_prompts = None;
+                }
+            }
+            other_method => {
+                tracing::debug!(
+                    "Received notification from server {}: {}",
+                    self.server_id,
+                    other_method
+                );
+            }
+        }
+
+        // Forward to the client of this session only: the transport
+        // belongs to the session, so progress tokens, log messages and
+        // resource updates are this client's own and pass through unchanged.
+        if let Some(broadcast) = self.broadcast.as_ref() {
+            let session_key = session.read().await.session_key.clone();
+            let payload = (
+                super::types::session_server_notification_key(&session_key, &self.server_id),
+                notification,
+            );
+            match broadcast.send(payload) {
+                Ok(receiver_count) => {
+                    tracing::debug!(
+                        "Forwarded notification from server {} to {} client(s)",
+                        self.server_id,
+                        receiver_count
+                    );
+                }
+                Err(_) => {
+                    tracing::trace!(
+                        "No clients subscribed to notifications from server {}",
+                        self.server_id
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Keep the original error envelope if masking cannot preserve its wire shape.

@@ -32,7 +32,7 @@ import {
   type ArgumentField,
   type MessageField,
 } from "@/utils/firewall-edit"
-import type { HealthCacheState, DecodedSecretJwt, DecodeSecretScanJwtParams, ModelInfo, ClientInfo, ModelPermissions, SafetyVerdict, CategoryActionRequired, McpServerListing, SkillListing, SecretFindingSummary, RedactSecretPermanentlyParams, PushEventApprovalDetails, RequestPreview, PendingPushApproval, ListPendingPushApprovalsParams, SubmitPushApprovalParams } from "@/types/tauri-commands"
+import type { HealthCacheState, DecodedSecretJwt, DecodeSecretScanJwtParams, ModelInfo, ClientInfo, ModelPermissions, SafetyVerdict, CategoryActionRequired, McpServerListing, SkillListing, SecretFindingSummary, RedactSecretPermanentlyParams, PushEventApprovalDetails, RequestPreview, PendingPushApproval, ListPendingPushApprovalsParams, SubmitPushApprovalParams, McpItem } from "@/types/tauri-commands"
 
 interface ApprovalDetails {
   request_id: string
@@ -68,6 +68,7 @@ interface ApprovalDetails {
   is_push_event_request?: boolean
   push_event_details?: PushEventApprovalDetails | null
   request_preview?: RequestPreview | null
+  mcp_item?: McpItem | null
 }
 
 /** Window size for a Push Relay popup: room for the payload view. */
@@ -257,7 +258,7 @@ export function FirewallApproval() {
           }
         }
 
-        if (getRequestType(result) === "tool" && !result.server_name.startsWith("_")) {
+        if (isToolRequest(getRequestType(result)) && !result.server_name.startsWith("_")) {
           const health = await invoke<HealthCacheState | null>("get_health_cache").catch(() => null)
           setMcpServerName(health?.mcp_servers?.[result.server_name]?.name ?? null)
         }
@@ -974,6 +975,7 @@ export function FirewallApproval() {
           oneShotOnly={localrouterApproval || codingAgentTool}
           codingAgentInput={codingAgentTool ? shownArguments(details) : undefined}
           argumentsPreview={shownArguments(details)}
+          mcpItem={details.mcp_item}
           isModelRequest={details.is_model_request}
           isGuardrailRequest={details.is_guardrail_request}
           isFreeTierFallback={details.is_free_tier_fallback}
@@ -1043,7 +1045,7 @@ export function FirewallApproval() {
               </>
             ) : (
               <>
-                <span className="text-muted-foreground">{requestType === "skill" ? "Skill" : "Tool"}:</span>
+                <span className="text-muted-foreground">{requestType === "skill" ? "Skill" : requestType === "prompt" ? "Prompt" : "Tool"}:</span>
                 <code className="font-mono bg-muted px-1 py-0.5 rounded truncate">{details.tool_name}</code>
               </>
             )}

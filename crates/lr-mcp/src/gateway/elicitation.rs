@@ -133,7 +133,7 @@ impl ElicitationManager {
             response_sender: Some(tx),
         };
 
-        // Store session
+        // Store session, until this ends or is dropped
         self.pending.insert(request_id.clone(), session);
         let _pending_guard = PendingGuard {
             pending: self.pending.clone(),
