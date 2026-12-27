@@ -866,10 +866,13 @@ impl Router {
         );
 
         let mut last_error = None;
+        let mut min_retry_after = None;
         for (idx, (provider, model)) in selected_models.iter().enumerate() {
             if let Some(reason) = budget.exhausted() {
                 attempts
                     .push(serde_json::json!({"provider":provider,"model":model,"outcome":reason}));
+                // A model was left untried, so waiting is not what is needed.
+                min_retry_after = None;
                 break;
             }
             let assessment = self.assess_candidate(
@@ -881,6 +884,9 @@ impl Router {
                 EndpointType::SystemOne,
             );
             if let Some(outcome) = assessment.exclusions.first() {
+                if let Some(wait) = super::rate_limit_wait(&assessment) {
+                    min_retry_after = super::sooner(min_retry_after, wait);
+                }
                 attempts.push(serde_json::json!({"provider":provider,"model":model,"outcome":outcome,"exclusions":assessment.exclusions,"unknown_checks":assessment.unknown_checks}));
                 continue;
             }
@@ -956,6 +962,7 @@ impl Router {
             }
             if let Some(backoff) = self.free_tier_manager.is_in_backoff(provider, model) {
                 debug!("Skipping {}/{}: {}", provider, model, backoff.reason);
+                min_retry_after = super::sooner(min_retry_after, backoff.retry_after_secs);
                 last_error = Some(RouterError::RateLimited {
                     provider: provider.clone(),
                     model: model.clone(),
@@ -1064,6 +1071,7 @@ impl Router {
                         retry_after_secs, ..
                     } = &router_error
                     {
+                        min_retry_after = super::sooner(min_retry_after, *retry_after_secs);
                         self.free_tier_manager.record_rate_limit_error(
                             provider,
                             model,
@@ -1133,15 +1141,17 @@ impl Router {
                 explanation: Box::new(metadata),
             });
         }
-        Err(AppError::RoutingExhausted {
-            message: format!(
+        Err(super::exhausted_error(
+            None,
+            min_retry_after,
+            format!(
                 "All auto-routing System One models failed. Last error: {}",
                 last_error
                     .map(|error| error.outcome_str().to_string())
                     .unwrap_or_else(|| "no eligible candidate".into())
             ),
-            explanation: Box::new(metadata),
-        })
+            metadata,
+        ))
     }
 
     /// A chat model that produced output we could not turn into answers:

@@ -329,16 +329,37 @@ fn is_request_error(error: &AppError) -> bool {
     )
 }
 
+/// The wait of a candidate that was passed over for a rate limit and nothing
+/// else.
+fn rate_limit_wait(assessment: &explanation::CandidateExplanation) -> Option<u64> {
+    assessment
+        .exclusions
+        .iter()
+        .all(|reason| matches!(reason.as_str(), "backoff" | "strategy_rate_limit"))
+        .then_some(assessment.retry_after_secs)
+        .flatten()
+}
+
+/// The shorter of two waits.
+fn sooner(wait: Option<u64>, other: u64) -> Option<u64> {
+    Some(wait.map_or(other, |wait| wait.min(other)))
+}
+
 /// The error of an auto-routed request no model answered. When the last
 /// answer was about the request itself, the caller gets it as it came, status
-/// and text included; otherwise a summary without upstream details.
+/// and text included. Else, when a model would answer after `rate_limit_wait`
+/// seconds, it is a rate limit with that wait, and otherwise a summary without
+/// upstream details.
 fn exhausted_error(
     request_error: Option<AppError>,
+    rate_limit_wait: Option<u64>,
     message: String,
     explanation: serde_json::Value,
 ) -> AppError {
     let explanation = Box::new(explanation);
-    match request_error {
+    let rate_limit = rate_limit_wait
+        .map(|retry_after_secs| AppError::RateLimitWithRetryAfter { retry_after_secs });
+    match request_error.or(rate_limit) {
         Some(error) => AppError::RoutingFailure {
             error: Box::new(error),
             explanation,
@@ -2159,7 +2180,7 @@ impl Router {
             serde_json::json!(scored_candidates);
         let mut last_error = None;
         let mut last_request_error = None;
-        let mut min_retry_after: u64 = u64::MAX;
+        let mut min_retry_after = None;
         let candidate_models: Vec<String> = selected_models
             .iter()
             .map(|(p, m)| format!("{}/{}", p, m))
@@ -2170,12 +2191,17 @@ impl Router {
             if let Some(reason) = budget.exhausted() {
                 attempts
                     .push(serde_json::json!({"provider":provider,"model":model,"outcome":reason}));
+                // A model was left untried, so waiting is not what is needed.
+                min_retry_after = None;
                 break;
             }
             let assessment = self.assess_chat_candidate(strategy, provider, model, &request, idx);
             if let Some(outcome) = assessment.exclusions.first() {
+                if let Some(wait) = rate_limit_wait(&assessment) {
+                    min_retry_after = sooner(min_retry_after, wait);
+                    last_request_error = None;
+                }
                 if let Some(seconds) = assessment.retry_after_secs {
-                    min_retry_after = min_retry_after.min(seconds);
                     last_error = Some(RouterError::RateLimited {
                         provider: provider.clone(),
                         model: model.clone(),
@@ -2188,7 +2214,8 @@ impl Router {
             // Check backoff state (skip providers with recent 429/402)
             if let Some(backoff) = self.free_tier_manager.is_in_backoff(provider, model) {
                 debug!("Skipping {}/{}: {}", provider, model, backoff.reason);
-                min_retry_after = min_retry_after.min(backoff.retry_after_secs);
+                min_retry_after = sooner(min_retry_after, backoff.retry_after_secs);
+                last_request_error = None;
                 last_error = Some(RouterError::RateLimited {
                     provider: provider.clone(),
                     model: model.clone(),
@@ -2326,6 +2353,7 @@ impl Router {
                             retry_after_secs, ..
                         } = &router_error
                         {
+                            min_retry_after = sooner(min_retry_after, *retry_after_secs);
                             self.free_tier_manager.record_rate_limit_error(
                                 provider,
                                 model,
@@ -2426,6 +2454,7 @@ impl Router {
         }
         Err(exhausted_error(
             last_request_error,
+            min_retry_after,
             format!("All auto-routing models failed. Last error: {detail}"),
             metadata,
         ))
@@ -2509,6 +2538,7 @@ impl Router {
             serde_json::json!(scored_candidates);
         let mut last_error = None;
         let mut last_request_error = None;
+        let mut min_retry_after = None;
         let candidate_models: Vec<String> = selected_models
             .iter()
             .map(|(p, m)| format!("{}/{}", p, m))
@@ -2519,10 +2549,16 @@ impl Router {
             if let Some(reason) = budget.exhausted() {
                 attempts
                     .push(serde_json::json!({"provider":provider,"model":model,"outcome":reason}));
+                // A model was left untried, so waiting is not what is needed.
+                min_retry_after = None;
                 break;
             }
             let assessment = self.assess_chat_candidate(strategy, provider, model, &request, idx);
             if let Some(outcome) = assessment.exclusions.first() {
+                if let Some(wait) = rate_limit_wait(&assessment) {
+                    min_retry_after = sooner(min_retry_after, wait);
+                    last_request_error = None;
+                }
                 if let Some(seconds) = assessment.retry_after_secs {
                     last_error = Some(RouterError::RateLimited {
                         provider: provider.clone(),
@@ -2536,6 +2572,8 @@ impl Router {
             // Check backoff state (skip providers with recent 429/402)
             if let Some(backoff) = self.free_tier_manager.is_in_backoff(provider, model) {
                 debug!("Skipping {}/{}: {}", provider, model, backoff.reason);
+                min_retry_after = sooner(min_retry_after, backoff.retry_after_secs);
+                last_request_error = None;
                 last_error = Some(RouterError::RateLimited {
                     provider: provider.clone(),
                     model: model.clone(),
@@ -2758,6 +2796,7 @@ impl Router {
                             retry_after_secs, ..
                         } = &router_error
                         {
+                            min_retry_after = sooner(min_retry_after, *retry_after_secs);
                             self.free_tier_manager.record_rate_limit_error(
                                 provider,
                                 model,
@@ -2857,6 +2896,7 @@ impl Router {
         }
         Err(exhausted_error(
             last_request_error,
+            min_retry_after,
             format!("All auto-routing streaming models failed. Last error: {detail}"),
             metadata,
         ))
@@ -3561,6 +3601,12 @@ impl Router {
             ));
         }
 
+        if let Some(RouterError::RateLimited {
+            retry_after_secs, ..
+        }) = last_error
+        {
+            return Err(AppError::RateLimitWithRetryAfter { retry_after_secs });
+        }
         Err(AppError::Router(format!(
             "All auto-routing embedding models failed. Last error: {}",
             last_error

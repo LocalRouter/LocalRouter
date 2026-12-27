@@ -802,14 +802,14 @@ async fn every_model_failing_returns_routing_exhausted_with_all_attempts() {
 }
 
 #[tokio::test]
-async fn every_model_backing_off_is_exhausted_without_calling_any() {
+async fn every_model_backing_off_is_a_rate_limit_without_calling_any() {
     let h = harness(vec![ok("a"), ok("b")]).await;
-    for provider in ["a", "b"] {
+    for (provider, wait) in [("a", 60), ("b", 90)] {
         h.router.free_tier_manager.record_rate_limit_error(
             provider,
             "m",
             429,
-            Some(90),
+            Some(wait),
             None,
             false,
         );
@@ -818,16 +818,17 @@ async fn every_model_backing_off_is_exhausted_without_calling_any() {
     let error = h.complete(AUTO).await.unwrap_err();
 
     assert!(h.order().is_empty(), "no provider may be called");
-    let AppError::RoutingExhausted {
-        message,
-        explanation,
-    } = error
-    else {
-        panic!("expected RoutingExhausted, got {error:?}");
+    let AppError::RoutingFailure { error, explanation } = error else {
+        panic!("expected a rate limit, got {error:?}");
     };
-    assert_eq!(
-        message,
-        "All auto-routing models failed. Last error: rate_limited"
+    assert!(
+        matches!(
+            *error,
+            AppError::RateLimitWithRetryAfter {
+                retry_after_secs: 1..=60
+            }
+        ),
+        "the shorter of the two waits: {error:?}"
     );
     assert_eq!(
         attempts(&explanation),
@@ -1031,7 +1032,7 @@ async fn stream_every_model_failing_returns_routing_exhausted() {
     request.stream = true;
     let h = harness(vec![
         failing("a", Fail::Unavailable),
-        failing("b", Fail::RateLimited(30)),
+        failing("b", Fail::Unavailable),
     ])
     .await;
 
@@ -1052,12 +1053,66 @@ async fn stream_every_model_failing_returns_routing_exhausted() {
     };
     assert_eq!(
         message,
-        "All auto-routing streaming models failed. Last error: rate_limited"
+        "All auto-routing streaming models failed. Last error: unreachable"
     );
     assert_eq!(
         attempts(&explanation),
-        pairs(&[("a", "unreachable"), ("b", "rate_limited")])
+        pairs(&[("a", "unreachable"), ("b", "unreachable")])
     );
+}
+
+#[tokio::test]
+async fn a_rate_limit_is_passed_on_when_no_model_is_left() {
+    // The error, as a whole answer and as a stream, when `a` and `b` fail.
+    let errors = |a: Fail, b: Fail, max_attempts: Option<usize>| async move {
+        let mut errors = Vec::new();
+        for stream in [false, true] {
+            let h = harness_with(vec![failing("a", a), failing("b", b)], |strategy| {
+                let auto = strategy.auto_config.as_mut().unwrap();
+                auto.adaptive_routing.max_attempts = max_attempts;
+            })
+            .await;
+            errors.push(if stream {
+                let mut request = request(AUTO);
+                request.stream = true;
+                let result = h.router.stream_complete(&h.client_id, request).await;
+                result.err().expect("dispatch must fail")
+            } else {
+                h.complete(AUTO).await.unwrap_err()
+            });
+        }
+        errors
+    };
+
+    for (a, b) in [
+        (Fail::RateLimited(90), Fail::RateLimited(30)),
+        (Fail::Unavailable, Fail::RateLimited(30)),
+        (Fail::RateLimited(30), Fail::Unavailable),
+        (Fail::PromptTooLong, Fail::RateLimited(30)),
+    ] {
+        for error in errors(a, b, None).await {
+            assert!(
+                matches!(&error, AppError::RoutingFailure { error, .. }
+                    if matches!(**error, AppError::RateLimitWithRetryAfter { retry_after_secs: 30 })),
+                "{error:?}"
+            );
+        }
+    }
+    // The answer about the request itself is the more useful one.
+    for error in errors(Fail::RateLimited(30), Fail::PromptTooLong, None).await {
+        assert!(
+            matches!(&error, AppError::RoutingFailure { error, .. }
+                if matches!(**error, AppError::ProviderStatus { status: 400, .. })),
+            "{error:?}"
+        );
+    }
+    // `b` was not asked, so there is nothing to wait for.
+    for error in errors(Fail::RateLimited(30), Fail::Unavailable, Some(1)).await {
+        assert!(
+            matches!(error, AppError::RoutingExhausted { .. }),
+            "{error:?}"
+        );
+    }
 }
 
 // ============================================================================
