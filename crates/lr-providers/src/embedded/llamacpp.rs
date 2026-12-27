@@ -12,7 +12,9 @@ use async_trait::async_trait;
 use futures::{Stream, StreamExt};
 
 use lr_config::FreeTierKind;
-use lr_engines::{EngineCommand, LaunchSpec, LlamaCaps, PortArg, RecipeId, Supervisor};
+use lr_engines::{
+    EngineCommand, EngineHandle, LaunchSpec, Lease, LlamaCaps, PortArg, RecipeId, Supervisor,
+};
 use lr_local_models::{Library, LibraryEntry, ModelKind};
 use lr_types::{AppError, AppResult};
 
@@ -231,6 +233,13 @@ pub struct LlamaCppEmbeddedProvider {
     library: Arc<Library>,
     supervisor: Arc<Supervisor>,
     clients: parking_lot::Mutex<HashMap<String, (u16, Arc<OpenAICompatibleProvider>)>>,
+    /// The executable each engine was started with and the flags it knows,
+    /// by process key.
+    caps: parking_lot::Mutex<HashMap<String, (PathBuf, LlamaCaps)>>,
+    /// Held while a model starts, so that the next start counts it.
+    start_lock: tokio::sync::Mutex<()>,
+    /// Extra launch environment (tests set the fake engine's variables).
+    extra_env: Vec<(String, String)>,
 }
 
 impl LlamaCppEmbeddedProvider {
@@ -246,6 +255,9 @@ impl LlamaCppEmbeddedProvider {
             library,
             supervisor,
             clients: parking_lot::Mutex::new(HashMap::new()),
+            caps: parking_lot::Mutex::new(HashMap::new()),
+            start_lock: tokio::sync::Mutex::new(()),
+            extra_env: Vec::new(),
         }
     }
 
@@ -279,7 +291,10 @@ impl LlamaCppEmbeddedProvider {
             .filter(|p| {
                 p.key.starts_with(&prefix)
                     && p.key != model_key
-                    && p.state == lr_engines::EngineState::Running
+                    && matches!(
+                        p.state,
+                        lr_engines::EngineState::Starting | lr_engines::EngineState::Running
+                    )
             })
             .collect();
         while running.len() >= self.settings.max_loaded_models {
@@ -293,38 +308,78 @@ impl LlamaCppEmbeddedProvider {
             else {
                 break;
             };
-            let victim = running.remove(pos);
-            tracing::info!("Unloading {} to make room for {}", victim.key, model_key);
-            self.supervisor.stop(&victim.key).await;
+            let victim = &mut running[pos];
+            if self
+                .supervisor
+                .stop_if_idle(&victim.key, Duration::ZERO)
+                .await
+            {
+                tracing::info!("Unloaded {} to make room for {}", victim.key, model_key);
+                running.remove(pos);
+            } else {
+                // Used again meanwhile.
+                victim.in_flight = 1;
+            }
         }
     }
 
-    async fn ensure_engine(&self, model: &str) -> AppResult<lr_engines::EngineHandle> {
+    /// Start (or reuse) the engine for `model`. The lease marks it busy from
+    /// the start, so another model's start cannot stop it before its request
+    /// is sent.
+    async fn ensure_engine(&self, model: &str) -> AppResult<(EngineHandle, Lease)> {
         let entry = self.entry(model)?;
         let command = self.command().await?;
-        let caps = lr_engines::detect::llama_capabilities(&command).await;
+        let key = format!("{}{}", self.key_prefix(), entry.id);
+        // A running engine keeps the flags it was started with: others would
+        // restart it in the middle of its requests.
+        let started_with = self
+            .supervisor
+            .is_running(&key)
+            .then(|| self.caps.lock().get(&key).cloned())
+            .flatten()
+            .filter(|(program, _)| *program == command.program);
+        let caps = match started_with {
+            Some((_, caps)) => caps,
+            None => lr_engines::detect::llama_capabilities(&command)
+                .await
+                .map_err(|e| {
+                    AppError::Provider(format!("Provider '{PROVIDER_TYPE}' is unreachable: {e}"))
+                })?,
+        };
+        self.caps
+            .lock()
+            .insert(key.clone(), (command.program.clone(), caps));
         let mut args = command.leading_args.clone();
         args.extend(self.settings.server_args(&entry, &caps));
-        let key = format!("{}{}", self.key_prefix(), entry.id);
-        if !self.supervisor.is_running(&key) {
-            self.make_room(&key).await;
-        }
         let spec = LaunchSpec {
             key,
             label: entry.display_name.clone(),
             program: command.program,
             args,
-            env: vec![],
+            env: self.extra_env.clone(),
             port: PortArg::Flag("--port".into()),
             api_key_env: "LLAMA_API_KEY".into(),
             ready_path: "/health".into(),
             start_timeout: START_TIMEOUT,
             idle_timeout: self.settings.idle_timeout,
         };
-        self.supervisor
+        // Requests to a loaded model do not wait for another one to load.
+        let _starting = if self.supervisor.is_running(&spec.key) {
+            None
+        } else {
+            let guard = self.start_lock.lock().await;
+            if !self.supervisor.is_running(&spec.key) {
+                self.make_room(&spec.key).await;
+            }
+            Some(guard)
+        };
+        let handle = self
+            .supervisor
             .ensure(spec)
             .await
-            .map_err(|e| engine_error(PROVIDER_TYPE, e))
+            .map_err(|e| engine_error(PROVIDER_TYPE, e))?;
+        let lease = handle.lease();
+        Ok((handle, lease))
     }
 
     fn client(&self, handle: &lr_engines::EngineHandle) -> Arc<OpenAICompatibleProvider> {
@@ -418,8 +473,7 @@ impl ModelProvider for LlamaCppEmbeddedProvider {
     }
 
     async fn complete(&self, request: CompletionRequest) -> AppResult<CompletionResponse> {
-        let handle = self.ensure_engine(&request.model).await?;
-        let _lease = handle.lease();
+        let (handle, _lease) = self.ensure_engine(&request.model).await?;
         self.client(&handle).complete(request).await
     }
 
@@ -427,8 +481,7 @@ impl ModelProvider for LlamaCppEmbeddedProvider {
         &self,
         request: CompletionRequest,
     ) -> AppResult<Pin<Box<dyn Stream<Item = AppResult<CompletionChunk>> + Send>>> {
-        let handle = self.ensure_engine(&request.model).await?;
-        let lease = handle.lease();
+        let (handle, lease) = self.ensure_engine(&request.model).await?;
         let stream = self.client(&handle).stream_complete(request).await?;
         // Keep the model marked busy until the client stops reading.
         Ok(Box::pin(stream.map(move |item| {
@@ -438,8 +491,7 @@ impl ModelProvider for LlamaCppEmbeddedProvider {
     }
 
     async fn embed(&self, request: EmbeddingRequest) -> AppResult<EmbeddingResponse> {
-        let handle = self.ensure_engine(&request.model).await?;
-        let _lease = handle.lease();
+        let (handle, _lease) = self.ensure_engine(&request.model).await?;
         self.client(&handle).embed(request).await
     }
 
@@ -594,6 +646,7 @@ impl ProviderFactory for LlamaCppEmbeddedProviderFactory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::embedded::EmbeddedControl;
     use chrono::Utc;
 
     fn cfg(pairs: &[(&str, &str)]) -> HashMap<String, String> {
@@ -732,5 +785,57 @@ mod tests {
             p.complete(req).await,
             Err(AppError::ModelNotFound { .. })
         ));
+    }
+
+    fn library_with(dir: &std::path::Path, ids: &[&str]) -> Arc<Library> {
+        let entries: Vec<LibraryEntry> = ids
+            .iter()
+            .map(|id| LibraryEntry {
+                id: id.to_string(),
+                ..entry(ModelKind::Chat)
+            })
+            .collect();
+        std::fs::write(
+            dir.join("library.json"),
+            serde_json::json!({"version": 1, "entries": entries}).to_string(),
+        )
+        .unwrap();
+        Arc::new(Library::open(dir.to_path_buf()))
+    }
+
+    fn running(supervisor: &Supervisor) -> usize {
+        supervisor
+            .processes()
+            .iter()
+            .filter(|p| p.state == lr_engines::EngineState::Running)
+            .count()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn models_started_together_keep_to_the_limit_unless_busy() {
+        let Some(fake) = crate::embedded::fake_engine_path() else {
+            eprintln!("skipping: lr-fake-engine not built (run the workspace tests)");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = Supervisor::new(dir.path());
+        let mut p = LlamaCppEmbeddedProvider::new(
+            "llama".into(),
+            LlamaSettings::from_config(&cfg(&[("binary_path", fake.to_str().unwrap())])).unwrap(),
+            library_with(dir.path(), &["one", "two"]),
+            supervisor.clone(),
+        );
+        p.extra_env = vec![("FAKE_LOADING_MS".into(), "500".into())];
+
+        let (one, two) = tokio::join!(p.load("one"), p.load("two"));
+        one.unwrap();
+        two.unwrap();
+        assert_eq!(running(&supervisor), 1);
+
+        // A model that is answering is never stopped for another one.
+        let (_one, _busy) = p.ensure_engine("one").await.unwrap();
+        let (_two, _also_busy) = p.ensure_engine("two").await.unwrap();
+        assert_eq!(running(&supervisor), 2);
+        supervisor.stop_prefix(&p.key_prefix()).await;
     }
 }

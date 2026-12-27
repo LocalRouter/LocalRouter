@@ -17,7 +17,6 @@ tracing = { workspace = true }
 tokio = { workspace = true }
 parking_lot = { workspace = true }
 rusqlite = { workspace = true }
-image = { workspace = true }
 anyhow = { workspace = true }
 dashmap = { workspace = true }
 uuid = { workspace = true }

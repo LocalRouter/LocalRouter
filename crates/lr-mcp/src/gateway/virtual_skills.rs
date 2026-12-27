@@ -149,11 +149,12 @@ impl VirtualMcpServer for SkillsVirtualServer {
             .downcast_ref::<SkillsSessionState>()
             .expect("wrong state type for SkillsVirtualServer");
 
-        let skill_source = self
-            .skill_manager
-            .get(&skill_name)
-            .map(|s| s.source_path)
-            .unwrap_or_default();
+        // The permission of the skill that will answer, which for a slightly
+        // wrong name is the closest one
+        let (skill_name, skill_source) = match self.skill_manager.resolve(&skill_name) {
+            Some((skill, _)) => (skill.metadata.name, skill.source_path),
+            None => (skill_name, String::new()),
+        };
         let ctx = FirewallCheckContext::SkillTool {
             permissions: &state.permissions,
             skill_source: &skill_source,
@@ -163,6 +164,21 @@ impl VirtualMcpServer for SkillsVirtualServer {
             session_denied,
         };
         VirtualFirewallResult::Standard(access_control::check_needs_approval(&ctx))
+    }
+
+    fn name_what_is_asked(&self, arguments: &mut Value) {
+        let Some(asked) = extract_skill_name_from_arguments(Some(arguments)) else {
+            return;
+        };
+        let Some((skill, _)) = self.skill_manager.resolve(&asked) else {
+            return;
+        };
+        let key = if arguments.get("name").is_some() {
+            "name"
+        } else {
+            "skill"
+        };
+        arguments[key] = Value::String(skill.metadata.name);
     }
 
     async fn handle_tool_call(
@@ -304,6 +320,77 @@ mod tests {
             .downcast_ref::<SkillsSessionState>()
             .unwrap()
             .catalog_indexed
+    }
+
+    #[test]
+    fn a_nearly_right_name_needs_the_approval_of_the_skill_it_finds() {
+        use crate::gateway::access_control::FirewallCheckResult;
+        use lr_config::PermissionState;
+
+        let root = tempfile::tempdir().unwrap();
+        for name in ["deploy-prod", "write-notes"] {
+            let dir = root.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: d\n---\nBody"),
+            )
+            .unwrap();
+        }
+        let vs = server(false);
+        vs.skill_manager
+            .initial_scan(&[root.path().display().to_string()], &[]);
+
+        let check = |global: PermissionState, skill: PermissionState, name: &str| {
+            let mut client = lr_config::Client::new_with_strategy("c".to_string(), "s".to_string());
+            client.skills_permissions.global = global;
+            client
+                .skills_permissions
+                .skills
+                .insert("deploy-prod".to_string(), skill);
+            let state = vs.create_session_state(&client);
+            let arguments = serde_json::json!({ "name": name, "path": "scripts/run.sh" });
+            let tool = vs.all_tool_names().remove(0);
+            match vs.check_permissions(state.as_ref(), &tool, Some(&arguments), false, false) {
+                VirtualFirewallResult::Standard(result) => result,
+                VirtualFirewallResult::Handled(_) => panic!("not decided by the firewall"),
+            }
+        };
+        for name in ["deploy-prod", "Deploy-Prod", "deploy_prod", "deploy-prd"] {
+            assert_eq!(
+                check(PermissionState::Allow, PermissionState::Ask, name),
+                FirewallCheckResult::Ask,
+                "{name}"
+            );
+            assert_eq!(
+                check(PermissionState::Ask, PermissionState::Allow, name),
+                FirewallCheckResult::Allow,
+                "{name}"
+            );
+        }
+        assert_eq!(
+            check(PermissionState::Allow, PermissionState::Ask, "write_notes"),
+            FirewallCheckResult::Allow
+        );
+
+        // The popup names the skill that will be read
+        for (mut shown, expected) in [
+            (
+                serde_json::json!({ "name": "deploy_prod", "path": "a" }),
+                serde_json::json!({ "name": "deploy-prod", "path": "a" }),
+            ),
+            (
+                serde_json::json!({ "skill": "Deploy-Prod" }),
+                serde_json::json!({ "skill": "deploy-prod" }),
+            ),
+            (
+                serde_json::json!({ "name": "unrelated" }),
+                serde_json::json!({ "name": "unrelated" }),
+            ),
+        ] {
+            vs.name_what_is_asked(&mut shown);
+            assert_eq!(shown, expected);
+        }
     }
 
     /// Response indexing is on by default; it must not shorten the skill

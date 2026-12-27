@@ -13,13 +13,12 @@ import type {
   SetClientSkillsPermissionParams,
 } from "@/types/tauri-commands"
 import { groupSkillsBySource, splitMarketplaceGroups } from "@/utils/skill-sources"
+import { nodeTarget, permissionsByNode, skillNode, sourceNode, toolNode } from "@/utils/skill-permission-nodes"
 
 interface SkillsPermissionTreeProps extends PermissionTreeProps {
   permissions: SkillsPermissions
 }
 
-/** Node id prefix for source rows; source paths may contain "__" */
-const SOURCE_PREFIX = "source:"
 /** Display-only group of marketplace installs (each is its own one-skill source) */
 const MARKETPLACE_GROUP_ID = "group:marketplace"
 
@@ -73,58 +72,31 @@ export function SkillsPermissionTree({ clientId, permissions, onUpdate }: Skills
     }
   }, [loadSkills])
 
-  const handlePermissionChange = async (key: string, state: PermissionState, parentState: PermissionState) => {
+  const handlePermissionChange = async (nodeId: string, state: PermissionState, parentState: PermissionState) => {
     setSaving(true)
     try {
       // If the new state matches the parent, clear the override (inherit from parent)
       // If the new state differs, set an explicit override
       const shouldClear = state === parentState
 
-      if (key.startsWith(SOURCE_PREFIX)) {
-        // Source level - also clear the overrides of its skills and their tools
-        const sourcePath = key.slice(SOURCE_PREFIX.length)
+      const target = nodeTarget(nodeId)
+      if (!target) throw new Error(`Unknown entry: ${nodeId}`)
+      const { level, key } = target
+
+      // What is below a source or a skill follows its new state
+      if (level !== "tool") {
         await invoke("clear_client_skills_child_permissions", {
           clientId,
-          sourcePath,
+          ...(level === "source" ? { sourcePath: key } : { skillName: key }),
         } satisfies ClearClientSkillsChildPermissionsParams)
-        await invoke("set_client_skills_permission", {
-          clientId,
-          level: "source",
-          key: sourcePath,
-          state,
-          clear: shouldClear,
-        } satisfies SetClientSkillsPermissionParams)
-        onUpdate()
-        return
       }
-
-      // Format: skill_name or skill_name__tool__tool_name
-      const parts = key.split("__")
-
-      if (parts.length === 1) {
-        // Skill level - also clear all child permissions (tools)
-        await invoke("clear_client_skills_child_permissions", {
-          clientId,
-          skillName: key,
-        } satisfies ClearClientSkillsChildPermissionsParams)
-        await invoke("set_client_skills_permission", {
-          clientId,
-          level: "skill",
-          key,
-          state,
-          clear: shouldClear,
-        } satisfies SetClientSkillsPermissionParams)
-      } else if (parts.length === 3 && parts[1] === "tool") {
-        // Tool level
-        const [skillName, , toolName] = parts
-        await invoke("set_client_skills_permission", {
-          clientId,
-          level: "tool",
-          key: `${skillName}__${toolName}`,
-          state,
-          clear: shouldClear,
-        } satisfies SetClientSkillsPermissionParams)
-      }
+      await invoke("set_client_skills_permission", {
+        clientId,
+        level,
+        key,
+        state,
+        clear: shouldClear,
+      } satisfies SetClientSkillsPermissionParams)
       onUpdate()
     } catch (error) {
       console.error("Failed to set permission:", error)
@@ -155,14 +127,14 @@ export function SkillsPermissionTree({ clientId, permissions, onUpdate }: Skills
     }
   }
 
-  const skillNode = (skill: SkillInfo): TreeNode => {
+  const buildSkill = (skill: SkillInfo): TreeNode => {
     const children: TreeNode[] | undefined = skillTools[skill.name]?.map((tool) => ({
-      id: `${skill.name}__tool__${tool.name}`,
+      id: toolNode(skill.name, tool.name),
       label: tool.name,
       description: tool.description || undefined,
     }))
     return {
-      id: skill.name,
+      id: skillNode(skill.name),
       label: skill.name,
       description: skill.description || undefined,
       searchText: `${skill.tags.join(" ")} ${skill.source_path}`,
@@ -174,11 +146,11 @@ export function SkillsPermissionTree({ clientId, permissions, onUpdate }: Skills
   const buildTree = (): TreeNode[] => {
     const { sourceGroups, marketplaceSkills } = splitMarketplaceGroups(groupSkillsBySource(skills, sources))
     const nodes: TreeNode[] = sourceGroups.map(({ source, skills: sourceSkills }) => ({
-      id: `${SOURCE_PREFIX}${source.path}`,
+      id: sourceNode(source.path),
       label: source.label,
       description: `${source.path} · ${pluralSkills(sourceSkills.length)}`,
       searchText: source.path,
-      children: sourceSkills.map(skillNode),
+      children: sourceSkills.map(buildSkill),
     }))
     if (marketplaceSkills.length > 0) {
       nodes.push({
@@ -186,36 +158,16 @@ export function SkillsPermissionTree({ clientId, permissions, onUpdate }: Skills
         label: "Marketplace",
         description: `Installed from the marketplace · ${pluralSkills(marketplaceSkills.length)}`,
         isGroup: true,
-        children: marketplaceSkills.map(skillNode),
+        children: marketplaceSkills.map(buildSkill),
       })
     }
     return nodes
   }
 
-  // Build flat permissions map for the tree
-  const buildPermissionsMap = (): Record<string, PermissionState> => {
-    const map: Record<string, PermissionState> = {}
-
-    for (const [sourcePath, state] of Object.entries(permissions.sources ?? {})) {
-      map[`${SOURCE_PREFIX}${sourcePath}`] = state
-    }
-
-    for (const [skillName, state] of Object.entries(permissions.skills ?? {})) {
-      map[skillName] = state
-    }
-
-    for (const [key, state] of Object.entries(permissions.tools ?? {})) {
-      const [skillName, toolName] = key.split("__")
-      map[`${skillName}__tool__${toolName}`] = state
-    }
-
-    return map
-  }
-
   return (
     <PermissionTreeSelector
       nodes={buildTree()}
-      permissions={buildPermissionsMap()}
+      permissions={permissionsByNode(permissions)}
       globalPermission={permissions.global}
       onPermissionChange={handlePermissionChange}
       onGlobalChange={handleGlobalChange}

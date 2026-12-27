@@ -59,11 +59,13 @@
 //!
 //! `input` items:
 //! - `message`, `function_call`, `function_call_output` become chat
-//!   messages.
+//!   messages; calls that follow each other are one assistant message.
 //! - `custom_tool_call` / `custom_tool_call_output` become a tool call
 //!   (its `input` as the arguments) and its tool message; a provider whose
 //!   upstream speaks the Responses API gets them back as custom tool items
-//!   when the request declares the tool as `type: "custom"`.
+//!   when the request declares the tool as `type: "custom"`. Declaring such
+//!   a tool for any other provider is an error: auto routing passes those
+//!   over, and a model named explicitly is refused with 400.
 //! - `reasoning` items are carried with the request
 //!   (`INPUT_REASONING_EXTENSION`, anchored to the call or message that
 //!   followed them) and replayed only to providers whose upstream API is
@@ -98,10 +100,12 @@ use lr_providers::openai_responses::{
 };
 use lr_providers::{ChatMessage, Tool};
 
+use super::dispatch::{route_complete, route_stream, Call, ChunkStream};
 use super::finalize::{
-    finalize_metrics_and_monitor, update_response_body_and_record_generation, FinalizeInputs,
+    finalize_metrics_and_monitor, update_response_body_and_record_generation, CallFailure,
+    FinalizeInputs,
 };
-use super::stream_usage::{AbandonedStream, FinalizeOnDrop, StreamTracker};
+use super::stream_usage::{finalize_stream, AbandonedStream, FinalizeOnDrop, StreamTracker};
 use lr_responses_sessions::{
     deserialize_history, serialize_history, ReplayState, ResponsesSession, ResponsesSessionStore,
     RetentionConfig,
@@ -169,6 +173,12 @@ pub struct CreateResponseRequest {
     pub max_output_tokens: Option<u32>,
     #[serde(default)]
     pub reasoning: Option<ReasoningRequest>,
+    /// The form of the text output. Its `format` is `text`, `json_object`, or
+    /// a `json_schema` with `name`, `schema` and `strict`.
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub text: Option<Value>,
+    /// `text.format` in the form of Chat Completions
     #[serde(default)]
     #[schema(value_type = Option<Object>)]
     pub response_format: Option<Value>,
@@ -263,13 +273,7 @@ pub async fn create_response(
     } else {
         responses_session_store(&state)
     };
-    let retention = {
-        let cfg = state.config_manager.get();
-        RetentionConfig {
-            retention_days: cfg.responses.retention_days as i64,
-            active_window_hours: cfg.responses.active_window_hours as i64,
-        }
-    };
+    let retention = retention(&state.config_manager);
 
     // If continuing a prior turn, reload its messages + tools, and what it
     // stored for replay.
@@ -416,6 +420,14 @@ pub async fn create_response(
     let merged_tools = provider_request.tools.clone();
 
     let native_documents = provider_request.has_file_inputs();
+    let call = Call {
+        state: &state,
+        client_id: &auth.api_key_id,
+        generation_id: &response_id,
+        started_at,
+        model: &req.model,
+        native_files: native_documents,
+    };
     if req.stream {
         let (stream, routing_metadata) = if let Some((client, _, allowed_servers)) = mcp_via_llm {
             match state
@@ -441,12 +453,9 @@ pub async fn create_response(
                 }
             }
         } else {
-            match route_stream(&state, &auth.api_key_id, provider_request).await {
-                Ok(routed) => routed,
-                Err(e) => {
-                    return Err(llm_guard.capture_err(e.without_retry_if(native_documents)));
-                }
-            }
+            route_stream(&state, &auth.api_key_id, provider_request)
+                .await
+                .map_err(|e| call.failed(&mut llm_guard, e))?
         };
 
         let prompt_estimate =
@@ -515,7 +524,7 @@ pub async fn create_response(
     } else {
         route_complete(&state, &auth.api_key_id, provider_request)
             .await
-            .map_err(|e| llm_guard.capture_err(e.without_retry_if(native_documents)))?
+            .map_err(|e| call.failed(&mut llm_guard, e))?
     };
 
     let mut completion = completion;
@@ -527,11 +536,7 @@ pub async fn create_response(
         .commit_chat_cache(&auth.api_key_id, &mut completion);
     // The upstream's prompt tokens (the whole prompt, history included,
     // which is what it bills); estimated only when it reports none
-    let prompt_tokens = if completion.usage.prompt_tokens > 0 {
-        completion.usage.prompt_tokens
-    } else {
-        super::finalize::estimate_token_count(&chat_req.messages) as u32
-    };
+    let prompt_tokens = super::dispatch::prompt_tokens(&completion, &chat_req.messages);
 
     let finalize_inputs = FinalizeInputs {
         state: &state,
@@ -546,6 +551,7 @@ pub async fn create_response(
         user: None,
         streamed: false,
         skip_monitor_completion: false,
+        failure: None,
     };
     let metrics = finalize_metrics_and_monitor(&finalize_inputs, &completion).await;
 
@@ -557,7 +563,12 @@ pub async fn create_response(
     // encrypted content carry-over, and built-in tool results reach
     // the client intact. Falls back to the translator for every other
     // provider.
-    let mut response_object = select_wire_body(&completion, &response_id, created_at);
+    let mut response_object = select_wire_body(
+        &completion,
+        &response_id,
+        created_at,
+        merged_tools.as_deref(),
+    );
     prepend_messages(&mut response_object, &response_id, &preceding_messages);
     let wire_body = serde_json::to_value(&response_object).unwrap_or(Value::Null);
     let finish_reason = completion
@@ -615,7 +626,6 @@ pub async fn create_response(
                     .and_then(|v| serde_json::to_string(v).ok()),
                 messages_json,
                 tools_json,
-                final_response_json: serde_json::to_string(&response_object).ok(),
                 replay_json: replay.to_json(),
             };
             if let Err(e) = store.insert(&session) {
@@ -632,72 +642,6 @@ pub async fn create_response(
     let _ = llm_guard.into_event_id();
     Ok(JsonResponse(response_object).into_response())
 }
-
-/// Non-streaming router dispatch. When the free tier is exhausted and the
-/// strategy offers a paid fallback, the chat route's approval decides
-/// (`check_free_tier_fallback`: allow, deny, or ask the user) before the
-/// request is retried on paid models.
-async fn route_complete(
-    state: &AppState,
-    client_id: &str,
-    request: lr_providers::CompletionRequest,
-) -> ApiResult<(lr_providers::CompletionResponse, Option<Value>)> {
-    let paid_fallback = request.clone();
-    match state.router.complete(client_id, request).await {
-        Err(lr_types::AppError::FreeTierFallbackAvailable {
-            retry_after_secs,
-            exhausted_models,
-        }) => {
-            super::chat::check_free_tier_fallback(
-                state,
-                client_id,
-                &exhausted_models,
-                retry_after_secs,
-            )
-            .await?;
-            state
-                .router
-                .complete_with_paid_fallback(client_id, paid_fallback)
-                .await
-                .map_err(ApiErrorResponse::from)
-        }
-        other => other.map_err(ApiErrorResponse::from),
-    }
-}
-
-/// Streaming counterpart of [`route_complete`].
-async fn route_stream(
-    state: &AppState,
-    client_id: &str,
-    request: lr_providers::CompletionRequest,
-) -> ApiResult<(ChunkStream, Option<Value>)> {
-    let paid_fallback = request.clone();
-    match state.router.stream_complete(client_id, request).await {
-        Err(lr_types::AppError::FreeTierFallbackAvailable {
-            retry_after_secs,
-            exhausted_models,
-        }) => {
-            super::chat::check_free_tier_fallback(
-                state,
-                client_id,
-                &exhausted_models,
-                retry_after_secs,
-            )
-            .await?;
-            state
-                .router
-                .stream_complete_with_paid_fallback(client_id, paid_fallback)
-                .await
-                .map_err(ApiErrorResponse::from)
-        }
-        other => other.map_err(ApiErrorResponse::from),
-    }
-}
-
-/// Chat-completions chunks from the router or the MCP-via-LLM orchestrator.
-type ChunkStream = std::pin::Pin<
-    Box<dyn futures::Stream<Item = lr_types::AppResult<lr_providers::CompletionChunk>> + Send>,
->;
 
 /// Resolve the MCP servers this client is allowed to invoke via the
 /// orchestrator, as chat.rs's `handle_mcp_via_llm` does.
@@ -979,19 +923,22 @@ fn build_chat_completion_request(
 
     // Tools: prefer caller's `tools` over any prior ones.
     let tools: Option<Vec<ServerTool>> = match req.tools.as_ref() {
-        Some(list) => Some(list.iter().filter_map(value_to_server_tool).collect()),
+        Some(list) => Some(
+            list.iter()
+                .map(value_to_server_tool)
+                .collect::<ApiResult<_>>()?,
+        ),
         None => prior_tools.map(|ts| ts.iter().map(provider_tool_to_server).collect::<Vec<_>>()),
     };
 
     let tool_choice = req
         .tool_choice
         .as_ref()
-        .and_then(value_to_server_tool_choice);
+        .filter(|choice| !choice.is_null())
+        .map(value_to_server_tool_choice)
+        .transpose()?;
 
-    let response_format = req
-        .response_format
-        .as_ref()
-        .and_then(value_to_server_response_format);
+    let response_format = requested_response_format(req)?;
 
     Ok(ChatCompletionRequest {
         max_tool_calls: None,
@@ -1099,9 +1046,26 @@ fn translate_input_items(
                 }
             }
         }
-        messages.push(message);
+        push_input_message(&mut messages, message);
     }
     Ok(messages)
+}
+
+/// Add a translated item. Each parallel call of one turn is an item of its
+/// own, while a chat upstream expects the calls in one assistant message with
+/// their results after it: a call that follows another joins its message.
+fn push_input_message(messages: &mut Vec<ServerChatMessage>, message: ServerChatMessage) {
+    if message.role == "assistant" && message.content.is_none() {
+        let previous = messages
+            .last_mut()
+            .filter(|previous| previous.role == "assistant")
+            .and_then(|previous| previous.tool_calls.as_mut());
+        if let (Some(previous), Some(calls)) = (previous, &message.tool_calls) {
+            previous.extend(calls.iter().cloned());
+            return;
+        }
+    }
+    messages.push(message);
 }
 
 fn item_kind(item: &Value) -> &str {
@@ -1339,80 +1303,89 @@ fn content_from_response_parts(content: &Value) -> ServerMessageContent {
     }
 }
 
-fn value_to_server_tool(v: &Value) -> Option<ServerTool> {
-    let obj = v.as_object()?;
-    let tool_type = obj
-        .get("type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("function")
-        .to_string();
-    let name = obj.get("name").and_then(|v| v.as_str())?.to_string();
-    let description = obj
-        .get("description")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
+/// A declared tool: the Responses form, with the definition beside `type`, or
+/// the Chat Completions form, with it under `function`.
+fn value_to_server_tool(v: &Value) -> ApiResult<ServerTool> {
+    let tool_type = v.get("type").and_then(Value::as_str).unwrap_or("function");
+    let definition = if v.get("name").is_some() {
+        v
+    } else {
+        v.get("function").unwrap_or(v)
+    };
+    let Some(name) = definition.get("name").and_then(Value::as_str) else {
+        return Err(
+            ApiErrorResponse::bad_request(format!("A `{tool_type}` tool needs a `name`"))
+                .with_param("tools"),
+        );
+    };
     // A custom tool has no JSON schema; its optional input grammar
     // (`format`) travels in `parameters` so a Responses upstream gets it
     // back.
     let parameters = if tool_type == "custom" {
-        obj.get("format").cloned().unwrap_or(Value::Null)
+        definition.get("format").cloned().unwrap_or(Value::Null)
     } else {
-        obj.get("parameters").cloned().unwrap_or(Value::Null)
+        definition
+            .get("parameters")
+            .filter(|parameters| !parameters.is_null())
+            .cloned()
+            .unwrap_or_else(crate::types::empty_parameters)
     };
-    Some(ServerTool {
-        tool_type,
+    Ok(ServerTool {
+        tool_type: tool_type.to_string(),
         function: ServerFunctionDefinition {
-            name,
-            description,
+            name: name.to_string(),
+            description: definition
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::to_string),
             parameters,
-            strict: obj.get("strict").and_then(Value::as_bool),
+            strict: definition.get("strict").and_then(Value::as_bool),
         },
     })
 }
 
-fn value_to_server_tool_choice(v: &Value) -> Option<ServerToolChoice> {
-    if let Some(s) = v.as_str() {
-        return Some(ServerToolChoice::Auto(s.to_string()));
+/// A tool choice: a mode, or one tool by name, in the Responses form
+/// (`{"type": "function", "name": ...}`) or the Chat Completions form (the
+/// name under `function`). Any other choice cannot be honored and is an
+/// error.
+fn value_to_server_tool_choice(v: &Value) -> ApiResult<ServerToolChoice> {
+    if let Some(mode) = v.as_str() {
+        return Ok(ServerToolChoice::Auto(mode.to_string()));
     }
-    let obj = v.as_object()?;
-    let tool_type = obj
-        .get("type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("function")
-        .to_string();
-    let name = obj
-        .get("function")
-        .and_then(|f| f.get("name"))
-        .and_then(|v| v.as_str())?;
-    Some(ServerToolChoice::Specific {
-        tool_type,
+    let tool_type = v.get("type").and_then(Value::as_str).unwrap_or("function");
+    let name = v
+        .get("name")
+        .or_else(|| v.get("function").and_then(|f| f.get("name")))
+        .and_then(Value::as_str)
+        .filter(|_| matches!(tool_type, "function" | "custom"));
+    let Some(name) = name else {
+        return Err(ApiErrorResponse::bad_request(
+            "`tool_choice` must be a mode or name a declared `function` or `custom` tool",
+        )
+        .with_param("tool_choice"));
+    };
+    Ok(ServerToolChoice::Specific {
+        tool_type: tool_type.to_string(),
         function: ServerFunctionName {
             name: name.to_string(),
         },
     })
 }
 
-fn value_to_server_response_format(v: &Value) -> Option<ServerResponseFormat> {
-    let obj = v.as_object()?;
-    let format_type = obj
-        .get("type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    if format_type == "json_schema" {
-        let schema = obj
-            .get("schema")
-            .or_else(|| obj.get("json_schema").and_then(|j| j.get("schema")))
-            .cloned()
-            .unwrap_or(Value::Null);
-        return Some(ServerResponseFormat::JsonSchema {
-            r#type: format_type,
-            schema,
-        });
-    }
-    Some(ServerResponseFormat::JsonObject {
-        r#type: format_type,
-    })
+/// The output format of a request: `text.format`, or `response_format` as in
+/// Chat Completions.
+fn requested_response_format(
+    req: &CreateResponseRequest,
+) -> ApiResult<Option<ServerResponseFormat>> {
+    let (format, param) = match req.text.as_ref().and_then(|text| text.get("format")) {
+        Some(format) if !format.is_null() => (Some(format), "text.format"),
+        _ => (req.response_format.as_ref(), "response_format"),
+    };
+    format
+        .map(|format| {
+            super::gateway_json::typed(format.clone()).map_err(|error| error.with_param(param))
+        })
+        .transpose()
 }
 
 // ============================================================================
@@ -1475,7 +1448,8 @@ fn build_stream_response(
     } = ctx;
 
     // Produce SSE `Event`s as the chat-completions stream flows in.
-    let mut emitter = ResponsesEmitter::new(response_id.clone(), model.clone(), created_at);
+    let mut emitter = ResponsesEmitter::new(response_id.clone(), model.clone(), created_at)
+        .with_tools(merged_tools.as_deref());
     let mut finish_reason: Option<String> = None;
     let mut assistant_text = String::new();
     let mut assistant_reasoning = String::new();
@@ -1506,11 +1480,11 @@ fn build_stream_response(
     // not emit the emitter's synthesized finish frames (upstream
     // already sent `response.completed`).
     let mut saw_native_envelope = false;
-    // Captures the last `response.completed` envelope when in native
-    // pass-through mode. Used as the wire_body for telemetry so the
-    // monitor UI shows the upstream's canonical response object —
-    // including reasoning items the emitter's synthesized
-    // `final_response_object` would lose.
+    // Captures the last `response.completed` (or `response.incomplete`)
+    // envelope when in native pass-through mode. Used as the wire_body
+    // for telemetry so the monitor UI shows the upstream's canonical
+    // response object — including reasoning items the emitter's
+    // synthesized `final_response_object` would lose.
     let mut native_completed_envelope: Option<Value> = None;
     // The MCP-via-LLM tool loop's metadata, reported on the response.
     let mut mcp_via_llm_meta: Option<Value> = None;
@@ -1525,15 +1499,11 @@ fn build_stream_response(
             let chunk = match chunk_result {
                 Ok(c) => c,
                 Err(e) => {
-                    // Emit an error frame, complete the LlmCall monitor
-                    // event with the error so it doesn't dangle in
-                    // `Pending`, and terminate. We previously just
-                    // returned here, leaving the event un-completed —
-                    // which left the UI's "in flight" indicator stuck
-                    // and dropped the failure from the access log.
+                    // Emit an error frame, record the turn as failed with
+                    // what it produced until now, and terminate.
                     let api_error:ApiErrorResponse=e.into();
                     let error_status=api_error.status.as_u16();
-                    let error_message=api_error.error.error.message.clone();
+                    let failure=CallFailure::from(&api_error);
                     let mut error_body=serde_json::to_value(api_error.error.as_ref()).unwrap_or_default();
                     // What a non-streaming request gets for the failure:
                     // its type and status, and its code (required on a
@@ -1542,9 +1512,9 @@ fn build_stream_response(
                     if error_body["error"]["code"].is_null() {
                         error_body["error"]["code"]=error_body["error"]["type"].clone();
                     }
-                    if let Some(routing)=api_error.error.extensions.as_ref().and_then(|extensions| extensions.get("localrouter.routing")) {
-                        super::monitor_helpers::update_llm_call_routing(&state,&llm_event_id,routing);
-                    }
+                    // Before the frames: a client may hang up on them, and
+                    // `abandoned` then records what the tracker holds.
+                    tracker.lock().fail(failure);
                     for mut frame in emitter.fail(error_body["error"].clone()) {
                         if frame.event == "response.failed" {
                             frame.data["response"]["extensions"] = error_body["extensions"].clone();
@@ -1552,21 +1522,28 @@ fn build_stream_response(
                         yield sse_event(frame);
                     }
                     abandoned.disarm();
-                    if mcp_via_llm {
-                        // Keep the orchestrator's record of the calls that ran.
-                        super::monitor_helpers::mark_llm_call_failed(&state, &llm_event_id, &error_message);
-                    } else {
-                        let provider_for_err = tracker.lock().provider(&model);
-                        let model_for_err = model_name_observed.clone().unwrap_or_else(|| model.clone());
-                        super::monitor_helpers::complete_llm_call_error(
-                            &state,
-                            &llm_event_id,
-                            &provider_for_err,
-                            &model_for_err,
-                            error_status,
-                            &error_message,
-                        );
-                    }
+                    let tracked = std::mem::take(&mut *tracker.lock());
+                    finalize_stream(
+                        FinalizeInputs {
+                            state: &state,
+                            auth: &auth,
+                            llm_event_id: &llm_event_id,
+                            generation_id: &response_id,
+                            started_at,
+                            created_at: created_at_dt,
+                            prompt_tokens: 0, // from the stream
+                            compression_tokens_saved,
+                            routing_metadata: routing_metadata.as_ref(),
+                            user: None,
+                            streamed: true,
+                            skip_monitor_completion: mcp_via_llm,
+                            failure: None, // from the stream
+                        },
+                        &model,
+                        &tracked,
+                        prompt_estimate,
+                    )
+                    .await;
                     return;
                 }
             };
@@ -1639,7 +1616,7 @@ fn build_stream_response(
                 // body for monitor telemetry below so the UI sees the
                 // upstream's full response (including reasoning items)
                 // rather than the emitter's synthesized stand-in.
-                if native && frame.event == "response.completed" {
+                if native && matches!(frame.event.as_str(), "response.completed" | "response.incomplete") {
                     if let Some(resp) = frame.data.get("response") {
                         native_completed_envelope = Some(resp.clone());
                     }
@@ -1660,12 +1637,15 @@ fn build_stream_response(
                         frame.data["response"]["extensions"][lr_mcp_via_llm::MCP_VIA_LLM_EXTENSION] = meta.clone();
                     }
                     // The same usage the non-streaming response reports
-                    let totals = tracked.totals(prompt_estimate);
-                    frame.data["response"]["usage"] = serde_json::json!({
-                        "input_tokens": totals.prompt_tokens,
-                        "output_tokens": totals.completion_tokens,
-                        "total_tokens": totals.prompt_tokens + totals.completion_tokens,
-                    });
+                    let usage = tracked.client_usage(prompt_estimate);
+                    frame.data["response"]["usage"] =
+                        lr_providers::openai_responses::usage_object(&lr_providers::TokenUsage {
+                            prompt_tokens: usage.prompt_tokens,
+                            completion_tokens: usage.completion_tokens,
+                            total_tokens: usage.total_tokens,
+                            prompt_tokens_details: usage.prompt_tokens_details,
+                            completion_tokens_details: usage.completion_tokens_details,
+                        });
                 }
                 yield sse_event(frame);
             }
@@ -1714,6 +1694,7 @@ fn build_stream_response(
             user: None,
             streamed: true,
             skip_monitor_completion: mcp_via_llm,
+            failure: None,
         };
         crate::routes::finalize::finalize_streaming_at_end(
             &finalize_inputs,
@@ -1735,6 +1716,8 @@ fn build_stream_response(
         // the stream if the write fails).
         if store_flag {
             if let Some(store) = session_store.as_ref() {
+                // An index the upstream skipped leaves an entry without a call.
+                tool_calls.retain(|call| !call.id.is_empty() || !call.function.name.is_empty());
                 let mut merged_all = merged_messages;
                 merged_all.extend(assistant_messages.iter().map(|text| assistant_text_message(text)));
                 let assistant_msg = lr_providers::ChatMessage {
@@ -1755,7 +1738,6 @@ fn build_stream_response(
                     request_reasoning,
                     native_completed_envelope.as_ref(),
                 );
-                let status = ResponsesEmitter::status_for(finish_reason.as_deref());
                 let session = ResponsesSession {
                     id: response_id.clone(),
                     client_id: api_key_id,
@@ -1767,10 +1749,6 @@ fn build_stream_response(
                     metadata_json,
                     messages_json,
                     tools_json,
-                    final_response_json: serde_json::to_string(
-                        &emitter.final_response_object(status),
-                    )
-                    .ok(),
                     replay_json: replay.to_json(),
                 };
                 if let Err(e) = store.insert(&session) {
@@ -1826,7 +1804,9 @@ fn accumulate_tool_calls(
     deltas: &[lr_providers::ToolCallDelta],
 ) {
     for d in deltas {
-        let idx = d.index as usize;
+        let Some(idx) = d.slot() else {
+            continue;
+        };
         while sink.len() <= idx {
             sink.push(lr_providers::ToolCall {
                 id: String::new(),
@@ -1863,79 +1843,77 @@ fn accumulate_tool_calls(
 // Session store accessor
 // ============================================================================
 
-/// Lazily open the SQLite session DB on first use and spin up the
-/// background retention sweeper at the same time. Wiring the store
-/// into `AppState::new()` would cascade through every call site —
-/// this preserves the same single-instance semantics without the
-/// churn, and degrades to `None` on IO errors so the route still
-/// functions (just without persistence).
+/// The session DB of one `AppState`, opened by the first request that needs
+/// it.
+#[derive(Default)]
+pub struct ResponsesStoreSlot {
+    store: Option<ResponsesSessionStore>,
+    /// Why the last attempt to open it failed, so that a lasting problem is
+    /// logged once.
+    open_error: Option<String>,
+}
+
+/// The session DB, opened on first use. A failure to open it leaves the
+/// route working without persistence, and the next request tries again.
 fn responses_session_store(state: &AppState) -> Option<ResponsesSessionStore> {
-    use std::sync::OnceLock;
-    static STORE: OnceLock<Option<ResponsesSessionStore>> = OnceLock::new();
-    STORE
-        .get_or_init(|| {
-            let path = responses_sessions_db_path()?;
-            match ResponsesSessionStore::open(&path) {
-                Ok(s) => {
-                    // Periodic retention sweep: every hour, drop rows
-                    // older than `retention_days`. The sweeper lives
-                    // for the app lifetime; when the store handle is
-                    // dropped the task exits naturally.
-                    let swept = s.clone();
-                    let cfg_manager = state.config_manager.clone();
-                    lr_types::spawn_traced(async move {
-                        let mut interval =
-                            tokio::time::interval(std::time::Duration::from_secs(3600));
-                        // Skip the first tick — it fires immediately
-                        // and we just opened the DB.
-                        interval.tick().await;
-                        loop {
-                            interval.tick().await;
-                            let cfg = cfg_manager.get();
-                            let retention = RetentionConfig {
-                                retention_days: cfg.responses.retention_days as i64,
-                                active_window_hours: cfg.responses.active_window_hours as i64,
-                            };
-                            if let Err(e) = swept.sweep_expired(&retention) {
-                                warn!("Responses sessions sweep failed: {}", e);
-                            }
-                        }
-                    });
-                    Some(s)
-                }
-                Err(e) => {
+    let mut slot = state.responses_store.lock();
+    if slot.store.is_none() {
+        let path = responses_sessions_db_path(&state.config_manager);
+        match ResponsesSessionStore::open(&path) {
+            Ok(store) => {
+                slot.store = Some(store);
+                slot.open_error = None;
+                spawn_retention_sweeps(state);
+            }
+            Err(e) => {
+                let error = e.to_string();
+                if slot.open_error.as_ref() != Some(&error) {
                     warn!(
                         "Failed to open responses sessions DB at {}: {}",
                         path.display(),
-                        e
+                        error
                     );
-                    None
+                    slot.open_error = Some(error);
                 }
             }
-        })
-        .clone()
+        }
+    }
+    slot.store.clone()
 }
 
-/// In the app's data directory: the dev build's for a dev build, and the
-/// `LOCALROUTER_ENV` instance's for one.
-#[cfg(not(test))]
-fn responses_sessions_db_path() -> Option<std::path::PathBuf> {
-    lr_utils::paths::config_dir()
-        .ok()
-        .map(|dir| sessions_db_in(&dir))
+/// Drop rows older than `retention_days`: now, for processes that never run
+/// for long, and every hour until the state is gone.
+fn spawn_retention_sweeps(state: &AppState) {
+    let slot = std::sync::Arc::downgrade(&state.responses_store);
+    let config = state.config_manager.clone();
+    lr_types::spawn_traced(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
+        loop {
+            interval.tick().await;
+            let Some(store) = slot.upgrade().and_then(|slot| slot.lock().store.clone()) else {
+                return;
+            };
+            if let Err(e) = store.sweep_expired(&retention(&config)) {
+                warn!("Responses sessions sweep failed: {}", e);
+            }
+        }
+    });
 }
 
-fn sessions_db_in(config_dir: &std::path::Path) -> std::path::PathBuf {
-    config_dir.join("responses-sessions").join("sessions.db")
+fn retention(config: &lr_config::ConfigManager) -> RetentionConfig {
+    let config = config.get();
+    RetentionConfig {
+        retention_days: config.responses.retention_days as i64,
+        active_window_hours: config.responses.active_window_hours as i64,
+    }
 }
 
-/// Tests keep their sessions out of the user's data directory.
-#[cfg(test)]
-fn responses_sessions_db_path() -> Option<std::path::PathBuf> {
-    Some(sessions_db_in(&std::env::temp_dir().join(format!(
-        "lr-responses-sessions-test-{}",
-        Uuid::new_v4()
-    ))))
+/// Beside the settings, in a folder of its own.
+fn responses_sessions_db_path(config: &lr_config::ConfigManager) -> std::path::PathBuf {
+    config
+        .config_path()
+        .with_file_name("responses-sessions")
+        .join("sessions.db")
 }
 
 // ============================================================================
@@ -1987,6 +1965,7 @@ fn select_wire_body(
     completion: &lr_providers::CompletionResponse,
     response_id: &str,
     created_at: i64,
+    tools: Option<&[Tool]>,
 ) -> Value {
     let native_raw = completion
         .extensions
@@ -2001,8 +1980,9 @@ fn select_wire_body(
             }
             v
         });
-    let mut body = native_raw
-        .unwrap_or_else(|| completion_to_response_object(completion, response_id, created_at));
+    let mut body = native_raw.unwrap_or_else(|| {
+        completion_to_response_object(completion, response_id, created_at, tools)
+    });
     if body.is_object() {
         for key in [
             lr_providers::gateway::EXTENSION,
@@ -2071,6 +2051,40 @@ mod tests {
             chat.extensions.unwrap()[lr_providers::openai_responses::INPUT_REASONING_EXTENSION],
             serde_json::json!([stored])
         );
+    }
+
+    #[test]
+    fn the_output_format_is_read_from_text_and_from_response_format() {
+        let schema = serde_json::json!({"type": "object"});
+        let flat = serde_json::json!({
+            "type": "json_schema", "name": "x", "schema": schema, "strict": true});
+        let nested = serde_json::json!({
+            "type": "json_schema",
+            "json_schema": {"name": "x", "schema": schema, "strict": true}});
+        let format = |body: serde_json::Value| {
+            let mut request = serde_json::json!({"model": "m", "input": "hi"});
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(body.as_object().unwrap().clone());
+            let request: super::CreateResponseRequest = serde_json::from_value(request).unwrap();
+            super::build_chat_completion_request(&request, vec![], None, vec![])
+                .map(|chat| serde_json::to_value(chat.response_format).unwrap())
+        };
+        for body in [
+            serde_json::json!({"text": {"format": flat}}),
+            serde_json::json!({"text": {"format": flat, "verbosity": "low"},
+                               "response_format": {"type": "text"}}),
+            serde_json::json!({"response_format": flat}),
+            serde_json::json!({"response_format": nested}),
+            serde_json::json!({"text": {"verbosity": "low"}, "response_format": nested}),
+        ] {
+            assert_eq!(format(body).unwrap(), nested);
+        }
+        assert!(format(serde_json::json!({"text": {}})).unwrap().is_null());
+        let error = format(serde_json::json!({"text": {"format": {"type": "xml"}}})).unwrap_err();
+        assert_eq!(error.status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(error.error.error.param.as_deref(), Some("text.format"));
     }
 
     #[test]
@@ -2224,7 +2238,7 @@ mod tests {
         });
         let completion = make_completion(Some(native.clone()), "answer");
 
-        let wire = select_wire_body(&completion, "resp_lr_123", 42);
+        let wire = select_wire_body(&completion, "resp_lr_123", 42, None);
 
         assert_eq!(
             wire["id"].as_str(),
@@ -2247,7 +2261,7 @@ mod tests {
         // synthesizes a Responses-shaped body from the ChatCompletion.
         let completion = make_completion(None, "hello from fallback");
 
-        let wire = select_wire_body(&completion, "resp_lr_fb", 100);
+        let wire = select_wire_body(&completion, "resp_lr_fb", 100, None);
 
         assert_eq!(wire["id"].as_str(), Some("resp_lr_fb"));
         assert!(
@@ -2309,7 +2323,7 @@ mod tests {
         });
         let completion = make_completion(Some(native), "");
 
-        let wire = select_wire_body(&completion, "resp_lr_new", 0);
+        let wire = select_wire_body(&completion, "resp_lr_new", 0, None);
         assert_eq!(wire["id"].as_str(), Some("resp_lr_new"));
     }
 
@@ -2330,7 +2344,7 @@ mod tests {
         ] {
             let completion = make_completion(Some(corrupt.clone()), "x");
             // Must not panic.
-            let wire = select_wire_body(&completion, "resp_lr_x", 0);
+            let wire = select_wire_body(&completion, "resp_lr_x", 0, None);
             // For non-objects, the id rewrite is skipped; we just
             // pass through. The response is at least defined.
             assert_eq!(wire, corrupt, "corrupt extension passed through");

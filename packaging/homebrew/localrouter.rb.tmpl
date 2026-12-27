@@ -37,13 +37,14 @@ cask "localrouter" do
   uninstall quit:       "ai.localrouter.app",
             login_item: "LocalRouter"
 
-  # LocalRouter is local-only and stores everything under Application Support.
+  # LocalRouter is local-only and stores everything in ~/.localrouter.
   # `zap` is opt-in (`brew uninstall --zap`), so this never deletes a user's
   # provider keys or config behind their back.
   # The background service is not part of `uninstall`, which also runs on every
   # upgrade. The app restarts it after one.
   zap launchctl: "ai.localrouter.server",
       trash:     [
+        "~/.localrouter",
         "~/Library/Application Support/LocalRouter",
         "~/Library/Caches/ai.localrouter.app",
         "~/Library/HTTPStorages/ai.localrouter.app",

@@ -13,13 +13,11 @@ pub fn check_ingress(state: &AppState, client_id: &str, path: &str) -> ApiResult
         .and_then(|c| c.secret_scanning.action.as_ref())
         .unwrap_or(&config.secret_scanning.action);
     if *action == lr_config::SecretScanAction::Redact {
+        // The routes Secret Scan cannot mask: a socket, and files of many
+        // requests. Every other route's text is masked behind this gate
+        // (`secret_placeholders`, `content_scan`).
         let text_path = path.strip_prefix("/v1").unwrap_or(path);
-        if text_path.contains("/audio")
-            || text_path.contains("/images")
-            || text_path.contains("/realtime")
-            || text_path.contains("/videos")
-            || text_path.contains("/batches")
-        {
+        if text_path.contains("/realtime") || text_path.contains("/batches") {
             return Err(ApiErrorResponse::forbidden(
                 "This endpoint has no verified restorable-secret mapping",
             ));
@@ -28,9 +26,6 @@ pub fn check_ingress(state: &AppState, client_id: &str, path: &str) -> ApiResult
     let policy = state.config_manager.client_privacy(client_id);
     if !policy.restricted() {
         return Ok(());
-    }
-    if path.starts_with("/mcp") {
-        return Err(ApiErrorResponse::forbidden("Restricted privacy profiles currently support native LLM gateway traffic; use a separately configured client for MCP"));
     }
     let client = state
         .client_manager
@@ -62,6 +57,13 @@ pub fn check_ingress(state: &AppState, client_id: &str, path: &str) -> ApiResult
             | "/decisions"
     ) {
         check_auxiliaries(state, client_id)?;
+    }
+    Ok(())
+}
+/// For every request to the MCP routes, whatever path it uses.
+pub fn check_mcp_ingress(state: &AppState, client_id: &str) -> ApiResult<()> {
+    if state.config_manager.client_privacy(client_id).restricted() {
+        return Err(ApiErrorResponse::forbidden("Restricted privacy profiles currently support native LLM gateway traffic; use a separately configured client for MCP"));
     }
     Ok(())
 }

@@ -15,7 +15,9 @@ use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+use super::pending_guard::PendingGuard;
 use crate::protocol::JsonRpcNotification;
+use lr_config::{McpPermissions, PermissionState};
 use lr_types::{AppError, AppResult};
 
 /// User's response to a firewall approval request
@@ -195,6 +197,49 @@ pub struct PushEventApprovalDetails {
     pub pending_of_type: usize,
 }
 
+/// The resource or prompt an approval is about, where it is not a tool.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum McpItem {
+    Resource {
+        uri: String,
+    },
+    Prompt {
+        /// The server's own name for it.
+        name: String,
+    },
+}
+
+impl McpItem {
+    pub fn permission(&self, permissions: &McpPermissions, server_id: &str) -> PermissionState {
+        match self {
+            Self::Resource { uri } => permissions.resolve_resource(server_id, uri),
+            Self::Prompt { name } => permissions.resolve_prompt(server_id, name),
+        }
+    }
+
+    pub fn set_permission(
+        &self,
+        permissions: &mut McpPermissions,
+        server_id: &str,
+        state: PermissionState,
+    ) {
+        let (overrides, name) = match self {
+            Self::Resource { uri } => (&mut permissions.resources, uri),
+            Self::Prompt { name } => (&mut permissions.prompts, name),
+        };
+        overrides.insert(format!("{server_id}__{name}"), state);
+    }
+
+    /// What answers for the session are kept under, among those for tools.
+    pub(crate) fn session_key(&self, server_id: &str) -> String {
+        match self {
+            Self::Resource { uri } => format!("resource:{server_id}:{uri}"),
+            Self::Prompt { name } => format!("prompt:{server_id}:{name}"),
+        }
+    }
+}
+
 /// Pending firewall approval session
 #[derive(Debug)]
 pub struct FirewallApprovalSession {
@@ -265,6 +310,9 @@ pub struct FirewallApprovalSession {
     /// Read-only preview of a request too large to edit (model approvals of
     /// streamed proxy requests).
     pub request_preview: Option<RequestPreview>,
+
+    /// Set if this is about a resource or prompt instead of a tool
+    pub mcp_item: Option<McpItem>,
 }
 
 impl FirewallApprovalSession {
@@ -325,6 +373,9 @@ pub struct PendingApprovalInfo {
     /// Read-only preview of a request too large to edit
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_preview: Option<RequestPreview>,
+    /// Set if this is about a resource or prompt instead of a tool
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_item: Option<McpItem>,
 }
 
 /// Category of requests to intercept from the monitor page
@@ -367,21 +418,57 @@ pub struct InterceptRule {
 /// Reserved server name for explicit, one-shot administrative confirmations.
 pub const ADMIN_MCP_SERVER_ID: &str = "_localrouter_admin";
 
+/// Reserved server name for the tools a supervised coding agent wants to use.
+pub const CODING_AGENT_TOOLS_ID: &str = "_coding_agent_tools";
+
+/// Whether approvals under this server name answer one request and nothing
+/// else: no edits, no remembered decisions, no client permission behind them.
+pub fn is_one_shot(server_name: &str) -> bool {
+    matches!(server_name, ADMIN_MCP_SERVER_ID | CODING_AGENT_TOOLS_ID)
+}
+
+/// The intercept rule in force, as a UI shows it.
+#[derive(Debug, Clone, Serialize)]
+pub struct MonitorIntercept {
+    pub id: String,
+    pub rule: InterceptRule,
+    /// Set for the temporary rule of an MCP client.
+    pub expires_in_ms: Option<u64>,
+}
+
 #[derive(Clone)]
 struct ActiveIntercept {
+    id: String,
+    /// Tells this rule from every other one set since start.
+    serial: u64,
     rule: InterceptRule,
     owner: Option<InterceptOwner>,
 }
 
 #[derive(Clone)]
 struct InterceptOwner {
-    id: String,
     client_id: String,
     started: Instant,
     expires: Instant,
 }
 
 impl ActiveIntercept {
+    fn new(rule: InterceptRule, owner: Option<InterceptOwner>) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self {
+            id: Uuid::new_v4().to_string(),
+            serial: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            rule,
+            owner,
+        }
+    }
+
+    fn owned_by(&self, client_id: &str) -> bool {
+        self.owner
+            .as_ref()
+            .is_some_and(|owner| owner.client_id == client_id)
+    }
+
     fn active(&self) -> bool {
         self.owner
             .as_ref()
@@ -400,7 +487,7 @@ impl ActiveIntercept {
             || session.is_push_event_request
             || session.is_free_tier_fallback
             || session.is_auto_router_request
-            || session.server_name == ADMIN_MCP_SERVER_ID
+            || is_one_shot(&session.server_name)
             || !self.rule.client_ids.contains(&session.client_id)
         {
             return false;
@@ -437,34 +524,20 @@ pub struct FirewallManager {
     intercept_rule: parking_lot::RwLock<Option<ActiveIntercept>>,
 }
 
-/// Cancelling an awaiting request must also discard its approval session.
-/// Notify-only sessions have a separate UI-managed lifetime.
-struct PendingRequestGuard {
-    pending: Arc<DashMap<String, FirewallApprovalSession>>,
-    id: String,
-    notification_broadcast:
-        Option<Arc<tokio::sync::broadcast::Sender<(String, JsonRpcNotification)>>>,
-}
-impl Drop for PendingRequestGuard {
-    fn drop(&mut self) {
-        self.pending.remove(&self.id);
-        // Also runs when the awaiting HTTP request is dropped. Tell the popup
-        // to stop offering blocking actions, preserving it as information until
-        // the user dismisses it even if no response was submitted.
-        if let Some(broadcast) = &self.notification_broadcast {
-            let _ = broadcast.send((
-                "_firewall".to_string(),
-                JsonRpcNotification {
-                    jsonrpc: "2.0".to_string(),
-                    method: "firewall/approvalResolved".to_string(),
-                    params: Some(json!({ "request_id": self.id })),
-                },
-            ));
+impl FirewallManager {
+    /// Cancelling an awaiting request must also discard its approval session.
+    /// The popup then stops offering blocking actions and stays as information
+    /// until the user dismisses it. Notify-only sessions have a separate
+    /// UI-managed lifetime.
+    fn guard(&self, request_id: &str) -> PendingGuard<FirewallApprovalSession> {
+        PendingGuard {
+            pending: self.pending.clone(),
+            id: request_id.to_string(),
+            broadcast: self.notification_broadcast.clone(),
+            resolved: ("_firewall", "firewall/approvalResolved"),
         }
     }
-}
 
-impl FirewallManager {
     /// Create a new firewall manager
     pub fn new(default_timeout_secs: u64) -> Self {
         Self {
@@ -522,6 +595,39 @@ impl FirewallManager {
         .await
     }
 
+    /// Request user approval for reading a resource or getting a prompt.
+    pub async fn request_mcp_item_approval(
+        &self,
+        client_id: String,
+        client_name: String,
+        name: String,
+        server_id: String,
+        item: McpItem,
+        arguments_preview: String,
+        full_arguments: Option<serde_json::Value>,
+    ) -> AppResult<FirewallApprovalResponse> {
+        self.request_approval_session(
+            client_id,
+            client_name,
+            name,
+            server_id,
+            arguments_preview,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            full_arguments,
+            None,
+            None,
+            None,
+            Some(item),
+        )
+        .await
+    }
+
     /// Ask the user about one Push Relay item: a held event (edit mode edits
     /// its `data`) or a new webhook callback URL. Waits for the answer, or
     /// denies after `timeout_secs`. Dropping the future withdraws the popup.
@@ -566,13 +672,10 @@ impl FirewallManager {
             is_push_event_request: true,
             push_event_details: Some(details.clone()),
             request_preview: None,
+            mcp_item: None,
         };
         self.pending.insert(request_id.clone(), session);
-        let _pending_guard = PendingRequestGuard {
-            pending: self.pending.clone(),
-            id: request_id.clone(),
-            notification_broadcast: self.notification_broadcast.clone(),
-        };
+        let _pending_guard = self.guard(&request_id);
         if let Some(broadcast) = &self.notification_broadcast {
             let notification = JsonRpcNotification {
                 jsonrpc: "2.0".to_string(),
@@ -828,6 +931,7 @@ impl FirewallManager {
             is_push_event_request: false,
             push_event_details: None,
             request_preview: None,
+            mcp_item: None,
         };
         self.pending.insert(request_id.clone(), session);
 
@@ -893,6 +997,7 @@ impl FirewallManager {
                 None,
                 None,
                 Some(preview),
+                None,
             )
             .await?;
         response.edited_arguments = None;
@@ -936,6 +1041,7 @@ impl FirewallManager {
             guardrail_details,
             secret_scan_details,
             None,
+            None,
         )
         .await
     }
@@ -959,6 +1065,7 @@ impl FirewallManager {
         guardrail_details: Option<GuardrailApprovalDetails>,
         secret_scan_details: Option<SecretScanApprovalDetails>,
         request_preview: Option<RequestPreview>,
+        mcp_item: Option<McpItem>,
     ) -> AppResult<FirewallApprovalResponse> {
         let request_id = Uuid::new_v4().to_string();
         // Use the manager's default timeout (typically 24h) as fallback
@@ -1001,15 +1108,12 @@ impl FirewallManager {
             is_push_event_request: false,
             push_event_details: None,
             request_preview,
+            mcp_item,
         };
 
         // Store session
         self.pending.insert(request_id.clone(), session);
-        let _pending_guard = PendingRequestGuard {
-            pending: self.pending.clone(),
-            id: request_id.clone(),
-            notification_broadcast: self.notification_broadcast.clone(),
-        };
+        let _pending_guard = self.guard(&request_id);
 
         info!(
             "Firewall approval request {} created: client={}, tool={}",
@@ -1176,6 +1280,7 @@ impl FirewallManager {
                     is_push_event_request: session.is_push_event_request,
                     push_event_details: session.push_event_details.clone(),
                     request_preview: session.request_preview.clone(),
+                    mcp_item: session.mcp_item.clone(),
                 }
             })
             .collect()
@@ -1278,9 +1383,34 @@ impl Clone for FirewallManager {
 // ============================================================================
 
 impl FirewallManager {
-    /// Set the active monitor intercept rule (or clear with `None`).
-    pub fn set_intercept_rule(&self, rule: Option<InterceptRule>) {
-        *self.intercept_rule.write() = rule.map(|rule| ActiveIntercept { rule, owner: None });
+    /// Set the active monitor intercept rule (or clear with `None`). Returns
+    /// the id of the new rule.
+    pub fn set_intercept_rule(&self, rule: Option<InterceptRule>) -> Option<String> {
+        let rule = rule.map(|rule| ActiveIntercept::new(rule, None));
+        let id = rule.as_ref().map(|entry| entry.id.clone());
+        *self.intercept_rule.write() = rule;
+        id
+    }
+
+    /// Clear the intercept rule only while it is still the one with this id.
+    pub fn clear_intercept_rule(&self, id: &str) {
+        self.intercept_rule.write().take_if(|entry| entry.id == id);
+    }
+
+    /// The active intercept rule, whoever set it, and what is left of its time.
+    pub fn active_intercept(&self) -> Option<MonitorIntercept> {
+        let active = self.intercept_rule.read();
+        let entry = active.as_ref().filter(|entry| entry.active())?;
+        Some(MonitorIntercept {
+            id: entry.id.clone(),
+            rule: entry.rule.clone(),
+            expires_in_ms: entry.owner.as_ref().map(|owner| {
+                owner
+                    .expires
+                    .saturating_duration_since(Instant::now())
+                    .as_millis() as u64
+            }),
+        })
     }
 
     /// Get the current monitor intercept rule.
@@ -1311,17 +1441,17 @@ impl FirewallManager {
                 "Another intercept rule is active".into(),
             ));
         }
-        let id = Uuid::new_v4().to_string();
         let now = Instant::now();
-        *active = Some(ActiveIntercept {
+        let entry = ActiveIntercept::new(
             rule,
-            owner: Some(InterceptOwner {
+            Some(InterceptOwner {
                 client_id: client_id.into(),
-                id: id.clone(),
                 started: now,
                 expires: now + Duration::from_secs(seconds),
             }),
-        });
+        );
+        let id = entry.id.clone();
+        *active = Some(entry);
         Ok(id)
     }
 
@@ -1329,18 +1459,15 @@ impl FirewallManager {
         self.intercept_rule
             .read()
             .as_ref()
-            .filter(|entry| entry.active())
-            .and_then(|entry| entry.owner.as_ref())
-            .filter(|owner| owner.client_id == client_id)
-            .map(|owner| owner.id.clone())
+            .filter(|entry| entry.active() && entry.owned_by(client_id))
+            .map(|entry| entry.id.clone())
     }
 
     pub fn stop_owned_intercept(&self, client_id: &str, rule_id: &str) -> AppResult<()> {
         let mut active = self.intercept_rule.write();
         if !active
             .as_ref()
-            .and_then(|entry| entry.owner.as_ref())
-            .is_some_and(|owner| owner.client_id == client_id && owner.id == rule_id)
+            .is_some_and(|entry| entry.owned_by(client_id) && entry.id == rule_id)
         {
             return Err(AppError::InvalidParams("Intercept rule has changed".into()));
         }
@@ -1454,24 +1581,35 @@ impl FirewallManager {
     /// Returns `true` if the active rule matches, meaning the caller should
     /// override `Allow` → `Ask` to force a firewall popup.
     pub fn should_intercept(&self, client_id: &str, request_category: InterceptCategory) -> bool {
+        self.matching_intercept(client_id, request_category)
+            .is_some()
+    }
+
+    /// The active rule that makes [`Self::should_intercept`] true, as a
+    /// number no other rule has.
+    pub fn matching_intercept(
+        &self,
+        client_id: &str,
+        request_category: InterceptCategory,
+    ) -> Option<u64> {
         // Never intercept the internal test client (Try It Out UI)
         if client_id == "internal-test" {
-            return false;
+            return None;
         }
 
         let guard = self.intercept_rule.read();
-        let Some(active) = guard.as_ref().filter(|entry| entry.active()) else {
-            return false;
-        };
+        let active = guard.as_ref().filter(|entry| entry.active())?;
         let rule = &active.rule;
 
         // Client filter: empty = all clients
         if !rule.client_ids.is_empty() && !rule.client_ids.iter().any(|id| id == client_id) {
-            return false;
+            return None;
         }
 
         // Category filter
-        rule.categories.contains(&request_category)
+        rule.categories
+            .contains(&request_category)
+            .then_some(active.serial)
     }
 }
 
@@ -1713,6 +1851,7 @@ mod tests {
             is_push_event_request: false,
             push_event_details: None,
             request_preview: None,
+            mcp_item: None,
         };
         assert!(session.is_expired());
     }
@@ -1742,6 +1881,7 @@ mod tests {
             is_push_event_request: false,
             push_event_details: None,
             request_preview: None,
+            mcp_item: None,
         };
         assert!(!session.is_expired());
     }
@@ -2543,5 +2683,30 @@ mod secret_scan_availability_tests {
             assert_eq!(result.action, FirewallApprovalAction::ContinueWithRedaction);
             assert!(manager.list_pending().is_empty());
         }
+    }
+
+    #[test]
+    fn a_ui_clears_only_the_intercept_rule_it_set() {
+        let manager = FirewallManager::new(300);
+        let rule = InterceptRule {
+            categories: vec![InterceptCategory::Llm],
+            client_ids: vec!["c1".to_string()],
+        };
+        let first = manager.set_intercept_rule(Some(rule.clone())).unwrap();
+        let second = manager.set_intercept_rule(Some(rule.clone())).unwrap();
+        manager.clear_intercept_rule(&first);
+        let active = manager.active_intercept().unwrap();
+        assert_eq!(active.id, second);
+        assert_eq!(active.expires_in_ms, None);
+        manager.clear_intercept_rule(&second);
+        assert!(manager.active_intercept().is_none());
+
+        let owned = manager.start_owned_intercept("operator", rule, 60).unwrap();
+        manager.clear_intercept_rule(&second);
+        let active = manager.active_intercept().unwrap();
+        assert_eq!(active.id, owned);
+        assert!(active
+            .expires_in_ms
+            .is_some_and(|ms| (1..=60_000).contains(&ms)));
     }
 }

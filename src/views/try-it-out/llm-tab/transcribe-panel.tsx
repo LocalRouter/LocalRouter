@@ -14,6 +14,7 @@ import {
   SelectValue,
 } from "@/components/ui/Select"
 import type OpenAI from "openai"
+import { transcriptionResponseFormat } from "./model-formats"
 
 const MAX_FILE_SIZE = 25 * 1024 * 1024 // 25MB
 const ACCEPTED_EXTENSIONS = ".wav,.mp3,.m4a,.ogg,.flac,.webm,.mp4,.mpeg,.mpga"
@@ -141,9 +142,9 @@ export function TranscribePanel({ openaiClient, isReady, selectedModel }: Transc
           file,
           model: selectedModel,
           language: language !== "auto" ? language : undefined,
-          response_format: "verbose_json",
+          response_format: transcriptionResponseFormat(selectedModel),
         })
-        // verbose_json response includes extra fields
+        // Only verbose_json includes the extra fields
         const verbose = result as unknown as {
           text: string
           language?: string

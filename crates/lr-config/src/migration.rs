@@ -687,7 +687,7 @@ fn migrate_to_v21(config: AppConfig) -> AppResult<AppConfig> {
 ///
 /// Previously moved secrets from config to keychain as a one-time migration.
 /// Now handled by `migrate_secrets_file_to_keychain()` in storage.rs which
-/// runs on every config load. Kept as no-op to preserve the version chain.
+/// runs on every config load of the server. Kept as no-op to preserve the version chain.
 fn migrate_to_v23(config: AppConfig) -> AppResult<AppConfig> {
     Ok(config)
 }

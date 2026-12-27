@@ -27,3 +27,12 @@ test('Goose does not invent an auto model when the client has no permitted model
   expect(providerFor([]).models).toEqual([])
   expect(providerFor([{ id: 'localrouter/auto' }]).models).toEqual([{ name: 'localrouter/auto' }])
 })
+
+test('Goose files are shown where Goose reads them on the system of the server', () => {
+  const path = (homeDir: string, configDir: string) => resolveTemplatePlaceholders(
+    goose.mcpConfigFile!.path, '', '', '', homeDir, configDir,
+  )
+  expect(path('/Users/me', '/Users/me/Library/Application Support')).toBe('/Users/me/.config/goose/config.yaml')
+  expect(path('C:\\Users\\me', 'C:\\Users\\me\\AppData\\Roaming'))
+    .toBe('C:\\Users\\me\\AppData\\Roaming\\Block\\goose\\config/config.yaml')
+})

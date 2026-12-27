@@ -16,6 +16,7 @@ use axum::{
     extract::connect_info::Connected,
     serve::{IncomingStream, Listener},
 };
+use chrono::{DateTime, Utc};
 use futures::{stream::FuturesUnordered, Future, StreamExt};
 use lr_config::GatewayTlsConfig;
 use rcgen::{
@@ -151,10 +152,56 @@ pub fn load_gateway_tls(config: &GatewayTlsConfig) -> Result<Option<Arc<rustls::
     Ok(Some(Arc::new(tls)))
 }
 
-const MAX_PENDING_HANDSHAKES: usize = 64;
-/// While everyone may use plain HTTP, whoever has sent nothing yet is pending
-/// too, such as a connection opened in advance.
-const MAX_PENDING_OPTIONAL_TLS: usize = 1024;
+/// When the certificate in this PEM file expires.
+pub fn certificate_expiry(certificate_path: &Path) -> Result<DateTime<Utc>> {
+    let pem = std::fs::read(certificate_path)
+        .with_context(|| format!("Open HTTPS certificate {}", certificate_path.display()))?;
+    let leaf = rustls_pemfile::certs(&mut pem.as_slice())
+        .next()
+        .context("The HTTPS certificate file contains no PEM certificates")??;
+    let (_, leaf) = x509_parser::parse_x509_certificate(&leaf).context("Parse the certificate")?;
+    DateTime::from_timestamp(leaf.validity().not_after.timestamp(), 0)
+        .context("The certificate's expiry date is out of range")
+}
+
+/// How long before its certificate expires the gateway begins to say so.
+const EXPIRY_NOTICE: chrono::Duration = chrono::Duration::days(30);
+
+/// What to tell about a certificate that expires at `expiry`, if anything.
+fn expiry_notice(expiry: DateTime<Utc>, now: DateTime<Utc>) -> Option<&'static str> {
+    if expiry <= now {
+        Some("The HTTPS certificate has expired, clients will refuse it")
+    } else if expiry - now < EXPIRY_NOTICE {
+        Some("The HTTPS certificate expires soon")
+    } else {
+        None
+    }
+}
+
+/// Log that the certificate has expired or soon will. It is still served:
+/// refusing it would also take plain HTTP away from local apps.
+pub(crate) fn warn_about_expiry(config: &GatewayTlsConfig) {
+    let GatewayTlsConfig::Pem {
+        certificate_path, ..
+    } = config
+    else {
+        return;
+    };
+    match certificate_expiry(certificate_path) {
+        Ok(expiry) => {
+            if let Some(notice) = expiry_notice(expiry, Utc::now()) {
+                tracing::warn!(certificate = %certificate_path.display(), %expiry, "{notice}");
+            }
+        }
+        Err(error) => tracing::warn!("Could not read when the certificate expires: {error:#}"),
+    }
+}
+
+/// Connections of one listener that have sent nothing yet, or are still in
+/// their TLS handshake.
+const MAX_PENDING: usize = 1024;
+/// Of one address of another machine.
+const MAX_PENDING_PER_PEER: usize = 128;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub trait GatewayStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -174,6 +221,7 @@ pub struct GatewayListener {
     allow_remote_http: bool,
     sharing: PortSharing,
     pending: FuturesUnordered<Handshake>,
+    pending_limits: PendingLimits,
     limits: Option<Limits>,
 }
 
@@ -186,7 +234,41 @@ struct Limits {
 
 type OpenConnections = Arc<parking_lot::Mutex<HashMap<IpAddr, usize>>>;
 
+/// Bounds the connections in [`GatewayListener::pending`]. Other machines
+/// cannot take the places of this one, nor one address those of the others.
+struct PendingLimits {
+    remote: Limits,
+    local: Limits,
+}
+
+impl Default for PendingLimits {
+    fn default() -> Self {
+        Self {
+            remote: Limits::new(MAX_PENDING, MAX_PENDING_PER_PEER),
+            local: Limits::new(MAX_PENDING, MAX_PENDING),
+        }
+    }
+}
+
+impl PendingLimits {
+    fn admit(&self, peer: IpAddr) -> Option<Place> {
+        if peer.to_canonical().is_loopback() {
+            self.local.admit(peer)
+        } else {
+            self.remote.admit(peer)
+        }
+    }
+}
+
 impl Limits {
+    fn new(total: usize, per_peer: usize) -> Self {
+        Self {
+            total,
+            per_peer,
+            open: Default::default(),
+        }
+    }
+
     /// A place for a connection from `peer`, or `None` when it has too many.
     fn admit(&self, peer: IpAddr) -> Option<Place> {
         let peer = peer.to_canonical();
@@ -203,7 +285,7 @@ impl Limits {
     }
 }
 
-/// Held as long as the connection is open.
+/// Held as long as the connection is open, or pending.
 struct Place {
     open: OpenConnections,
     peer: IpAddr,
@@ -263,11 +345,7 @@ impl GatewayListener {
     /// Close connections beyond `total`, or beyond `per_peer` from one
     /// address, instead of accepting them.
     pub fn limit(mut self, total: usize, per_peer: usize) -> Self {
-        self.limits = Some(Limits {
-            total,
-            per_peer,
-            open: Default::default(),
-        });
+        self.limits = Some(Limits::new(total, per_peer));
         self
     }
 
@@ -284,6 +362,7 @@ impl GatewayListener {
             allow_remote_http,
             sharing: PortSharing::default(),
             pending: FuturesUnordered::new(),
+            pending_limits: PendingLimits::default(),
             limits: None,
         }
     }
@@ -311,11 +390,6 @@ impl Listener for GatewayListener {
                 }
             },
         };
-        let max_pending = if self.acceptor.is_some() {
-            MAX_PENDING_HANDSHAKES
-        } else {
-            MAX_PENDING_OPTIONAL_TLS
-        };
         loop {
             tokio::select! {
                 Some(connection) = self.pending.next(), if !self.pending.is_empty() => {
@@ -324,9 +398,7 @@ impl Listener for GatewayListener {
                         Err(error) => tracing::debug!(%error, "Gateway connection rejected"),
                     }
                 }
-                (tcp, peer) = Listener::accept(&mut self.tcp),
-                    if self.pending.len() < max_pending =>
-                {
+                (tcp, peer) = Listener::accept(&mut self.tcp) => {
                     let Some(place) = admit(peer) else { continue };
                     let mut addresses =
                         GatewayConnection::from_socket(&tcp, peer, self.hostname.clone());
@@ -342,7 +414,14 @@ impl Listener for GatewayListener {
                             None => return (placed(Box::new(tcp), place), addresses),
                         },
                     };
+                    // Accepted before it is counted: a connection left waiting
+                    // in the backlog could be anyone's, and hold up the rest.
+                    let Some(pending) = self.pending_limits.admit(peer.ip()) else {
+                        tracing::debug!(%peer, "Too many connections without a request");
+                        continue;
+                    };
                     self.pending.push(Box::pin(async move {
+                        let _pending = pending;
                         let (io, encrypted) = negotiate(tcp, acceptor, http).await?;
                         addresses.encrypted = encrypted;
                         Ok((placed(io, place), addresses))
@@ -504,13 +583,91 @@ mod tests {
         assert!(!connection.encrypted);
     }
 
+    /// Connections that send nothing hold up nobody else.
+    #[tokio::test]
+    async fn silent_connections_do_not_keep_local_apps_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let tls = generate_gateway_certificate(dir.path(), Vec::new(), None).unwrap();
+        let tls = load_gateway_tls(&tls).unwrap();
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        let mut listener = GatewayListener::new(tcp, tls, None, false);
+        // As many as other machines may have pending.
+        let mut remote = Vec::new();
+        for peer in 0..=u8::MAX {
+            let peer = IpAddr::from([192, 0, 2, peer]);
+            while let Some(place) = listener.pending_limits.admit(peer) {
+                remote.push(place);
+            }
+        }
+        assert_eq!(remote.len(), MAX_PENDING);
+        let mut silent = Vec::new();
+        for _ in 0..100 {
+            silent.push(TcpStream::connect(address).await.unwrap());
+        }
+
+        let mut app = TcpStream::connect(address).await.unwrap();
+        app.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        let (_, connection) = tokio::time::timeout(Duration::from_secs(1), listener.accept())
+            .await
+            .expect("a local app is accepted");
+        assert_eq!(connection.peer, app.local_addr().unwrap());
+    }
+
+    #[test]
+    fn one_machine_cannot_take_every_pending_place() {
+        let pending = PendingLimits::default();
+        let one = "192.0.2.1".parse().unwrap();
+        let held: Vec<_> = std::iter::from_fn(|| pending.admit(one)).collect();
+        assert_eq!(held.len(), MAX_PENDING_PER_PEER);
+        assert!(pending.admit("192.0.2.2".parse().unwrap()).is_some());
+        assert!(pending.admit("::ffff:127.0.0.1".parse().unwrap()).is_some());
+        drop(held);
+        assert!(pending.admit(one).is_some());
+    }
+
+    #[test]
+    fn an_expiring_certificate_is_noticed_and_still_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let certificate_path = dir.path().join("certificate.pem");
+        let private_key_path = dir.path().join("key.pem");
+        let now = Utc::now();
+        let expiry_in = |days: i64| {
+            let key = KeyPair::generate().unwrap();
+            let mut params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+            params.not_before = OffsetDateTime::now_utc() - CertificateDuration::days(400);
+            params.not_after = OffsetDateTime::now_utc() + CertificateDuration::days(days);
+            let certificate = params.self_signed(&key).unwrap();
+            std::fs::write(&certificate_path, certificate.pem()).unwrap();
+            std::fs::write(&private_key_path, key.serialize_pem()).unwrap();
+            let expiry = certificate_expiry(&certificate_path).unwrap();
+            assert!(
+                (expiry - now - chrono::Duration::days(days))
+                    .num_minutes()
+                    .abs()
+                    < 5
+            );
+            expiry
+        };
+        assert_eq!(expiry_notice(expiry_in(300), now), None);
+        assert!(expiry_notice(expiry_in(10), now).unwrap().contains("soon"));
+        let expired = expiry_in(-1);
+        assert!(expiry_notice(expired, now).unwrap().contains("has expired"));
+        let config = GatewayTlsConfig::Pem {
+            certificate_path: certificate_path.clone(),
+            private_key_path,
+            hostname: None,
+            trust_certificate_path: None,
+            allow_remote_http: false,
+        };
+        assert!(load_gateway_tls(&config).unwrap().is_some());
+        std::fs::write(&certificate_path, "").unwrap();
+        assert!(certificate_expiry(&certificate_path).is_err());
+    }
+
     #[test]
     fn one_peer_cannot_take_every_place() {
-        let limits = Limits {
-            total: 3,
-            per_peer: 2,
-            open: Default::default(),
-        };
+        let limits = Limits::new(3, 2);
         let (a, b) = ("192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap());
         let held = [limits.admit(a), limits.admit(a)];
         assert!(held.iter().all(Option::is_some));

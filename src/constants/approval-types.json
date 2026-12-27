@@ -4,6 +4,16 @@
     "description": "A tool is requesting permission to execute",
     "actions": { "deny": "Deny Once", "allow_once": "Allow Once" }
   },
+  "resource": {
+    "title": "Resource Approval",
+    "description": "A client wants to read a resource of an MCP server",
+    "actions": { "deny": "Deny Once", "allow_once": "Allow Once" }
+  },
+  "prompt": {
+    "title": "Prompt Approval",
+    "description": "A client wants to use a prompt of an MCP server",
+    "actions": { "deny": "Deny Once", "allow_once": "Allow Once" }
+  },
   "marketplace": {
     "title": "Marketplace Installation",
     "description": "Review this package before installing",

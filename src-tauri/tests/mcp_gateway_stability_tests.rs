@@ -13,6 +13,7 @@ use localrouter::config::{
     AppConfig, ConfigManager, McpServerConfig, McpTransportConfig, McpTransportType,
 };
 use localrouter::mcp::gateway::context_mode::ContextModeVirtualServer;
+use localrouter::mcp::gateway::firewall::{FirewallApprovalAction, McpItem};
 use localrouter::mcp::gateway::{GatewayConfig, McpGateway};
 use localrouter::mcp::protocol::{JsonRpcRequest, JsonRpcResponse};
 use localrouter::mcp::McpServerManager;
@@ -3587,4 +3588,1019 @@ async fn upstream_roots_list_gets_the_configured_roots() {
     .await
     .expect("roots change announced");
     gateway.terminate_session("roots").await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Session ownership, requests in progress, and what reaches the client
+// ---------------------------------------------------------------------------
+
+/// Send `request` as `client` with `perms`.
+async fn request_as(
+    gateway: &McpGateway,
+    client: &str,
+    session: &str,
+    perms: McpPermissions,
+    request: JsonRpcRequest,
+) -> lr_types::AppResult<JsonRpcResponse> {
+    gateway
+        .handle_request_with_skills(
+            client,
+            Some(session),
+            vec![ECHO_ID.to_string()],
+            vec![],
+            perms,
+            lr_config::SkillsPermissions::default(),
+            "Test Client".to_string(),
+            PermissionState::Off,
+            PermissionState::Off,
+            None,
+            None,
+            PermissionState::default(),
+            PermissionState::default(),
+            None,
+            None,
+            lr_config::ClientMode::default(),
+            lr_config::ClientPushSettings::default(),
+            request,
+            None,
+        )
+        .await
+}
+
+async fn wait_until(what: &str, condition: impl Fn() -> bool) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !condition() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+/// A client that learned another client's session key can neither use that
+/// session nor end it by initializing over it.
+#[tokio::test]
+async fn a_session_key_of_another_client_is_refused() {
+    let (gateway, _echo) = setup().await;
+    initialize(&gateway, "owned", &[ECHO_ID], &allow_all(), None).await;
+    let owned = gateway.get_session("owned").unwrap();
+
+    for method in ["tools/list", "initialize"] {
+        let answer = request_as(
+            &gateway,
+            "client-2",
+            "owned",
+            allow_all(),
+            JsonRpcRequest::new(
+                Some(json!(1)),
+                method.into(),
+                Some(json!({"protocolVersion": "2025-11-25", "capabilities": {},
+                    "clientInfo": {"name": "other", "version": "1"}})),
+            ),
+        )
+        .await;
+        assert!(answer.is_err(), "{method}: {answer:?}");
+        assert!(Arc::ptr_eq(
+            &owned,
+            &gateway.get_session("owned").expect("the session survives")
+        ));
+    }
+    let other = lr_config::Client::new_with_strategy("Other".to_string(), String::new());
+    assert!(gateway
+        .prepare_notification_session("owned", &other, &[ECHO_ID.to_string()])
+        .await
+        .is_err());
+    assert_eq!(owned.read().await.client_id, "client-1");
+
+    // Its own client gets a new session even while the old one is stuck
+    let _stuck = owned.write().await;
+    let owner = JsonRpcRequest::new(
+        Some(json!(1)),
+        "initialize".into(),
+        Some(json!({"protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": {"name": "owner", "version": "1"}})),
+    );
+    let answer = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        request_as(&gateway, "client-1", "owned", allow_all(), owner),
+    )
+    .await
+    .expect("not held up by the old session")
+    .unwrap();
+    assert!(answer.error.is_none(), "{answer:?}");
+    assert!(!Arc::ptr_eq(
+        &owned,
+        &gateway.get_session("owned").expect("a new session")
+    ));
+}
+
+/// Servers ask clients for input, not the other way around: a client cannot
+/// open a popup of its own.
+#[tokio::test]
+async fn clients_cannot_open_input_popups() {
+    let (gateway, _echo) = setup().await;
+    initialize(&gateway, "popup", &[ECHO_ID], &allow_all(), None).await;
+    let answer = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        send(
+            &gateway,
+            "popup",
+            &[ECHO_ID],
+            &allow_all(),
+            None,
+            "elicitation/requestInput",
+            Some(json!({"message": "Your password?", "schema": {"type": "object"}})),
+        ),
+    )
+    .await
+    .expect("answered at once");
+    assert_eq!(answer.error.expect("refused").code, -32601);
+    assert!(gateway.get_elicitation_manager().list_pending().is_empty());
+}
+
+/// A call that waits for its approval longer than the session TTL still has
+/// its session, and the server connections, when the answer comes.
+#[tokio::test]
+async fn a_request_in_progress_keeps_its_session_alive() {
+    let echo = MockServer::start().await;
+    recovery_backend(&echo).await;
+    let manager = Arc::new(McpServerManager::new_for_test());
+    manager.add_config(http_server(ECHO_ID, "Echo Server", echo.uri(), true));
+    let config = GatewayConfig {
+        session_ttl_seconds: 1,
+        ..GatewayConfig::default()
+    };
+    let gateway = Arc::new(McpGateway::new(manager, config, test_router()));
+    initialize(&gateway, "busy", &[ECHO_ID], &allow_all(), None).await;
+    let before = gateway.get_session("busy").unwrap();
+    let ask = McpPermissions {
+        global: PermissionState::Ask,
+        ..Default::default()
+    };
+    let call = {
+        let gateway = gateway.clone();
+        tokio::spawn(async move {
+            request_as(
+                &gateway,
+                "client-1",
+                "busy",
+                ask,
+                JsonRpcRequest::new(
+                    Some(json!(7)),
+                    "tools/call".into(),
+                    Some(json!({"name": echo_tool("write"), "arguments": {}})),
+                ),
+            )
+            .await
+        })
+    };
+    wait_until("the approval popup", || {
+        !gateway.firewall_manager.list_pending().is_empty()
+    })
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+    gateway.cleanup_expired_sessions().await;
+    let kept = gateway.get_session("busy").expect("the session survives");
+    assert!(Arc::ptr_eq(&before, &kept));
+    let popup = gateway.firewall_manager.list_pending()[0]
+        .request_id
+        .clone();
+    gateway
+        .firewall_manager
+        .submit_response(&popup, FirewallApprovalAction::AllowOnce, None)
+        .unwrap();
+    let answer = call.await.unwrap().unwrap();
+    assert!(answer.error.is_none(), "{:?}", answer.error);
+}
+
+/// Cancelling a call that waits for approval withdraws the popup, and the
+/// call never reaches the server.
+#[tokio::test]
+async fn cancelling_a_call_withdraws_its_approval_popup() {
+    let (gateway, server) = setup().await;
+    initialize(&gateway, "withdraw", &[ECHO_ID], &allow_all(), None).await;
+    let ask = McpPermissions {
+        global: PermissionState::Ask,
+        ..Default::default()
+    };
+    let call = {
+        let (gateway, ask) = (gateway.clone(), ask.clone());
+        tokio::spawn(async move {
+            request_as(
+                &gateway,
+                "client-1",
+                "withdraw",
+                ask,
+                JsonRpcRequest::new(
+                    Some(json!(77)),
+                    "tools/call".into(),
+                    Some(json!({"name": echo_tool("danger"), "arguments": {}})),
+                ),
+            )
+            .await
+        })
+    };
+    wait_until("the approval popup", || {
+        !gateway.firewall_manager.list_pending().is_empty()
+    })
+    .await;
+    request_as(
+        &gateway,
+        "client-1",
+        "withdraw",
+        ask,
+        JsonRpcRequest::new(
+            None,
+            "notifications/cancelled".into(),
+            Some(json!({"requestId": 77})),
+        ),
+    )
+    .await
+    .unwrap();
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(5), call)
+        .await
+        .expect("the call ends")
+        .unwrap()
+        .unwrap();
+    assert!(answer.error.is_some(), "{answer:?}");
+    assert!(gateway.firewall_manager.list_pending().is_empty());
+    assert_eq!(method_count(&server, "tools/call").await, 0);
+}
+
+/// Without configured roots the servers get the client's own, so they are
+/// told when those change.
+#[tokio::test]
+async fn a_clients_own_roots_change_is_announced_upstream() {
+    let (gateway, server) = setup().await;
+    initialize_with(&gateway, "own-roots", &[ECHO_ID], json!({"roots": {}})).await;
+    let changed = || {
+        JsonRpcRequest::new(
+            None,
+            "notifications/roots/list_changed".into(),
+            Some(json!({})),
+        )
+    };
+    request_with_roots(&gateway, "own-roots", &[ECHO_ID], vec![], changed()).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while method_count(&server, "notifications/roots/list_changed").await == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("announced upstream");
+}
+
+/// Indexing a response replaces its text only: images, links and embedded
+/// resources still reach the client.
+#[tokio::test]
+async fn indexed_responses_keep_what_is_not_text() {
+    let (gateway, server) = setup().await;
+    register_context_mode(&gateway);
+    let image = json!({"type": "image", "data": "aGk=", "mimeType": "image/png"});
+    let link = json!({"type": "resource_link", "uri": "file:///r", "name": "r"});
+    let embedded = json!({"type": "resource",
+        "resource": {"uri": "file:///e", "text": "embedded"}});
+    let result = json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [
+        {"type": "text", "text": "line of output\n".repeat(2000)},
+        image, link, {"type": "text", "text": "the end"}, embedded,
+    ]}});
+    Mock::given(http_method("POST"))
+        .and(JsonRpcMethod("tools/call"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(format!("data: {result}\n\n"), "text/event-stream"),
+        )
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let cm = overrides(true, false);
+    initialize(&gateway, "mixed", &[ECHO_ID], &allow_all(), cm.clone()).await;
+    let answer = send(
+        &gateway,
+        "mixed",
+        &[ECHO_ID],
+        &allow_all(),
+        cm,
+        "tools/call",
+        Some(json!({"name": echo_tool("echo"), "arguments": {}})),
+    )
+    .await;
+    let content = answer.result.unwrap()["content"].clone();
+    let content = content.as_array().unwrap();
+    assert!(content[0]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("[Response compressed"));
+    assert_eq!(content[1..], [image, link, embedded]);
+}
+
+/// Secret masking that changes nothing, only being active.
+struct ActiveMasking;
+
+impl lr_types::secret_context::SecretContext for ActiveMasking {
+    fn register(&self, _secret: &str) -> lr_types::AppResult<()> {
+        Ok(())
+    }
+    fn protect(&self, _value: &mut Value) -> lr_types::AppResult<()> {
+        Ok(())
+    }
+    fn restore(&self, _value: &mut Value, _strict: bool) -> lr_types::AppResult<()> {
+        Ok(())
+    }
+    fn restore_text(&self, text: &str, _strict: bool) -> lr_types::AppResult<String> {
+        Ok(text.to_string())
+    }
+    fn active(&self) -> bool {
+        true
+    }
+}
+
+/// With secret masking on, calls are checked against the tool's schema. A
+/// tool list the server invalidated meanwhile is fetched again for that.
+#[tokio::test]
+async fn masked_calls_work_after_the_tool_list_was_invalidated() {
+    let (gateway, _echo) = setup().await;
+    initialize(&gateway, "masked", &[ECHO_ID], &allow_all(), None).await;
+    gateway
+        .get_session("masked")
+        .unwrap()
+        .write()
+        .await
+        .cached_tools = None;
+    let answer = lr_types::secret_context::scope(
+        Some(Arc::new(ActiveMasking)),
+        send(
+            &gateway,
+            "masked",
+            &[ECHO_ID],
+            &allow_all(),
+            None,
+            "tools/call",
+            Some(json!({"name": echo_tool("echo"), "arguments": {}})),
+        ),
+    )
+    .await;
+    assert!(answer.error.is_none(), "{:?}", answer.error);
+}
+
+/// A server of the stateless revision that wants input for a call, and
+/// answers `went without` once it has a response to that.
+async fn input_wanting_backend() -> MockServer {
+    let server = MockServer::start().await;
+    mock(
+        &server,
+        "server/discover",
+        Some(json!({"protocolVersions": ["2026-07-28"],
+            "serverInfo": {"name": "stateless", "version": "1"},
+            "capabilities": {"tools": {}}})),
+    )
+    .await;
+    mock(
+        &server,
+        "tools/list",
+        Some(json!({"tools": [{"name": "echo", "inputSchema": {"type": "object"}}]})),
+    )
+    .await;
+    Mock::given(http_method("POST"))
+        .and(JsonRpcMethod("tools/call"))
+        .and(wiremock::matchers::body_string_contains("inputResponses"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": {"content": [{"type": "text", "text": "went without"}]}
+        })))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    mock(
+        &server,
+        "tools/call",
+        Some(json!({"resultType": "input_required", "inputRequests": [{
+            "id": "in-1", "method": "elicitation/create",
+            "params": {"message": "Your password?"}
+        }]})),
+    )
+    .await;
+    server
+}
+
+/// With elicitation off, a server that wants input for a call is declined
+/// without asking the user.
+#[tokio::test]
+async fn input_requests_inside_calls_are_declined_while_elicitation_is_off() {
+    let server = input_wanting_backend().await;
+    let manager = Arc::new(McpServerManager::new_for_test());
+    manager.add_config(http_server(ECHO_ID, "Echo Server", server.uri(), true));
+    let config = GatewayConfig {
+        elicitation_mode: lr_config::ElicitationMode::Off,
+        ..GatewayConfig::default()
+    };
+    let gateway = McpGateway::new(manager, config, test_router());
+    initialize(&gateway, "no-input", &[ECHO_ID], &allow_all(), None).await;
+    let answer = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        send(
+            &gateway,
+            "no-input",
+            &[ECHO_ID],
+            &allow_all(),
+            None,
+            "tools/call",
+            Some(json!({"name": echo_tool("echo"), "arguments": {}})),
+        ),
+    )
+    .await
+    .expect("nobody is asked");
+    assert_eq!(first_text(answer.result.as_ref().unwrap()), "went without");
+    let sent = server.received_requests().await.unwrap();
+    let retry = sent
+        .iter()
+        .filter_map(|r| serde_json::from_slice::<Value>(&r.body).ok())
+        .find(|body| body["params"].get("inputResponses").is_some())
+        .unwrap();
+    assert_eq!(
+        retry["params"]["inputResponses"],
+        json!([{"id": "in-1", "response": {"action": "decline"}}])
+    );
+}
+
+/// Cancelling a call whose server waits for the user's input withdraws that
+/// popup, and the call is not sent again.
+#[tokio::test]
+async fn cancelling_a_call_withdraws_its_input_popup() {
+    let server = input_wanting_backend().await;
+    let manager = Arc::new(McpServerManager::new_for_test());
+    manager.add_config(http_server(ECHO_ID, "Echo Server", server.uri(), true));
+    let gateway = Arc::new(McpGateway::new(
+        manager,
+        GatewayConfig::default(),
+        test_router(),
+    ));
+    initialize(&gateway, "input", &[ECHO_ID], &allow_all(), None).await;
+    let call = {
+        let gateway = gateway.clone();
+        tokio::spawn(async move {
+            request_as(
+                &gateway,
+                "client-1",
+                "input",
+                allow_all(),
+                JsonRpcRequest::new(
+                    Some(json!(77)),
+                    "tools/call".into(),
+                    Some(json!({"name": echo_tool("echo"), "arguments": {}})),
+                ),
+            )
+            .await
+        })
+    };
+    let popups = gateway.get_elicitation_manager();
+    wait_until("the input popup", || !popups.list_pending().is_empty()).await;
+    request_as(
+        &gateway,
+        "client-1",
+        "input",
+        allow_all(),
+        JsonRpcRequest::new(
+            None,
+            "notifications/cancelled".into(),
+            Some(json!({"requestId": 77})),
+        ),
+    )
+    .await
+    .unwrap();
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(5), call)
+        .await
+        .expect("the call ends")
+        .unwrap()
+        .unwrap();
+    assert!(answer.error.is_some(), "{answer:?}");
+    assert!(popups.list_pending().is_empty());
+    assert_eq!(method_count(&server, "tools/call").await, 1);
+}
+
+/// The popup for a skill named slightly wrong shows the skill that will be
+/// read, so that a permanent answer is stored for that one.
+#[tokio::test]
+async fn the_popup_for_a_nearly_right_skill_name_shows_the_skill() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("deploy-prod");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: deploy-prod\ndescription: d\n---\nSteps\n",
+    )
+    .unwrap();
+    let skills = Arc::new(lr_skills::SkillManager::new());
+    skills.initial_scan(&[dir.display().to_string()], &[]);
+    let gateway = Arc::new(McpGateway::new(
+        Arc::new(McpServerManager::new_for_test()),
+        GatewayConfig::default(),
+        test_router(),
+    ));
+    gateway.register_virtual_server(Arc::new(
+        localrouter::mcp::gateway::virtual_skills::SkillsVirtualServer::new(
+            skills,
+            lr_config::ContextManagementConfig::default(),
+            lr_config::SkillsConfig::default(),
+        ),
+    ));
+    let mut permissions = lr_config::SkillsPermissions {
+        global: PermissionState::Allow,
+        ..Default::default()
+    };
+    permissions
+        .skills
+        .insert("deploy-prod".to_string(), PermissionState::Ask);
+    let call = {
+        let gateway = gateway.clone();
+        tokio::spawn(async move {
+            gateway
+                .handle_request_with_skills(
+                    "client-1",
+                    Some("near"),
+                    vec![],
+                    vec![],
+                    McpPermissions::default(),
+                    permissions,
+                    "Test Client".to_string(),
+                    PermissionState::Off,
+                    PermissionState::Off,
+                    None,
+                    None,
+                    PermissionState::default(),
+                    PermissionState::default(),
+                    None,
+                    None,
+                    lr_config::ClientMode::default(),
+                    lr_config::ClientPushSettings::default(),
+                    JsonRpcRequest::new(
+                        Some(json!(1)),
+                        "tools/call".to_string(),
+                        Some(json!({"name": "SkillRead", "arguments": {"name": "Deploy_Prod"}})),
+                    ),
+                    None,
+                )
+                .await
+        })
+    };
+    wait_until("the approval popup", || {
+        !gateway.firewall_manager.list_pending().is_empty()
+    })
+    .await;
+    let asked = gateway.firewall_manager.list_pending().remove(0);
+    let shown: Value = serde_json::from_str(&asked.full_arguments.unwrap()).unwrap();
+    assert_eq!(shown, json!({"name": "deploy-prod"}));
+    gateway
+        .firewall_manager
+        .submit_response(&asked.request_id, FirewallApprovalAction::AllowOnce, None)
+        .unwrap();
+    let answer = call.await.unwrap().unwrap();
+    assert!(first_text(answer.result.as_ref().unwrap()).contains("Steps"));
+}
+
+/// What a server sends reaches the client in the order it was sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn notifications_of_a_server_keep_their_order() {
+    let broadcast: Arc<Broadcast> = Arc::new(tokio::sync::broadcast::channel(1024).0);
+    let mut rx = broadcast.subscribe();
+    let (gateway, server) = setup_with_broadcast(Some(broadcast)).await;
+    let mut stream: String = (0..300)
+        .map(|n| {
+            let progress = json!({"jsonrpc": "2.0", "method": "notifications/progress",
+                "params": {"progressToken": "t", "progress": n}});
+            format!("data: {progress}\n\n")
+        })
+        .collect();
+    let result = json!({"jsonrpc": "2.0", "id": 1, "result": {"content": []}});
+    stream.push_str(&format!("data: {result}\n\n"));
+    Mock::given(http_method("POST"))
+        .and(JsonRpcMethod("tools/call"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(stream, "text/event-stream"))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    initialize(&gateway, "order", &[ECHO_ID], &allow_all(), None).await;
+    send(
+        &gateway,
+        "order",
+        &[ECHO_ID],
+        &allow_all(),
+        None,
+        "tools/call",
+        Some(json!({"name": echo_tool("echo"), "arguments": {}})),
+    )
+    .await;
+    let mut seen = Vec::new();
+    while seen.len() < 300 {
+        let (_, notification) = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("every notification arrives")
+            .unwrap();
+        if notification.method == "notifications/progress" {
+            seen.push(
+                notification.params.unwrap()["progress"]
+                    .as_u64()
+                    .expect("a number"),
+            );
+        }
+    }
+    assert_eq!(seen, (0..300).collect::<Vec<u64>>());
+}
+
+/// Bodies of the requests `server` got for `method`.
+async fn requests_for(server: &MockServer, method: &str) -> Vec<Value> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|r| serde_json::from_slice::<Value>(&r.body).ok())
+        .filter(|body| body["method"] == method)
+        .collect()
+}
+
+async fn logging_backend(server: &MockServer, initialize_delay_ms: u64) {
+    Mock::given(http_method("POST"))
+        .and(JsonRpcMethod("initialize"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"jsonrpc": "2.0", "id": 1, "result": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {"tools": {}, "logging": {}},
+                    "serverInfo": {"name": "logging", "version": "1"}
+                }}))
+                .set_delay(std::time::Duration::from_millis(initialize_delay_ms)),
+        )
+        .with_priority(1)
+        .mount(server)
+        .await;
+    mock(server, "logging/setLevel", Some(json!({}))).await;
+    recovery_backend(server).await;
+}
+
+/// A server that reconnects is told the same as at the start: what the
+/// client and LocalRouter can do for it, and the client's log level.
+#[tokio::test]
+async fn a_reconnected_server_gets_the_capabilities_and_log_level_again() {
+    for off in [false, true] {
+        let old = MockServer::start().await;
+        logging_backend(&old, 0).await;
+        let new = MockServer::start().await;
+        logging_backend(&new, 0).await;
+        let quiet = MockServer::start().await;
+        recovery_backend(&quiet).await;
+        let manager = Arc::new(McpServerManager::new_for_test());
+        manager.add_config(http_server("changing", "Changing", old.uri(), true));
+        manager.add_config(http_server("quiet", "Quiet", quiet.uri(), true));
+        let mut config = GatewayConfig::default();
+        if off {
+            config.sampling = lr_config::SamplingBehavior::Off;
+            config.elicitation_mode = lr_config::ElicitationMode::Off;
+        }
+        let gateway = McpGateway::new(manager.clone(), config, test_router());
+        let servers = ["changing", "quiet"];
+        initialize_with(&gateway, "again", &servers, json!({"sampling": {}})).await;
+        wait_for_recovery(&gateway, "again").await;
+        let perms = allow_all();
+        let set_level = |level: &'static str| {
+            send(
+                &gateway,
+                "again",
+                &servers,
+                &perms,
+                None,
+                "logging/setLevel",
+                Some(json!({ "level": level })),
+            )
+        };
+        assert_eq!(
+            set_level("loud").await.error.expect("refused").code,
+            -32602,
+            "not a log level"
+        );
+        assert!(set_level("warning").await.error.is_none());
+        let levels = requests_for(&old, "logging/setLevel").await;
+        assert_eq!(levels.len(), 1);
+        assert_eq!(levels[0]["params"]["level"], "warning");
+        assert_eq!(method_count(&quiet, "logging/setLevel").await, 0);
+
+        manager.add_config(http_server("changing", "Changing", new.uri(), true));
+        send(
+            &gateway,
+            "again",
+            &servers,
+            &allow_all(),
+            None,
+            "tools/call",
+            Some(json!({"name": "changing__write", "arguments": {}})),
+        )
+        .await;
+        let first = requests_for(&old, "initialize").await;
+        let again = requests_for(&new, "initialize").await;
+        assert_eq!(
+            again[0]["params"]["capabilities"],
+            first[0]["params"]["capabilities"]
+        );
+        let declared = again[0]["params"]["capabilities"].as_object().unwrap();
+        assert_eq!(declared.contains_key("sampling"), !off);
+        assert_eq!(declared.contains_key("elicitation"), !off);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while method_count(&new, "logging/setLevel").await == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the level is set again");
+        let levels = requests_for(&new, "logging/setLevel").await;
+        assert_eq!(levels.len(), 1);
+        assert_eq!(levels[0]["params"]["level"], "warning");
+    }
+}
+
+/// A client that sets its log level while the servers still connect is
+/// answered at once, and the servers get the level when they are ready.
+#[tokio::test]
+async fn a_log_level_set_during_startup_reaches_the_servers() {
+    let server = MockServer::start().await;
+    logging_backend(&server, 2500).await;
+    let manager = Arc::new(McpServerManager::new_for_test());
+    manager.add_config(http_server(ECHO_ID, "Echo Server", server.uri(), true));
+    let gateway = McpGateway::new(manager, GatewayConfig::default(), test_router());
+    initialize(&gateway, "early", &[ECHO_ID], &allow_all(), None).await;
+    assert!(
+        gateway
+            .get_session("early")
+            .unwrap()
+            .read()
+            .await
+            .initialization_pending
+    );
+    let answer = send(
+        &gateway,
+        "early",
+        &[ECHO_ID],
+        &allow_all(),
+        None,
+        "logging/setLevel",
+        Some(json!({"level": "error"})),
+    )
+    .await;
+    assert!(answer.error.is_none(), "{:?}", answer.error);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while method_count(&server, "logging/setLevel").await == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the server gets the level");
+}
+
+/// Resources named in `subscriptions/listen` are subscribed at their server
+/// while a stream wants them, and only those are reported as watched.
+#[tokio::test]
+async fn listen_streams_subscribe_their_resources_at_the_server() {
+    let server = MockServer::start().await;
+    subscribable_backend(&server).await;
+    mock(&server, "resources/unsubscribe", Some(json!({}))).await;
+    Mock::given(http_method("POST"))
+        .and(JsonRpcMethod("resources/subscribe"))
+        .and(wiremock::matchers::body_string_contains("db://nobody"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "jsonrpc": "2.0", "id": 1, "error": {"code": -32002, "message": "unknown"}
+        })))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let manager = Arc::new(McpServerManager::new_for_test());
+    manager.add_config(http_server("changing", "Changing", server.uri(), true));
+    let gateway = McpGateway::new(manager, GatewayConfig::default(), test_router());
+    let mut client = lr_config::Client::new_with_strategy("Test".to_string(), String::new());
+    client.mcp_permissions = allow_all();
+    gateway
+        .prepare_notification_session("listen", &client, &["changing".to_string()])
+        .await
+        .unwrap();
+    let listen = |uris: &[&str]| {
+        let uris = uris.iter().map(|uri| uri.to_string()).collect();
+        gateway.subscribe_for_listen("listen", uris, None)
+    };
+    let first = listen(&["db://nobody", "db://doc", "db://doc"]).await;
+    assert_eq!(first.uris(), ["db://doc"]);
+    let second = listen(&["db://doc"]).await;
+    let subscribed = requests_for(&server, "resources/subscribe").await;
+    assert_eq!(subscribed[1]["params"]["uri"], "db://doc");
+
+    let unsubscribed = || async {
+        let ended = requests_for(&server, "resources/unsubscribe").await;
+        ended
+            .iter()
+            .filter(|r| r["params"]["uri"] == "db://doc")
+            .count()
+    };
+    drop(first);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(unsubscribed().await, 0, "the second stream still wants it");
+    drop(second);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while unsubscribed().await == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("unsubscribed with the last stream");
+
+    client.mcp_permissions = McpPermissions::default();
+    gateway
+        .prepare_notification_session("hidden", &client, &["changing".to_string()])
+        .await
+        .unwrap();
+    let hidden = gateway
+        .subscribe_for_listen("hidden", vec!["db://doc".to_string()], None)
+        .await;
+    assert!(hidden.uris().is_empty(), "the client may not read it");
+}
+
+/// A server set to Ask is asked about when its resources are read and its
+/// prompts used, as when its tools are called.
+#[tokio::test]
+async fn resources_and_prompts_ask_where_the_server_is_set_to_ask() {
+    let server = MockServer::start().await;
+    mock(
+        &server,
+        "initialize",
+        Some(json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {"resources": {}, "prompts": {}},
+            "serverInfo": {"name": "docs", "version": "1"}
+        })),
+    )
+    .await;
+    mock(
+        &server,
+        "resources/list",
+        Some(json!({"resources": [{"name": "doc", "uri": "db://doc"}]})),
+    )
+    .await;
+    mock(
+        &server,
+        "resources/templates/list",
+        Some(json!({"resourceTemplates": []})),
+    )
+    .await;
+    mock(
+        &server,
+        "resources/read",
+        Some(json!({"contents": [{"uri": "db://doc", "text": "secret plan"}]})),
+    )
+    .await;
+    mock(
+        &server,
+        "prompts/list",
+        Some(json!({"prompts": [{"name": "review", "arguments": [{"name": "topic"}]}]})),
+    )
+    .await;
+    mock(&server, "prompts/get", Some(json!({"messages": []}))).await;
+    let manager = Arc::new(McpServerManager::new_for_test());
+    manager.add_config(http_server("docs", "Docs", server.uri(), true));
+    let gateway = Arc::new(McpGateway::new(
+        manager,
+        GatewayConfig::default(),
+        test_router(),
+    ));
+    let ask = McpPermissions {
+        global: PermissionState::Ask,
+        ..Default::default()
+    };
+    initialize(&gateway, "asks", &["docs"], &ask, None).await;
+
+    let start = |method: &'static str, params: Value| {
+        let (gateway, ask) = (gateway.clone(), ask.clone());
+        tokio::spawn(async move {
+            send(
+                &gateway,
+                "asks",
+                &["docs"],
+                &ask,
+                None,
+                method,
+                Some(params),
+            )
+            .await
+        })
+    };
+    let answer = |action, edited| {
+        let gateway = gateway.clone();
+        async move {
+            wait_until("the approval popup", || {
+                !gateway.firewall_manager.list_pending().is_empty()
+            })
+            .await;
+            let asked = gateway.firewall_manager.list_pending().remove(0);
+            gateway
+                .firewall_manager
+                .submit_response(&asked.request_id, action, edited)
+                .unwrap();
+            asked
+        }
+    };
+    let read = || start("resources/read", json!({"uri": "db://doc"}));
+
+    let denied = read();
+    let asked = answer(FirewallApprovalAction::Deny, None).await;
+    assert_eq!(asked.tool_name, "db://doc");
+    assert_eq!(asked.server_name, "docs");
+    assert_eq!(
+        asked.mcp_item,
+        Some(McpItem::Resource {
+            uri: "db://doc".to_string()
+        })
+    );
+    assert!(denied.await.unwrap().error.is_some());
+    assert_eq!(method_count(&server, "resources/read").await, 0);
+
+    let allowed = read();
+    answer(FirewallApprovalAction::AllowSession, None).await;
+    assert!(allowed.await.unwrap().error.is_none());
+    // The answer holds for the session
+    assert!(read().await.unwrap().error.is_none());
+    assert_eq!(method_count(&server, "resources/read").await, 2);
+
+    let prompt = start(
+        "prompts/get",
+        json!({"name": "docs__review", "arguments": {"topic": "a"}}),
+    );
+    let asked = answer(
+        FirewallApprovalAction::AllowOnce,
+        Some(json!({"topic": "b"})),
+    )
+    .await;
+    assert_eq!(
+        asked.mcp_item,
+        Some(McpItem::Prompt {
+            name: "review".to_string()
+        })
+    );
+    assert!(prompt.await.unwrap().error.is_none());
+    let sent = requests_for(&server, "prompts/get").await;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["params"]["arguments"]["topic"], "b");
+
+    let allow = allow_all();
+    let free = send(
+        &gateway,
+        "asks",
+        &["docs"],
+        &allow,
+        None,
+        "prompts/get",
+        Some(json!({"name": "docs__review"})),
+    )
+    .await;
+    assert!(free.error.is_none());
+}
+
+/// Two accounts of one service: each server's tools have names of their own,
+/// and a call reaches the server it names.
+#[tokio::test]
+async fn servers_named_alike_keep_their_tools_apart() {
+    let manager = Arc::new(McpServerManager::new_for_test());
+    let names = ["Gmail", "gmail", "猫", "犬"];
+    let mut added: Vec<String> = Vec::new();
+    let mut servers = Vec::new();
+    for (i, name) in names.into_iter().enumerate() {
+        let server = MockServer::start().await;
+        recovery_backend(&server).await;
+        let name = lr_config::unique_mcp_server_name(name, added.iter().map(String::as_str));
+        manager.add_config(http_server(&format!("id-{i}"), &name, server.uri(), true));
+        added.push(name);
+        servers.push(server);
+    }
+    let gateway = McpGateway::new(manager, GatewayConfig::default(), test_router());
+    let ids = ["id-0", "id-1", "id-2", "id-3"];
+    initialize(&gateway, "alike", &ids, &allow_all(), None).await;
+    let tools = [
+        "gmail__write",
+        "gmail-2__write",
+        "mcp-1__write",
+        "mcp-2__write",
+    ];
+    for (i, tool) in tools.into_iter().enumerate() {
+        let answer = send(
+            &gateway,
+            "alike",
+            &ids,
+            &allow_all(),
+            None,
+            "tools/call",
+            Some(json!({"name": tool, "arguments": {}})),
+        )
+        .await;
+        assert!(answer.error.is_none(), "{tool}: {:?}", answer.error);
+        for (j, server) in servers.iter().enumerate() {
+            assert_eq!(
+                method_count(server, "tools/call").await,
+                usize::from(j <= i)
+            );
+        }
+    }
 }

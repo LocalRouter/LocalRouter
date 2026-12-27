@@ -5,14 +5,12 @@
 //! Not a virtual MCP server - these are built-in tools injected into the gateway.
 
 pub mod install;
-pub mod install_popup;
 pub mod registry;
 pub mod skill_sources;
 mod staging;
 pub mod tools;
 pub mod types;
 
-pub use install_popup::MarketplaceInstallManager;
 pub use types::*;
 
 use crate::registry::McpRegistryClient;
@@ -29,8 +27,8 @@ use tracing::{debug, info, warn};
 
 /// Callback for performing actual MCP server installation.
 ///
-/// Called after the user approves an install request from the popup.
-/// The callback receives the listing + user-provided config, performs the actual
+/// Called for an install that the user approved.
+/// The callback receives the listing and an `McpInstallConfig`, performs the actual
 /// installation (add config, start server, grant permissions, wait for ready),
 /// and returns the installed server's tools and instructions.
 pub type McpInstallCallback = Arc<
@@ -70,9 +68,6 @@ pub struct MarketplaceService {
     /// Skill sources client
     skill_sources_client: SkillSourcesClient,
 
-    /// Install popup manager
-    install_manager: Arc<MarketplaceInstallManager>,
-
     /// Cached marketplace config
     config: RwLock<MarketplaceConfig>,
 
@@ -104,35 +99,6 @@ impl MarketplaceService {
         Self {
             registry_client: McpRegistryClient::new(registry_url),
             skill_sources_client: SkillSourcesClient::new(config.skill_sources.clone()),
-            install_manager: Arc::new(MarketplaceInstallManager::default()),
-            config: RwLock::new(config),
-            data_dir,
-            cache: RwLock::new(cache),
-            mcp_install_callback: RwLock::new(None),
-            skill_install_callback: RwLock::new(None),
-            install_locks: Default::default(),
-        }
-    }
-
-    /// Create a new marketplace service with broadcast support for popups
-    pub fn new_with_broadcast(
-        config: MarketplaceConfig,
-        data_dir: PathBuf,
-        notification_broadcast: Arc<
-            tokio::sync::broadcast::Sender<(String, crate::install_popup::JsonRpcNotification)>,
-        >,
-    ) -> Self {
-        let registry_url = config.registry_url.clone();
-        let cache = Self::load_cache(&data_dir);
-        staging::recover(&data_dir.join(SKILLS_DIR));
-
-        Self {
-            registry_client: McpRegistryClient::new(registry_url),
-            skill_sources_client: SkillSourcesClient::new(config.skill_sources.clone()),
-            install_manager: Arc::new(MarketplaceInstallManager::new_with_broadcast(
-                120,
-                notification_broadcast,
-            )),
             config: RwLock::new(config),
             data_dir,
             cache: RwLock::new(cache),
@@ -210,11 +176,6 @@ impl MarketplaceService {
     /// Check if Skills marketplace is enabled
     pub fn is_skills_enabled(&self) -> bool {
         self.config.read().skills_enabled
-    }
-
-    /// Get reference to the install manager
-    pub fn install_manager(&self) -> Arc<MarketplaceInstallManager> {
-        self.install_manager.clone()
     }
 
     /// Get the data directory for marketplace-installed skills
@@ -420,6 +381,30 @@ impl MarketplaceService {
             .await
     }
 
+    /// The skill of a configured source with this name and SKILL.md address
+    pub async fn find_skill(
+        &self,
+        name: &str,
+        skill_md_url: &str,
+    ) -> Result<SkillListing, MarketplaceError> {
+        self.search_skills(Some(name), None)
+            .await?
+            .into_iter()
+            .find(|skill| skill.name == name && skill.skill_md_url == skill_md_url)
+            .ok_or_else(|| MarketplaceError::SkillSourceError(format!("Skill '{name}' not found")))
+    }
+
+    /// The start of one file of a skill, to read before installing it
+    pub async fn preview_skill_file(
+        &self,
+        name: &str,
+        skill_md_url: &str,
+        path: &str,
+    ) -> Result<SkillFilePreview, MarketplaceError> {
+        let listing = self.find_skill(name, skill_md_url).await?;
+        self.skill_sources_client.preview_file(&listing, path).await
+    }
+
     /// Search skills bypassing cache (force refresh)
     pub async fn search_skills_fresh(
         &self,
@@ -512,7 +497,6 @@ impl Clone for MarketplaceService {
         Self {
             registry_client: self.registry_client.clone(),
             skill_sources_client: self.skill_sources_client.clone(),
-            install_manager: self.install_manager.clone(),
             config: RwLock::new(self.config.read().clone()),
             data_dir: self.data_dir.clone(),
             cache: RwLock::new(self.cache.read().clone()),

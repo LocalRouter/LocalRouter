@@ -7,6 +7,8 @@ use lr_config::{
     FreeTierFallback, McpPermissions, ModelPermissions, PermissionState, SkillsPermissions,
 };
 
+use super::firewall::McpItem;
+
 /// Access decision resolved from PermissionState
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccessDecision {
@@ -64,6 +66,20 @@ pub fn check_marketplace_access(perm: &PermissionState) -> AccessDecision {
     AccessDecision::from(perm)
 }
 
+/// Check whether a client may install from the marketplace. An install can run
+/// a program the client picked, so each one is asked about: neither the
+/// `Allow` permission nor an approval of an earlier install covers it.
+pub fn check_marketplace_install(
+    perm: &PermissionState,
+    session_denied: bool,
+) -> FirewallCheckResult {
+    match check_marketplace_access(perm) {
+        AccessDecision::Deny => FirewallCheckResult::Deny,
+        _ if session_denied => FirewallCheckResult::Deny,
+        _ => FirewallCheckResult::Ask,
+    }
+}
+
 /// Check access for coding agent.
 pub fn check_coding_agent_access(perm: &PermissionState) -> AccessDecision {
     AccessDecision::from(perm)
@@ -102,6 +118,13 @@ pub enum FirewallCheckContext<'a> {
         permissions: &'a McpPermissions,
         server_id: &'a str,
         original_tool_name: &'a str,
+        session_approved: bool,
+        session_denied: bool,
+    },
+    McpItem {
+        permissions: &'a McpPermissions,
+        server_id: &'a str,
+        item: &'a McpItem,
         session_approved: bool,
         session_denied: bool,
     },
@@ -164,6 +187,19 @@ pub fn check_needs_approval(ctx: &FirewallCheckContext) -> FirewallCheckResult {
                 }
             }
         }
+        FirewallCheckContext::McpItem {
+            permissions,
+            server_id,
+            item,
+            session_approved,
+            session_denied,
+        } => match item.permission(permissions, server_id) {
+            PermissionState::Allow => FirewallCheckResult::Allow,
+            PermissionState::Off => FirewallCheckResult::Deny,
+            PermissionState::Ask if *session_denied => FirewallCheckResult::Deny,
+            PermissionState::Ask if *session_approved => FirewallCheckResult::Allow,
+            PermissionState::Ask => FirewallCheckResult::Ask,
+        },
         FirewallCheckContext::SkillTool {
             permissions,
             skill_source,

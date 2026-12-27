@@ -24,6 +24,7 @@
 
 use crate::control::commands_clients::{AppCapabilities, LaunchResult};
 use crate::launcher::backup;
+use crate::launcher::proxy_values::{self, Kind, Ours, Replaced};
 use crate::launcher::{AppIntegration, ConfigSyncContext};
 
 pub struct ClaudeCodeIntegration;
@@ -122,25 +123,26 @@ pub fn upsert_localrouter_entry(
 /// The entry `configure_permanent` / sync writes: the STDIO bridge, unless
 /// the config already holds an HTTP entry, which is refreshed as HTTP so an
 /// existing setup is never switched silently.
+///
+/// `binary` is only asked for when the entry needs it: a copy of LocalRouter
+/// that cannot be started later still serves the HTTP entry.
 pub fn entry_for_existing(
     existing: &serde_json::Value,
-    binary: &str,
+    binary: impl FnOnce() -> Result<String, String>,
     base_url: &str,
     client_id: &str,
     client_secret: &str,
-) -> serde_json::Value {
-    match localrouter_entry_transport(existing) {
+) -> Result<serde_json::Value, String> {
+    Ok(match localrouter_entry_transport(existing) {
         ClaudeMcpTransport::Http => http_entry(base_url, client_secret),
-        _ => stdio_bridge_entry(binary, client_id, client_secret),
-    }
+        _ => stdio_bridge_entry(&binary()?, client_id, client_secret),
+    })
 }
 
-/// Path of the running LocalRouter binary, which Claude launches with
-/// `--mcp-bridge`.
+/// Path of the LocalRouter binary, which Claude launches with `--mcp-bridge`,
+/// also while LocalRouter itself does not run.
 pub fn localrouter_binary() -> Result<String, String> {
-    std::env::current_exe()
-        .map(|p| p.to_string_lossy().to_string())
-        .map_err(|e| format!("Failed to resolve the LocalRouter binary path: {}", e))
+    lr_utils::install_source::lasting_exe().map(|path| path.to_string_lossy().to_string())
 }
 
 fn read_mcp_config(path: &std::path::Path) -> Result<serde_json::Value, String> {
@@ -220,7 +222,11 @@ pub fn settings_json_path() -> std::path::PathBuf {
 /// carries the proxy URL (with Basic auth) and `NODE_EXTRA_CA_CERTS` points at
 /// the CA to trust.
 pub fn proxy_oneoff_command(proxy_url: &str, ca_cert_path: &str) -> String {
-    format!("HTTPS_PROXY={proxy_url} NODE_EXTRA_CA_CERTS={ca_cert_path} claude")
+    let (url, ca) = (
+        super::shell_word(proxy_url),
+        super::shell_word(ca_cert_path),
+    );
+    format!("HTTPS_PROXY={url} NODE_EXTRA_CA_CERTS={ca} claude")
 }
 
 /// The `settings.json` fragment that configures the proxy permanently — the
@@ -240,6 +246,8 @@ pub fn merge_proxy_settings(
     mut existing: serde_json::Value,
     proxy_url: &str,
     ca_cert_path: &str,
+    ours: &Ours,
+    replaced: &mut Replaced,
 ) -> serde_json::Value {
     if !existing.is_object() {
         existing = serde_json::json!({});
@@ -247,27 +255,34 @@ pub fn merge_proxy_settings(
     let obj = existing.as_object_mut().expect("object");
     let env = obj.entry("env").or_insert_with(|| serde_json::json!({}));
     if let Some(env_obj) = env.as_object_mut() {
-        env_obj.insert("HTTPS_PROXY".to_string(), proxy_url.into());
-        env_obj.insert("NODE_EXTRA_CA_CERTS".to_string(), ca_cert_path.into());
+        let values = [
+            ("HTTPS_PROXY", Kind::Proxy, proxy_url.into()),
+            ("NODE_EXTRA_CA_CERTS", Kind::Ca, ca_cert_path.into()),
+        ];
+        proxy_values::put(env_obj, "", &values, ours, replaced);
     }
     existing
 }
 
-/// Remove the proxy keys from `settings.json` (undo), leaving any other `env`
-/// entries and settings in place and dropping an `env` block that becomes
-/// empty.
-pub fn remove_proxy_settings(mut existing: serde_json::Value) -> serde_json::Value {
-    let Some(obj) = existing.as_object_mut() else {
-        return existing;
-    };
-    let mut env_now_empty = false;
-    if let Some(env_obj) = obj.get_mut("env").and_then(|e| e.as_object_mut()) {
-        env_obj.remove("HTTPS_PROXY");
-        env_obj.remove("NODE_EXTRA_CA_CERTS");
-        env_now_empty = env_obj.is_empty();
-    }
-    if env_now_empty {
-        obj.remove("env");
+/// Remove our proxy values from `settings.json` (undo), leaving any other
+/// `env` entries and settings in place and dropping an `env` block that
+/// becomes empty.
+pub fn remove_proxy_settings(
+    mut existing: serde_json::Value,
+    ours: &Ours,
+    replaced: &Replaced,
+) -> serde_json::Value {
+    let keys = [
+        ("HTTPS_PROXY", Kind::Proxy),
+        ("NODE_EXTRA_CA_CERTS", Kind::Ca),
+    ];
+    let env = existing.get_mut("env").and_then(|env| env.as_object_mut());
+    let emptied =
+        env.is_some_and(|env| proxy_values::take(env, "", &keys, ours, replaced) && env.is_empty());
+    if emptied {
+        if let Some(settings) = existing.as_object_mut() {
+            settings.retain(|key, _| key != "env");
+        }
     }
     existing
 }
@@ -308,11 +323,14 @@ impl AppIntegration for ClaudeCodeIntegration {
         client_id: &str,
     ) -> Result<LaunchResult, String> {
         // Inline MCP config for --mcp-config: the STDIO bridge, so pushed
-        // events reach Claude through Channels (see the module docs).
+        // events reach Claude through Channels (see the module docs). The
+        // secret is in the environment only, because every user of the
+        // machine can read a process's arguments: Claude Code expands the
+        // reference to it in the JSON.
         let binary = localrouter_binary()?;
         let mcp_config = upsert_localrouter_entry(
             serde_json::json!({}),
-            stdio_bridge_entry(&binary, client_id, client_secret),
+            stdio_bridge_entry(&binary, client_id, "${LOCALROUTER_CLIENT_SECRET}"),
         );
 
         let mcp_json = serde_json::to_string(&mcp_config)
@@ -324,8 +342,9 @@ impl AppIntegration for ClaudeCodeIntegration {
             modified_files: vec![],
             backup_files: vec![],
             terminal_command: Some(format!(
-                "ANTHROPIC_BASE_URL={} ANTHROPIC_API_KEY={} claude --mcp-config '{}' {}",
-                base_url, client_secret, mcp_json, CHANNELS_FLAG
+                "ANTHROPIC_BASE_URL={base_url} ANTHROPIC_API_KEY={client_secret} \
+                 LOCALROUTER_CLIENT_SECRET={client_secret} claude --mcp-config {} {CHANNELS_FLAG}",
+                super::shell_word(&mcp_json)
             )),
         })
     }
@@ -341,8 +360,13 @@ impl AppIntegration for ClaudeCodeIntegration {
         // until the user explicitly switches (see the module docs).
         let path = mcp_config_path();
         let existing = read_mcp_config(&path)?;
-        let binary = localrouter_binary()?;
-        let entry = entry_for_existing(&existing, &binary, base_url, client_id, client_secret);
+        let entry = entry_for_existing(
+            &existing,
+            localrouter_binary,
+            base_url,
+            client_id,
+            client_secret,
+        )?;
         let is_http = entry["type"] == "http";
         let (path, backup_files) = write_mcp_entry(entry)?;
 
@@ -423,6 +447,16 @@ impl AppIntegration for ClaudeCodeIntegration {
 mod tests {
     use super::*;
 
+    const URL: &str = "http://cid:sec@127.0.0.1:3626";
+
+    fn ours() -> Ours {
+        Ours::new(["cid".to_string()], "/ca.pem")
+    }
+
+    fn merge(existing: serde_json::Value) -> serde_json::Value {
+        merge_proxy_settings(existing, URL, "/ca.pem", &ours(), &mut Replaced::new())
+    }
+
     #[test]
     fn stdio_bridge_entry_shape() {
         let e = stdio_bridge_entry("/Applications/LocalRouter.app/bin", "cid", "sec");
@@ -471,21 +505,30 @@ mod tests {
 
     #[test]
     fn new_setups_get_the_bridge_and_http_stays_http() {
-        let fresh = entry_for_existing(&serde_json::json!({}), "/bin/lr", "http://h", "c", "s");
+        let binary = || Ok("/bin/lr".to_string());
+        let fresh =
+            entry_for_existing(&serde_json::json!({}), binary, "http://h", "c", "s").unwrap();
         assert_eq!(fresh["type"], "stdio");
         assert_eq!(fresh["args"][0], "--mcp-bridge");
 
         let existing_http =
             upsert_localrouter_entry(serde_json::json!({}), http_entry("http://old", "s0"));
-        let refreshed = entry_for_existing(&existing_http, "/bin/lr", "http://h", "c", "s1");
+        let refreshed = entry_for_existing(&existing_http, binary, "http://h", "c", "s1").unwrap();
         assert_eq!(refreshed["type"], "http");
         assert_eq!(refreshed["headers"]["Authorization"], "Bearer s1");
+        // It names no program, so one without a lasting path is no obstacle.
+        let unavailable = || Err("moved".to_string());
+        assert!(entry_for_existing(&existing_http, unavailable, "http://h", "c", "s1").is_ok());
+        assert!(
+            entry_for_existing(&serde_json::json!({}), unavailable, "http://h", "c", "s").is_err()
+        );
 
         let existing_bridge = upsert_localrouter_entry(
             serde_json::json!({}),
             stdio_bridge_entry("/old/lr", "c", "s0"),
         );
-        let refreshed = entry_for_existing(&existing_bridge, "/bin/lr", "http://h", "c", "s1");
+        let refreshed =
+            entry_for_existing(&existing_bridge, binary, "http://h", "c", "s1").unwrap();
         assert_eq!(refreshed["command"], "/bin/lr");
         assert_eq!(refreshed["env"]["LOCALROUTER_CLIENT_SECRET"], "s1");
     }
@@ -505,12 +548,16 @@ mod tests {
     #[test]
     fn try_it_out_uses_bridge_and_channels_flag() {
         let result = ClaudeCodeIntegration
-            .try_it_out("http://127.0.0.1:3625", "sec", "cid")
+            .try_it_out("http://127.0.0.1:3625", "lr-topsecret", "cid")
             .unwrap();
         let cmd = result.terminal_command.unwrap();
         assert!(cmd.starts_with(
-            "ANTHROPIC_BASE_URL=http://127.0.0.1:3625 ANTHROPIC_API_KEY=sec claude --mcp-config '"
+            "ANTHROPIC_BASE_URL=http://127.0.0.1:3625 ANTHROPIC_API_KEY=lr-topsecret LOCALROUTER_CLIENT_SECRET=lr-topsecret claude --mcp-config '"
         ));
+        let (_, arguments) = cmd.split_once(" claude ").unwrap();
+        assert!(!arguments.contains("lr-topsecret"), "{arguments}");
+        assert!(arguments
+            .contains(r#""env":{"LOCALROUTER_CLIENT_SECRET":"${LOCALROUTER_CLIENT_SECRET}"}"#));
         assert!(cmd.contains(r#""type":"stdio""#));
         assert!(cmd.contains(r#""--mcp-bridge","--client-id","cid""#));
         assert!(cmd.ends_with(" --dangerously-load-development-channels server:localrouter"));
@@ -542,19 +589,19 @@ mod tests {
             "theme": "dark",
             "env": { "FOO": "bar" }
         });
-        let merged = merge_proxy_settings(existing, "http://p", "/ca.pem");
+        let merged = merge(existing);
         // Unrelated settings survive.
         assert_eq!(merged["theme"], "dark");
         assert_eq!(merged["env"]["FOO"], "bar");
         // Proxy keys added.
-        assert_eq!(merged["env"]["HTTPS_PROXY"], "http://p");
+        assert_eq!(merged["env"]["HTTPS_PROXY"], URL);
         assert_eq!(merged["env"]["NODE_EXTRA_CA_CERTS"], "/ca.pem");
     }
 
     #[test]
     fn merge_into_empty_creates_env() {
-        let merged = merge_proxy_settings(serde_json::json!(null), "http://p", "/ca.pem");
-        assert_eq!(merged["env"]["HTTPS_PROXY"], "http://p");
+        let merged = merge(serde_json::json!(null));
+        assert_eq!(merged["env"]["HTTPS_PROXY"], URL);
     }
 
     #[test]
@@ -563,8 +610,8 @@ mod tests {
             "theme": "dark",
             "env": { "FOO": "bar" }
         });
-        let applied = merge_proxy_settings(existing, "http://p", "/ca.pem");
-        let undone = remove_proxy_settings(applied);
+        let applied = merge(existing);
+        let undone = remove_proxy_settings(applied, &ours(), &Replaced::new());
         assert_eq!(undone["theme"], "dark");
         assert_eq!(undone["env"]["FOO"], "bar");
         assert!(undone["env"].get("HTTPS_PROXY").is_none());
@@ -573,8 +620,8 @@ mod tests {
 
     #[test]
     fn remove_drops_an_env_block_it_emptied() {
-        let applied = merge_proxy_settings(serde_json::json!({}), "http://p", "/ca.pem");
-        let undone = remove_proxy_settings(applied);
+        let applied = merge(serde_json::json!({}));
+        let undone = remove_proxy_settings(applied, &ours(), &Replaced::new());
         assert!(undone.get("env").is_none());
     }
 }

@@ -3,6 +3,13 @@
 use super::*;
 use std::collections::HashSet;
 
+/// Jobs kept per owner and altogether, unsettled ones included.
+const OWNER_HISTORY: i64 = 128;
+const GLOBAL_HISTORY: i64 = 512;
+/// How long a settled job is certain to be kept: longer than the longest rate
+/// limit window, which is a day, so its usage still counts there.
+const SETTLED_HISTORY_SECONDS: i64 = 2 * 24 * 3600;
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum BatchPhase {
@@ -351,6 +358,53 @@ pub(super) fn load(connection: &Connection, owner: &str, id: &str) -> Result<Bat
     }
     Ok(job)
 }
+/// Forget the `count` longest settled jobs, of one owner or of all, to make
+/// room for new ones. False when fewer are past their use as quota evidence:
+/// a job that may still run, holds a reservation or counts in a rate limit
+/// window is never forgotten.
+fn forget_settled(
+    tx: &Connection,
+    owner: Option<&str>,
+    count: usize,
+    settled_before: i64,
+) -> Result<bool> {
+    if count == 0 {
+        return Ok(true);
+    }
+    let mut settled = Vec::new();
+    {
+        let mut statement = tx.prepare(
+            "SELECT record FROM batch_jobs j WHERE active=0 AND (?1 IS NULL OR owner=?1)
+             AND NOT EXISTS(SELECT 1 FROM batch_reservations r WHERE r.job_id=j.id)",
+        )?;
+        for record in statement.query_map([owner], |r| r.get::<_, String>(0))? {
+            let job: BatchJob = decode(&record?)?;
+            if job.accounting_settled && job.updated_at < settled_before {
+                settled.push((job.updated_at, job.id));
+            }
+        }
+    }
+    if settled.len() < count {
+        return Ok(false);
+    }
+    settled.sort();
+    for (_, id) in settled.into_iter().take(count) {
+        // In the order of their references to each other.
+        for table in [
+            "batch_row_edits",
+            "batch_rows",
+            "batch_mutations",
+            "batch_storage_reservations",
+            "batch_artifacts",
+            "batch_billing",
+            "file_references",
+        ] {
+            tx.execute(&format!("DELETE FROM {table} WHERE job_id=?1"), [&id])?;
+        }
+        tx.execute("DELETE FROM batch_jobs WHERE id=?1", [&id])?;
+    }
+    Ok(true)
+}
 pub(super) fn save(connection: &Connection, job: &mut BatchJob) -> Result<()> {
     let previous = job.revision;
     job.revision = job.revision.checked_add(1).ok_or(StoreError::Conflict)?;
@@ -481,10 +535,19 @@ impl BatchStore {
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        if owned >= 128 || global >= 512 || active >= 8 || global_active >= 16 {
+        if active >= 8 || global_active >= 16 {
             return Err(StoreError::Quota);
         }
         let now = chrono::Utc::now().timestamp();
+        let settled_before = now - SETTLED_HISTORY_SECONDS;
+        let own_excess = (owned - OWNER_HISTORY + 1).max(0) as usize;
+        if !forget_settled(&tx, Some(&new.owner), own_excess, settled_before)? {
+            return Err(StoreError::Quota);
+        }
+        let excess = (global - own_excess as i64 - GLOBAL_HISTORY + 1).max(0) as usize;
+        if !forget_settled(&tx, None, excess, settled_before)? {
+            return Err(StoreError::Quota);
+        }
         let job = BatchJob {
             options: new.options,
             last_error: None,
@@ -1420,8 +1483,9 @@ impl BatchStore {
     }
 
     /// Release reservations only after a proven terminal result for every row.
-    /// Unexecuted rows need explicit zero-usage receipts from verified status,
-    /// never an assumption based on missing output or a request timeout.
+    /// Rows that never ran need zero-usage receipts, or an aggregate whose
+    /// request counts come from the provider's final status, never an
+    /// assumption based on missing output or a request timeout.
     pub fn settle_batch_accounting(&self, owner: &str, id: &str) -> Result<BatchJob> {
         let _guard = self.lock.lock();
         let mut connection = self.open()?;
@@ -2141,6 +2205,121 @@ mod tests {
         let prepared = prepare(&store, job);
         assert_eq!(prepared.prepared_snapshot_file_id, Some(file));
         assert!(prepared.snapshot_fingerprint.as_deref().is_some_and(digest));
+    }
+    /// A settled job of the owner, last touched `age` seconds ago.
+    fn settled(store: &BatchStore, file: &str, owner: &str, age: i64) -> String {
+        let mut request = new(file);
+        request.owner = owner.into();
+        request.idempotency_key_hash = None;
+        let id = store.create_job(request).unwrap().0.id;
+        let job = store.cancel_unsubmitted(owner, &id).unwrap();
+        assert!(job.accounting_settled);
+        touch(store, job, age);
+        id
+    }
+    fn touch(store: &BatchStore, mut job: BatchJob, age: i64) {
+        job.updated_at = chrono::Utc::now().timestamp() - age;
+        store
+            .open()
+            .unwrap()
+            .execute(
+                "UPDATE batch_jobs SET record=?1 WHERE id=?2",
+                params![encode(&job).unwrap(), job.id],
+            )
+            .unwrap();
+    }
+    fn anonymous(file: &str, owner: &str) -> NewBatchJob {
+        let mut request = new(file);
+        request.owner = owner.into();
+        request.idempotency_key_hash = None;
+        request
+    }
+    #[test]
+    fn a_full_history_forgets_only_jobs_settled_long_ago() {
+        const OLD: i64 = SETTLED_HISTORY_SECONDS + 60;
+        let (_dir, store, file) = fixture();
+        let ids: Vec<_> = (0..OWNER_HISTORY)
+            .map(|index| settled(&store, &file, "alice", 60 + index))
+            .collect();
+        // All of them may still count in a rate limit window.
+        assert!(matches!(
+            store.create_job(anonymous(&file, "alice")),
+            Err(StoreError::Quota)
+        ));
+
+        // An old job whose usage is not known yet stays.
+        let mut unsettled = store.get_job("alice", &ids[0]).unwrap();
+        unsettled.accounting_settled = false;
+        touch(&store, unsettled, OLD + 100);
+        assert!(matches!(
+            store.create_job(anonymous(&file, "alice")),
+            Err(StoreError::Quota)
+        ));
+
+        for (id, age) in [(&ids[3], OLD), (&ids[7], OLD + 1)] {
+            let job = store.get_job("alice", id).unwrap();
+            touch(&store, job, age);
+        }
+        store.create_job(anonymous(&file, "alice")).unwrap();
+        assert!(matches!(
+            store.get_job("alice", &ids[7]),
+            Err(StoreError::NotFound)
+        ));
+        for id in [&ids[0], &ids[3]] {
+            store.get_job("alice", id).unwrap();
+        }
+        assert_eq!(
+            store.list_jobs("alice").unwrap().len(),
+            OWNER_HISTORY as usize
+        );
+        assert_eq!(
+            store
+                .open()
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM batch_rows WHERE job_id=?1",
+                    [&ids[7]],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            0
+        );
+    }
+    #[test]
+    fn a_full_store_forgets_the_oldest_settled_job_of_any_owner() {
+        let (_dir, store, file) = fixture();
+        let content = store.content("alice", &file).unwrap();
+        let mut first = None;
+        for owner in ["alice", "bob", "carol", "dave"] {
+            let input = if owner == "alice" {
+                file.clone()
+            } else {
+                store
+                    .upload(owner, "input.jsonl", "batch", &content, 3600)
+                    .unwrap()
+                    .id
+            };
+            for index in 0..OWNER_HISTORY {
+                let id = settled(&store, &input, owner, 60 + index);
+                first.get_or_insert(id);
+            }
+        }
+        let input = store
+            .upload("erin", "input.jsonl", "batch", &content, 3600)
+            .unwrap()
+            .id;
+        assert!(matches!(
+            store.create_job(anonymous(&input, "erin")),
+            Err(StoreError::Quota)
+        ));
+        let first = first.unwrap();
+        let job = store.get_job("alice", &first).unwrap();
+        touch(&store, job, SETTLED_HISTORY_SECONDS + 60);
+        store.create_job(anonymous(&input, "erin")).unwrap();
+        assert!(matches!(
+            store.get_job("alice", &first),
+            Err(StoreError::NotFound)
+        ));
     }
     #[test]
     fn active_job_limits_are_global_and_owner_scoped() {

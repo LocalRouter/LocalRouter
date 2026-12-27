@@ -30,7 +30,9 @@ The one lossy edge is Claude Code Channels: a channel message carries no cursor,
 | Claude Code Channel (`notifications/claude/channel`) | STDIO | Becomes the event type `<server>__channel.message` |
 | Resource update (`notifications/resources/updated`) | STDIO, HTTP | Becomes the event type `<server>__resource.updated`, for servers that accept `resources/subscribe` |
 
-When a server offers several modes, LocalRouter prefers the stream, then polling. Upstream subscriptions are opened only while at least one app consumes the event type, and closed when the last one goes.
+When a server offers several modes, LocalRouter prefers the stream, then polling. Upstream subscriptions are opened only while at least one app consumes the event type. They stay open for ten minutes after the last read, so an app that reads again within that time misses nothing; after that they close, and an app that comes back with its old cursor is told that events may be missing (`truncated`).
+
+**Servers that run per session.** Each session has its own process of a STDIO server. What such a process pushes goes to its own session, not to another window of the same client. Once that session has ended, the client's other sessions can still read what it left. An `EventWait` command listens to the session that asked for it, a webhook to the one that last subscribed or renewed it. When that session ends, they move to another live session of the client.
 
 **Resource updates.** A server that accepts resource subscriptions counts as offering push. Its event `<server>__resource.updated` carries `{"uri", "resource"}`: the URI exactly as `resources/list` shows it, and LocalRouter's name for the resource (`<server>__<name>`). An app watches one resource by passing `uri` as the event's argument (`events/stream`, `events/poll`, `events/subscribe`, or the `filter` of `EventPoll` / `EventWait`); LocalRouter then holds the upstream `resources/subscribe` for as long as some app reads it. Without a `uri`, the app reads the updates of every resource it is already subscribed to. An app that calls `resources/subscribe` itself still receives the native `notifications/resources/updated`, after the same permission as the event: Allow delivers it, Ask holds it for approval, Off drops it.
 
@@ -49,7 +51,7 @@ Event names are qualified with the server name, as tools are: `vocalcord__messag
 | Claude Code Channel | Claude Code | STDIO bridge only — see Claude Code below |
 | Fallback tools | Every other client | `EventList`, `EventPoll`, `EventWait` |
 
-The client chooses a native mode by calling it (`events/stream`, `events/poll` or `events/subscribe`). Webhook subscriptions are always accepted. Webhook deliveries are outbound only and happen after the event has passed permissions, Ask and Monitor. Callback URLs must be HTTPS, except `http://` to a loopback address (`127.0.0.1`, `::1`, `localhost`), which is always accepted for local clients, and the first delivery to a new callback URL asks for approval.
+The client chooses a native mode by calling it (`events/stream`, `events/poll` or `events/subscribe`). Webhook subscriptions are always accepted. Webhook deliveries are outbound only and happen after the event has passed permissions, Ask and Monitor. Callback URLs must be HTTPS, except `http://` to a loopback address (`127.0.0.1`, `::1`, `localhost`), which is always accepted for local clients, and the first delivery to a new callback URL asks for approval. Removing an approved URL in the client's Push tab makes the next delivery to it ask again.
 
 **Settings.** The Push Relay page's Info tab has a Settings card that applies to every client:
 
@@ -72,7 +74,7 @@ Each event type resolves to one of three actions, the most specific level winnin
 
 - **Allow** — the event is delivered and recorded in Monitor.
 - **Ask** — every individual event of that type is held for approval.
-- **Off** — the event type disappears for that client: it is absent from `events/list`, Channels and the fallback tools, and the upstream is not subscribed on that client's behalf.
+- **Off** — the event type disappears for that client: it is absent from `events/list`, Channels and the fallback tools, and the upstream is not subscribed on that client's behalf. Turning a type off, or denying it for the session, also ends its open streams, `EventWait` commands and webhook subscriptions.
 
 Three event types are LocalRouter's own names for push that has no MCP Events name: `channel.message` (Claude Code Channel messages), `resource.updated` (resource updates) and `channel.permission` (answers to relayed Claude Code permission prompts, below). They take the same permissions as any other event type of their server.
 
@@ -87,7 +89,7 @@ A held event is not in the client's journal, so no delivery form can see it unti
 - **Allow** this event
 - **Edit, then allow** — change the event's data (and the rendered channel text) before delivery
 - **Deny** this event — dropped for this client only, and recorded
-- **Allow or deny this event type** for the session or permanently, written back to the permission tree
+- **Allow or deny this event type** for the session or permanently; a permanent choice is written back to the permission tree. A choice for the session lasts until LocalRouter restarts or the setting that applies to the event type changes
 
 Events of one subscription stay in order: later events of the same type wait behind a held one. A held event has no timeout: it waits until you decide, however long that takes. One approval popup is open per client and event type at a time, showing how many more are waiting, with an "allow all pending of this type" action; two clients consuming the same upstream event are approved independently. To bound memory, a client can have at most 1,000 held events; further Ask events are denied and recorded in Monitor.
 

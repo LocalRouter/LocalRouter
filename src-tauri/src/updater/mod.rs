@@ -40,7 +40,7 @@ pub enum UpdateCheckDecision {
     NotYet,
     /// Automatic mode is disabled
     Disabled,
-    /// A package manager owns this install, so we must not self-update
+    /// A package manager delivers new versions of this install
     ManagedExternally(InstallSource),
 }
 
@@ -56,10 +56,8 @@ pub fn should_check_for_updates(
     install_source: InstallSource,
 ) -> UpdateCheckDecision {
     // Checked before the mode so that a package-managed install reports *why*
-    // it will never update, even if the user also left the mode on Automatic.
-    // Self-updating on top of brew/apt/flatpak desynchronises the package
-    // manager's recorded version from what is actually on disk.
-    if !install_source.is_self_updatable() {
+    // it never checks, even if the user also left the mode on Automatic.
+    if !install_source.checks_for_updates() {
         return UpdateCheckDecision::ManagedExternally(install_source);
     }
 
@@ -82,20 +80,28 @@ pub fn should_check_for_updates(
     }
 }
 
+/// Pause before the first look, so that the window can load and handle the
+/// event.
+const FIRST_LOOK: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// Pause between looks. A look compares wall-clock times with the last check,
+/// so this only bounds how late a due check runs on a computer that is
+/// switched off or asleep most of the time.
+const LOOK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
 /// Start the background update checking timer
 ///
-/// This function:
-/// 1. Runs in a continuous loop
-/// 2. Checks every 24 hours if automatic mode is enabled
-/// 3. Only triggers update check if >= check_interval_days have passed since last check
-/// 4. On first run (last_check = None), just sets timestamp without checking
-/// 5. Emits "check-for-updates" event to frontend to trigger actual update check
+/// Looks shortly after the start and then every hour whether a check is due:
+/// 1. Only if automatic mode is enabled
+/// 2. Only if >= check_interval_days have passed since the last check
+/// 3. On first run (last_check = None), just sets the timestamp without checking
+/// 4. Emits "check-for-updates" event to frontend to trigger actual update check
 pub async fn start_update_timer(app: AppHandle, backend: Arc<Backend>) {
     let install_source = lr_utils::install_source::current();
 
     // Detected once at startup — the install location cannot change while the
-    // process is running, and probing the filesystem every 24h would be waste.
-    if !install_source.is_self_updatable() {
+    // process is running, and probing the filesystem every hour would be waste.
+    if !install_source.checks_for_updates() {
         info!(
             "Install is managed by {}; background update timer will not run",
             install_source.label()
@@ -104,61 +110,69 @@ pub async fn start_update_timer(app: AppHandle, backend: Arc<Backend>) {
     }
 
     info!("Starting background update timer");
+    repeat(FIRST_LOOK, LOOK_INTERVAL, || {
+        check_if_due(&app, &backend, install_source)
+    })
+    .await
+}
 
+/// Run `look` after `first`, and again `interval` after each time it ended.
+async fn repeat<F: std::future::Future>(
+    first: std::time::Duration,
+    interval: std::time::Duration,
+    mut look: impl FnMut() -> F,
+) {
+    tokio::time::sleep(first).await;
     loop {
-        // Sleep for 24 hours before next check
-        tokio::time::sleep(tokio::time::Duration::from_secs(86400)).await;
+        look().await;
+        tokio::time::sleep(interval).await;
+    }
+}
 
-        let settings = match backend.settings().await {
-            Ok(settings) => settings,
-            Err(e) => {
-                warn!("Skipping the update check: {}", e);
-                continue;
-            }
-        };
-        let update_config = settings.get().update;
-        let now = Utc::now();
+/// Have the frontend check for an update if it is time to.
+async fn check_if_due(app: &AppHandle, backend: &Backend, install_source: InstallSource) {
+    let settings = match backend.settings().await {
+        Ok(settings) => settings,
+        Err(e) => {
+            warn!("Skipping the update check: {}", e);
+            return;
+        }
+    };
+    let update_config = settings.get().update;
+    let now = Utc::now();
 
-        let decision = should_check_for_updates(
-            &update_config.mode,
-            update_config.last_check,
-            update_config.check_interval_days,
-            now,
-            install_source,
-        );
+    let decision = should_check_for_updates(
+        &update_config.mode,
+        update_config.last_check,
+        update_config.check_interval_days,
+        now,
+        install_source,
+    );
 
-        match decision {
-            UpdateCheckDecision::ManagedExternally(source) => {
-                // Unreachable given the early return above, but keeping the
-                // match exhaustive means a future caller cannot silently fall
-                // through to a self-update.
-                debug!("Install managed by {}, skipping check", source.label());
-                continue;
+    match decision {
+        UpdateCheckDecision::ManagedExternally(source) => {
+            debug!("Install managed by {}, skipping check", source.label())
+        }
+        UpdateCheckDecision::Disabled => {
+            debug!("Automatic updates disabled, skipping check");
+        }
+        UpdateCheckDecision::FirstRun => {
+            info!("First run detected - setting initial timestamp without checking");
+            if let Err(e) = save_last_check_timestamp(&settings).await {
+                error!("Failed to save initial timestamp: {}", e);
             }
-            UpdateCheckDecision::Disabled => {
-                debug!("Automatic updates disabled, skipping check");
-                continue;
-            }
-            UpdateCheckDecision::FirstRun => {
-                info!("First run detected - setting initial timestamp without checking");
-                if let Err(e) = save_last_check_timestamp(&settings).await {
-                    error!("Failed to save initial timestamp: {}", e);
-                }
-                continue;
-            }
-            UpdateCheckDecision::NotYet => {
-                debug!("Not time to check yet");
-                continue;
-            }
-            UpdateCheckDecision::ShouldCheck => {
-                // Trigger update check by emitting event to frontend
-                // Frontend will use @tauri-apps/plugin-updater to actually check
-                // The frontend calls mark_update_check_performed after the check completes,
-                // which saves the timestamp — no need to save here too.
-                info!("Emitting check-for-updates event to frontend");
-                if let Err(e) = app.emit("check-for-updates", ()) {
-                    error!("Failed to emit check-for-updates event: {}", e);
-                }
+        }
+        UpdateCheckDecision::NotYet => {
+            debug!("Not time to check yet");
+        }
+        UpdateCheckDecision::ShouldCheck => {
+            // Trigger update check by emitting event to frontend
+            // Frontend will use @tauri-apps/plugin-updater to actually check
+            // The frontend calls mark_update_check_performed after the check completes,
+            // which saves the timestamp — no need to save here too.
+            info!("Emitting check-for-updates event to frontend");
+            if let Err(e) = app.emit("check-for-updates", ()) {
+                error!("Failed to emit check-for-updates event: {}", e);
             }
         }
     }
@@ -182,6 +196,8 @@ pub enum AutoInstallDecision {
     /// Auto-install or automatic checks are off.
     Disabled,
     ManagedExternally(InstallSource),
+    /// The installer asks for an administrator, and nobody is there to answer.
+    NeedsUser,
     /// Requests are in progress or the user is in the app window.
     Busy,
     /// A client request was served within [`AUTO_INSTALL_IDLE`].
@@ -191,11 +207,19 @@ pub enum AutoInstallDecision {
     RecentlyAttempted,
 }
 
+/// Whether an update of this installation goes through without anybody at the
+/// computer. The .msi installs for all users, so Windows asks for an
+/// administrator, and LocalRouter would be stopped until somebody answers.
+pub fn installs_unattended() -> bool {
+    tauri::utils::platform::bundle_type() != Some(tauri::utils::config::BundleType::Msi)
+}
+
 /// Pure decision logic for [`start_auto_install_timer`].
 #[allow(clippy::too_many_arguments)]
 pub fn auto_install_decision(
     update: &UpdateConfig,
     install_source: InstallSource,
+    unattended: bool,
     now: DateTime<Utc>,
     last_request_at: DateTime<Utc>,
     pending_requests: usize,
@@ -207,6 +231,9 @@ pub fn auto_install_decision(
     }
     if !update.auto_install || update.mode != UpdateMode::Automatic {
         return AutoInstallDecision::Disabled;
+    }
+    if !unattended {
+        return AutoInstallDecision::NeedsUser;
     }
     if pending_requests > 0 || window_focused {
         return AutoInstallDecision::Busy;
@@ -230,7 +257,7 @@ pub fn auto_install_decision(
 /// downloaded, installed and the app restarted.
 pub async fn start_auto_install_timer(app: AppHandle, backend: Arc<Backend>) {
     let install_source = lr_utils::install_source::current();
-    if !install_source.is_self_updatable() {
+    if !install_source.is_self_updatable() || !installs_unattended() {
         return;
     }
     info!("Starting idle auto-install timer");
@@ -256,6 +283,7 @@ pub async fn start_auto_install_timer(app: AppHandle, backend: Arc<Backend>) {
         let decision = auto_install_decision(
             &update_config,
             install_source,
+            installs_unattended(),
             now,
             last_request_at,
             pending_requests,
@@ -363,6 +391,7 @@ mod tests {
             auto_install_decision(
                 &auto_config(),
                 InstallSource::Direct,
+                true,
                 now,
                 last_request,
                 0,
@@ -397,6 +426,7 @@ mod tests {
                 auto_install_decision(
                     &auto_config(),
                     InstallSource::Direct,
+                    true,
                     now,
                     idle,
                     pending,
@@ -422,7 +452,16 @@ mod tests {
         };
         for config in [off, manual] {
             assert_eq!(
-                auto_install_decision(&config, InstallSource::Direct, now, idle, 0, false, None),
+                auto_install_decision(
+                    &config,
+                    InstallSource::Direct,
+                    true,
+                    now,
+                    idle,
+                    0,
+                    false,
+                    None
+                ),
                 AutoInstallDecision::Disabled
             );
         }
@@ -430,6 +469,7 @@ mod tests {
             auto_install_decision(
                 &auto_config(),
                 InstallSource::Homebrew,
+                true,
                 now,
                 idle,
                 0,
@@ -462,29 +502,89 @@ mod tests {
     }
 
     #[test]
-    fn package_managed_installs_never_self_update() {
+    fn package_managed_installs_never_check() {
         let now = Utc::now();
         // Automatic mode, interval long elapsed: the only thing stopping a
-        // self-update here is the install source.
+        // check here is the install source.
         let last_check = now - Duration::days(365);
         for source in [
             InstallSource::Homebrew,
             InstallSource::Scoop,
             InstallSource::WinGet,
             InstallSource::Aur,
-            InstallSource::Debian,
-            InstallSource::Rpm,
             InstallSource::SystemPackage,
-            InstallSource::Flatpak,
-            InstallSource::Snap,
             InstallSource::Docker,
             InstallSource::Nix,
         ] {
             assert_eq!(
                 should_check_for_updates(&UpdateMode::Automatic, Some(last_check), 7, now, source,),
                 UpdateCheckDecision::ManagedExternally(source),
-                "{source:?} must not trigger a self-update"
+                "{source:?}"
             );
+        }
+    }
+
+    #[test]
+    fn packages_without_a_repository_check_but_never_self_update() {
+        let now = Utc::now();
+        let long_ago = now - Duration::days(365);
+        for source in [
+            InstallSource::Debian,
+            InstallSource::Rpm,
+            InstallSource::Flatpak,
+            InstallSource::Snap,
+        ] {
+            assert_eq!(
+                should_check_for_updates(&UpdateMode::Automatic, Some(long_ago), 7, now, source),
+                UpdateCheckDecision::ShouldCheck,
+                "{source:?}"
+            );
+            assert_eq!(
+                auto_install_decision(&auto_config(), source, true, now, long_ago, 0, false, None),
+                AutoInstallDecision::ManagedExternally(source),
+                "{source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_installer_that_asks_questions_does_not_run_unattended() {
+        let now = Utc::now();
+        let idle = now - Duration::days(1);
+        assert_eq!(
+            auto_install_decision(
+                &auto_config(),
+                InstallSource::Direct,
+                false,
+                now,
+                idle,
+                0,
+                false,
+                None
+            ),
+            AutoInstallDecision::NeedsUser
+        );
+    }
+
+    #[test]
+    fn a_due_check_does_not_wait_for_a_long_uptime() {
+        let hour = std::time::Duration::from_secs(60 * 60);
+        assert!(FIRST_LOOK <= hour && LOOK_INTERVAL <= hour);
+    }
+
+    #[tokio::test]
+    async fn looks_repeat_after_the_first_pause() {
+        let ms = std::time::Duration::from_millis;
+        let looks = std::cell::Cell::new(0);
+        let timer = repeat(ms(20), ms(1), || {
+            looks.set(looks.get() + 1);
+            std::future::ready(())
+        });
+        tokio::pin!(timer);
+        assert!(tokio::time::timeout(ms(1), &mut timer).await.is_err());
+        assert_eq!(looks.get(), 0);
+        while looks.get() < 3 {
+            let _ = tokio::time::timeout(ms(20), &mut timer).await;
         }
     }
 

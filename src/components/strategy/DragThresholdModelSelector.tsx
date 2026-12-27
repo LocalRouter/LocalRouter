@@ -8,15 +8,11 @@
  * - Models above the threshold are prioritized in order
  */
 
-import { useState, useMemo, useRef, useCallback } from "react"
+import { useState, useMemo } from "react"
 import {
   DndContext,
   DragOverlay,
   closestCenter,
-  KeyboardSensor,
-  PointerSensor,
-  useSensor,
-  useSensors,
   DragStartEvent,
   DragEndEvent,
   DragOverEvent,
@@ -24,12 +20,12 @@ import {
 } from "@dnd-kit/core"
 import {
   SortableContext,
-  sortableKeyboardCoordinates,
   useSortable,
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable"
 import { CSS } from "@dnd-kit/utilities"
 import { GripVertical, Zap, Ban, Search, ChevronRight, ChevronDown, ArrowUpDown } from "lucide-react"
+import { useModelRowPress, useModelRowSensors } from "./model-row-gestures"
 import { cn } from "@/lib/utils"
 import { ModelPricingBadge } from "@/components/shared/model-pricing-badge"
 import type { FreeTierKind, ModelFreeTierInfo } from "@/types/tauri-commands"
@@ -128,46 +124,23 @@ function SortableRow({
     isDragging,
   } = useSortable({ id, disabled })
 
-  // Track pointer position to distinguish clicks from drags
-  const pointerStartRef = useRef<{ x: number; y: number } | null>(null)
-
-  const handlePointerDown = useCallback((e: React.PointerEvent) => {
-    pointerStartRef.current = { x: e.clientX, y: e.clientY }
-    // Call dnd-kit's onPointerDown if present
-    listeners?.onPointerDown?.(e as any)
-  }, [listeners])
-
-  const handlePointerUp = useCallback((e: React.PointerEvent) => {
-    if (disabled) return
-    const start = pointerStartRef.current
-    pointerStartRef.current = null
-    if (!start) return
-    // Only toggle if pointer didn't move more than the drag threshold
-    const dx = e.clientX - start.x
-    const dy = e.clientY - start.y
-    if (Math.abs(dx) < 8 && Math.abs(dy) < 8) {
-      onToggle()
-    }
-  }, [disabled, onToggle])
+  const press = useModelRowPress(!disabled && !isDragging, onToggle)
 
   const style = {
     transform: CSS.Transform.toString(transform),
     transition,
   }
 
-  // Spread dnd-kit listeners but override onPointerDown with our wrapper
-  const mergedListeners = { ...listeners, onPointerDown: handlePointerDown }
-
   return (
     <div
       ref={setNodeRef}
       style={style}
       {...attributes}
-      {...mergedListeners}
-      onPointerUp={handlePointerUp}
+      {...listeners}
+      {...press}
       className={cn(
         "flex items-center gap-3 px-3 py-2 border-b border-border/50 transition-colors",
-        "cursor-grab active:cursor-grabbing touch-none select-none",
+        "cursor-grab active:cursor-grabbing touch-manipulation select-none",
         isEnabled
           ? "bg-background hover:bg-muted/30"
           : "bg-muted/20 hover:bg-muted/40 text-muted-foreground",
@@ -353,16 +326,7 @@ export function DragThresholdModelSelector({
   const [disabledSort, setDisabledSort] = useState<SortOption>('name')
   const [collapsedProviders, setCollapsedProviders] = useState<Set<string> | "all">("all")
 
-  const sensors = useSensors(
-    useSensor(PointerSensor, {
-      activationConstraint: {
-        distance: 8,
-      },
-    }),
-    useSensor(KeyboardSensor, {
-      coordinateGetter: sortableKeyboardCoordinates,
-    })
-  )
+  const sensors = useModelRowSensors()
 
   // Create a set of enabled models for quick lookup
   const enabledSet = useMemo(

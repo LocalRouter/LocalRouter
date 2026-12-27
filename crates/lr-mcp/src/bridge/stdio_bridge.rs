@@ -28,11 +28,11 @@
 //! MCP 2025-11-25; see [`super::negotiation`] for why and how.
 
 use super::negotiation;
-use super::sse::SseDecoder;
 use crate::gateway::types::MCP_SESSION_ID_HEADER;
+use crate::sse_decoder::SseDecoder;
 use futures_util::StreamExt;
 use lr_api_keys::keychain_trait::{CachedKeychain, KeychainStorage};
-use lr_config::{AppConfig, Client, ConfigManager, ServerConfig};
+use lr_config::{AppConfig, Client, ServerConfig};
 use lr_types::{AppError, AppResult};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -68,6 +68,8 @@ const STREAM_BACKOFF_MIN: Duration = Duration::from_millis(250);
 const STREAM_BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// A stream that stayed up this long resets the reconnect backoff.
 const STREAM_HEALTHY_AFTER: Duration = Duration::from_secs(10);
+/// Largest single message accepted from the gateway.
+const MAX_SSE_EVENT_BYTES: usize = 64 * 1024 * 1024;
 /// Lines queued for stdout before producers wait on the writer.
 const STDOUT_QUEUE: usize = 1024;
 
@@ -92,12 +94,11 @@ impl StdioBridge {
         config_path: Option<PathBuf>,
         url: Option<String>,
     ) -> AppResult<Self> {
-        let config_manager = if let Some(path) = config_path {
-            ConfigManager::load_from_path(path).await?
-        } else {
-            ConfigManager::load().await?
+        let config_path = match config_path {
+            Some(path) => path,
+            None => lr_utils::paths::config_file()?,
         };
-        let config = config_manager.get();
+        let config = lr_config::read_usable_config(&config_path).await?;
 
         let (client_id, client_secret) = resolve_client_secret(client_id, &config).await?;
 
@@ -383,8 +384,17 @@ struct Ctx {
 }
 
 impl Ctx {
+    /// Add the headers of a request in the current gateway session.
     fn with_headers(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        let session = self.session.read();
+        let builder = self.with_client_headers(builder);
+        match &self.session.read().session_id {
+            Some(id) => builder.header(MCP_SESSION_ID_HEADER, id),
+            None => builder,
+        }
+    }
+
+    /// Add the headers that identify the client, without a session.
+    fn with_client_headers(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         let mut builder = builder
             .bearer_auth(&self.secret)
             .header(BRIDGE_HEADER, BRIDGE_HEADER_VALUE);
@@ -401,17 +411,18 @@ impl Ctx {
         if self.push_test {
             builder = builder.header(PUSH_TEST_HEADER, "1");
         }
-        if let Some(id) = &session.session_id {
-            builder = builder.header(MCP_SESSION_ID_HEADER, id);
-        }
-        if let Some(version) = &session.protocol_version {
+        if let Some(version) = &self.session.read().protocol_version {
             builder = builder.header("mcp-protocol-version", version);
         }
         builder
     }
 
     fn post(&self, body: &Value) -> reqwest::RequestBuilder {
-        self.with_headers(self.http.post(&self.url))
+        Self::json_body(self.with_headers(self.http.post(&self.url)), body)
+    }
+
+    fn json_body(builder: reqwest::RequestBuilder, body: &Value) -> reqwest::RequestBuilder {
+        builder
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .header(
                 reqwest::header::ACCEPT,
@@ -481,6 +492,10 @@ impl Ctx {
     /// the client, which keeps its own session) and
     /// `notifications/initialized`. Returns whether a session is available,
     /// also when a concurrent caller already recovered it.
+    ///
+    /// Until the new session is known the stale id stays in use. Requests
+    /// sent meanwhile get a 404 for it, wait here and are retried; without
+    /// any id the gateway would run them in a session of its own.
     async fn recover_session(&self, stale: &str) -> bool {
         let _one_at_a_time = self.reinitialize.lock().await;
         let current = self.session.read().session_id.clone();
@@ -492,8 +507,9 @@ impl Ctx {
         };
         info!("LocalRouter no longer knows session {stale}; starting a new one");
         body["id"] = json!("localrouter-bridge-reinitialize");
-        self.session.write().session_id = None;
-        let response = match self.post(&body).send().await {
+        // Without a session id: with one, the gateway keeps to that session
+        let request = Self::json_body(self.with_client_headers(self.http.post(&self.url)), &body);
+        let response = match request.send().await {
             Ok(r) if r.status().is_success() => r,
             Ok(r) => {
                 warn!("Re-initialize refused: HTTP {}", r.status());
@@ -658,7 +674,7 @@ impl Ctx {
     /// Relay every JSON-RPC message of an SSE body to stdout until it ends.
     /// Returns whether a response for `answer_id` was seen.
     async fn relay_sse(&self, response: reqwest::Response, answer_id: Option<&Value>) -> bool {
-        let mut decoder = SseDecoder::new();
+        let mut decoder = SseDecoder::new(MAX_SSE_EVENT_BYTES);
         let mut body = response.bytes_stream();
         let mut answered = false;
         loop {

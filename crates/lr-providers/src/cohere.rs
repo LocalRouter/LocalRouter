@@ -15,11 +15,13 @@ use std::time::Instant;
 use lr_types::{AppError, AppResult};
 
 use super::{
-    Capability, ChatMessage, ChunkChoice, ChunkDelta, CompletionChoice, CompletionChunk,
-    CompletionRequest, CompletionResponse, FunctionCallDelta, HealthStatus, ModelInfo,
-    ModelProvider, PricingInfo, PromptTokensDetails, ProviderHealth, TokenUsage, ToolCall,
-    ToolCallDelta, ToolChoice,
+    Capability, ChatMessage, ChatMessageContent, ChunkChoice, ChunkDelta, CompletionChoice,
+    CompletionChunk, CompletionRequest, CompletionResponse, ContentPart, FunctionCallDelta,
+    HealthStatus, ModelInfo, ModelProvider, PricingInfo, PromptTokensDetails, ProviderHealth,
+    TokenUsage, ToolCall, ToolCallDelta, ToolChoice,
 };
+
+use crate::chat_translate::{offers_tools, text_only, JsonOutput};
 
 const COHERE_API_BASE: &str = "https://api.cohere.com/v2";
 
@@ -73,15 +75,10 @@ impl CohereProvider {
             .json(&cohere_request)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Cohere request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("Cohere request failed", e))?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "Cohere API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("Cohere", response).await);
         }
 
         Ok(response)
@@ -93,10 +90,31 @@ impl CohereProvider {
         request: &CompletionRequest,
         stream: bool,
     ) -> AppResult<CohereRequest> {
-        let messages = request.messages.iter().map(to_cohere_message).collect();
+        let mut messages = request
+            .messages
+            .iter()
+            .map(to_cohere_message)
+            .collect::<AppResult<Vec<_>>>()?;
+
+        // Cohere refuses JSON output together with tools, also with ones the
+        // model may not call.
+        let mut response_format = None;
+        if let Some(output) = JsonOutput::of(request.response_format.as_ref()) {
+            if offers_tools(request) {
+                messages.insert(0, CohereMessage::text("system", output.instruction()));
+            } else {
+                response_format = Some(CohereResponseFormat {
+                    format_type: "json_object",
+                    json_schema: match output {
+                        JsonOutput::Schema(schema) => Some(schema.clone()),
+                        JsonOutput::Object => None,
+                    },
+                });
+            }
+        }
 
         let (tools, tool_choice) = match request.tools.as_deref() {
-            Some(tools) if !tools.is_empty() => {
+            Some(tools) if !tools.is_empty() && response_format.is_none() => {
                 let (choice, forced) = match request.tool_choice.as_ref() {
                     Some(ToolChoice::Auto(mode)) => match mode.as_str() {
                         "none" => (Some("NONE"), None),
@@ -140,17 +158,18 @@ impl CohereProvider {
             presence_penalty: request.presence_penalty,
             stop_sequences: request.stop.clone(),
             seed: request.seed,
+            response_format,
             stream,
         })
     }
 }
 
 /// Convert one OpenAI chat message to a Cohere v2 message.
-fn to_cohere_message(msg: &ChatMessage) -> CohereMessage {
-    let text = msg.content.as_text();
-    match msg.role.as_str() {
-        "system" | "developer" => CohereMessage::text("system", text),
+fn to_cohere_message(msg: &ChatMessage) -> AppResult<CohereMessage> {
+    Ok(match msg.role.as_str() {
+        "system" | "developer" => CohereMessage::text("system", text_only(msg, "Cohere")?),
         "assistant" => {
+            let text = text_only(msg, "Cohere")?;
             let tool_calls = msg.tool_calls.clone().filter(|calls| !calls.is_empty());
             let has_calls = tool_calls.is_some();
             CohereMessage {
@@ -159,7 +178,7 @@ fn to_cohere_message(msg: &ChatMessage) -> CohereMessage {
                 content: if has_calls && text.is_empty() {
                     None
                 } else {
-                    Some(text)
+                    Some(CohereMessageContent::Text(text))
                 },
                 tool_calls,
                 tool_call_id: None,
@@ -174,10 +193,18 @@ fn to_cohere_message(msg: &ChatMessage) -> CohereMessage {
         }
         "tool" => CohereMessage {
             tool_call_id: msg.tool_call_id.clone(),
-            ..CohereMessage::text("tool", text)
+            ..CohereMessage::text("tool", text_only(msg, "Cohere")?)
         },
-        _ => CohereMessage::text("user", text),
-    }
+        _ => CohereMessage {
+            content: Some(match &msg.content {
+                ChatMessageContent::Parts(parts) if msg.content.has_images() => {
+                    CohereMessageContent::Parts(parts.clone())
+                }
+                content => CohereMessageContent::Text(content.as_text()),
+            }),
+            ..CohereMessage::text("user", String::new())
+        },
+    })
 }
 
 /// Map a Cohere `finish_reason` to the OpenAI value.
@@ -219,14 +246,32 @@ struct CohereRequest {
     stop_sequences: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     seed: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_format: Option<CohereResponseFormat>,
     stream: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct CohereResponseFormat {
+    #[serde(rename = "type")]
+    format_type: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    json_schema: Option<serde_json::Value>,
+}
+
+/// Text, or the parts of a user message with images, in OpenAI's shape.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum CohereMessageContent {
+    Text(String),
+    Parts(Vec<ContentPart>),
 }
 
 #[derive(Debug, Serialize)]
 struct CohereMessage {
     role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    content: Option<String>,
+    content: Option<CohereMessageContent>,
     /// Same shape as OpenAI: `{id, type, function: {name, arguments}}`.
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_calls: Option<Vec<ToolCall>>,
@@ -240,7 +285,7 @@ impl CohereMessage {
     fn text(role: &str, content: String) -> Self {
         Self {
             role: role.to_string(),
-            content: Some(content),
+            content: Some(CohereMessageContent::Text(content)),
             tool_calls: None,
             tool_call_id: None,
             tool_plan: None,
@@ -897,6 +942,10 @@ impl ModelProvider for CohereProvider {
         Ok(pricing)
     }
 
+    fn enforces_json(&self) -> bool {
+        true
+    }
+
     async fn complete(&self, request: CompletionRequest) -> AppResult<CompletionResponse> {
         let response = self.send_chat(&request, false).await?;
 
@@ -1017,7 +1066,7 @@ impl ModelProvider for CohereProvider {
             super::EmbeddingInput::Single(text) => vec![text],
             super::EmbeddingInput::Multiple(texts) => texts,
             super::EmbeddingInput::Tokens(_) => {
-                return Err(AppError::Provider(
+                return Err(AppError::InvalidParams(
                     "Cohere embeddings do not support pre-tokenized input".to_string(),
                 ));
             }
@@ -1042,15 +1091,10 @@ impl ModelProvider for CohereProvider {
             .json(&cohere_request)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Cohere embed request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("Cohere embed request failed", e))?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "Cohere embed API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("Cohere", response).await);
         }
 
         let cohere_response: CohereEmbedResponse = response.json().await.map_err(|e| {
@@ -1323,10 +1367,9 @@ mod tests {
             .await
         {
             Ok(_) => panic!("expected an error"),
-            Err(e) => e.to_string(),
+            Err(e) => e,
         };
-        assert!(err.contains("429"), "{err}");
-        assert!(err.contains("slow down"), "{err}");
+        assert!(matches!(err, AppError::RateLimitExceeded), "{err:?}");
     }
 
     #[test]

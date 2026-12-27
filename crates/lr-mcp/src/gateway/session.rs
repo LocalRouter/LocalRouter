@@ -129,8 +129,8 @@ pub struct GatewaySession {
     /// Tool name mapping: namespaced_name -> (server_id, original_name)
     pub tool_mapping: HashMap<String, (String, String)>,
 
-    /// Resource name mapping: namespaced_name -> (server_id, original_name)
-    pub resource_mapping: HashMap<String, (String, String)>,
+    /// Resource name mapping: namespaced_name -> the resource it names
+    pub resource_mapping: HashMap<String, ResourceTarget>,
 
     /// Resource URI mapping: uri -> (server_id, original_name)
     /// Used for routing resources/read by URI instead of namespaced name
@@ -190,6 +190,10 @@ pub struct GatewaySession {
     /// subscription shares the upstream one with the client's own
     /// `resources/subscribe` of the same URI.
     pub relay_resource_subscriptions: HashSet<(String, String)>,
+
+    /// How many open `subscriptions/listen` streams of the client hold each
+    /// resource, as `(server_id, uri)`. Shares the upstream subscription too.
+    pub listen_resource_subscriptions: HashMap<(String, String), usize>,
 
     /// MCP permissions snapshot for this client (for change detection)
     pub mcp_permissions: lr_config::McpPermissions,
@@ -264,6 +268,10 @@ pub struct GatewaySession {
     /// Per-request log level from `_meta` (2026-07-28 replaces
     /// `logging/setLevel`); last seen value.
     pub log_level: Option<String>,
+
+    /// Level the client set with `logging/setLevel`, for the servers it is
+    /// connected to now and later.
+    pub upstream_log_level: Option<String>,
 
     /// Serializes lazy backend initialization for stateless clients so
     /// concurrent first requests can't double-create transports (which
@@ -350,6 +358,7 @@ impl GatewaySession {
             client_cwd: None,
             subscribed_resources: HashMap::new(),
             relay_resource_subscriptions: HashSet::new(),
+            listen_resource_subscriptions: HashMap::new(),
             mcp_permissions: lr_config::McpPermissions::default(),
             listing_snapshot: None,
             skills_permissions: lr_config::SkillsPermissions::default(),
@@ -372,6 +381,7 @@ impl GatewaySession {
             queued_backend_recovery: HashSet::new(),
             protocol_revision: crate::protocol::ProtocolRevision::default(),
             log_level: None,
+            upstream_log_level: None,
             lazy_init_lock: Arc::new(tokio::sync::Mutex::new(())),
             backend_retry_after: HashMap::new(),
         }
@@ -480,14 +490,18 @@ impl GatewaySession {
     ) {
         let failed = failed_server_ids(failures);
         self.resource_mapping
-            .retain(|_, (server_id, _)| failed.contains(server_id.as_str()));
+            .retain(|_, target| failed.contains(target.server_id.as_str()));
         self.resource_uri_mapping
             .retain(|_, (server_id, _)| failed.contains(server_id.as_str()));
         for resource in resources {
             // Map by namespaced name
             self.resource_mapping.insert(
                 resource.name.clone(),
-                (resource.server_id.clone(), resource.original_name.clone()),
+                ResourceTarget {
+                    server_id: resource.server_id.clone(),
+                    original_name: resource.original_name.clone(),
+                    uri: Some(resource.uri.clone()),
+                },
             );
 
             // Also map by URI for URI-based routing
@@ -719,6 +733,17 @@ impl GatewaySession {
     /// Check if subscribed to a resource
     pub fn is_subscribed(&self, uri: &str) -> bool {
         self.subscribed_resources.contains_key(uri)
+    }
+
+    /// Whether anyone still wants updates of a resource of this server: the
+    /// client's own subscription, one of its listen streams or the Push Relay.
+    pub fn holds_resource(&self, server_id: &str, uri: &str) -> bool {
+        let key = (server_id.to_string(), uri.to_string());
+        self.subscribed_resources
+            .get(uri)
+            .is_some_and(|owner| owner == server_id)
+            || self.listen_resource_subscriptions.contains_key(&key)
+            || self.relay_resource_subscriptions.contains(&key)
     }
 
     /// Get all subscribed resources for a specific server

@@ -25,7 +25,8 @@ use tokio_util::sync::CancellationToken;
 use super::ask::{AskQueues, HeldEvent, HeldPushEventInfo, PushDecision, PushDecisionAction};
 use super::cursor::{canonical_json, CursorError, CursorKey, CursorPosition, CursorScope};
 use super::journal::{
-    ClientJournal, DirectDelivery, IngressMode, JournalLimits, Occurrence, ReadScope,
+    ClientJournal, DirectDelivery, GapScope, IngressMode, JournalLimits, Occurrence, ReadScope,
+    ReaderSessions,
 };
 use super::limits::PushRelayLimits;
 use super::permission::{
@@ -54,6 +55,8 @@ use lr_types::AppResult;
 
 /// SEP-3415 `NotFound`.
 pub const ERROR_NOT_FOUND: i32 = -32023;
+/// SEP-3415 `Forbidden`.
+pub const ERROR_FORBIDDEN: i32 = -32024;
 /// SEP-3415 `ResourceExhausted`.
 pub const ERROR_RESOURCE_EXHAUSTED: i32 = -32025;
 /// SEP-3415 `Unsupported`.
@@ -123,8 +126,6 @@ fn resource_arguments(uri: &str) -> Map<String, Value> {
     arguments
 }
 
-/// How long a poll keeps its upstream subscription open after the last read.
-const POLL_LEASE: Duration = Duration::from_secs(10 * 60);
 /// How often expired demand, sessions and leases are swept.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(10);
 /// `nextPollMs` LocalRouter suggests to pollers.
@@ -206,8 +207,23 @@ impl CatalogueEntry {
     }
 
     /// Check a consumer's subscription arguments against what the type
-    /// accepts. A resource update takes nothing, or exactly one `uri`.
+    /// accepts. A resource update takes nothing, or exactly one `uri`; any
+    /// other type needs the arguments its schema requires.
     fn check_arguments(&self, arguments: &Map<String, Value>) -> Result<(), String> {
+        let missing = self
+            .descriptor
+            .pointer("/inputSchema/required")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .find(|name| !arguments.contains_key(*name));
+        if let Some(name) = missing {
+            return Err(format!(
+                "{} requires the argument {name}",
+                self.qualified_name
+            ));
+        }
         if !self.is_resource || arguments.is_empty() {
             return Ok(());
         }
@@ -398,7 +414,6 @@ impl HolderKind {
 }
 
 /// One consumer's demand for upstream subscriptions.
-#[derive(Clone)]
 struct Holder {
     client_id: String,
     /// The downstream session that reads for this consumer; `None` for
@@ -407,6 +422,85 @@ struct Holder {
     kind: HolderKind,
     keys: HashMap<SubscriptionKey, SubscriptionSpec>,
     expires: Option<Instant>,
+    /// For a consumer no session reads for: what `keys` are made from.
+    unattached: Option<Arc<Unattached>>,
+    /// The sessions whose own servers an unattached consumer listens to.
+    sessions: HashSet<String>,
+    /// Keeps `sessions`, and so their server processes, alive.
+    holds: Vec<crate::gateway::SessionHold>,
+}
+
+impl Holder {
+    fn new(
+        client_id: &str,
+        session_key: Option<&str>,
+        kind: HolderKind,
+        keys: HashMap<SubscriptionKey, SubscriptionSpec>,
+    ) -> Self {
+        Self {
+            client_id: client_id.to_string(),
+            session_key: session_key.map(str::to_string),
+            kind,
+            keys,
+            expires: None,
+            unattached: None,
+            sessions: HashSet::new(),
+            holds: Vec::new(),
+        }
+    }
+}
+
+/// The demand of a webhook or `/events/watch`, which outlives sessions. A
+/// server with one process per session is heard through a live session of
+/// the client, chosen again whenever that changes.
+struct Unattached {
+    entries: Vec<CatalogueEntry>,
+    arguments: Map<String, Value>,
+    /// The session that asked for it, preferred while it lives.
+    preferred: Option<String>,
+}
+
+/// A decision for the rest of this run about one event type of one client.
+/// It holds until the setting it overrides changes.
+#[derive(Debug, Clone, Copy)]
+struct SessionOverride {
+    permission: PushPermission,
+    /// What the configuration said when the decision was made.
+    configured: Configured,
+    /// The Monitor intercept rule it was made under: it answers that rule,
+    /// and no later one.
+    intercept: Option<u64>,
+}
+
+/// The configured permission of an event type and the setting that decides.
+type Configured = (PermissionLevel, PushPermission);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PermissionLevel {
+    Event,
+    Server,
+    Client,
+    Global,
+}
+
+fn configured_permission(
+    client: &lr_config::Client,
+    config: &PushRelayConfig,
+    server_id: &str,
+    event_name: &str,
+) -> Configured {
+    let permissions = &client.push_permissions;
+    let event = lr_config::PushPermissions::event_key(server_id, event_name);
+    let level = if permissions.events.contains_key(&event) {
+        PermissionLevel::Event
+    } else if permissions.servers.contains_key(server_id) {
+        PermissionLevel::Server
+    } else if permissions.global.is_some() {
+        PermissionLevel::Client
+    } else {
+        PermissionLevel::Global
+    };
+    (level, client.push_permission(config, server_id, event_name))
 }
 
 struct SessionInfo {
@@ -445,7 +539,7 @@ struct WebhookSubscription {
     entry: CatalogueEntry,
     arguments: Map<String, Value>,
     url: String,
-    secret: Vec<u8>,
+    secret: Mutex<webhook::SigningSecret>,
     expires_at: Mutex<chrono::DateTime<chrono::Utc>>,
     position: AtomicU64,
     state: Mutex<WebhookState>,
@@ -560,15 +654,23 @@ pub struct PushRelay {
     journals: DashMap<String, Arc<Mutex<ClientJournal>>>,
     sessions: DashMap<String, SessionInfo>,
     holders: Mutex<HashMap<String, Holder>>,
+    /// The subscriptions open for each client as of the last
+    /// [`Self::reconcile`], which holds this lock while it works.
+    demand: Mutex<HashSet<(String, SubscriptionKey)>>,
     hub: UpstreamHub,
     /// Events received per (server id, upstream event name) since start.
     received: Mutex<HashMap<(String, String), ReceivedCount>>,
     ask: Mutex<AskState>,
     ask_wakers: DashMap<(String, String), Arc<Notify>>,
-    overrides: DashMap<(String, String, String), PushPermission>,
+    /// By (client id, server id, upstream event name).
+    overrides: DashMap<(String, String, String), SessionOverride>,
     streams: DashMap<String, CancellationToken>,
     webhooks: DashMap<String, Arc<WebhookSubscription>>,
+    /// Webhook URLs approved for this run only (client id, URL). Those
+    /// approved for good are in the client's configuration.
     approved_urls: DashSet<(String, String)>,
+    /// Wakes readers that must notice changed permissions.
+    settings_changed: tokio::sync::watch::Sender<u64>,
     /// Claude Code permission prompts awaiting a verdict, per bridge session.
     permissions: Mutex<PermissionRequests>,
     local_base_url: RwLock<Option<String>>,
@@ -582,6 +684,7 @@ impl PushRelay {
         Arc::new_cyclic(|weak: &Weak<PushRelay>| {
             let ingest_weak = weak.clone();
             let channel_weak = weak.clone();
+            let gap_weak = weak.clone();
             let hub = UpstreamHub::new(
                 gateway.clone(),
                 limits.clone(),
@@ -593,6 +696,11 @@ impl PushRelay {
                 Arc::new(move |server_id, notification| {
                     if let Some(relay) = channel_weak.upgrade() {
                         relay.ingest_shared_notification(server_id, notification);
+                    }
+                }),
+                Arc::new(move |key| {
+                    if let Some(relay) = gap_weak.upgrade() {
+                        relay.upstream_gap(key);
                     }
                 }),
             );
@@ -609,6 +717,7 @@ impl PushRelay {
                 journals: DashMap::new(),
                 sessions: DashMap::new(),
                 holders: Mutex::new(HashMap::new()),
+                demand: Mutex::new(HashSet::new()),
                 hub,
                 received: Mutex::new(HashMap::new()),
                 ask: Mutex::new(AskState {
@@ -620,6 +729,7 @@ impl PushRelay {
                 streams: DashMap::new(),
                 webhooks: DashMap::new(),
                 approved_urls: DashSet::new(),
+                settings_changed: tokio::sync::watch::channel(0).0,
                 permissions: Mutex::new(PermissionRequests::default()),
                 local_base_url: RwLock::new(None),
                 background: AtomicBool::new(false),
@@ -655,8 +765,8 @@ impl PushRelay {
         }
     }
 
-    /// Base URL of LocalRouter's HTTP server (`http://127.0.0.1:<port>`),
-    /// used in the `EventWait` commands.
+    /// Where programs on this machine reach LocalRouter's HTTP server
+    /// (usually `http://127.0.0.1:<port>`), used in the `EventWait` commands.
     pub fn set_local_base_url(&self, url: impl Into<String>) {
         *self.local_base_url.write() = Some(url.into());
     }
@@ -701,16 +811,36 @@ impl PushRelay {
     }
 
     /// Re-evaluate permissions after client settings changed: list changes
-    /// are announced, channel demand recomputed, streams of types now Off end,
-    /// and upstream subscriptions nobody may receive any more close.
+    /// are announced, channel demand recomputed, streams, watches and webhook
+    /// subscriptions of types now Off end, session decisions about a changed
+    /// setting are forgotten, and upstream subscriptions nobody may receive
+    /// any more close.
     pub fn notify_clients_changed(&self) {
         self.refresh();
     }
 
     fn refresh(&self) {
+        // The newest explicit choice wins: a decision made before the setting
+        // changed must not come back when it is set to its old value again
+        let config = self.config();
+        self.overrides.retain(|(client_id, server_id, event), o| {
+            self.client(client_id).is_some_and(|client| {
+                configured_permission(&client, &config, server_id, event) == o.configured
+            })
+        });
         if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
+        let ended: Vec<String> = self
+            .webhooks
+            .iter()
+            .filter(|w| !self.receives(&w.client_id, &w.entry.server_id, &w.entry.upstream_name))
+            .map(|w| w.key().clone())
+            .collect();
+        for id in ended {
+            self.end_webhook(&id);
+        }
+        self.settings_changed.send_modify(|n| *n += 1);
         let contexts: Vec<PushRelaySessionContext> =
             self.sessions.iter().map(|s| s.ctx.clone()).collect();
         for ctx in contexts {
@@ -794,14 +924,44 @@ impl PushRelay {
     /// false nothing is advertised to it, nothing is subscribed upstream on
     /// its behalf and its sessions never wait for first discovery.
     pub fn push_possible(&self, client: &lr_config::Client) -> bool {
+        let config = self.config.read();
         client.enabled
             && !client.security.privacy.restricted()
             && (client.security.admin_mcp.intercept
-                || client.may_receive_push(&self.config.read())
-                || self
-                    .overrides
-                    .iter()
-                    .any(|o| o.key().0 == client.id && *o.value() != PushPermission::Off))
+                || client.may_receive_push(&config)
+                || self.overrides.iter().any(|o| {
+                    let (client_id, server_id, event) = o.key();
+                    *client_id == client.id
+                        && o.permission != PushPermission::Off
+                        && o.configured == configured_permission(client, &config, server_id, event)
+                }))
+    }
+
+    /// The decision for this run that overrides an event type's setting.
+    fn session_override(
+        &self,
+        client: &lr_config::Client,
+        config: &PushRelayConfig,
+        server_id: &str,
+        event_name: &str,
+    ) -> Option<SessionOverride> {
+        self.overrides
+            .get(&(
+                client.id.clone(),
+                server_id.to_string(),
+                event_name.to_string(),
+            ))
+            .map(|o| *o)
+            .filter(|o| {
+                o.configured == configured_permission(client, config, server_id, event_name)
+            })
+    }
+
+    /// Whether an event type is anything but Off for a client.
+    fn receives(&self, client_id: &str, server_id: &str, event_name: &str) -> bool {
+        self.client(client_id).is_some_and(|client| {
+            self.permission(&client, server_id, event_name) != PushPermission::Off
+        })
     }
 
     /// Effective permission of one upstream event type for one client. Never
@@ -831,20 +991,17 @@ impl PushRelay {
         {
             return PushPermission::Off;
         }
-        if let Some(permission) = self.overrides.get(&(
-            client.id.clone(),
-            server_id.to_string(),
-            event_name.to_string(),
-        )) {
-            return *permission;
-        }
-        let permission = client.push_permission(&config, server_id, event_name);
-        if permission == PushPermission::Allow
-            && self
-                .gateway
-                .firewall_manager
-                .should_intercept(&client.id, InterceptCategory::PushEvent)
-        {
+        let decided = self.session_override(client, &config, server_id, event_name);
+        let permission = match &decided {
+            Some(decided) => decided.permission,
+            None => client.push_permission(&config, server_id, event_name),
+        };
+        let intercept = self
+            .gateway
+            .firewall_manager
+            .matching_intercept(&client.id, InterceptCategory::PushEvent);
+        let answered = decided.is_some_and(|decided| decided.intercept == intercept);
+        if permission == PushPermission::Allow && intercept.is_some() && !answered {
             PushPermission::Ask
         } else {
             permission
@@ -1109,9 +1266,24 @@ impl PushRelay {
         }
     }
 
+    /// Whether a server runs one process per session.
+    fn runs_per_session(&self, server_id: &str) -> bool {
+        self.gateway
+            .server_manager
+            .get_config(server_id)
+            .is_some_and(|config| {
+                matches!(
+                    config.transport_config,
+                    lr_config::McpTransportConfig::Stdio { .. }
+                )
+            })
+    }
+
+    /// The upstream subscription a reader needs. For a server that runs one
+    /// process per session it is that of `session_key`; without a session
+    /// there is none.
     fn subscription_for(
         &self,
-        client_id: &str,
         session_key: Option<&str>,
         entry: &CatalogueEntry,
         arguments: &Map<String, Value>,
@@ -1127,22 +1299,9 @@ impl PushRelay {
         } else {
             (arguments.clone(), None)
         };
-        let config = self.gateway.server_manager.get_config(&entry.server_id)?;
-        let scope = if matches!(
-            config.transport_config,
-            lr_config::McpTransportConfig::Stdio { .. }
-        ) {
-            let session_key = match session_key {
-                Some(key) => key.to_string(),
-                None => {
-                    self.gateway
-                        .get_sessions_for_client(client_id)
-                        .into_iter()
-                        .next()?
-                        .0
-                }
-            };
-            ConnectionScope::Session(session_key)
+        self.gateway.server_manager.get_config(&entry.server_id)?;
+        let scope = if self.runs_per_session(&entry.server_id) {
+            ConnectionScope::Session(session_key?.to_string())
         } else {
             ConnectionScope::Shared
         };
@@ -1162,26 +1321,171 @@ impl PushRelay {
         ))
     }
 
-    fn set_holder(
+    /// The session of `client_id` through which an unattached consumer hears
+    /// a server that runs per session: the preferred one, else the one it
+    /// has, else any other, as long as the server runs there.
+    fn session_running(
         &self,
-        id: String,
         client_id: &str,
-        session_key: Option<&str>,
-        kind: HolderKind,
-        keys: HashMap<SubscriptionKey, SubscriptionSpec>,
-        lease: Option<Duration>,
-    ) {
-        self.holders.lock().insert(
-            id,
-            Holder {
-                client_id: client_id.to_string(),
-                session_key: session_key.map(str::to_string),
-                kind,
-                keys,
-                expires: lease.map(|l| Instant::now() + l),
-            },
-        );
+        server_id: &str,
+        preferred: Option<&str>,
+        current: &HashSet<String>,
+    ) -> Option<String> {
+        let mut known: Vec<&str> = preferred.into_iter().collect();
+        known.extend(current.iter().map(String::as_str));
+        let runs = |key: &str| self.gateway.session_runs_server(key, client_id, server_id);
+        if let Some(key) = known.iter().find(|key| runs(key) == Some(true)) {
+            return Some(key.to_string());
+        }
+        let mut others: Vec<String> = self
+            .gateway
+            .get_sessions_for_client(client_id)
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+        others.sort();
+        others
+            .iter()
+            .find(|key| runs(key) == Some(true))
+            .cloned()
+            // Nowhere yet: a server may still be starting
+            .or_else(|| {
+                known
+                    .iter()
+                    .find(|key| runs(key).is_some())
+                    .map(|key| key.to_string())
+            })
+            .or_else(|| others.into_iter().next())
+    }
+
+    /// Give every unattached consumer the subscriptions of sessions that are
+    /// alive now.
+    fn attach_holders(&self) {
+        let unattached: Vec<(String, String, Arc<Unattached>, HashSet<String>)> = self
+            .holders
+            .lock()
+            .iter()
+            .filter_map(|(id, h)| {
+                Some((
+                    id.clone(),
+                    h.client_id.clone(),
+                    h.unattached.clone()?,
+                    h.sessions.clone(),
+                ))
+            })
+            .collect();
+        for (id, client_id, wanted, current) in unattached {
+            let mut sessions = HashSet::new();
+            let mut keys = HashMap::new();
+            for entry in &wanted.entries {
+                // Channel messages come over the sessions' own connections
+                let session = (entry.is_channel || self.runs_per_session(&entry.server_id))
+                    .then(|| {
+                        self.session_running(
+                            &client_id,
+                            &entry.server_id,
+                            wanted.preferred.as_deref(),
+                            &current,
+                        )
+                    })
+                    .flatten();
+                keys.extend(self.subscription_for(session.as_deref(), entry, &wanted.arguments));
+                sessions.extend(session);
+            }
+            if let Some(holder) = self.holders.lock().get_mut(&id) {
+                if holder.expires.is_none() && (holder.holds.is_empty() || sessions != current) {
+                    holder.holds = sessions
+                        .iter()
+                        .map(|key| self.gateway.hold_session(key))
+                        .collect();
+                }
+                holder.keys = keys;
+                holder.sessions = sessions;
+            }
+        }
+    }
+
+    /// Bring `sessions` up to date with those an unattached consumer listens
+    /// to. Between two sessions it still belongs to the last one. Returns
+    /// whether it moved: it may have missed what came in between.
+    fn follow_sessions(&self, holder_id: &str, sessions: &mut HashSet<String>) -> bool {
+        let holders = self.holders.lock();
+        let Some(holder) = holders.get(holder_id).filter(|h| !h.sessions.is_empty()) else {
+            return false;
+        };
+        let moved = !sessions.is_subset(&holder.sessions);
+        sessions.clone_from(&holder.sessions);
+        moved
+    }
+
+    /// Make `session_key` the session an unattached consumer prefers.
+    fn prefer_session(&self, holder_id: &str, session_key: &str) {
+        {
+            let mut holders = self.holders.lock();
+            let Some(holder) = holders.get_mut(holder_id) else {
+                return;
+            };
+            match &holder.unattached {
+                Some(wanted) if wanted.preferred.as_deref() != Some(session_key) => {
+                    holder.unattached = Some(Arc::new(Unattached {
+                        entries: wanted.entries.clone(),
+                        arguments: wanted.arguments.clone(),
+                        preferred: Some(session_key.to_string()),
+                    }));
+                }
+                _ => return,
+            }
+        }
         self.reconcile();
+    }
+
+    fn set_holder(&self, id: String, holder: Holder) {
+        self.holders.lock().insert(id, holder);
+        self.reconcile();
+    }
+
+    /// Keep a demand for the lease time. A session (or, for watches, a
+    /// client) has a bounded number of leases; the one that would end first
+    /// gives way to a new one.
+    fn lease_holder(&self, id: String, holder: Holder) {
+        self.insert_lease(&mut self.holders.lock(), id, holder);
+        self.reconcile();
+    }
+
+    /// Turn the demand `id` into a lease, unless it is gone already. Both
+    /// happen under one lock: demand that is missing for a moment closes its
+    /// upstream subscriptions.
+    fn holder_to_lease(&self, id: &str, lease_id: String, kind: HolderKind) {
+        {
+            let mut holders = self.holders.lock();
+            let Some(mut holder) = holders.remove(id) else {
+                return;
+            };
+            holder.kind = kind;
+            self.insert_lease(&mut holders, lease_id, holder);
+        }
+        self.reconcile();
+    }
+
+    fn insert_lease(&self, holders: &mut HashMap<String, Holder>, id: String, mut holder: Holder) {
+        let (lease, max) = {
+            let limits = self.limits.read();
+            (limits.demand_lease(), limits.max_leases_per_session.max(1))
+        };
+        holder.expires = Some(Instant::now() + lease);
+        holder.holds.clear();
+        holders.remove(&id);
+        let mut leases: Vec<(Instant, String)> = holders
+            .iter()
+            .filter(|(_, h)| h.client_id == holder.client_id && h.session_key == holder.session_key)
+            .filter_map(|(id, h)| Some((h.expires?, id.clone())))
+            .collect();
+        leases.sort();
+        let excess = (leases.len() + 1).saturating_sub(max);
+        for (_, oldest) in leases.into_iter().take(excess) {
+            holders.remove(&oldest);
+        }
+        holders.insert(id, holder);
     }
 
     fn remove_holder(&self, id: &str) {
@@ -1190,40 +1494,104 @@ impl PushRelay {
         }
     }
 
+    /// Open and close upstream subscriptions to match what the consumers
+    /// need now. One caller at a time, from reading the demand to applying
+    /// it: an older picture of it would close what a newer one opened.
     fn reconcile(&self) {
         if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
-        let live: Vec<Holder> = {
+        let mut demand = self.demand.lock();
+        self.attach_holders();
+        let live: Vec<(String, SubscriptionKey, SubscriptionSpec)> = {
             let now = Instant::now();
-            self.holders
-                .lock()
+            let mut holders = self.holders.lock();
+            holders.retain(|_, h| h.expires.is_none_or(|e| e > now));
+            holders
                 .values()
-                .filter(|h| h.expires.is_none_or(|e| e > now))
-                .cloned()
+                .flat_map(|h| {
+                    h.keys
+                        .iter()
+                        .map(|(key, spec)| (h.client_id.clone(), key.clone(), spec.clone()))
+                })
                 .collect()
         };
-        // Only clients push can still reach hold subscriptions open
-        let mut possible: HashMap<String, bool> = HashMap::new();
-        let desired: HashMap<SubscriptionKey, SubscriptionSpec> = live
-            .into_iter()
-            .filter(|h| {
-                *possible
-                    .entry(h.client_id.clone())
-                    .or_insert_with(|| self.push_possible_for(&h.client_id))
-            })
-            .flat_map(|h| h.keys.into_iter())
-            .collect();
+        // Only events a client may receive hold subscriptions open
+        let mut permitted: HashMap<(String, String, String), bool> = HashMap::new();
+        let mut current = HashSet::new();
+        let mut desired = HashMap::new();
+        for (client_id, key, spec) in live {
+            let event = (client_id.clone(), key.server_id.clone(), key.event.clone());
+            if *permitted
+                .entry(event)
+                .or_insert_with(|| self.receives(&client_id, &key.server_id, &key.event))
+            {
+                current.insert((client_id, key.clone()));
+                desired.insert(key, spec);
+            }
+        }
+        self.mark_ended_demand(&demand, &current);
+        *demand = current;
         self.hub.sync(desired);
     }
 
-    /// Clients consuming an upstream subscription.
+    /// Nothing is received for a client while it has no demand, so a cursor
+    /// from before that no longer covers everything.
+    fn mark_ended_demand(
+        &self,
+        before: &HashSet<(String, SubscriptionKey)>,
+        after: &HashSet<(String, SubscriptionKey)>,
+    ) {
+        for (client_id, key) in before.difference(after) {
+            if let Some(scope) = self.gap_scope(key) {
+                self.journal(client_id).lock().mark_gap(scope);
+            }
+        }
+        for (client_id, key) in after.difference(before) {
+            if key.scope == ConnectionScope::Shared {
+                continue;
+            }
+            if let Some(scope) = self.gap_scope(key) {
+                self.journal(client_id)
+                    .lock()
+                    .inherit_gap(scope, |s| self.gateway.get_session(s).is_some());
+            }
+        }
+    }
+
+    fn gap_scope(&self, key: &SubscriptionKey) -> Option<GapScope> {
+        let config = self.gateway.server_manager.get_config(&key.server_id)?;
+        Some(GapScope {
+            name: format!(
+                "{}__{}",
+                crate::gateway::types::slugify(&config.name),
+                key.event
+            ),
+            args_key: key.args_key.clone(),
+            session: match &key.scope {
+                ConnectionScope::Session(session_key) => Some(session_key.clone()),
+                ConnectionScope::Shared => None,
+            },
+        })
+    }
+
+    /// An upstream subscription may have missed events.
+    fn upstream_gap(&self, key: &SubscriptionKey) {
+        let Some(scope) = self.gap_scope(key) else {
+            return;
+        };
+        for client_id in self.consumers(key) {
+            self.journal(&client_id).lock().mark_gap(scope.clone());
+        }
+    }
+
+    /// Clients consuming an upstream subscription. A lease counts until
+    /// [`Self::reconcile`] ends it.
     fn consumers(&self, key: &SubscriptionKey) -> Vec<String> {
-        let now = Instant::now();
         let holders = self.holders.lock();
         let mut clients: Vec<String> = holders
             .values()
-            .filter(|h| h.expires.is_none_or(|e| e > now) && h.keys.contains_key(key))
+            .filter(|h| h.keys.contains_key(key))
             .map(|h| h.client_id.clone())
             .collect();
         clients.sort();
@@ -1455,10 +1823,6 @@ impl PushRelay {
     }
 
     fn sweep(&self) {
-        let now = Instant::now();
-        self.holders
-            .lock()
-            .retain(|_, h| h.expires.is_none_or(|e| e > now));
         let gone: Vec<String> = self
             .sessions
             .iter()
@@ -2135,24 +2499,62 @@ impl PushRelay {
         let held_ms = held.held_at.elapsed().as_millis() as u64;
         let occurrence = held.occurrence.clone();
         if let Some(permission) = decision.action.permission() {
-            self.overrides.insert(
-                (
-                    held.client_id.clone(),
-                    occurrence.server_id.clone(),
-                    occurrence.upstream_name.clone(),
-                ),
-                permission,
+            let (server_id, event_name) = (&occurrence.server_id, &occurrence.upstream_name);
+            let key = (
+                held.client_id.clone(),
+                server_id.clone(),
+                event_name.clone(),
             );
+            let intercept = self
+                .gateway
+                .firewall_manager
+                .matching_intercept(&held.client_id, InterceptCategory::PushEvent);
+            if let Some(client) = self.client(&held.client_id) {
+                let configured =
+                    configured_permission(&client, &self.config.read(), server_id, event_name);
+                self.overrides.insert(
+                    key.clone(),
+                    SessionOverride {
+                        permission,
+                        configured,
+                        intercept,
+                    },
+                );
+            }
             if decision.action.is_permanent() {
                 self.persist(
                     &held.client_id,
                     PushConfigChange::EventPermission {
-                        server_id: occurrence.server_id.clone(),
-                        event_name: occurrence.upstream_name.clone(),
+                        server_id: server_id.clone(),
+                        event_name: event_name.clone(),
                         permission,
                     },
                 )
                 .await;
+                // Once it is configured the setting decides, as for any
+                // other, except that it also answers the intercept rule it
+                // was made under. It stands for this run if it could not be
+                // saved.
+                let configured = self.client(&held.client_id).map(|client| {
+                    configured_permission(&client, &self.config.read(), server_id, event_name)
+                });
+                if configured.is_some_and(|(_, saved)| saved == permission) {
+                    match (intercept, configured) {
+                        (Some(_), Some(configured)) => {
+                            self.overrides.insert(
+                                key,
+                                SessionOverride {
+                                    permission,
+                                    configured,
+                                    intercept,
+                                },
+                            );
+                        }
+                        _ => {
+                            self.overrides.remove(&key);
+                        }
+                    }
+                }
             }
             // The rest of the queue follows the type-wide decision
             let follow = PushDecision::new(if decision.action.allows() {
@@ -2164,7 +2566,8 @@ impl PushRelay {
                 .lock()
                 .queues
                 .decide_all(&held.client_id, &occurrence.name, &follow);
-            self.check_list_changed();
+            // A denied type is Off now: its consumers end like for a setting
+            self.refresh();
         }
         if decision.action.allows() {
             let data = decision
@@ -2402,6 +2805,7 @@ impl PushRelay {
             return Vec::new();
         };
         let visible = self.visible_servers(&client);
+        let config = self.config();
         let mut out = Vec::new();
         let resource_ingress = self.resource_ingress();
         for source in self.push_sources(&visible) {
@@ -2432,9 +2836,8 @@ impl PushRelay {
                     server_id: source.server_id.clone(),
                     permission: self.permission(&client, &source.server_id, &name),
                     session_override: self
-                        .overrides
-                        .get(&(client.id.clone(), source.server_id.clone(), name.clone()))
-                        .map(|p| *p),
+                        .session_override(&client, &config, &source.server_id, &name)
+                        .map(|o| o.permission),
                     event_name: name,
                     test_source: false,
                 });
@@ -2460,13 +2863,8 @@ impl PushRelay {
                 event_name: TEST_EVENT_NAME.to_string(),
                 permission: self.permission(&client, TEST_SOURCE_SERVER_ID, TEST_EVENT_NAME),
                 session_override: self
-                    .overrides
-                    .get(&(
-                        client.id.clone(),
-                        TEST_SOURCE_SERVER_ID.to_string(),
-                        TEST_EVENT_NAME.to_string(),
-                    ))
-                    .map(|p| *p),
+                    .session_override(&client, &config, TEST_SOURCE_SERVER_ID, TEST_EVENT_NAME)
+                    .map(|o| o.permission),
                 test_source: true,
             });
         }
@@ -2659,11 +3057,56 @@ impl PushRelay {
         }
     }
 
-    fn read_scope(names: &[String], arguments: &Map<String, Value>) -> ReadScope {
+    fn read_scope(
+        names: &[String],
+        arguments: &Map<String, Value>,
+        sessions: Option<ReaderSessions>,
+    ) -> ReadScope {
         ReadScope {
             names: Some(names.iter().cloned().collect()),
             args_key: Some(canonical_json(&Value::Object(arguments.clone()))),
+            sessions,
         }
+    }
+
+    /// What a reader of the sessions `own` leaves to the client's other
+    /// sessions.
+    fn reader_sessions(&self, client_id: &str, own: HashSet<String>) -> ReaderSessions {
+        let others: HashSet<String> = self
+            .sessions
+            .iter()
+            .filter(|s| {
+                s.ctx.client_id == client_id
+                    && !own.contains(s.key())
+                    && self.gateway.get_session(s.key()).is_some()
+            })
+            .map(|s| s.key().clone())
+            .collect();
+        let per_session_servers = if others.is_empty() {
+            HashSet::new()
+        } else {
+            self.gateway
+                .server_manager
+                .list_configs()
+                .into_iter()
+                .filter(|c| {
+                    matches!(
+                        c.transport_config,
+                        lr_config::McpTransportConfig::Stdio { .. }
+                    )
+                })
+                .map(|c| c.id)
+                .collect()
+        };
+        ReaderSessions {
+            own,
+            others,
+            per_session_servers,
+        }
+    }
+
+    fn session_reader(&self, client_id: &str, session_key: &str) -> ReaderSessions {
+        self.reader_sessions(client_id, HashSet::from([session_key.to_string()]))
     }
 
     async fn wait_for_entries(&self, client_id: &str, after: u64, timeout: Duration) {
@@ -2719,12 +3162,13 @@ impl PushRelay {
             .map(|n| n as usize)
             .unwrap_or(limits.poll_default_events)
             .min(limits.poll_max_events.max(1));
+        let reader = self.session_reader(&ctx.client_id, &ctx.session_key);
         let batch = if params.cursor.is_none() {
             None
         } else {
             Some(self.journal(&ctx.client_id).lock().read(
                 position,
-                &Self::read_scope(&names, &params.arguments),
+                &Self::read_scope(&names, &params.arguments, Some(reader)),
                 limit,
             ))
         };
@@ -2760,18 +3204,30 @@ impl PushRelay {
     ) {
         let keys: HashMap<SubscriptionKey, SubscriptionSpec> = entries
             .iter()
-            .filter_map(|e| self.subscription_for(client_id, session_key, e, arguments))
+            .filter_map(|e| self.subscription_for(session_key, e, arguments))
             .collect();
+        self.lease_holder(
+            Self::lease_id(kind, client_id, session_key, entries, arguments),
+            Holder::new(client_id, session_key, kind, keys),
+        );
+    }
+
+    fn lease_id(
+        kind: HolderKind,
+        client_id: &str,
+        session_key: Option<&str>,
+        entries: &[CatalogueEntry],
+        arguments: &Map<String, Value>,
+    ) -> String {
         let mut names: Vec<&str> = entries.iter().map(|e| e.qualified_name.as_str()).collect();
         names.sort_unstable();
-        let id = format!(
+        format!(
             "{}:{client_id}:{}:{}:{}",
             kind.egress(),
             session_key.unwrap_or_default(),
             names.join(","),
             canonical_json(&Value::Object(arguments.clone()))
-        );
-        self.set_holder(id, client_id, session_key, kind, keys, Some(POLL_LEASE));
+        )
     }
 
     async fn send_stream_notification(
@@ -2881,24 +3337,33 @@ impl PushRelay {
         let _holder = HolderGuard {
             relay: self.this(),
             id: holder_id.clone(),
+            lease_id: Self::lease_id(
+                HolderKind::Poll,
+                &ctx.client_id,
+                Some(&ctx.session_key),
+                std::slice::from_ref(entry),
+                arguments,
+            ),
+            lease_kind: HolderKind::Poll,
         };
         let keys = self
-            .subscription_for(&ctx.client_id, Some(&ctx.session_key), entry, arguments)
+            .subscription_for(Some(&ctx.session_key), entry, arguments)
             .into_iter()
             .collect();
         self.set_holder(
-            holder_id.clone(),
-            &ctx.client_id,
-            Some(&ctx.session_key),
-            HolderKind::Stream,
-            keys,
-            None,
+            holder_id,
+            Holder::new(
+                &ctx.client_id,
+                Some(&ctx.session_key),
+                HolderKind::Stream,
+                keys,
+            ),
         );
         let sink = self.gateway.push_stream_sinks.sink(&ctx.session_key, id);
         let names = vec![entry.qualified_name.clone()];
-        let read_scope = Self::read_scope(&names, arguments);
         let journal = self.journal(&ctx.client_id);
         let mut changed = journal.lock().subscribe();
+        let mut settings = self.settings_changed.subscribe();
         // The interval LocalRouter grants (SEP-3415 `heartbeatMs`): the
         // client's suggestion within bounds, else the configured one.
         let heartbeat_interval = self
@@ -2913,6 +3378,8 @@ impl PushRelay {
         let mut ended = "cancelled";
         'outer: loop {
             changed.borrow_and_update();
+            let reader = self.session_reader(&ctx.client_id, &ctx.session_key);
+            let read_scope = Self::read_scope(&names, arguments, Some(reader));
             let batch = journal.lock().read(position, &read_scope, 100);
             if first || batch.truncated || pending_truncation {
                 let start = if first { position } else { batch.start };
@@ -2954,47 +3421,58 @@ impl PushRelay {
             if batch.has_more {
                 continue;
             }
-            tokio::select! {
+            let beat = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break,
-                result = changed.changed() => if result.is_err() { break },
-                _ = heartbeat.tick() => {
-                    let still_permitted = self
-                        .session_catalogue(ctx)
-                        .iter()
-                        .any(|e| e.qualified_name == entry.qualified_name);
-                    if !still_permitted {
-                        let _ = self
-                            .send_stream_notification(
-                                ctx,
-                                &sink,
-                                id,
-                                "notifications/events/terminated",
-                                json!({"reason": "off"}),
-                            )
-                            .await;
-                        ended = "off";
+                result = changed.changed() => {
+                    if result.is_err() {
                         break;
                     }
-                    if !self
-                        .send_stream_notification(
-                            ctx,
-                            &sink,
-                            id,
-                            "notifications/events/heartbeat",
-                            json!({"cursor": self.cursor_key.issue(&ctx.client_id, scope, position)}),
-                        )
-                        .await
-                    {
-                        break;
-                    }
+                    continue;
                 }
+                result = settings.changed() => {
+                    if result.is_err() {
+                        break;
+                    }
+                    false
+                }
+                _ = heartbeat.tick() => true,
                 _ = async {
                     match &sink {
                         Some(sink) => sink.closed().await,
                         None => std::future::pending().await,
                     }
                 } => break,
+            };
+            let still_permitted = self
+                .session_catalogue(ctx)
+                .iter()
+                .any(|e| e.qualified_name == entry.qualified_name);
+            if !still_permitted {
+                let _ = self
+                    .send_stream_notification(
+                        ctx,
+                        &sink,
+                        id,
+                        "notifications/events/terminated",
+                        json!({"reason": "off"}),
+                    )
+                    .await;
+                ended = "off";
+                break;
+            }
+            if beat
+                && !self
+                    .send_stream_notification(
+                        ctx,
+                        &sink,
+                        id,
+                        "notifications/events/heartbeat",
+                        json!({"cursor": self.cursor_key.issue(&ctx.client_id, scope, position)}),
+                    )
+                    .await
+            {
+                break;
             }
         }
         tracing::debug!(
@@ -3098,10 +3576,51 @@ impl PushRelay {
         let scope = CursorScope::new(&names, &params.arguments);
 
         if let Some(existing) = self.webhooks.get(&sub_id).map(|w| w.clone()) {
+            let denied = |id| {
+                error_response(
+                    id,
+                    ERROR_FORBIDDEN,
+                    "The user denied event delivery to this URL",
+                    None,
+                )
+            };
+            if *existing.state.lock() == WebhookState::Denied {
+                return denied(id);
+            }
+            // A new secret replaces the old one once the receiver knows it
+            let rotated = !existing.secret.lock().is(&secret);
+            if rotated {
+                if let Err(reason) =
+                    webhook::verify_endpoint(&self.http, url, &sub_id, &secret).await
+                {
+                    return invalid_params(id, format!("Callback verification failed: {reason}"));
+                }
+                existing.secret.lock().rotate(secret);
+            }
+            if existing.cancel.is_cancelled() {
+                return error_response(
+                    id,
+                    ERROR_NOT_FOUND,
+                    "NotFound",
+                    Some(json!({"kind": "subscription"})),
+                );
+            }
+            let resume = {
+                let mut state = existing.state.lock();
+                match *state {
+                    WebhookState::Denied => return denied(id),
+                    WebhookState::Suspended => {
+                        *state = WebhookState::Active;
+                        true
+                    }
+                    WebhookState::Active | WebhookState::AwaitingApproval => false,
+                }
+            };
             *existing.expires_at.lock() = expires_at;
-            let resume = *existing.state.lock() == WebhookState::Suspended;
+            // The session that asks now is the one in use; the one that
+            // asked before may be abandoned, and only this kept it alive
+            self.prefer_session(&format!("webhook:{sub_id}"), &ctx.session_key);
             if resume {
-                *existing.state.lock() = WebhookState::Active;
                 self.spawn_webhook_worker(existing.clone());
             }
             let position = existing.position.load(Ordering::SeqCst);
@@ -3136,10 +3655,6 @@ impl PushRelay {
         if let Err(reason) = webhook::verify_endpoint(&self.http, url, &sub_id, &secret).await {
             return invalid_params(id, format!("Callback verification failed: {reason}"));
         }
-        let approved = client.push_webhook_urls.iter().any(|u| u == url)
-            || self
-                .approved_urls
-                .contains(&(ctx.client_id.clone(), url.to_string()));
         let subscription = Arc::new(WebhookSubscription {
             id: sub_id.clone(),
             client_id: ctx.client_id.clone(),
@@ -3147,10 +3662,10 @@ impl PushRelay {
             entry: entry.clone(),
             arguments: params.arguments.clone(),
             url: url.to_string(),
-            secret,
+            secret: Mutex::new(webhook::SigningSecret::new(secret)),
             expires_at: Mutex::new(expires_at),
             position: AtomicU64::new(position),
-            state: Mutex::new(if approved {
+            state: Mutex::new(if self.webhook_url_approved(&ctx.client_id, url) {
                 WebhookState::Active
             } else {
                 WebhookState::AwaitingApproval
@@ -3159,23 +3674,20 @@ impl PushRelay {
             last_error: Mutex::new(None),
             cancel: CancellationToken::new(),
         });
-        self.webhooks.insert(sub_id.clone(), subscription.clone());
-        let keys = self
-            .subscription_for(
-                &ctx.client_id,
-                Some(&ctx.session_key),
-                &entry,
-                &params.arguments,
-            )
-            .into_iter()
-            .collect();
+        // Of two requests for the same subscription at once the last one counts
+        if let Some(other) = self.webhooks.insert(sub_id.clone(), subscription.clone()) {
+            other.cancel.cancel();
+        }
         self.set_holder(
             format!("webhook:{sub_id}"),
-            &ctx.client_id,
-            None,
-            HolderKind::Webhook,
-            keys,
-            None,
+            Holder {
+                unattached: Some(Arc::new(Unattached {
+                    entries: vec![entry],
+                    arguments: params.arguments,
+                    preferred: Some(ctx.session_key.clone()),
+                })),
+                ..Holder::new(&ctx.client_id, None, HolderKind::Webhook, HashMap::new())
+            },
         );
         self.spawn_webhook_worker(subscription);
         JsonRpcResponse::success(
@@ -3229,6 +3741,32 @@ impl PushRelay {
         tokio::spawn(async move { relay.webhook_worker(subscription).await });
     }
 
+    fn webhook_url_configured(&self, client_id: &str, url: &str) -> bool {
+        self.client(client_id)
+            .is_some_and(|client| client.push_webhook_urls.iter().any(|u| u == url))
+    }
+
+    fn webhook_url_approved(&self, client_id: &str, url: &str) -> bool {
+        self.webhook_url_configured(client_id, url)
+            || self
+                .approved_urls
+                .contains(&(client_id.to_string(), url.to_string()))
+    }
+
+    /// Whether the subscription may deliver to its URL, asking the user when
+    /// it was not approved or the approval was taken back.
+    async fn ensure_webhook_approved(&self, subscription: &WebhookSubscription) -> bool {
+        if !self.webhook_url_approved(&subscription.client_id, &subscription.url) {
+            *subscription.state.lock() = WebhookState::AwaitingApproval;
+            if !self.approve_webhook_url(subscription).await {
+                *subscription.state.lock() = WebhookState::Denied;
+                return false;
+            }
+        }
+        *subscription.state.lock() = WebhookState::Active;
+        true
+    }
+
     async fn approve_webhook_url(&self, subscription: &WebhookSubscription) -> bool {
         let details = PushEventApprovalDetails {
             kind: PushApprovalKind::WebhookUrl,
@@ -3262,8 +3800,6 @@ impl PushRelay {
         if !decision.allows() {
             return false;
         }
-        self.approved_urls
-            .insert((subscription.client_id.clone(), subscription.url.clone()));
         if decision.is_permanent() {
             self.persist(
                 &subscription.client_id,
@@ -3273,26 +3809,58 @@ impl PushRelay {
             )
             .await;
         }
+        // An approval in the settings lasts until it is removed there
+        let approval = (subscription.client_id.clone(), subscription.url.clone());
+        if self.webhook_url_configured(&approval.0, &approval.1) {
+            self.approved_urls.remove(&approval);
+        } else {
+            self.approved_urls.insert(approval);
+        }
         true
     }
 
     async fn webhook_worker(&self, subscription: Arc<WebhookSubscription>) {
-        if *subscription.state.lock() == WebhookState::AwaitingApproval {
-            if !self.approve_webhook_url(&subscription).await {
-                *subscription.state.lock() = WebhookState::Denied;
-                return;
-            }
-            *subscription.state.lock() = WebhookState::Active;
+        if !self.ensure_webhook_approved(&subscription).await {
+            return;
         }
         let names = vec![subscription.entry.qualified_name.clone()];
-        let read_scope = Self::read_scope(&names, &subscription.arguments);
+        let holder_id = format!("webhook:{}", subscription.id);
+        // Events of every session are delivered, so there are no `others`.
+        // Only a gap of the sessions it listens to is one for the receiver.
+        let mut reader = ReaderSessions::default();
         let cursor_scope = CursorScope::new(&names, &subscription.arguments);
         let journal = self.journal(&subscription.client_id);
         let mut changed = journal.lock().subscribe();
         loop {
             changed.borrow_and_update();
+            let moved = self.follow_sessions(&holder_id, &mut reader.own);
+            let read_scope =
+                Self::read_scope(&names, &subscription.arguments, Some(reader.clone()));
             let position = subscription.position.load(Ordering::SeqCst);
             let batch = journal.lock().read(position, &read_scope, 50);
+            if batch.truncated || moved {
+                // Its own end is a gap in the journal, too
+                if subscription.cancel.is_cancelled()
+                    || !self.ensure_webhook_approved(&subscription).await
+                {
+                    return;
+                }
+                let cursor =
+                    self.cursor_key
+                        .issue(&subscription.client_id, &cursor_scope, batch.start);
+                let secret = subscription.secret.lock().clone();
+                if let Err(e) = webhook::deliver_gap(
+                    &self.http,
+                    &subscription.url,
+                    &subscription.id,
+                    &secret,
+                    &cursor,
+                )
+                .await
+                {
+                    tracing::debug!("Push Relay: a webhook receiver took no gap notice: {e}");
+                }
+            }
             for entry in &batch.entries {
                 let mut body = entry.wire();
                 body["cursor"] =
@@ -3302,11 +3870,17 @@ impl PushRelay {
                 let delays = self.limits.read().webhook_retry_delays_secs.clone();
                 let mut attempt = 0usize;
                 loop {
+                    if subscription.cancel.is_cancelled()
+                        || !self.ensure_webhook_approved(&subscription).await
+                    {
+                        return;
+                    }
+                    let secret = subscription.secret.lock().clone();
                     let result = webhook::deliver_event(
                         &self.http,
                         &subscription.url,
                         &subscription.id,
-                        &subscription.secret,
+                        &secret,
                         &entry.occurrence.event_id,
                         &body,
                     )
@@ -3387,9 +3961,9 @@ impl PushRelay {
         }
         let keys: HashMap<SubscriptionKey, SubscriptionSpec> = catalogue
             .iter()
-            .filter_map(|e| {
-                self.subscription_for(&ctx.client_id, Some(&ctx.session_key), e, &Map::new())
-            })
+            // A type that needs arguments is read by those who give them
+            .filter(|e| e.check_arguments(&Map::new()).is_ok())
+            .filter_map(|e| self.subscription_for(Some(&ctx.session_key), e, &Map::new()))
             .collect();
         let unchanged = self
             .holders
@@ -3399,11 +3973,12 @@ impl PushRelay {
         if !unchanged {
             self.set_holder(
                 holder_id,
-                &ctx.client_id,
-                Some(&ctx.session_key),
-                HolderKind::Channel,
-                keys,
-                None,
+                Holder::new(
+                    &ctx.client_id,
+                    Some(&ctx.session_key),
+                    HolderKind::Channel,
+                    keys,
+                ),
             );
         }
         let start = {
@@ -3444,7 +4019,11 @@ impl PushRelay {
         let mut recent: VecDeque<String> = VecDeque::new();
         loop {
             changed.borrow_and_update();
-            let batch = journal.lock().read(position, &ReadScope::default(), 100);
+            let scope = ReadScope {
+                sessions: Some(self.session_reader(&ctx.client_id, &ctx.session_key)),
+                ..ReadScope::default()
+            };
+            let batch = journal.lock().read(position, &scope, 100);
             let (rate, max_content) = {
                 let limits = self.limits.read();
                 (
@@ -3969,9 +4548,17 @@ impl PushRelay {
         let (position, reset) = self
             .position(&state.client_id, &scope, cursor)
             .map_err(|e| e.message().to_string())?;
-        let read_scope = Self::read_scope(&names, &filter);
-        let journal = self.journal(&state.client_id);
-        let mut batch = journal.lock().read(position, &read_scope, limit);
+        let read = || {
+            let reader = state
+                .session_key
+                .as_deref()
+                .map(|key| self.session_reader(&state.client_id, key));
+            let read_scope = Self::read_scope(&names, &filter, reader);
+            self.journal(&state.client_id)
+                .lock()
+                .read(position, &read_scope, limit)
+        };
+        let mut batch = read();
         if batch.entries.is_empty() && !wait.is_zero() {
             let deadline = Instant::now() + wait;
             while batch.entries.is_empty() {
@@ -3981,7 +4568,7 @@ impl PushRelay {
                 }
                 self.wait_for_entries(&state.client_id, batch.position, remaining)
                     .await;
-                batch = journal.lock().read(position, &read_scope, limit);
+                batch = read();
             }
         }
         let view = self.tools_view(state);
@@ -4013,19 +4600,29 @@ impl PushRelay {
         Ok(out)
     }
 
+    /// Refers to a session in a watch token without revealing its key.
+    fn session_ref(&self, session_key: &str) -> String {
+        self.cursor_key.sign("watch-session", session_key)
+    }
+
     fn watch_token(
         &self,
-        client_id: &str,
+        state: &PushToolsState,
         names: &[String],
         filter: &Map<String, Value>,
-        push_test_source: bool,
     ) -> String {
         use base64::Engine;
         let expires =
             chrono::Utc::now().timestamp() + self.limits.read().watch_max_lifetime_secs as i64;
-        let payload =
-            json!({"c": client_id, "n": names, "f": filter, "e": expires, "t": push_test_source})
-                .to_string();
+        let payload = json!({
+            "c": state.client_id,
+            "n": names,
+            "f": filter,
+            "e": expires,
+            "t": state.push_test_source,
+            "s": state.session_key.as_deref().map(|key| self.session_ref(key)),
+        })
+        .to_string();
         let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload);
         let signature = self.cursor_key.sign("watch", &payload);
         format!("{payload}.{signature}")
@@ -4057,7 +4654,7 @@ impl PushRelay {
             &entries,
             &filter,
         );
-        let token = self.watch_token(&state.client_id, &names, &filter, state.push_test_source);
+        let token = self.watch_token(state, &names, &filter);
         let url = format!(
             "{}/events/watch?token={}&cursor={}",
             base.trim_end_matches('/'),
@@ -4132,24 +4729,48 @@ impl PushRelay {
         let (position, reset) = self
             .position(&client_id, &scope, cursor)
             .map_err(|e| WatchError::BadCursor(e.message().to_string()))?;
+        let preferred = payload.get("s").and_then(Value::as_str).and_then(|s| {
+            self.sessions
+                .iter()
+                .find(|session| {
+                    session.ctx.client_id == client_id && self.session_ref(session.key()) == s
+                })
+                .map(|session| session.key().clone())
+        });
+        let holder = Holder {
+            unattached: Some(Arc::new(Unattached {
+                entries: entries.clone(),
+                arguments: filter.clone(),
+                preferred,
+            })),
+            ..Holder::new(&client_id, None, HolderKind::Watch, HashMap::new())
+        };
         let holder_id = format!("watch:{}", uuid::Uuid::new_v4());
-        let keys = entries
-            .iter()
-            .filter_map(|e| self.subscription_for(&client_id, None, e, &filter))
-            .collect();
-        self.set_holder(
-            holder_id.clone(),
-            &client_id,
-            None,
-            HolderKind::Watch,
-            keys,
-            None,
-        );
+        let max_watches = self.limits.read().max_watches_per_client;
+        {
+            let mut holders = self.holders.lock();
+            let open = holders
+                .values()
+                .filter(|h| h.kind == HolderKind::Watch && h.client_id == client_id)
+                .count();
+            if open >= max_watches {
+                return Err(WatchError::TooMany(max_watches));
+            }
+            holders.insert(holder_id.clone(), holder);
+        }
+        let guard = HolderGuard {
+            relay: self.this(),
+            id: holder_id.clone(),
+            lease_id: Self::lease_id(HolderKind::Tools, &client_id, None, &entries, &filter),
+            lease_kind: HolderKind::Tools,
+        };
+        self.reconcile();
         let relay = self.this();
         let lifetime = self.limits.read().watch_max_lifetime();
-        let read_scope = Self::read_scope(&names, &filter);
         let stream = async_stream::stream! {
-            let _guard = HolderGuard { relay: relay.clone(), id: holder_id };
+            let _guard = guard;
+            let mut settings = relay.settings_changed.subscribe();
+            let mut sessions = HashSet::new();
             let deadline = tokio::time::Instant::now() + lifetime;
             let journal = relay.journal(&client_id);
             let mut changed = journal.lock().subscribe();
@@ -4160,8 +4781,21 @@ impl PushRelay {
             }
             loop {
                 changed.borrow_and_update();
+                settings.borrow_and_update();
+                let permitted: Vec<String> = entries
+                    .iter()
+                    .filter(|e| relay.receives(&client_id, &e.server_id, &e.upstream_name))
+                    .map(|e| e.qualified_name.clone())
+                    .collect();
+                if permitted.is_empty() {
+                    yield json!({"type": "terminated", "reason": "off"});
+                    break;
+                }
+                let moved = relay.follow_sessions(&holder_id, &mut sessions);
+                let reader = relay.reader_sessions(&client_id, sessions.clone());
+                let read_scope = Self::read_scope(&permitted, &filter, Some(reader));
                 let batch = journal.lock().read(position, &read_scope, 100);
-                if batch.truncated {
+                if batch.truncated || moved {
                     yield json!({"type": "gap", "truncated": true,
                         "cursor": relay.cursor_key.issue(&client_id, &scope, batch.start)});
                 }
@@ -4177,6 +4811,7 @@ impl PushRelay {
                 tokio::select! {
                     _ = tokio::time::sleep_until(deadline) => break,
                     result = changed.changed() => if result.is_err() { break },
+                    result = settings.changed() => if result.is_err() { break },
                 }
             }
         };
@@ -4206,6 +4841,8 @@ pub enum WatchError {
     Expired,
     Forbidden,
     BadCursor(String),
+    /// The client has this many watches open, the most it may.
+    TooMany(usize),
 }
 
 impl WatchError {
@@ -4215,6 +4852,9 @@ impl WatchError {
             Self::Expired => "Watch token expired; call EventWait again".into(),
             Self::Forbidden => "These events are no longer available to this client".into(),
             Self::BadCursor(m) => m.clone(),
+            Self::TooMany(max) => {
+                format!("This client already has {max} watches open; end one first")
+            }
         }
     }
 }
@@ -4245,15 +4885,22 @@ impl Drop for StreamRegistrationGuard {
     }
 }
 
-/// Removes a demand holder when the consumer goes away.
+/// Turns the demand of a stream or watch into a lease when it ends, so that
+/// a client that continues from its last cursor misses nothing.
 struct HolderGuard {
     relay: Arc<PushRelay>,
     id: String,
+    lease_id: String,
+    lease_kind: HolderKind,
 }
 
 impl Drop for HolderGuard {
     fn drop(&mut self) {
-        self.relay.remove_holder(&self.id);
+        self.relay.holder_to_lease(
+            &self.id,
+            std::mem::take(&mut self.lease_id),
+            self.lease_kind,
+        );
     }
 }
 
@@ -4548,6 +5195,11 @@ mod tests {
         assert!(entry(false)
             .check_arguments(&args(json!({"anything": [1, 2]})))
             .is_ok());
+        // but not without those it requires
+        let mut needy = entry(false);
+        needy.descriptor = json!({"inputSchema": {"type": "object", "required": ["repo"]}});
+        assert!(needy.check_arguments(&Map::new()).is_err());
+        assert!(needy.check_arguments(&args(json!({"repo": "a/b"}))).is_ok());
 
         let descriptor = resource_descriptor();
         assert_eq!(descriptor["name"], RESOURCE_EVENT_NAME);

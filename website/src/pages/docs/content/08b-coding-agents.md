@@ -51,7 +51,7 @@ Parameters:
 
 Returns a `sessionId` and `status: "active"`. The session runs asynchronously — the tool returns immediately.
 
-This is the only tool that triggers a gateway permission check (Allow/Ask/Off).
+This tool triggers a gateway permission check (Allow/Ask/Off), as does **Say** when it raises the session's permission mode.
 
 <!-- @entry coding-agents-tool-say -->
 
@@ -77,10 +77,10 @@ Behavior:
 Parameters:
 - `sessionId` (required) — The session ID
 - `outputLines` — Recent output lines to return (default: 50)
-- `wait` — If true, blocks until the session needs attention (done, awaiting_input, error, interrupted) instead of returning immediately
+- `wait` — If true, blocks until the session reaches a terminal state (done, error, interrupted) instead of returning immediately
 - `timeoutSeconds` — Max seconds to wait when wait=true (default: 300, max: 600)
 
-Returns status (`active`, `awaiting_input`, `done`, `error`, `interrupted`), recent output lines, cost estimate, and turn count.
+Returns status (`active`, `done`, `error`, `interrupted`), recent output lines, cost estimate, and turn count.
 
 Use `wait: true` to block until the agent needs attention, instead of polling in a loop.
 
@@ -95,17 +95,19 @@ Returns a list of sessions with their ID, working directory, display text, times
 
 <!-- @entry coding-agents-approvals -->
 
-When a coding agent needs approval (tool use, plan review) or wants to ask a clarification question, LocalRouter routes it through one of three configurable approval modes:
+A session in `supervised` mode asks before the agent uses a tool that can change something, and a `plan` session asks before the agent carries out its plan. LocalRouter answers according to one of three approval modes:
 
 <!-- @entry coding-agents-approval-modes -->
 
 **Approval modes** (configured globally in Coding Agents settings):
 
-- **Elicitation** (default) — Forward approval requests to the MCP client via MCP's elicitation protocol. The client receives the question inline and can respond immediately. Falls back to Ask if the client doesn't support elicitation.
+- **Elicitation** (default) — Works like Ask. A session keeps running after the client's call has returned, so there is no open request through which the client could be asked.
 
-- **Ask** — Show an approval popup in LocalRouter's UI. The popup includes dynamic fields based on the request: allow/deny for tool approvals, or form fields for questions.
+- **Ask** — Show an approval popup in LocalRouter's UI with the tool and its full input. Each answer counts for this one tool call. Without an answer the tool is denied after 24 hours, or when the session ends.
 
-- **Allow** — Auto-approve all tool usage and answer all questions automatically. The agent runs fully autonomously. A warning is shown in the configuration UI when this mode is selected.
+- **Allow** — Auto-approve all tool usage. The agent runs fully autonomously.
+
+Claude Code, Codex, Gemini CLI, Qwen Code, OpenCode and Copilot ask. The other agents cannot, and decide by their own rules: in `supervised` mode LocalRouter starts them without any flag that skips their permission checks. LocalRouter cannot pass an agent's clarification questions on; they stay unanswered.
 
 <!-- @entry coding-agents-session-lifecycle -->
 
@@ -127,5 +129,5 @@ Coding agent access is controlled per-client:
 
 Permission behavior:
 - **Allow** — Client can start sessions freely, no gateway prompt
-- **Ask** — Gateway prompts the user on session creation (start tool), then free interaction
+- **Ask** — Gateway prompts the user on session creation (start tool), then free interaction. A message that raises the session's permission mode (`plan`, then `supervised`, then `auto`) prompts again
 - **Off** — Client has no access to coding agents

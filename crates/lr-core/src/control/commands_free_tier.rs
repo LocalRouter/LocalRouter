@@ -470,7 +470,9 @@ pub async fn set_provider_free_tier_usage(
     daily_requests: Option<u32>,
     monthly_requests: Option<u32>,
     monthly_tokens: Option<u64>,
+    config_manager: State<'_, ConfigManager>,
     free_tier_manager: State<'_, Arc<FreeTierManager>>,
+    provider_registry: State<'_, Arc<lr_providers::registry::ProviderRegistry>>,
 ) -> Result<(), String> {
     tracing::info!(
         "Setting free tier usage for provider '{}': credit_used={:?}, credit_remaining={:?}, daily_req={:?}, monthly_req={:?}, monthly_tok={:?}",
@@ -478,8 +480,15 @@ pub async fn set_provider_free_tier_usage(
     );
 
     if credit_used_usd.is_some() || credit_remaining_usd.is_some() {
+        let free_tier = instance_free_tier(
+            &config_manager.get(),
+            &provider_registry,
+            &provider_instance,
+        )
+        .unwrap_or(FreeTierKind::None);
         free_tier_manager.set_credit_usage(
             &provider_instance,
+            &free_tier,
             credit_used_usd,
             credit_remaining_usd,
         );

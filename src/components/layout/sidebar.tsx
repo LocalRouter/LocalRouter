@@ -11,8 +11,6 @@ import {
   Bug,
   ChevronsLeft,
   ChevronsRight,
-  ChevronDown,
-  ChevronRight,
   Zap,
   Play,
   Square,
@@ -34,6 +32,8 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover"
 import { ServerSwitcher } from "@/components/servers"
+import { NavGroupRow } from "./nav-group-row"
+import { shortcutLabel, viewForKey } from "./view-shortcuts"
 import { useServerConnection } from "@/hooks/useServerConnection"
 import type { SetSidebarExpandedParams } from "@/types/tauri-commands"
 
@@ -135,7 +135,7 @@ const OPTIMIZE_FEATURES: FeatureKey[] = ['guardrails', 'secretScanning', 'jsonRe
 
 const resourceNavEntries: NavEntry[] = [
   {
-    id: 'optimize-overview', icon: Zap, label: 'Optimize', shortcut: '⌘5',
+    id: 'optimize-overview', icon: Zap, label: 'Optimize', shortcut: shortcutLabel('optimize-overview'),
     children: OPTIMIZE_FEATURES.map((key) => ({
       id: FEATURES[key].viewId as View,
       icon: FEATURES[key].icon,
@@ -144,11 +144,11 @@ const resourceNavEntries: NavEntry[] = [
   },
 ]
 
-const dashboardNavItem: NavItem = { id: 'dashboard', icon: LayoutDashboard, label: 'Dashboard', shortcut: '⌘1' }
+const dashboardNavItem: NavItem = { id: 'dashboard', icon: LayoutDashboard, label: 'Dashboard', shortcut: shortcutLabel('dashboard') }
 
 const bottomNavItems: NavItem[] = [
   ...(import.meta.env.DEV ? [{ id: 'debug' as View, icon: Bug, label: 'Debug' }] : []),
-  { id: 'settings', icon: Settings, label: 'Settings', shortcut: '⌘6' },
+  { id: 'settings', icon: Settings, label: 'Settings', shortcut: shortcutLabel('settings') },
 ]
 
 export function Sidebar({ activeView, activeSubTab, onViewChange, inDrawer = false, dynamicGroups }: SidebarProps) {
@@ -322,31 +322,10 @@ export function Sidebar({ activeView, activeSubTab, onViewChange, inDrawer = fal
   React.useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey) {
-        switch (e.key) {
-          case '1':
-            e.preventDefault()
-            onViewChange('dashboard')
-            break
-          case '2':
-            e.preventDefault()
-            onViewChange('clients')
-            break
-          case '3':
-            e.preventDefault()
-            onViewChange('resources')
-            break
-          case '4':
-            e.preventDefault()
-            onViewChange('mcp-servers')
-            break
-          case '5':
-            e.preventDefault()
-            onViewChange('optimize-overview')
-            break
-          case '6':
-            e.preventDefault()
-            onViewChange('settings')
-            break
+        const view = viewForKey(e.key)
+        if (view) {
+          e.preventDefault()
+          onViewChange(view)
         }
       }
     }
@@ -384,45 +363,23 @@ export function Sidebar({ activeView, activeSubTab, onViewChange, inDrawer = fal
       setCollapsibleOpen(prev => ({ ...prev, [group.id]: !prev[group.id] }))
     }
 
-    const parentButton = (
-      <div
-        role="button"
-        tabIndex={0}
-        className={cn(
-          "flex items-center rounded-md transition-colors h-8 w-full gap-2 whitespace-nowrap px-2 cursor-pointer",
-          isGroupActive
-            ? "bg-accent text-accent-foreground"
-            : hasActiveChild
-              ? "text-accent-foreground"
-              : "text-muted-foreground hover:bg-accent hover:text-accent-foreground"
-        )}
-        onClick={() => {
+    const parentRow = (
+      <NavGroupRow
+        icon={Icon}
+        label={group.label}
+        active={isGroupActive}
+        childActive={hasActiveChild}
+        open={isOpen}
+        onActivate={() => {
           if (isGroupActive) {
             toggleOpen()
           } else {
             onViewChange(group.id)
-            if (!isOpen) {
-              setCollapsibleOpen(prev => ({ ...prev, [group.id]: true }))
-            }
+            setCollapsibleOpen(prev => ({ ...prev, [group.id]: true }))
           }
         }}
-        onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onViewChange(group.id) } }}
-      >
-        <Icon className="h-4 w-4 shrink-0" />
-        <span className="truncate text-left text-sm flex-1">{group.label}</span>
-        <button
-          className="shrink-0 p-0.5 rounded hover:bg-accent-foreground/10"
-          onClick={(e) => {
-            e.stopPropagation()
-            toggleOpen()
-          }}
-        >
-          {isOpen
-            ? <ChevronDown className="h-3 w-3" />
-            : <ChevronRight className="h-3 w-3" />
-          }
-        </button>
-      </div>
+        onToggle={toggleOpen}
+      />
     )
 
     if (!expanded) {
@@ -459,7 +416,7 @@ export function Sidebar({ activeView, activeSubTab, onViewChange, inDrawer = fal
     const parentContent = group.shortcut ? (
       <Tooltip>
         <TooltipTrigger asChild>
-          {parentButton}
+          {parentRow}
         </TooltipTrigger>
         <TooltipContent side="right" sideOffset={8}>
           <kbd className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
@@ -467,7 +424,7 @@ export function Sidebar({ activeView, activeSubTab, onViewChange, inDrawer = fal
           </kbd>
         </TooltipContent>
       </Tooltip>
-    ) : parentButton
+    ) : parentRow
 
     return (
       <div key={group.id}>
@@ -540,10 +497,10 @@ export function Sidebar({ activeView, activeSubTab, onViewChange, inDrawer = fal
     groupId: View,
     GroupIcon: React.ElementType,
     label: string,
-    shortcut: string,
     children: NavDynamicChild[],
     staticPrefixItems?: NavStaticChild[],
   ) => {
+    const shortcut = shortcutLabel(groupId)
     const isOpen = collapsibleOpen[groupId] ?? false
     const activeChildSubTab = (() => {
       if (activeView !== groupId || !activeSubTab) return null
@@ -594,54 +551,31 @@ export function Sidebar({ activeView, activeSubTab, onViewChange, inDrawer = fal
       )
     }
 
-    const parentButton = (
-      <div
-        role="button"
-        tabIndex={0}
-        className={cn(
-          "flex items-center rounded-md transition-colors h-8 w-full gap-2 whitespace-nowrap px-2 cursor-pointer",
-          isGroupActive
-            ? "bg-accent text-accent-foreground"
-            : hasActiveChild
-              ? "text-accent-foreground"
-              : "text-muted-foreground hover:bg-accent hover:text-accent-foreground"
-        )}
-        onClick={() => {
+    const parentRow = (
+      <NavGroupRow
+        icon={GroupIcon}
+        label={label}
+        active={isGroupActive}
+        childActive={hasActiveChild}
+        open={isOpen}
+        expandable={children.length > 0 || !!staticPrefixItems?.length}
+        onActivate={() => {
           if (isGroupActive) {
             toggleOpen()
           } else {
             onViewChange(groupId)
-            if (!isOpen) {
-              setCollapsibleOpen(prev => ({ ...prev, [groupId]: true }))
-            }
+            setCollapsibleOpen(prev => ({ ...prev, [groupId]: true }))
           }
         }}
-        onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onViewChange(groupId) } }}
-      >
-        <GroupIcon className="h-4 w-4 shrink-0" />
-        <span className="truncate text-left text-sm flex-1">{label}</span>
-        {(children.length > 0 || (staticPrefixItems && staticPrefixItems.length > 0)) && (
-          <button
-            className="shrink-0 p-0.5 rounded hover:bg-accent-foreground/10"
-            onClick={(e) => {
-              e.stopPropagation()
-              toggleOpen()
-            }}
-          >
-            {isOpen
-              ? <ChevronDown className="h-3 w-3" />
-              : <ChevronRight className="h-3 w-3" />
-            }
-          </button>
-        )}
-      </div>
+        onToggle={toggleOpen}
+      />
     )
 
     return (
       <div key={groupId}>
         <Tooltip>
           <TooltipTrigger asChild>
-            {parentButton}
+            {parentRow}
           </TooltipTrigger>
           <TooltipContent side="right" sideOffset={8}>
             <kbd className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
@@ -729,9 +663,9 @@ export function Sidebar({ activeView, activeSubTab, onViewChange, inDrawer = fal
           {renderNavItem(dashboardNavItem)}
 
           {/* Dynamic collapsible sections */}
-          {renderNavDynamicCollapsible('clients', Users, 'Clients', '⌘2', dynamicGroups?.clients ?? [])}
-          {renderNavDynamicCollapsible('resources', ProvidersIcon, 'LLMs', '⌘3', dynamicGroups?.providers ?? [])}
-          {renderNavDynamicCollapsible('mcp-servers', McpIcon, 'MCPs', '⌘4', dynamicGroups?.mcpServers ?? [], mcpStaticChildren.filter((item) => item.view !== 'coding-agents' || !serverOnPhone))}
+          {renderNavDynamicCollapsible('clients', Users, 'Clients', dynamicGroups?.clients ?? [])}
+          {renderNavDynamicCollapsible('resources', ProvidersIcon, 'LLMs', dynamicGroups?.providers ?? [])}
+          {renderNavDynamicCollapsible('mcp-servers', McpIcon, 'MCPs', dynamicGroups?.mcpServers ?? [], mcpStaticChildren.filter((item) => item.view !== 'coding-agents' || !serverOnPhone))}
 
           {/* Static resource items */}
           {resourceNavEntries.map(renderNavEntry)}

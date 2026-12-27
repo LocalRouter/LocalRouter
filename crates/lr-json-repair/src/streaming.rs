@@ -23,8 +23,10 @@ pub struct StreamingJsonRepairer {
     comma_pending: bool,
     pending_ws: String, // Whitespace after a pending comma
 
-    // Pre-JSON detection
+    // Pre-JSON detection: all text so far, returned unchanged if no JSON follows
     pre_buf: String,
+    /// Where the text after the last code fence begins in `pre_buf`
+    pre_start: usize,
     scanning_fence: bool,
 
     // Schema & options
@@ -153,6 +155,7 @@ impl StreamingJsonRepairer {
             comma_pending: false,
             pending_ws: String::new(),
             pre_buf: String::new(),
+            pre_start: 0,
             scanning_fence: false,
             schema,
             options,
@@ -177,6 +180,14 @@ impl StreamingJsonRepairer {
 
     /// Flush remaining buffered content and close open structures.
     pub fn finish(&mut self) -> String {
+        if self.phase == Phase::PreJson && !self.pre_buf.is_empty() {
+            // There is no JSON to repair, so nothing was changed.
+            self.phase = Phase::Done;
+            self.actions
+                .retain(|action| *action != RepairAction::StrippedMarkdownFences);
+            return std::mem::take(&mut self.pre_buf);
+        }
+
         let mut output = String::new();
 
         // Finish any in-progress token
@@ -243,19 +254,19 @@ impl StreamingJsonRepairer {
     // ── Pre-JSON detection ──────────────────────────────────────────
 
     fn handle_pre_json(&mut self, c: char, output: &mut String) {
+        self.pre_buf.push(c);
+
         if self.scanning_fence {
             // We found ``` - skip until newline (language tag line)
             if c == '\n' {
                 self.scanning_fence = false;
-                self.pre_buf.clear();
+                self.pre_start = self.pre_buf.len();
             }
             return;
         }
 
-        self.pre_buf.push(c);
-
         // Check for markdown fence
-        if self.pre_buf.ends_with("```") {
+        if self.pre_buf[self.pre_start..].ends_with("```") {
             self.scanning_fence = true;
             self.actions.push(RepairAction::StrippedMarkdownFences);
             return;
@@ -263,11 +274,11 @@ impl StreamingJsonRepairer {
 
         // Check for JSON start
         if c == '{' || c == '[' {
-            if self.pre_buf.len() > 1 {
+            if self.pre_buf.len() - self.pre_start > 1 {
                 self.actions.push(RepairAction::StrippedProse);
             }
             self.phase = Phase::Parsing;
-            self.pre_buf.clear(); // Free memory
+            self.pre_buf = String::new(); // Free memory
             self.handle_between(c, output);
         }
     }
@@ -537,9 +548,7 @@ impl StreamingJsonRepairer {
         if self.stack.last().is_none() {
             self.emit_pending_comma(output);
             // No frame - just emit the key
-            output.push('"');
-            output.push_str(&key);
-            output.push('"');
+            self.emit_string(&key, output);
             return;
         }
 
@@ -578,9 +587,7 @@ impl StreamingJsonRepairer {
         } else {
             self.emit_pending_comma(output);
             // Emit the key
-            output.push('"');
-            output.push_str(&key);
-            output.push('"');
+            self.emit_string(&key, output);
 
             let frame = self.stack.last_mut().unwrap();
             frame.value_schema = value_schema;
@@ -670,11 +677,44 @@ impl StreamingJsonRepairer {
             }
         }
 
-        // Emit as string (buffer content is already JSON-escaped)
-        output.push('"');
-        output.push_str(&s);
-        output.push('"');
+        self.emit_string(&s, output);
         self.mark_value_complete();
+    }
+
+    /// Emit a string as the model wrote it between its quotes: escaped,
+    /// except for line breaks and other control characters.
+    fn emit_string(&mut self, s: &str, output: &mut String) {
+        let mut repaired = false;
+        let mut escaped = false;
+        output.push('"');
+        for c in s.chars() {
+            if c < ' ' {
+                repaired = true;
+                // The backslash of a line continuation is there already.
+                if !escaped {
+                    output.push('\\');
+                }
+                match c {
+                    '\n' => output.push('n'),
+                    '\r' => output.push('r'),
+                    '\t' => output.push('t'),
+                    _ => output.push_str(&format!("u{:04x}", c as u32)),
+                }
+                escaped = false;
+            } else {
+                output.push(c);
+                escaped = c == '\\' && !escaped;
+            }
+        }
+        if escaped {
+            // Cut off after a backslash, which would escape the closing quote.
+            output.pop();
+            repaired = true;
+        }
+        output.push('"');
+        if repaired {
+            self.actions.push(RepairAction::SyntaxRepaired);
+        }
     }
 
     // ── Number handling ─────────────────────────────────────────────

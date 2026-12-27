@@ -29,15 +29,31 @@ pub enum PublicResponseFunctionTool {
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         description: Option<String>,
+        #[serde(default = "crate::types::empty_parameters")]
         parameters: Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         strict: Option<bool>,
+    },
+}
+/// A tool with free-form text input, for providers that speak the Responses
+/// API; `format` is an optional grammar for that input.
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+#[serde(tag = "type")]
+pub enum PublicResponseCustomTool {
+    #[serde(rename = "custom")]
+    Custom {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        format: Option<Value>,
     },
 }
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
 #[serde(untagged)]
 pub enum PublicResponseTool {
     Function(PublicResponseFunctionTool),
+    Custom(PublicResponseCustomTool),
     Server(ServerToolDefinition),
 }
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
@@ -74,6 +90,11 @@ pub fn normalize_ingress(value: &mut Value, path: &str) -> AppResult<()> {
     if value.get("stop_server_tools_when").is_some() || value.get("web_search").is_some() {
         return Err(invalid("Use typed search/fetch tools and verified max_tool_calls; this shorthand or stop-condition mapping is not supported"));
     }
+    let path = path.strip_prefix("/v1").unwrap_or(path);
+    // Custom tools are part of the Responses API; they are the client's own,
+    // like functions.
+    let is_client_tool =
+        |kind: &str| kind == "function" || (kind == "custom" && path == "/responses");
     let definitions = value.get("tools").and_then(Value::as_array);
     let Some(definitions) = definitions else {
         if value.get("max_tool_calls").is_some() {
@@ -90,7 +111,7 @@ pub fn normalize_ingress(value: &mut Value, path: &str) -> AppResult<()> {
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or("function");
-        if kind == "function" {
+        if is_client_tool(kind) {
             functions.push(definition.clone());
             continue;
         }
@@ -109,10 +130,7 @@ pub fn normalize_ingress(value: &mut Value, path: &str) -> AppResult<()> {
         }
         return Ok(());
     }
-    if !matches!(
-        path.strip_prefix("/v1").unwrap_or(path),
-        "/chat/completions" | "/responses"
-    ) {
+    if !matches!(path, "/chat/completions" | "/responses") {
         return Err(invalid(
             "Server tools currently support Chat Completions and Responses only",
         ));
@@ -143,7 +161,7 @@ pub fn normalize_ingress(value: &mut Value, path: &str) -> AppResult<()> {
                 return Err(invalid("Invalid tool choice"));
             }
         } else if let Some(kind) = choice.get("type").and_then(Value::as_str) {
-            if kind != "function" {
+            if !is_client_tool(kind) {
                 if choice.as_object().is_none_or(|object| object.len() != 1) {
                     return Err(invalid("Unsupported forced server-tool choice options"));
                 }
@@ -252,6 +270,38 @@ mod tests {
         assert_eq!(public["tools"], original["tools"]);
         assert_eq!(public["max_tool_calls"], 3);
         assert!(public["extensions"].get(INGRESS_EXTENSION).is_none());
+    }
+    #[test]
+    fn custom_tools_stay_client_tools_on_responses_only() {
+        let custom = json!({"type":"custom","name":"apply_patch","format":{"type":"text"}});
+        let mut plain =
+            json!({"tools":[custom],"tool_choice":{"type":"custom","name":"apply_patch"}});
+        let original = plain.clone();
+        normalize_ingress(&mut plain, "/v1/responses").unwrap();
+        assert_eq!(plain, original);
+        assert!(normalize_ingress(&mut plain, "/v1/chat/completions").is_err());
+
+        let mut mixed = json!({"tools":[custom,{"type":"web_search"}],"tool_choice":{"type":"custom","name":"apply_patch"}});
+        normalize_ingress(&mut mixed, "/responses").unwrap();
+        assert_eq!(mixed["tools"], json!([custom]));
+        assert_eq!(mixed["tool_choice"]["name"], "apply_patch");
+        assert!(mixed["extensions"][INGRESS_EXTENSION]["forced_type"].is_null());
+    }
+    #[test]
+    fn a_function_without_parameters_takes_none() {
+        let mut value = json!({"model":"m","messages":[],"tools":[
+            {"type":"function","function":{"name":"absent"}},
+            {"type":"function","function":{"name":"null","parameters":null}}
+        ]});
+        normalize_ingress(&mut value, "/v1/chat/completions").unwrap();
+        let request: crate::types::ChatCompletionRequest = serde_json::from_value(value).unwrap();
+        let tools = serde_json::to_value(request.tools).unwrap();
+        for tool in tools.as_array().unwrap() {
+            assert_eq!(
+                tool["function"]["parameters"],
+                json!({"type":"object","properties":{}})
+            );
+        }
     }
     #[test]
     fn private_context_and_unverified_controls_never_bypass_public_validation() {

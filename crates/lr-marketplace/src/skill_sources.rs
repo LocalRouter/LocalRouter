@@ -1,11 +1,14 @@
 //! Skill sources client
 //!
-//! Browses GitHub repos via Contents API to discover skills.
-//! Downloads skill files via raw.githubusercontent.com URLs.
+//! Lists a GitHub repository with one git trees request, which names every
+//! file of every skill in it (a few requests, if the repository is too large
+//! for that). Reads the files via raw.githubusercontent.com.
 
 use crate::types::{
-    tokenize_name, MarketplaceCache, MarketplaceError, SkillFileInfo, SkillListing,
+    tokenize_name, MarketplaceCache, MarketplaceError, SkillFileInfo, SkillFilePreview,
+    SkillListing,
 };
+use futures::StreamExt;
 use lr_config::MarketplaceSkillSource;
 use parking_lot::RwLock;
 use serde::Deserialize;
@@ -23,6 +26,8 @@ type SkillMemoryCache = HashMap<String, (Instant, Vec<SkillListing>)>;
 const MAX_SKILL_FILE_BYTES: usize = 16 * 1024 * 1024;
 /// Most bytes one skill install may download in total.
 const MAX_SKILL_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
+/// Most bytes of a skill file that a preview shows.
+const MAX_SKILL_PREVIEW_BYTES: usize = 256 * 1024;
 /// Most files one skill may list besides `SKILL.md`. Each is a separate
 /// request, so this also bounds the requests one install can make.
 const MAX_SKILL_FILES: usize = 1000;
@@ -33,20 +38,34 @@ const MAX_SKILL_PATH_BYTES: usize = 1024;
 /// Longest single path component, in bytes (the limit of common filesystems).
 const MAX_SKILL_COMPONENT_BYTES: usize = 255;
 
+/// `SKILL.md` files of a source read at the same time. A source can have
+/// thousands of skills.
+const CONCURRENT_READS: usize = 8;
+
+const GITHUB_API: &str = "https://api.github.com";
+const GITHUB_RAW: &str = "https://raw.githubusercontent.com";
+
 /// Skill sources client
 pub struct SkillSourcesClient {
     http_client: reqwest::Client,
+    /// Where the GitHub API answers
+    api_base: String,
+    /// Where the files of GitHub repositories are read
+    raw_base: String,
     sources: Arc<RwLock<Vec<MarketplaceSkillSource>>>,
     /// In-memory cache for current session: source_url -> (timestamp, listings)
     memory_cache: Arc<RwLock<SkillMemoryCache>>,
 }
 
 impl SkillSourcesClient {
-    /// A client that never routes loopback test servers through a proxy.
+    /// A client that asks the test server at `base` instead of GitHub, and
+    /// never through a proxy.
     #[cfg(test)]
-    pub(crate) fn for_tests() -> Self {
+    pub(crate) fn for_tests(base: &str) -> Self {
         Self {
             http_client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            api_base: base.to_string(),
+            raw_base: format!("{base}/raw"),
             ..Default::default()
         }
     }
@@ -59,6 +78,8 @@ impl SkillSourcesClient {
                 .user_agent("LocalRouter/1.0")
                 .build()
                 .expect("Failed to create HTTP client"),
+            api_base: GITHUB_API.to_string(),
+            raw_base: GITHUB_RAW.to_string(),
             sources: Arc::new(RwLock::new(sources)),
             memory_cache: Arc::new(RwLock::new(HashMap::new())),
         }
@@ -79,6 +100,7 @@ impl SkillSourcesClient {
     ) -> Result<Vec<SkillListing>, MarketplaceError> {
         let sources = self.sources.read().clone();
         let mut all_skills = Vec::new();
+        let mut failure = None;
 
         for source in &sources {
             // Skip if source filter doesn't match
@@ -90,14 +112,16 @@ impl SkillSourcesClient {
 
             // Fetch skills from this source
             match self.fetch_skills_from_source(source).await {
-                Ok(skills) => {
-                    all_skills.extend(skills);
+                Ok(fetched) => {
+                    all_skills.extend(fetched.skills);
                 }
                 Err(e) => {
                     warn!("Failed to fetch skills from {}: {}", source.label, e);
+                    failure = Some(e);
                 }
             }
         }
+        Self::check_any_source_answered(&all_skills, failure)?;
 
         // Filter by query if provided
         Self::filter_skills(&mut all_skills, query);
@@ -118,6 +142,7 @@ impl SkillSourcesClient {
     {
         let sources = self.sources.read().clone();
         let mut all_skills = Vec::new();
+        let mut failure = None;
 
         for source in &sources {
             // Skip if source filter doesn't match
@@ -141,20 +166,23 @@ impl SkillSourcesClient {
 
             // Fetch skills from this source
             match self.fetch_skills_from_source(source).await {
-                Ok(skills) => {
-                    // Cache the results
-                    {
-                        let mut cache_guard = cache.write();
-                        cache_guard.cache_skills(cache_key, skills.clone());
+                Ok(fetched) => {
+                    if fetched.complete {
+                        {
+                            let mut cache_guard = cache.write();
+                            cache_guard.cache_skills(cache_key, fetched.skills.clone());
+                        }
+                        save_cache();
                     }
-                    save_cache();
-                    all_skills.extend(skills);
+                    all_skills.extend(fetched.skills);
                 }
                 Err(e) => {
                     warn!("Failed to fetch skills from {}: {}", source.label, e);
+                    failure = Some(e);
                 }
             }
         }
+        Self::check_any_source_answered(&all_skills, failure)?;
 
         // Filter by query if provided
         Self::filter_skills(&mut all_skills, query);
@@ -175,6 +203,7 @@ impl SkillSourcesClient {
     {
         let sources = self.sources.read().clone();
         let mut all_skills = Vec::new();
+        let mut failure = None;
 
         for source in &sources {
             // Skip if source filter doesn't match
@@ -188,25 +217,40 @@ impl SkillSourcesClient {
 
             // Fetch skills from this source
             match self.fetch_skills_from_source(source).await {
-                Ok(skills) => {
-                    // Cache the results
-                    {
-                        let mut cache_guard = cache.write();
-                        cache_guard.cache_skills(cache_key, skills.clone());
+                Ok(fetched) => {
+                    if fetched.complete {
+                        {
+                            let mut cache_guard = cache.write();
+                            cache_guard.cache_skills(cache_key, fetched.skills.clone());
+                        }
+                        save_cache();
                     }
-                    save_cache();
-                    all_skills.extend(skills);
+                    all_skills.extend(fetched.skills);
                 }
                 Err(e) => {
                     warn!("Failed to fetch skills from {}: {}", source.label, e);
+                    failure = Some(e);
                 }
             }
         }
+        Self::check_any_source_answered(&all_skills, failure)?;
 
         // Filter by query if provided
         Self::filter_skills(&mut all_skills, query);
 
         Ok(all_skills)
+    }
+
+    /// A failed source is left out of the results of the others. When there are
+    /// no others, its error is the answer rather than "no skills".
+    fn check_any_source_answered(
+        skills: &[SkillListing],
+        failure: Option<MarketplaceError>,
+    ) -> Result<(), MarketplaceError> {
+        match failure {
+            Some(e) if skills.is_empty() => Err(e),
+            _ => Ok(()),
+        }
     }
 
     /// Filter skills by query
@@ -230,110 +274,100 @@ impl SkillSourcesClient {
     async fn fetch_skills_from_source(
         &self,
         source: &MarketplaceSkillSource,
-    ) -> Result<Vec<SkillListing>, MarketplaceError> {
-        let (owner, repo) = parse_github_url(&source.repo_url)?;
-
+    ) -> Result<FetchedSkills, MarketplaceError> {
         info!(
-            "Fetching skills from {}/{} (path: {}, branch: {})",
-            owner, repo, source.path, source.branch
+            "Fetching skills from {} (path: {}, branch: {})",
+            source.repo_url, source.path, source.branch
         );
-
-        // Get directory listing via GitHub Contents API
-        let contents_url = format!(
-            "https://api.github.com/repos/{}/{}/contents/{}?ref={}",
-            owner,
-            repo,
-            urlencoding::encode(&source.path),
-            source.branch
-        );
-
-        debug!("Fetching contents: {}", contents_url);
-
-        let response = self
-            .http_client
-            .get(&contents_url)
-            .header("Accept", "application/vnd.github.v3+json")
-            .send()
+        let root = source.path.trim_matches('/');
+        let tree = self
+            .fetch_tree(&source.repo_url, &source.branch, root)
             .await?;
 
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
+        if tree.files_below(root).next().is_none() {
             return Err(MarketplaceError::SkillSourceError(format!(
-                "GitHub API returned {}: {}",
-                status, body
+                "{} has no folder '{}'",
+                source.repo_url, source.path
             )));
         }
 
-        let contents: Vec<GitHubContent> = response.json().await?;
+        // Every folder directly below the source's path that has a SKILL.md.
+        let skill_dirs = tree.files_below(root).filter_map(|path| {
+            let dir = path.strip_suffix("/SKILL.md")?;
+            (!dir.contains('/')).then_some(dir)
+        });
 
-        // Filter to directories only (skills are in subdirectories)
-        let skill_dirs: Vec<_> = contents
-            .iter()
-            .filter(|c| c.content_type == "dir")
+        let mut fetched = FetchedSkills {
+            skills: Vec::new(),
+            complete: true,
+        };
+        let reads: Vec<_> = skill_dirs
+            .map(|dir| {
+                let read = self.fetch_skill(source, &tree, root, dir);
+                async move { (dir, read.await) }
+            })
             .collect();
-
-        let mut skills = Vec::new();
-
-        for dir in skill_dirs {
-            // Check if this directory has a SKILL.md
-            match self
-                .fetch_skill_from_dir(source, &owner, &repo, &dir.name)
-                .await
-            {
-                Ok(skill) => skills.push(skill),
+        let mut reads = futures::stream::iter(reads).buffered(CONCURRENT_READS);
+        while let Some((skill_dir, skill)) = reads.next().await {
+            match skill {
+                Ok(skill) => fetched.skills.push(skill),
+                Err(MarketplaceError::ParseError(e)) => {
+                    debug!(
+                        "Directory {} doesn't appear to be a skill: {}",
+                        skill_dir, e
+                    );
+                }
                 Err(e) => {
-                    debug!("Directory {} doesn't appear to be a skill: {}", dir.name, e);
+                    warn!("Failed to read {}/SKILL.md: {}", skill_dir, e);
+                    fetched.complete = false;
                 }
             }
         }
 
-        info!("Found {} skills from {}", skills.len(), source.label);
+        info!(
+            "Found {} skills from {}",
+            fetched.skills.len(),
+            source.label
+        );
 
-        Ok(skills)
+        Ok(fetched)
     }
 
-    /// Fetch a single skill from a directory
-    async fn fetch_skill_from_dir(
+    /// Fetch the listing of one skill folder of a repository
+    async fn fetch_skill(
         &self,
         source: &MarketplaceSkillSource,
-        owner: &str,
-        repo: &str,
+        tree: &RepositoryTree,
+        root: &str,
         skill_dir: &str,
     ) -> Result<SkillListing, MarketplaceError> {
-        let skill_path = if source.path.is_empty() {
+        let skill_path = if root.is_empty() {
             skill_dir.to_string()
         } else {
-            format!("{}/{}", source.path, skill_dir)
+            format!("{root}/{skill_dir}")
         };
-
-        // Try to fetch SKILL.md
+        let (owner, repo) = parse_github_url(&source.repo_url)?;
         let skill_md_url = format!(
-            "https://raw.githubusercontent.com/{}/{}/{}/{}/SKILL.md",
-            owner, repo, source.branch, skill_path
+            "{}/{}/{}/{}/{}/SKILL.md",
+            self.raw_base,
+            owner,
+            repo,
+            encode_path(&source.branch),
+            encode_path(&skill_path)
         );
 
         debug!("Fetching SKILL.md from {}", skill_md_url);
 
-        let response = self.http_client.get(&skill_md_url).send().await?;
-
-        if !response.status().is_success() {
-            return Err(MarketplaceError::SkillSourceError(format!(
-                "No SKILL.md found in {}",
-                skill_dir
-            )));
-        }
-
-        let skill_md_content = response.text().await?;
-
-        // Parse SKILL.md frontmatter
+        let skill_md_content = self
+            .http_client
+            .get(&skill_md_url)
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
         let metadata = parse_skill_frontmatter(&skill_md_content)?;
-
-        // Check for multi-file skill (scripts/, references/, etc.)
-        let (is_multi_file, files) = self
-            .check_skill_files(source, owner, repo, &skill_path)
-            .await
-            .unwrap_or((false, vec![]));
+        let files = skill_files(tree, &skill_path, &skill_md_url)?;
 
         Ok(SkillListing {
             name: metadata.name.unwrap_or_else(|| skill_dir.to_string()),
@@ -347,134 +381,150 @@ impl SkillSourcesClient {
             source_path: skill_path,
             source_branch: source.branch.clone(),
             skill_md_url,
-            is_multi_file,
+            is_multi_file: files.len() > 1 || files.iter().any(|file| file.path.contains('/')),
             files,
         })
     }
 
-    /// Check for additional files in skill directory
-    async fn check_skill_files(
+    /// List every file below `folder` of a repository's branch, by its path
+    /// from the root of the repository.
+    ///
+    /// Fails rather than returning a list that may lack files: GitHub allows
+    /// 60 requests an hour without a login, and cuts very large lists short.
+    async fn fetch_tree(
         &self,
-        source: &MarketplaceSkillSource,
-        owner: &str,
-        repo: &str,
-        skill_path: &str,
-    ) -> Result<(bool, Vec<SkillFileInfo>), MarketplaceError> {
-        let contents_url = format!(
-            "https://api.github.com/repos/{}/{}/contents/{}?ref={}",
-            owner,
-            repo,
-            urlencoding::encode(skill_path),
-            source.branch
-        );
-
-        let response = self
-            .http_client
-            .get(&contents_url)
-            .header("Accept", "application/vnd.github.v3+json")
-            .send()
-            .await?;
-
-        if !response.status().is_success() {
-            return Ok((false, vec![]));
+        repo_url: &str,
+        branch: &str,
+        folder: &str,
+    ) -> Result<RepositoryTree, MarketplaceError> {
+        let (owner, repo) = parse_github_url(repo_url)?;
+        let repo = format!("{owner}/{repo}");
+        let tree = self.request_tree(&repo, branch, true).await?;
+        if !tree.truncated {
+            return Ok(tree);
         }
 
-        let contents: Vec<GitHubContent> = response.json().await?;
-
-        let mut files = Vec::new();
-        let mut has_subdirs = false;
-
-        for item in &contents {
-            if item.content_type == "file" && item.name != "SKILL.md" {
-                if let Some(ref download_url) = item.download_url {
-                    files.push(SkillFileInfo {
-                        path: item.name.clone(),
-                        url: download_url.clone(),
-                    });
+        // The list of the folder alone may still be short enough.
+        let too_many = || {
+            MarketplaceError::SkillSourceError(format!(
+                "{repo} has too many files for GitHub to list them all"
+            ))
+        };
+        let folders: Vec<&str> = folder.split('/').filter(|name| !name.is_empty()).collect();
+        let mut sha = branch.to_string();
+        for name in &folders {
+            let level = self.request_tree(&repo, &sha, false).await?;
+            let entry = level
+                .tree
+                .into_iter()
+                .find(|entry| entry.entry_type == "tree" && entry.path == *name);
+            sha = match entry {
+                Some(entry) => entry.sha,
+                None if level.truncated => return Err(too_many()),
+                None => {
+                    return Err(MarketplaceError::SkillSourceError(format!(
+                        "{repo_url} has no folder '{folder}'"
+                    )))
                 }
-            } else if item.content_type == "dir" {
-                has_subdirs = true;
-                // Get files from subdirectory (one level only)
-                let subdir_files = self
-                    .get_files_from_subdir(source, owner, repo, skill_path, &item.name)
-                    .await
-                    .unwrap_or_default();
-                files.extend(subdir_files);
-            }
+            };
         }
-
-        Ok((has_subdirs || files.len() > 1, files))
+        if folders.is_empty() {
+            return Err(too_many());
+        }
+        let mut tree = self.request_tree(&repo, &sha, true).await?;
+        if tree.truncated {
+            return Err(too_many());
+        }
+        let parent = folders.join("/");
+        for entry in &mut tree.tree {
+            entry.path = format!("{parent}/{}", entry.path);
+        }
+        Ok(tree)
     }
 
-    /// Get files from a subdirectory (non-recursive, one level deep only)
-    async fn get_files_from_subdir(
+    /// Ask GitHub for a git tree by branch or hash, optionally with everything
+    /// below it.
+    async fn request_tree(
         &self,
-        source: &MarketplaceSkillSource,
-        owner: &str,
         repo: &str,
-        skill_path: &str,
-        subdir: &str,
-    ) -> Result<Vec<SkillFileInfo>, MarketplaceError> {
-        let subdir_path = format!("{}/{}", skill_path, subdir);
-        let contents_url = format!(
-            "https://api.github.com/repos/{}/{}/contents/{}?ref={}",
-            owner,
-            repo,
-            urlencoding::encode(&subdir_path),
-            source.branch
+        tree: &str,
+        recursive: bool,
+    ) -> Result<RepositoryTree, MarketplaceError> {
+        let url = format!(
+            "{}/repos/{repo}/git/trees/{}{}",
+            self.api_base,
+            urlencoding::encode(tree),
+            if recursive { "?recursive=1" } else { "" }
         );
+        debug!("Listing files: {}", url);
 
         let response = self
             .http_client
-            .get(&contents_url)
-            .header("Accept", "application/vnd.github.v3+json")
+            .get(&url)
+            .header("Accept", "application/vnd.github+json")
             .send()
             .await?;
-
-        if !response.status().is_success() {
-            return Ok(vec![]);
+        let status = response.status();
+        if matches!(status.as_u16(), 403 | 429) {
+            return Err(MarketplaceError::SkillSourceError(format!(
+                "GitHub refused to list the files of {repo} ({status}). Its limit of \
+                 requests per hour is probably used up; try again later"
+            )));
         }
-
-        let contents: Vec<GitHubContent> = response.json().await?;
-
-        let mut files = Vec::new();
-
-        for item in &contents {
-            if item.content_type == "file" {
-                if let Some(ref download_url) = item.download_url {
-                    files.push(SkillFileInfo {
-                        path: format!("{}/{}", subdir, item.name),
-                        url: download_url.clone(),
-                    });
-                }
-            }
-            // Don't recurse into nested directories to avoid infinite recursion
-            // Skills typically only have one level of subdirectories (scripts/, references/, etc.)
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(MarketplaceError::SkillSourceError(format!(
+                "GitHub API returned {}: {}",
+                status, body
+            )));
         }
-
-        Ok(files)
+        Ok(response.json().await?)
     }
 
     /// Download a skill's files to a directory
+    ///
+    /// The files are listed anew, so the skill arrives with all it has now,
+    /// whatever `listing.files` said when it was cached.
     ///
     /// On failure the directory holds whatever was written so far; callers
     /// pass a staging directory and discard it (see `crate::staging`).
     pub async fn download_skill(
         &self,
         listing: &SkillListing,
-        target_dir: &std::path::Path,
+        target_dir: &Path,
+    ) -> Result<(), MarketplaceError> {
+        let tree = self
+            .fetch_tree(
+                &listing.source_repo,
+                &listing.source_branch,
+                &listing.source_path,
+            )
+            .await?;
+        let files = skill_files(&tree, &listing.source_path, &listing.skill_md_url)?;
+        self.download_files(&listing.skill_md_url, &files, target_dir)
+            .await?;
+        info!("Downloaded skill '{}' to {:?}", listing.name, target_dir);
+        Ok(())
+    }
+
+    /// Download `SKILL.md` and `files` to a directory
+    async fn download_files(
+        &self,
+        skill_md_url: &str,
+        files: &[SkillFileInfo],
+        target_dir: &Path,
     ) -> Result<(), MarketplaceError> {
         // Reject the entire manifest before any filesystem or network side effects.
-        if listing.files.len() > MAX_SKILL_FILES {
+        if files.len() > MAX_SKILL_FILES {
             return Err(MarketplaceError::InstallError(format!(
                 "The skill lists {} files; the limit is {MAX_SKILL_FILES}",
-                listing.files.len()
+                files.len()
             )));
         }
         // Compared without regard to letter case, so the skill installs to the
         // same tree on case-sensitive and case-insensitive filesystems.
         let mut seen = std::collections::HashSet::new();
-        for file in &listing.files {
+        for file in files {
             validate_skill_file_path(&file.path)?;
             if !seen.insert(file.path.to_lowercase()) {
                 return Err(MarketplaceError::InstallError(format!(
@@ -502,7 +552,7 @@ impl SkillSourcesClient {
         let mut remaining_bytes = MAX_SKILL_DOWNLOAD_BYTES;
         let skill_md_path = prepare_skill_file_path(target_dir, "SKILL.md")?;
         let skill_md = self
-            .download_file(&listing.skill_md_url, &mut remaining_bytes)
+            .download_file(skill_md_url, &mut remaining_bytes)
             .await?;
 
         std::fs::write(skill_md_path, skill_md).map_err(|e| {
@@ -510,7 +560,7 @@ impl SkillSourcesClient {
         })?;
 
         // Download additional files
-        for file in &listing.files {
+        for file in files {
             let file_path = prepare_skill_file_path(target_dir, &file.path)?;
             let content = self.download_file(&file.url, &mut remaining_bytes).await?;
 
@@ -519,9 +569,50 @@ impl SkillSourcesClient {
             })?;
         }
 
-        info!("Downloaded skill '{}' to {:?}", listing.name, target_dir);
-
         Ok(())
+    }
+
+    /// The start of one file of a skill, named by its path in the listing:
+    /// the listing alone decides which addresses are fetched.
+    pub async fn preview_file(
+        &self,
+        listing: &SkillListing,
+        path: &str,
+    ) -> Result<SkillFilePreview, MarketplaceError> {
+        let url = if path == "SKILL.md" {
+            &listing.skill_md_url
+        } else {
+            &listing
+                .files
+                .iter()
+                .find(|file| file.path == path)
+                .ok_or_else(|| {
+                    MarketplaceError::SkillSourceError(format!(
+                        "The skill '{}' has no file '{path}'",
+                        listing.name
+                    ))
+                })?
+                .url
+        };
+        let mut response = self.http_client.get(url).send().await?.error_for_status()?;
+        let mut bytes = Vec::new();
+        while bytes.len() <= MAX_SKILL_PREVIEW_BYTES {
+            let Some(chunk) = response.chunk().await? else {
+                break;
+            };
+            bytes.extend_from_slice(&chunk);
+        }
+        let truncated = bytes.len() > MAX_SKILL_PREVIEW_BYTES;
+        bytes.truncate(MAX_SKILL_PREVIEW_BYTES);
+        if bytes.contains(&0) {
+            return Err(MarketplaceError::SkillSourceError(format!(
+                "'{path}' is not a text file"
+            )));
+        }
+        Ok(SkillFilePreview {
+            content: String::from_utf8_lossy(&bytes).into_owned(),
+            truncated,
+        })
     }
 
     async fn download_file(
@@ -648,6 +739,8 @@ impl Clone for SkillSourcesClient {
     fn clone(&self) -> Self {
         Self {
             http_client: self.http_client.clone(),
+            api_base: self.api_base.clone(),
+            raw_base: self.raw_base.clone(),
             sources: self.sources.clone(),
             memory_cache: self.memory_cache.clone(),
         }
@@ -660,14 +753,86 @@ impl Default for SkillSourcesClient {
     }
 }
 
-/// GitHub Contents API response item
+/// The skills of one source
+struct FetchedSkills {
+    skills: Vec<SkillListing>,
+    /// Whether every skill of the source could be read. Only then is the
+    /// result worth keeping.
+    complete: bool,
+}
+
+/// GitHub git trees API response
 #[derive(Debug, Deserialize)]
-struct GitHubContent {
-    name: String,
-    #[serde(rename = "type")]
-    content_type: String,
+struct RepositoryTree {
+    tree: Vec<TreeEntry>,
+    /// GitHub left out entries
     #[serde(default)]
-    download_url: Option<String>,
+    truncated: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct TreeEntry {
+    /// Path from the listed tree
+    path: String,
+    sha: String,
+    mode: String,
+    #[serde(rename = "type")]
+    entry_type: String,
+}
+
+/// Git's file mode of a symbolic link
+const SYMLINK_MODE: &str = "120000";
+
+impl RepositoryTree {
+    /// The files anywhere below a folder, by their path within it. Symbolic
+    /// links are left out: their content is only the name of another file.
+    fn files_below<'a>(&'a self, folder: &'a str) -> impl Iterator<Item = &'a str> {
+        self.tree
+            .iter()
+            .filter(|entry| entry.entry_type == "blob" && entry.mode != SYMLINK_MODE)
+            .filter_map(move |entry| {
+                if folder.is_empty() {
+                    return Some(entry.path.as_str());
+                }
+                entry.path.strip_prefix(folder)?.strip_prefix('/')
+            })
+    }
+}
+
+/// The files of a skill besides `SKILL.md`. They lie next to it, so their URLs
+/// follow from its URL.
+fn skill_files(
+    tree: &RepositoryTree,
+    skill_path: &str,
+    skill_md_url: &str,
+) -> Result<Vec<SkillFileInfo>, MarketplaceError> {
+    let gone = || {
+        MarketplaceError::SkillSourceError(format!(
+            "The repository has no skill at '{skill_path}' any more"
+        ))
+    };
+    let base = skill_md_url.strip_suffix("SKILL.md").ok_or_else(gone)?;
+    let (manifest, files): (Vec<_>, Vec<_>) = tree
+        .files_below(skill_path.trim_matches('/'))
+        .partition(|path| *path == "SKILL.md");
+    if manifest.is_empty() {
+        return Err(gone());
+    }
+    Ok(files
+        .into_iter()
+        .map(|path| SkillFileInfo {
+            path: path.to_string(),
+            url: format!("{base}{}", encode_path(path)),
+        })
+        .collect())
+}
+
+/// Percent-encode the segments of a path, keeping its slashes.
+fn encode_path(path: &str) -> String {
+    path.split('/')
+        .map(urlencoding::encode)
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Parsed SKILL.md frontmatter
@@ -757,19 +922,14 @@ fn parse_skill_frontmatter(content: &str) -> Result<SkillMetadata, MarketplaceEr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[tokio::test]
     async fn invalid_manifest_is_rejected_before_io() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("not-created");
         let client = SkillSourcesClient::default();
-        let mut listing: SkillListing = serde_json::from_value(serde_json::json!({
-            "name": "example", "source_id": "test", "source_label": "test",
-            "source_repo": "", "source_path": "", "source_branch": "main",
-            "skill_md_url": "not-a-valid-url", "is_multi_file": true,
-            "files": [{"path": "SKILL.md", "url": "not-a-valid-url"}]
-        }))
-        .unwrap();
         for path in [
             "SKILL.md",
             "skill.md",
@@ -778,8 +938,14 @@ mod tests {
             "../outside",
             "/outside",
         ] {
-            listing.files[0].path = path.to_string();
-            let error = client.download_skill(&listing, &target).await.unwrap_err();
+            let files = [SkillFileInfo {
+                path: path.to_string(),
+                url: "not-a-valid-url".to_string(),
+            }];
+            let error = client
+                .download_files("not-a-valid-url", &files, &target)
+                .await
+                .unwrap_err();
             assert!(
                 matches!(error, MarketplaceError::InstallError(_)),
                 "unexpected error for {path}: {error}"
@@ -793,16 +959,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("not-created");
         let client = SkillSourcesClient::default();
-        let listing = |paths: Vec<String>| -> SkillListing {
-            serde_json::from_value(serde_json::json!({
-                "name": "example", "source_id": "test", "source_label": "test",
-                "source_repo": "", "source_path": "", "source_branch": "main",
-                "skill_md_url": "not-a-valid-url", "is_multi_file": true,
-                "files": paths.iter().map(|path| serde_json::json!({
-                    "path": path, "url": "not-a-valid-url"
-                })).collect::<Vec<_>>()
-            }))
-            .unwrap()
+        let files = |paths: Vec<String>| -> Vec<SkillFileInfo> {
+            paths
+                .into_iter()
+                .map(|path| SkillFileInfo {
+                    path,
+                    url: "not-a-valid-url".to_string(),
+                })
+                .collect()
         };
         let cases = [
             (
@@ -829,12 +993,267 @@ mod tests {
         ];
         for (paths, expected) in cases {
             let error = client
-                .download_skill(&listing(paths), &target)
+                .download_files("not-a-valid-url", &files(paths), &target)
                 .await
                 .unwrap_err()
                 .to_string();
             assert!(error.contains(expected), "{error}");
             assert!(!target.exists(), "{expected}: created a directory");
+        }
+    }
+
+    const SKILL_MD: &str = "---\nname: example\ndescription: An example\n---\nBody\n";
+    const TREE_PATH: &str = "/repos/owner/repo/git/trees/main";
+
+    async fn answer(server: &MockServer, at: &str, response: ResponseTemplate) {
+        Mock::given(method("GET"))
+            .and(path(at))
+            .respond_with(response)
+            .mount(server)
+            .await;
+    }
+
+    /// A server that stands for GitHub, with a repository of the given entries
+    /// (path, type, mode) below `skills/`.
+    async fn github(entries: &[(&str, &str, &str)], truncated: bool) -> MockServer {
+        let server = MockServer::start().await;
+        let tree: Vec<_> = entries
+            .iter()
+            .map(|(path, kind, mode)| {
+                serde_json::json!({
+                    "path": format!("skills/{path}"), "type": kind, "mode": mode, "sha": "0"
+                })
+            })
+            .collect();
+        answer(
+            &server,
+            TREE_PATH,
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"tree": tree, "truncated": truncated})),
+        )
+        .await;
+        server
+    }
+
+    fn client_of(server: &MockServer) -> SkillSourcesClient {
+        let client = SkillSourcesClient::for_tests(&server.uri());
+        client.set_sources(vec![MarketplaceSkillSource {
+            repo_url: "https://github.com/owner/repo".to_string(),
+            branch: "main".to_string(),
+            path: "skills".to_string(),
+            label: "Test".to_string(),
+        }]);
+        client
+    }
+
+    const NESTED: &[(&str, &str, &str)] = &[
+        ("README.md", "blob", "100644"),
+        ("example", "tree", "040000"),
+        ("example/SKILL.md", "blob", "100644"),
+        ("example/link.md", "blob", "120000"),
+        ("example/module", "commit", "160000"),
+        ("example/scripts/lib/a b#1.py", "blob", "100755"),
+        ("example-two/notes.md", "blob", "100644"),
+        ("group/deep/SKILL.md", "blob", "100644"),
+    ];
+
+    #[tokio::test]
+    async fn a_skill_is_listed_and_installed_with_nested_files() {
+        let server = github(NESTED, false).await;
+        let raw = "/raw/owner/repo/main/skills/example";
+        answer(
+            &server,
+            &format!("{raw}/SKILL.md"),
+            ResponseTemplate::new(200).set_body_string(SKILL_MD),
+        )
+        .await;
+        answer(
+            &server,
+            &format!("{raw}/scripts/lib/a%20b%231.py"),
+            ResponseTemplate::new(200).set_body_string("print()"),
+        )
+        .await;
+        let client = client_of(&server);
+
+        let mut skills = client.search(None, None).await.unwrap();
+        assert_eq!(skills.len(), 1, "{skills:?}");
+        let mut skill = skills.remove(0);
+        assert_eq!(skill.source_path, "skills/example");
+        assert!(skill.is_multi_file);
+        let listed: Vec<_> = skill.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(listed, ["scripts/lib/a b#1.py"]);
+
+        // A listing without its files, as an earlier search may have left it.
+        skill.files.clear();
+        let dir = tempfile::tempdir().unwrap();
+        client.download_skill(&skill, dir.path()).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("scripts/lib/a b#1.py")).unwrap(),
+            "print()"
+        );
+        assert!(!dir.path().join("link.md").exists());
+    }
+
+    #[tokio::test]
+    async fn a_source_that_cannot_be_listed_is_an_error_and_not_cached() {
+        let refused = MockServer::start().await;
+        answer(&refused, TREE_PATH, ResponseTemplate::new(403)).await;
+        let truncated = github(NESTED, true).await;
+        for (server, expected) in [(&refused, "limit"), (&truncated, "too many files")] {
+            let client = client_of(server);
+            let cache = RwLock::new(MarketplaceCache::default());
+            for error in [
+                client.search_with_cache(None, None, &cache, || {}).await,
+                client.search_fresh(None, None, &cache, || {}).await,
+                client.search(None, None).await,
+            ] {
+                let error = error.unwrap_err().to_string();
+                assert!(error.contains(expected), "{error}");
+            }
+            assert!(cache.read().skills_cache.is_empty());
+        }
+    }
+
+    /// GitHub cuts the list of the whole repository short, but not the one of
+    /// the folder with the skills.
+    #[tokio::test]
+    async fn a_folder_of_a_repository_too_large_to_list_is_listed_alone() {
+        use wiremock::matchers::{query_param, query_param_is_missing};
+        let server = MockServer::start().await;
+        let trees = "/repos/owner/repo/git/trees";
+        let entry = |path: &str, kind: &str, sha: &str| {
+            let mode = if kind == "tree" { "040000" } else { "100644" };
+            serde_json::json!({"path": path, "type": kind, "mode": mode, "sha": sha})
+        };
+        let list = |entries: Vec<serde_json::Value>, truncated: bool| {
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"tree": entries, "truncated": truncated}))
+        };
+        for (tree, recursive, response) in [
+            ("main", true, list(vec![entry("a.txt", "blob", "a")], true)),
+            (
+                "main",
+                false,
+                list(
+                    vec![entry("skills", "blob", "x"), entry("skills", "tree", "s1")],
+                    false,
+                ),
+            ),
+            (
+                "s1",
+                true,
+                list(
+                    vec![
+                        entry("example/SKILL.md", "blob", "b"),
+                        entry("example/run.sh", "blob", "c"),
+                    ],
+                    false,
+                ),
+            ),
+            (
+                "s1",
+                false,
+                list(vec![entry("example", "tree", "e1")], false),
+            ),
+            (
+                "e1",
+                true,
+                list(
+                    vec![entry("SKILL.md", "blob", "b"), entry("run.sh", "blob", "c")],
+                    false,
+                ),
+            ),
+        ] {
+            let request = Mock::given(method("GET")).and(path(format!("{trees}/{tree}")));
+            let request = match recursive {
+                true => request.and(query_param("recursive", "1")),
+                false => request.and(query_param_is_missing("recursive")),
+            };
+            request.respond_with(response).mount(&server).await;
+        }
+        for (file, body) in [("SKILL.md", SKILL_MD), ("run.sh", "run")] {
+            answer(
+                &server,
+                &format!("/raw/owner/repo/main/skills/example/{file}"),
+                ResponseTemplate::new(200).set_body_string(body),
+            )
+            .await;
+        }
+        let client = client_of(&server);
+
+        let skills = client.search(None, None).await.unwrap();
+        assert_eq!(skills.len(), 1, "{skills:?}");
+        assert_eq!(skills[0].source_path, "skills/example");
+        assert_eq!(skills[0].files[0].path, "run.sh");
+        let dir = tempfile::tempdir().unwrap();
+        client.download_skill(&skills[0], dir.path()).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("run.sh")).unwrap(),
+            "run"
+        );
+
+        let missing = client
+            .fetch_tree("https://github.com/owner/repo", "main", "other")
+            .await;
+        assert!(missing.unwrap_err().to_string().contains("no folder"));
+    }
+
+    #[tokio::test]
+    async fn a_source_with_an_unreadable_skill_is_not_cached() {
+        let server = github(
+            &[
+                ("one/SKILL.md", "blob", "100644"),
+                ("two/SKILL.md", "blob", "100644"),
+                ("three/SKILL.md", "blob", "100644"),
+            ],
+            false,
+        )
+        .await;
+        let raw = "/raw/owner/repo/main/skills";
+        for (skill, response) in [
+            ("one", ResponseTemplate::new(200).set_body_string(SKILL_MD)),
+            ("two", ResponseTemplate::new(429)),
+            ("three", ResponseTemplate::new(200).set_body_string("text")),
+        ] {
+            answer(&server, &format!("{raw}/{skill}/SKILL.md"), response).await;
+        }
+        let client = client_of(&server);
+        let cache = RwLock::new(MarketplaceCache::default());
+        let skills = client
+            .search_with_cache(None, None, &cache, || {})
+            .await
+            .unwrap();
+        assert_eq!(skills.len(), 1);
+        assert!(cache.read().skills_cache.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_skill_whose_files_cannot_be_listed_is_not_downloaded() {
+        let refused = MockServer::start().await;
+        answer(&refused, TREE_PATH, ResponseTemplate::new(403)).await;
+        let truncated = github(NESTED, true).await;
+        let removed = github(&[("other/SKILL.md", "blob", "100644")], false).await;
+        for (server, expected) in [
+            (&refused, "limit"),
+            (&truncated, "too many files"),
+            (&removed, "no skill at 'skills/example'"),
+        ] {
+            let listing: SkillListing = serde_json::from_value(serde_json::json!({
+                "name": "example", "source_id": "test", "source_label": "Test",
+                "source_repo": "https://github.com/owner/repo",
+                "source_path": "skills/example", "source_branch": "main",
+                "skill_md_url": format!("{}/SKILL.md", server.uri()), "is_multi_file": false
+            }))
+            .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("not-created");
+            let error = client_of(server)
+                .download_skill(&listing, &target)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "{error}");
+            assert!(!target.exists());
         }
     }
 
@@ -853,7 +1272,7 @@ mod tests {
                     .await;
             }
         });
-        let client = SkillSourcesClient::for_tests();
+        let client = SkillSourcesClient::for_tests("");
         let mut remaining = 4;
         let error = client
             .download_file(&url, &mut remaining)
@@ -891,10 +1310,7 @@ mod tests {
                     socket.write_all(response.as_bytes()).await.unwrap();
                 }
             });
-            let client = SkillSourcesClient {
-                http_client: reqwest::Client::builder().no_proxy().build().unwrap(),
-                ..Default::default()
-            };
+            let client = SkillSourcesClient::for_tests("");
             let mut remaining = MAX_SKILL_DOWNLOAD_BYTES;
             assert!(client.download_file(&url, &mut remaining).await.is_err());
             assert!(client.download_file(&url, &mut remaining).await.is_err());

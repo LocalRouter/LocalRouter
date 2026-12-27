@@ -51,6 +51,8 @@ pub struct ParkedMrtrCall {
     pub task: tokio::task::JoinHandle<lr_types::AppResult<JsonRpcResponse>>,
     /// The downstream client that owns this parked call.
     pub client_id: String,
+    /// Ids of the input requests the client was given for this call.
+    pub offered: Vec<String>,
     /// When the call was parked.
     pub parked_at: std::time::Instant,
 }
@@ -138,10 +140,7 @@ impl SseConnectionManager {
     /// Returns the JoinHandle for the new task.
     pub fn register_gateway_task(&self, client_id: &str, handle: tokio::task::AbortHandle) {
         if let Some((_, old_handle)) = self.gateway_task_handles.remove(client_id) {
-            tracing::info!(
-                "Aborting previous gateway task for client {}",
-                &client_id[..8.min(client_id.len())]
-            );
+            tracing::info!("Aborting previous gateway task for client {}", client_id);
             old_handle.abort();
         }
         self.gateway_task_handles
@@ -254,7 +253,7 @@ impl SseConnectionManager {
                 Ok(_) => {
                     tracing::debug!(
                         "SSE response sent: client={}, response_id={:?}",
-                        &client_id[..8.min(client_id.len())],
+                        client_id,
                         response_id
                     );
                     true
@@ -262,7 +261,7 @@ impl SseConnectionManager {
                 Err(e) => {
                     tracing::warn!(
                         "SSE channel closed for client {}: {} (response_id={:?})",
-                        &client_id[..8.min(client_id.len())],
+                        client_id,
                         e,
                         response_id
                     );
@@ -776,6 +775,8 @@ impl AutoRouterApprovalTracker {
 pub struct AppState {
     /// Private owned files and durable native batch state; lazy, no startup IO.
     pub batch_store: Arc<lr_batches::BatchStore>,
+    /// Stored `/v1/responses` conversations; opened by the first request.
+    pub responses_store: Arc<parking_lot::Mutex<crate::routes::responses::ResponsesStoreSlot>>,
     pub realtime_tickets: Arc<crate::realtime::tickets::Tickets>,
     pub video_io: Arc<tokio::sync::Semaphore>,
     pub batch_runtime: Arc<crate::batch_jobs::BatchRuntime>,
@@ -1005,6 +1006,7 @@ impl AppState {
         rate_limiter.set_batch_store(batch_store.clone());
         let result = Self {
             batch_store,
+            responses_store: Default::default(),
             realtime_tickets: Arc::new(crate::realtime::tickets::Tickets::default()),
             video_io: Arc::new(tokio::sync::Semaphore::new(4)),
             batch_runtime: Arc::new(crate::batch_jobs::BatchRuntime::default()),
@@ -1288,6 +1290,46 @@ impl AppState {
                 }
             }
             None => self.mcp_gateway.update_push_relay_config(&config),
+        }
+    }
+
+    /// Keep a prompt compression service while the default or any client has
+    /// compression on, for the configured model. The model itself loads with
+    /// the first text to compress. Call at startup and after any
+    /// configuration write; idempotent.
+    pub async fn sync_compression_service(&self) {
+        let replaced = {
+            let mut service = self.compression_service.write();
+            // Read under the lock, so that the last writer has the last
+            // configuration.
+            let config = self.config_manager.get();
+            let settings = &config.prompt_compression;
+            let wanted = settings.enabled
+                || config
+                    .clients
+                    .iter()
+                    .any(|client| client.prompt_compression.enabled == Some(true));
+            let current = service
+                .as_ref()
+                .is_some_and(|service| service.config().model_size == settings.model_size);
+            if wanted && current {
+                return;
+            }
+            let next = if wanted {
+                match lr_compression::CompressionService::new(settings.clone()) {
+                    Ok(service) => Some(Arc::new(service)),
+                    Err(e) => {
+                        tracing::warn!("Prompt compression is unavailable: {}", e);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            std::mem::replace(&mut *service, next)
+        };
+        if let Some(replaced) = replaced {
+            replaced.unload().await;
         }
     }
 
@@ -2020,6 +2062,7 @@ mod tests {
                 ))
             }),
             client_id: client_id.to_string(),
+            offered: Vec::new(),
             parked_at: std::time::Instant::now(),
         }
     }

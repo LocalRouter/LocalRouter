@@ -9,13 +9,17 @@ import { Input } from "@/components/ui/Input"
 import { Label } from "@/components/ui/label"
 import type { GatewayTlsConfig, GenerateGatewayTlsCertificateParams } from "@/types/tauri-commands"
 
+const EXPIRY_NOTICE_MS = 30 * 24 * 60 * 60 * 1000
+
 interface GatewayTlsSettingsProps {
   tls: GatewayTlsConfig
+  /** When the selected certificate expires, if known. */
+  expiresAt: string | null | undefined
   listenHosts: string[]
   onChange: (tls: GatewayTlsConfig) => void
 }
 
-export function GatewayTlsSettings({ tls, listenHosts, onChange }: GatewayTlsSettingsProps) {
+export function GatewayTlsSettings({ tls, expiresAt, listenHosts, onChange }: GatewayTlsSettingsProps) {
   const [generating, setGenerating] = useState(false)
 
   const generateCertificate = async () => {
@@ -97,6 +101,8 @@ export function GatewayTlsSettings({ tls, listenHosts, onChange }: GatewayTlsSet
             </div>
           ))}
 
+          {expiresAt && <CertificateExpiry expiresAt={expiresAt} />}
+
           <Button type="button" size="sm" variant="outline" disabled={generating} onClick={() => void generateCertificate()}>
             {generating ? "Generating…" : "Generate local certificate"}
           </Button>
@@ -122,5 +128,19 @@ export function GatewayTlsSettings({ tls, listenHosts, onChange }: GatewayTlsSet
         </>
       )}
     </fieldset>
+  )
+}
+
+function CertificateExpiry({ expiresAt }: { expiresAt: string }) {
+  const expiry = new Date(expiresAt)
+  const remaining = expiry.getTime() - Date.now()
+  const date = expiry.toLocaleDateString()
+  if (remaining >= EXPIRY_NOTICE_MS) {
+    return <p className="text-xs text-muted-foreground">The certificate is valid until {date}.</p>
+  }
+  return (
+    <p className="text-xs text-destructive">
+      The certificate {remaining <= 0 ? "expired" : "expires"} on {date}. Renew it, or generate a new one and trust its CA on each client device.
+    </p>
   )
 }

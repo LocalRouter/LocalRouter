@@ -11,8 +11,8 @@ pub use errors::{AppError, AppResult};
 pub use llm_api::LlmApi;
 pub use mcp_types::McpTool;
 pub use trace::{
-    current_outbound_trace, install_trace_signing_key, is_duplicate_hop, spawn_traced,
-    with_outbound_trace, RequestTrace, TRACE_HEADER, TRACE_SIGNATURE_MAX_AGE_SECS,
+    current_outbound_trace, install_trace_signing_key, is_duplicate_hop, spawn_blocking_traced,
+    spawn_traced, with_outbound_trace, RequestTrace, TRACE_HEADER, TRACE_SIGNATURE_MAX_AGE_SECS,
 };
 pub use upstream::{mark_upstream_dispatch, refused_locally, with_upstream_probe};
 

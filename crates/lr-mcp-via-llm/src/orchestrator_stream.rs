@@ -10,7 +10,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
 
-use dashmap::DashMap;
 use futures::StreamExt;
 use parking_lot::RwLock;
 use serde_json::{json, Value};
@@ -24,9 +23,10 @@ use lr_providers::{
 use lr_router::Router;
 use lr_types::AppResult;
 
-use crate::gateway_client::GatewayClient;
+use crate::gateway_client::{GatewayClient, McpPrompt};
 use crate::manager::McpViaLlmError;
 use crate::orchestrator::{self, TurnMonitor};
+use crate::pending::PendingExecutions;
 use crate::session::{McpViaLlmSession, PendingMixedExecution, PriorTurnTotals};
 
 /// How a streamed turn is shaped for the endpoint that asked for it.
@@ -56,7 +56,7 @@ pub async fn run_agentic_loop_streaming(
     request: CompletionRequest,
     config: &McpViaLlmConfig,
     allowed_servers: Vec<String>,
-    pending_executions: Arc<DashMap<String, PendingMixedExecution>>,
+    pending_executions: Arc<PendingExecutions>,
     guardrail_gate: Option<crate::manager::GuardrailGate>,
     memory_service: Option<Arc<lr_memory::MemoryService>>,
     on_transformed_request: orchestrator::TransformedRequestCallback,
@@ -98,7 +98,7 @@ async fn run_agentic_loop_stream_inner(
     mut request: CompletionRequest,
     config: &McpViaLlmConfig,
     allowed_servers: Vec<String>,
-    pending_executions: Arc<DashMap<String, PendingMixedExecution>>,
+    pending_executions: Arc<PendingExecutions>,
     guardrail_gate: Option<crate::manager::GuardrailGate>,
     memory_service: Option<Arc<lr_memory::MemoryService>>,
     on_transformed_request: orchestrator::TransformedRequestCallback,
@@ -175,7 +175,6 @@ async fn run_agentic_loop_stream_inner(
 
     // Fetch MCP tools
     let mcp_tools = gw_client.list_tools().await?;
-    let mut mcp_tool_names: HashSet<String> = mcp_tools.iter().map(|t| t.name.clone()).collect();
 
     if mcp_tools.is_empty() {
         tracing::info!(
@@ -203,7 +202,6 @@ async fn run_agentic_loop_stream_inner(
 
     // Always inject ResourceRead tool
     orchestrator::inject_resource_read_tool(&mut request);
-    mcp_tool_names.insert(orchestrator::RESOURCE_READ_TOOL_NAME.to_string());
 
     // Inject PromptRead tool (lazy — prompts are only fetched when the LLM calls it)
     let prompts = match gw_client.list_prompts().await {
@@ -219,8 +217,8 @@ async fn run_agentic_loop_stream_inner(
             prompts.len(),
         );
         orchestrator::inject_prompt_read_tool(&mut request, &prompts);
-        mcp_tool_names.insert(orchestrator::PROMPT_READ_TOOL_NAME.to_string());
     }
+    let mcp_tool_names = orchestrator::gateway_tool_names(&mcp_tools, &prompts);
 
     // Emit the transformed request event (after all MCP injections)
     if let Some(callback) = on_transformed_request {
@@ -316,7 +314,7 @@ async fn streaming_loop(
     client_name: &str,
     mut mcp_tool_names: HashSet<String>,
     client_tool_names: &HashSet<String>,
-    prompts: &[crate::gateway_client::McpPrompt],
+    prompts: &[McpPrompt],
     roots: Vec<lr_mcp::protocol::Root>,
     servers: Vec<String>,
     permissions: &orchestrator::GatewayPermissions,
@@ -324,7 +322,7 @@ async fn streaming_loop(
     started_at: Instant,
     timeout: std::time::Duration,
     max_iterations: u32,
-    pending_executions: Arc<DashMap<String, PendingMixedExecution>>,
+    pending_executions: Arc<PendingExecutions>,
     mut guardrail_gate: Option<crate::manager::GuardrailGate>,
     memory_service: Option<Arc<lr_memory::MemoryService>>,
     monitor: TurnMonitor,
@@ -343,6 +341,14 @@ async fn streaming_loop(
     // Chat completions: what the client got as the turn's one assistant
     // message (every iteration's text, joined).
     let mut reply = JoinedReply::new(!options.separate_assistant_messages);
+    let request_anchor = session.read().client_message_hashes.last().copied();
+    if orchestrator::ends_with_gateway_results(&request.messages, &mcp_tool_names) {
+        orchestrator::release_satisfied_tool_choice(
+            &mut request,
+            &mcp_tool_names,
+            client_tool_names,
+        );
+    }
     loop {
         // Check max iterations
         let max_iter = max_iterations.max(1);
@@ -350,8 +356,10 @@ async fn streaming_loop(
             return Err(McpViaLlmError::MaxIterations(max_iter));
         }
 
-        // Check timeout
-        if started_at.elapsed() > timeout {
+        // Out of time. Once tools have run, the model still gets to answer
+        // with their results: a tool may have waited for the user's approval.
+        let timed_out = started_at.elapsed() > timeout;
+        if timed_out && iteration == 0 {
             return Err(McpViaLlmError::Timeout(timeout.as_secs()));
         }
 
@@ -370,32 +378,17 @@ async fn streaming_loop(
 
         // On the last allowed iteration, strip tools and force a text response
         // so the LLM summarizes what it found instead of returning empty content.
-        let is_last_iteration = iteration + 1 >= max_iterations.max(1);
+        let is_last_iteration = timed_out || iteration + 1 >= max_iter;
         if is_last_iteration {
             tracing::info!(
                 "MCP via LLM streaming: last iteration ({}), stripping tools to force text response",
                 iteration + 1
             );
-            stream_request.tools = None;
-            stream_request.tool_choice = None;
-            stream_request.messages.push(ChatMessage {
-                annotations: None,
-                role: "system".to_string(),
-                content: ChatMessageContent::Text(
-                    "You have used all available tool call iterations. You cannot call any more tools. \
-                     Respond to the user now with the information you have gathered so far. \
-                     If you were unable to fully complete the task, explain what you found and what remains."
-                        .to_string(),
-                ),
-                tool_calls: None,
-                tool_call_id: None,
-                name: None,
-                reasoning_content: None,
-            });
+            orchestrator::force_text_answer(&mut stream_request, timed_out);
         }
 
         // Per-iteration LlmCall event (iteration 0 reuses the endpoint's event)
-        let iter_event_id = monitor.iteration_event(
+        let iter_event = monitor.iteration_event(
             iteration,
             (client_id, client_name),
             &stream_request,
@@ -408,7 +401,7 @@ async fn streaming_loop(
         {
             Ok(routed) => routed,
             Err(error) => {
-                monitor.fail_iteration(iteration, &iter_event_id, &error.to_string());
+                iter_event.failed(&error.to_string());
                 return Err(McpViaLlmError::from(error));
             }
         };
@@ -547,7 +540,7 @@ async fn streaming_loop(
                     }
                 }
                 Err(e) => {
-                    monitor.fail_iteration(iteration, &iter_event_id, &e.to_string());
+                    iter_event.failed(&e.to_string());
                     let _ = tx.send(Err(e)).await;
                     return Ok(());
                 }
@@ -574,16 +567,13 @@ async fn streaming_loop(
                 lr_providers::session::consume_turn_controls(&mut request);
             }
         }
-        let tool_calls = if accumulated_tool_calls.is_empty() {
-            None
-        } else {
-            Some(
-                accumulated_tool_calls
-                    .iter()
-                    .map(|acc| acc.to_tool_call())
-                    .collect(),
-            )
-        };
+        // An index the upstream skipped leaves an entry without a call.
+        let tool_calls: Vec<ToolCall> = accumulated_tool_calls
+            .iter()
+            .filter(|acc| !acc.is_unused())
+            .map(|acc| acc.to_tool_call())
+            .collect();
+        let tool_calls = (!tool_calls.is_empty()).then_some(tool_calls);
 
         let reasoning_content_opt = if accumulated_reasoning_content.is_empty() {
             None
@@ -602,7 +592,7 @@ async fn streaming_loop(
         };
 
         // Complete the per-iteration LlmCall event
-        if !iter_event_id.is_empty() {
+        if !iter_event.id.is_empty() {
             if let Some(ref update_fn) = monitor.update {
                 let latency = iter_start.elapsed().as_millis() as u64;
                 let content = {
@@ -663,7 +653,7 @@ async fn streaming_loop(
                 };
                 let usage = iteration_usage.clone();
                 update_fn(
-                    &iter_event_id,
+                    &iter_event.id,
                     Box::new(move |event| {
                         event.status = lr_monitor::EventStatus::Complete;
                         event.duration_ms = Some(latency);
@@ -705,6 +695,7 @@ async fn streaming_loop(
                 );
             }
         }
+        iter_event.completed();
 
         let fr = finish_reason.as_deref().unwrap_or("stop");
 
@@ -732,6 +723,11 @@ async fn streaming_loop(
                     }
                 }
 
+                // The time for tools is over, and none was offered.
+                if timed_out && client_calls.len() < tcs.len() {
+                    return Err(McpViaLlmError::Timeout(timeout.as_secs()));
+                }
+
                 // Handle unknown/hallucinated tool calls
                 if !unknown_calls.is_empty() {
                     tracing::warn!(
@@ -744,7 +740,10 @@ async fn streaming_loop(
                     if mcp_calls.is_empty() && client_calls.is_empty() {
                         // Only unknown calls — add error results and continue loop
                         let mut msg = accumulated_message;
-                        orchestrator::sanitize_tool_call_arguments(&mut msg);
+                        orchestrator::sanitize_tool_call_arguments(
+                            &mut msg,
+                            request.tools.as_deref(),
+                        );
                         request.messages.push(msg);
                         reply.end_message();
                         if options.separate_assistant_messages
@@ -792,65 +791,24 @@ async fn streaming_loop(
                     );
 
                     let mut full_assistant_message = accumulated_message;
-                    orchestrator::sanitize_tool_call_arguments(&mut full_assistant_message);
+                    orchestrator::sanitize_tool_call_arguments(
+                        &mut full_assistant_message,
+                        request.tools.as_deref(),
+                    );
                     let client_tool_call_ids: Vec<String> =
                         client_calls.iter().map(|tc| tc.id.clone()).collect();
 
-                    // Spawn background MCP tool executions
-                    let mut mcp_handles = Vec::new();
-                    for tool_call in &mcp_calls {
-                        let tool_name = tool_call.function.name.clone();
-                        let tool_call_id = tool_call.id.clone();
-
-                        // Unknown/hallucinated tools mixed in: return error result
-                        if !mcp_tool_names.contains(&tool_name) {
-                            let err_msg = format!("Error: tool '{}' does not exist", tool_name);
-                            let tc_id = tool_call_id.clone();
-                            let handle =
-                                lr_types::spawn_traced(async move { (tc_id, Err(err_msg)) });
-                            mcp_handles.push(handle);
-                            continue;
-                        }
-
-                        let arguments: Value =
-                            match serde_json::from_str(&tool_call.function.arguments) {
-                                Ok(v) => v,
-                                Err(e) => {
-                                    tracing::warn!(
-                                    "MCP via LLM streaming: malformed arguments for tool '{}': {}",
-                                    tool_name, e
-                                );
-                                    let err_msg = format!(
-                                        "Error: invalid JSON arguments for tool '{}': {}. Raw: {}",
-                                        tool_name, e, tool_call.function.arguments
-                                    );
-                                    let tc_id = tool_call_id.clone();
-                                    let handle =
-                                        lr_types::spawn_traced(
-                                            async move { (tc_id, Err(err_msg)) },
-                                        );
-                                    mcp_handles.push(handle);
-                                    mcp_tools_called.push(tool_name.clone());
-                                    continue;
-                                }
-                            };
-
-                        let gw = gateway.clone();
-                        let cid = client_id.to_string();
-                        let srv = servers.clone();
-                        let rts = roots.clone();
-                        let p = permissions.clone();
-                        mcp_tools_called.push(tool_name.clone());
-
-                        let handle = lr_types::spawn_traced(async move {
-                            let result = orchestrator::execute_mcp_tool_background(
-                                &gw, &cid, srv, rts, &p, &tool_name, arguments,
-                            )
-                            .await;
-                            (tool_call_id, result)
-                        });
-                        mcp_handles.push(handle);
-                    }
+                    // Run the gateway's calls in the background
+                    let mcp_handles = orchestrator::spawn_gateway_calls(
+                        &gateway,
+                        &mcp_calls,
+                        &mcp_tool_names,
+                        prompts,
+                        &roots,
+                        &servers,
+                        permissions,
+                        &mut mcp_tools_called,
+                    );
 
                     // Totals from the usage the upstream streamed (none
                     // when it reported none).
@@ -861,14 +819,16 @@ async fn streaming_loop(
                         &mcp_tools_called,
                         &usage_entries,
                     );
+                    let (session_id, client_message_hashes) = session.read().pending_origin();
                     let mut pending = PendingMixedExecution {
                         full_assistant_message,
                         mcp_handles,
                         client_tool_call_ids,
                         messages_before_mixed: request.messages.clone(),
-                        started_at,
+                        waiting_since: Instant::now(),
                         prior: turn.clone(),
-                        session_id: session.read().id.clone(),
+                        session_id,
+                        client_message_hashes,
                     };
 
                     if let Some(persist) = &options.persist_pending {
@@ -880,7 +840,7 @@ async fn streaming_loop(
                         );
                     }
                     // Store pending execution for later resume
-                    pending_executions.insert(client_id.to_string(), pending);
+                    pending_executions.insert(client_id, pending);
 
                     // Send finish chunk with the client's calls not yet sent
                     let finish_chunk = client_finish_chunk(
@@ -931,6 +891,11 @@ async fn streaming_loop(
                     return Ok(());
                 }
 
+                // No call is left to use the results: do not run the tools.
+                if is_last_iteration {
+                    return Err(McpViaLlmError::MaxIterations(max_iter));
+                }
+
                 // All MCP tools — suppress the finish, execute tools, continue loop
                 tracing::info!(
                     "MCP via LLM streaming: LLM requested {} MCP tools: [{}] (iteration {})",
@@ -945,7 +910,10 @@ async fn streaming_loop(
 
                 // Sanitize malformed arguments to prevent provider errors on next iteration
                 let mut accumulated_message = accumulated_message;
-                orchestrator::sanitize_tool_call_arguments(&mut accumulated_message);
+                orchestrator::sanitize_tool_call_arguments(
+                    &mut accumulated_message,
+                    request.tools.as_deref(),
+                );
                 request.messages.push(accumulated_message);
                 // The text so far was one assistant message; what the model
                 // writes after the tool results is another.
@@ -957,6 +925,7 @@ async fn streaming_loop(
                     return Ok(());
                 }
 
+                let mut tool_ran = false;
                 for tool_call in &mcp_calls {
                     let tool_name = &tool_call.function.name;
 
@@ -1007,6 +976,7 @@ async fn streaming_loop(
                         }
                     };
                     mcp_tools_called.push(tool_name.clone());
+                    tool_ran = true;
 
                     let tool_start = std::time::Instant::now();
                     tracing::debug!(
@@ -1112,8 +1082,8 @@ async fn streaming_loop(
                             GatewayClient::from_permissions(&gateway, permissions, servers.clone());
                         match gw_client.list_tools().await {
                             Ok(refreshed_tools) => {
-                                let new_mcp_names: HashSet<String> =
-                                    refreshed_tools.iter().map(|t| t.name.clone()).collect();
+                                let new_mcp_names =
+                                    orchestrator::gateway_tool_names(&refreshed_tools, prompts);
                                 if new_mcp_names != mcp_tool_names {
                                     tracing::info!(
                                         "MCP via LLM streaming: tool list changed ({} -> {} tools), updating request",
@@ -1124,6 +1094,7 @@ async fn streaming_loop(
                                         &mut request,
                                         &mcp_tool_names,
                                         &refreshed_tools,
+                                        prompts,
                                     );
                                     mcp_tool_names = new_mcp_names;
                                 }
@@ -1142,8 +1113,15 @@ async fn streaming_loop(
                 session
                     .write()
                     .history
-                    .set_messages(request.messages.clone());
+                    .set_running_turn(request.messages.clone(), request_anchor);
 
+                if tool_ran {
+                    orchestrator::release_satisfied_tool_choice(
+                        &mut request,
+                        &mcp_tool_names,
+                        client_tool_names,
+                    );
+                }
                 iteration += 1;
                 continue; // Next iteration
             }
@@ -1155,47 +1133,12 @@ async fn streaming_loop(
             iteration + 1
         );
 
-        // Memory: write transcript exchange (fire-and-forget)
-        if let Some(ref svc) = memory_service {
-            if let Some(path) = session.read().transcript_path.clone() {
-                let user_text = request
-                    .messages
-                    .iter()
-                    .rev()
-                    .find(|m| m.role == "user")
-                    .map(|m| m.content.as_text())
-                    .unwrap_or_default();
-                let assistant_text = accumulated_message.content.as_text();
-                if !user_text.is_empty() && !assistant_text.is_empty() {
-                    let svc = svc.clone();
-                    let memory_folder = session
-                        .read()
-                        .memory_folder
-                        .clone()
-                        .unwrap_or_else(|| client_id.to_string());
-                    let file_stem = path
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                    let exchange = format!("{}\n\n{}", user_text, assistant_text);
-                    let timestamp = chrono::Utc::now().to_rfc3339();
-                    lr_types::spawn_traced(async move {
-                        if let Err(e) = svc
-                            .transcript
-                            .append_exchange(&path, &user_text, &assistant_text, &timestamp)
-                            .await
-                        {
-                            tracing::warn!("Memory: failed to write streaming transcript: {}", e);
-                        }
-                        svc.touch_session(&path);
-                        if let Err(e) = svc.index_transcript(&memory_folder, &file_stem, &exchange)
-                        {
-                            tracing::warn!("Memory: FTS5 index failed: {}", e);
-                        }
-                    });
-                }
-            }
-        }
+        orchestrator::record_in_memory(
+            memory_service.as_ref(),
+            &session,
+            &request.messages,
+            accumulated_message.content.as_text(),
+        );
 
         // Store final history
         session.write().history.finish_turn(
@@ -1542,7 +1485,9 @@ impl ToolDeltaRouter {
     ) -> Vec<ToolCallDelta> {
         let mut forward = Vec::new();
         for delta in deltas {
-            let idx = delta.index as usize;
+            let Some(idx) = delta.slot() else {
+                continue;
+            };
             while self.calls.len() <= idx {
                 self.calls.push(CallRoute::Unclassified(Vec::new()));
             }
@@ -1614,6 +1559,10 @@ struct ToolCallAccumulator {
 }
 
 impl ToolCallAccumulator {
+    fn is_unused(&self) -> bool {
+        self.id.is_empty() && self.name.is_empty() && self.arguments.is_empty()
+    }
+
     fn to_tool_call(&self) -> ToolCall {
         ToolCall {
             id: self.id.clone(),
@@ -1632,7 +1581,9 @@ fn accumulate_tool_call_deltas(
     deltas: &[ToolCallDelta],
 ) {
     for delta in deltas {
-        let idx = delta.index as usize;
+        let Some(idx) = delta.slot() else {
+            continue;
+        };
 
         // Extend the accumulator list if needed
         while accumulators.len() <= idx {
@@ -1723,7 +1674,7 @@ fn build_finish_chunk_with_tools(tool_calls: &[&ToolCall], finish_reason: &str) 
 ///
 /// Tries MCP resource read by name first, then falls back to skill file read
 /// for names matching `<skill>/<subpath>`.
-async fn execute_resource_read_background(
+pub(crate) async fn execute_resource_read_background(
     gateway: &lr_mcp::McpGateway,
     client_id: &str,
     allowed_servers: Vec<String>,
@@ -1770,17 +1721,14 @@ async fn execute_resource_read_background(
         };
 
     // Try exact read first
-    let response = match tokio::time::timeout(
-        orchestrator::tool_timeout(permissions)?,
+    let response = orchestrator::until_deadline(
+        permissions,
         read_resource(name.to_string(), allowed_servers.clone(), roots.clone()),
     )
-    .await
-    {
-        Ok(result) => result.map_err(|e| format!("resources/read '{}' failed: {}", name, e))?,
-        Err(_) => return Err(format!("resources/read '{}' timed out", name)),
-    };
+    .await?
+    .map_err(|e| format!("resources/read '{}' failed: {}", name, e))?;
 
-    if response.error.is_none() {
+    let Some(failure) = response.error else {
         let result = response.result.unwrap_or(json!({}));
         if let Some(contents) = result.get("contents").and_then(|c| c.as_array()) {
             let texts: Vec<String> = contents
@@ -1796,7 +1744,7 @@ async fn execute_resource_read_background(
             }
         }
         return Ok(orchestrator::content_to_string(&result));
-    }
+    };
 
     // Exact match failed — try fuzzy matching via resources/list
     let list_request = JsonRpcRequest {
@@ -1806,8 +1754,8 @@ async fn execute_resource_read_background(
         params: Some(json!({})),
     };
 
-    let list_response = match tokio::time::timeout(
-        orchestrator::tool_timeout(permissions)?,
+    let list_response = orchestrator::until_deadline(
+        permissions,
         gateway.handle_request_with_skills(
             client_id,
             Some(&permissions.session_key),
@@ -1830,11 +1778,8 @@ async fn execute_resource_read_background(
             None,
         ),
     )
-    .await
-    {
-        Ok(result) => result.map_err(|e| format!("resources/list failed: {}", e))?,
-        Err(_) => return Err(format!("Resource '{}' not found.", name)),
-    };
+    .await?
+    .map_err(|e| format!("resources/list failed: {}", e))?;
 
     let resource_names: Vec<String> = list_response
         .result
@@ -1857,17 +1802,19 @@ async fn execute_resource_read_background(
     match lr_types::fuzzy::find_best_match(name, &candidates) {
         Some((idx, match_kind)) => {
             let resolved = &resource_names[idx];
-            let retry_response = match tokio::time::timeout(
-                orchestrator::tool_timeout(permissions)?,
+            if resolved == name {
+                // It exists, so it was refused or failed
+                return Err(format!(
+                    "Error reading resource '{}': {}",
+                    name, failure.message
+                ));
+            }
+            let retry_response = orchestrator::until_deadline(
+                permissions,
                 read_resource(resolved.clone(), allowed_servers, roots),
             )
-            .await
-            {
-                Ok(result) => {
-                    result.map_err(|e| format!("resources/read '{}' failed: {}", resolved, e))?
-                }
-                Err(_) => return Err(format!("resources/read '{}' timed out", resolved)),
-            };
+            .await?
+            .map_err(|e| format!("resources/read '{}' failed: {}", resolved, e))?;
 
             if let Some(error) = retry_response.error {
                 return Err(format!(
@@ -1926,14 +1873,14 @@ async fn execute_resource_read_background(
 ///
 /// Performs fuzzy matching and argument validation locally, then delegates
 /// the actual prompts/get to `execute_prompt_get_background`.
-async fn execute_prompt_read_background(
+pub(crate) async fn execute_prompt_read_background(
     gateway: &lr_mcp::McpGateway,
     client_id: &str,
     allowed_servers: Vec<String>,
     roots: Vec<lr_mcp::protocol::Root>,
     permissions: &orchestrator::GatewayPermissions,
     arguments: &Value,
-    prompts: &[crate::gateway_client::McpPrompt],
+    prompts: &[McpPrompt],
 ) -> String {
     let name = match arguments.get("name").and_then(|v| v.as_str()) {
         Some(n) => n,
@@ -2066,9 +2013,8 @@ async fn execute_prompt_get_background(
         })),
     };
 
-    let timeout = orchestrator::tool_timeout(permissions)?;
-    let response = match tokio::time::timeout(
-        timeout,
+    let response = orchestrator::until_deadline(
+        permissions,
         gateway.handle_request_with_skills(
             client_id,
             Some(&permissions.session_key),
@@ -2091,11 +2037,8 @@ async fn execute_prompt_get_background(
             None, // monitor_session_id
         ),
     )
-    .await
-    {
-        Ok(result) => result.map_err(|e| format!("prompts/get '{}' failed: {}", prompt_name, e))?,
-        Err(_) => return Err(format!("prompts/get '{}' timed out", prompt_name)),
-    };
+    .await?
+    .map_err(|e| format!("prompts/get '{}' failed: {}", prompt_name, e))?;
 
     if let Some(error) = response.error {
         return Err(format!(

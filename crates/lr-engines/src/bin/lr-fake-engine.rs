@@ -9,6 +9,8 @@
 //! - `FAKE_LOADING_MS`: `/health` answers 503 for this long after binding
 //! - `FAKE_EXIT_AFTER_MS`: exit with code 7 after this long
 //! - `FAKE_FAIL_START=1`: print an error and exit 2 immediately
+//! - `FAKE_IGNORE_TERM=1`: do not end on SIGTERM
+//! - `--help`: print llama-server's flags and exit
 //! - `FAKE_PULL_DELAY_MS`: `/api/pull` waits this long before answering
 //!
 //! Ollaya-style routes (`/`, `/api/pull`, `/api/delete`, `/api/decide`) keep
@@ -268,7 +270,17 @@ async fn main() {
         eprintln!("fake engine: failing on purpose");
         std::process::exit(2);
     }
+    #[cfg(unix)]
+    if std::env::var("FAKE_IGNORE_TERM").as_deref() == Ok("1") {
+        unsafe {
+            libc::signal(libc::SIGTERM, libc::SIG_IGN);
+        }
+    }
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--help") {
+        println!("-m, --model FNAME\n-c, --ctx-size N\n--fit [on|off]\n--jinja");
+        return;
+    }
     let port = args
         .iter()
         .position(|a| a == "--port" || a == "--listen-port")

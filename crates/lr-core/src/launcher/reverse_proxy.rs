@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use lr_config::{Client, ConfigManager};
+use lr_config::{Client, ClientReverseProxy, ConfigManager};
 use lr_proxy::passive::PassiveInterceptor;
 use lr_proxy::reverse::{ReverseClient, ReverseProxy, ReverseRecorder};
 use lr_types::{AppError, AppResult};
@@ -40,6 +40,8 @@ const BIND_RETRY_DELAY_MS: u64 = 300;
 /// A live listener owned by one client.
 struct RunningListener {
     port: u16,
+    /// The address to listen on, as configured.
+    configured_host: String,
     /// The upstream exactly as configured. Compared against config on sync, so
     /// it must be the configured string — comparing against the *normalized*
     /// form would differ whenever the URL carries a path (`…:1235/v1`) and
@@ -48,6 +50,15 @@ struct RunningListener {
     /// Where traffic actually goes (normalized), for display.
     upstream: String,
     shutdown: tokio::sync::oneshot::Sender<()>,
+}
+
+impl RunningListener {
+    /// Whether this is the listener that `config` asks for.
+    fn serves(&self, config: &ClientReverseProxy) -> bool {
+        self.port == config.listen_port
+            && self.configured_host == config.listen_host
+            && self.configured_upstream == config.upstream_base()
+    }
 }
 
 /// Current state of one client's reverse-proxy listener, for the UI.
@@ -184,6 +195,7 @@ impl ReverseProxyService {
                 self.recorder.clone() as Arc<dyn ReverseRecorder>,
             )
             .map_err(|e| AppError::Config(e.to_string()))?
+            .with_listen_host(&rp.listen_host)
             .with_dedupe_flag(self.dedupe.0.clone())
             .with_spill(self.spill.clone())
             .with_length_required(self.length_required.clone()),
@@ -211,6 +223,7 @@ impl ReverseProxyService {
             client.id.clone(),
             RunningListener {
                 port: bound,
+                configured_host: rp.listen_host.clone(),
                 configured_upstream: rp.upstream_base().to_string(),
                 upstream: upstream.clone(),
                 shutdown: tx,
@@ -258,6 +271,13 @@ impl ReverseProxyService {
         }
     }
 
+    /// Stop the listener of a client whose binding is paused, and forget why
+    /// it was not running before.
+    pub fn pause_client(&self, client_id: &str) {
+        self.stop_client(client_id);
+        self.errors.lock().remove(client_id);
+    }
+
     /// Stop every listener.
     pub fn stop_all(&self) {
         let clients: Vec<String> = self.running.lock().keys().cloned().collect();
@@ -272,8 +292,8 @@ impl ReverseProxyService {
     }
 
     /// Reconcile every listener against the current config: start listeners for
-    /// enabled reverse-proxy clients, stop the rest, and restart any whose
-    /// binding changed.
+    /// enabled reverse-proxy clients that are not paused, stop the rest, and
+    /// restart any whose binding changed.
     pub async fn sync(&self) {
         self.sync_inner(None).await;
     }
@@ -290,7 +310,7 @@ impl ReverseProxyService {
         let wanted: Vec<Client> = config
             .clients
             .iter()
-            .filter(|c| c.enabled && c.active_reverse_proxy().is_some())
+            .filter(|c| c.enabled && c.active_reverse_proxy().is_some_and(|rp| !rp.paused))
             .cloned()
             .collect();
         let wanted_ids: Vec<String> = wanted.iter().map(|c| c.id.clone()).collect();
@@ -315,19 +335,17 @@ impl ReverseProxyService {
                 .clone();
             // Already serving this exact binding? Leave it alone — restarting
             // would drop in-flight requests for no reason.
-            let unchanged = self.running.lock().get(&client.id).is_some_and(|l| {
-                l.port == rp.listen_port && l.configured_upstream == rp.upstream_base()
-            });
-            if unchanged {
+            let running = self.running.lock().get(&client.id).map(|l| l.serves(&rp));
+            if running == Some(true) {
                 continue;
             }
             if let Some(registry) = registry {
                 if let Some(port) = local_upstream_port(&rp.upstream_url) {
-                    if let Some(instance) = rp.provider_instance.as_deref() {
+                    if let Some(instance) = reverse_setup::instance_to_move(&config, &client) {
                         if let Err(e) = crate::control::commands_reverse_proxy::retarget_provider(
                             registry,
                             &self.config_manager,
-                            instance,
+                            &instance,
                             port,
                         )
                         .await
@@ -403,6 +421,94 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_listener_serves_only_its_own_binding() {
+        let config: ClientReverseProxy = serde_json::from_value(serde_json::json!({
+            "listen_host": "0.0.0.0",
+            "listen_port": 1234,
+            "upstream_url": "http://127.0.0.1:1235/v1/",
+            "provider_instance": "LM Studio"
+        }))
+        .unwrap();
+        let listener = RunningListener {
+            port: config.listen_port,
+            configured_host: config.listen_host.clone(),
+            configured_upstream: config.upstream_base().to_string(),
+            upstream: "http://127.0.0.1:1235".into(),
+            shutdown: tokio::sync::oneshot::channel().0,
+        };
+        assert!(listener.serves(&config));
+
+        let changed = |change: fn(&mut ClientReverseProxy)| {
+            let mut config = config.clone();
+            change(&mut config);
+            config
+        };
+        for other in [
+            changed(|c| c.listen_host = "127.0.0.1".into()),
+            changed(|c| c.listen_port = 1236),
+            changed(|c| c.upstream_url = "http://127.0.0.1:1240".into()),
+        ] {
+            assert!(!listener.serves(&other), "{other:?}");
+        }
+    }
+
+    /// A service with its files under `root`.
+    fn service_in(root: &std::path::Path) -> ReverseProxyService {
+        let (firewall, _) = crate::launcher::proxy::secret_policy_tests::fixture(
+            root,
+            lr_config::LlmMode::ReverseProxy,
+            Arc::new(lr_api_keys::MockKeychain::new()),
+        );
+        ReverseProxyService {
+            config_manager: firewall.config_manager.clone(),
+            recorder: Arc::new(lr_proxy::active::ActiveInterceptor::new(
+                PassiveInterceptor::new(firewall.state.monitor_store.clone()),
+                Arc::new(firewall),
+            )),
+            dedupe: RequestDedupeFlag::new(false),
+            running: Default::default(),
+            errors: Default::default(),
+            spill: None,
+            length_required: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_changed_listen_address_restarts_the_listener() {
+        let root = tempfile::tempdir().unwrap();
+        let service = service_in(root.path());
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        let listen_on = |host: &str| {
+            let config = serde_json::from_value(serde_json::json!({
+                "listen_host": host,
+                "listen_port": port,
+                "upstream_url": "http://127.0.0.1:9/v1",
+            }));
+            service
+                .config_manager
+                .update(|c| c.clients[0].reverse_proxy = Some(config.unwrap()))
+                .unwrap();
+        };
+        let id = service.config_manager.get().clients[0].id.clone();
+        let upstream = || service.running.lock()[&id].upstream.clone();
+
+        listen_on("localhost");
+        service.sync().await;
+        assert_eq!(upstream(), "http://127.0.0.1:9");
+        // A mark on this listener, gone once another takes its place.
+        service.running.lock().get_mut(&id).unwrap().upstream = "first".into();
+        service.sync().await;
+        assert_eq!(upstream(), "first");
+
+        listen_on("127.0.0.1");
+        service.sync().await;
+        assert_eq!(upstream(), "http://127.0.0.1:9");
+        service.stop_all();
+    }
 
     #[test]
     fn startup_relocation_is_restricted_to_supported_loopback_addresses() {

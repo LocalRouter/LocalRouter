@@ -395,6 +395,13 @@ impl LocalModels {
                 events.record_completion(&done, result);
             }));
         }
+        {
+            let library = library.clone();
+            let image_store = image_store.clone();
+            downloads.set_in_use(Arc::new(move |path| {
+                library.uses_file(path) || image_store.uses_file(path)
+            }));
+        }
         let images = Arc::new(ImageModels {
             store: image_store,
             library: library.clone(),
@@ -782,12 +789,16 @@ pub async fn local_models_downloads(
         .collect())
 }
 
-/// Forget finished download jobs.
+/// Forget finished download jobs and delete what cancelled and failed ones
+/// left on disk.
 #[command]
 pub async fn local_models_downloads_clear(
     state: State<'_, Arc<LocalModels>>,
 ) -> Result<(), String> {
-    state.downloads.remove_finished();
+    let downloads = state.downloads.clone();
+    tokio::task::spawn_blocking(move || downloads.remove_finished())
+        .await
+        .map_err(|e| e.to_string())?;
     let ids: Vec<String> = state.downloads.jobs().into_iter().map(|j| j.id).collect();
     state.events.retain_jobs(&ids);
     Ok(())
@@ -876,7 +887,8 @@ pub async fn local_models_remove(
         }
     }
     let library = state.library.clone();
-    tokio::task::spawn_blocking(move || library.remove(&id, delete_files))
+    let images = state.images.clone();
+    tokio::task::spawn_blocking(move || library.remove(&id, delete_files, &images.store.files()))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;

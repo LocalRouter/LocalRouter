@@ -325,7 +325,7 @@ fn generate_install_hint(packages: &[McpPackageInfo], remotes: &[McpRemoteInfo])
     if !packages.is_empty() {
         let pkg = &packages[0];
         if let Some(ref cmd) = pkg.command {
-            let args = pkg.args.join(" ");
+            let args = shell_words::join(&pkg.args);
             return Some(format!("For stdio transport, run: {} {}", cmd, args));
         }
     }

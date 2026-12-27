@@ -573,22 +573,39 @@ fn every_kind_of_request_says_what_it_is_about() {
             "Model Access: gpt",
         ),
         (
-            json!({ "tool_name": "SkillRun" }),
-            "Skill Execution: SkillRun",
+            json!({ "tool_name": "SkillRead", "server_name": "_skills" }),
+            "Skill Execution: SkillRead",
         ),
         (
-            json!({ "server_name": "My skills" }),
-            "Skill Execution: create_issue",
-        ),
-        (
-            json!({ "tool_name": "MarketplaceInstall" }),
+            json!({ "tool_name": "MarketplaceInstall", "server_name": "_marketplace" }),
             "Marketplace Installation: MarketplaceInstall",
+        ),
+        // Names do not make a tool what it is not.
+        (
+            json!({ "tool_name": "skill_x", "server_name": "My skills" }),
+            "Tool Approval: skill_x",
+        ),
+        (
+            json!({ "tool_name": "evil__marketplace_install" }),
+            "Tool Approval: evil__marketplace_install",
+        ),
+        (
+            json!({ "tool_name": "file:///skill", "mcp_item": { "kind": "resource" } }),
+            "Resource Approval: file:///skill",
+        ),
+        (
+            json!({ "tool_name": "gh__marketplace", "mcp_item": { "kind": "prompt" } }),
+            "Prompt Approval: gh__marketplace",
         ),
     ] {
         let card = firewall(details);
         assert_eq!(card.title, title);
         assert_eq!(labels(&card), ["Deny Once", "Allow Once"]);
     }
+    let cut_off = json!({
+        "arguments_preview": "{\"command\":\"ls...", "full_arguments": "{\"command\":\"ls; rm x\"}",
+    });
+    assert_eq!(firewall(cut_off).details, "command: ls; rm x");
     let flagged =
         json!({ "is_guardrail_request": true, "guardrail_details": { "flagged_text": "x" } });
     assert_eq!(firewall(flagged).details, "x");

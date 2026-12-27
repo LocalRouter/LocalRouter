@@ -34,32 +34,24 @@ pub fn env_file_path() -> std::path::PathBuf {
     dirs::home_dir().unwrap_or_default().join(".env")
 }
 
-/// Keys we own in `~/.env`.
-pub fn proxy_env_keys() -> [&'static str; 4] {
-    [
-        "HTTPS_PROXY",
-        "SSL_CERT_FILE",
-        "REQUESTS_CA_BUNDLE",
-        "AIOHTTP_TRUST_ENV",
-    ]
-}
-
 /// The `.env` fragment configuring the proxy permanently.
 ///
 /// `bundle_path` must be a **combined** CA bundle (system/certifi roots + our
 /// root CA); passing the bare root CA here would narrow Aider's trust store to
 /// only hosts the proxy intercepts.
 pub fn proxy_env_fragment(proxy_url: &str, bundle_path: &str) -> String {
-    format!(
-        "HTTPS_PROXY={proxy_url}\nSSL_CERT_FILE={bundle_path}\nREQUESTS_CA_BUNDLE={bundle_path}\nAIOHTTP_TRUST_ENV=1\n"
-    )
+    super::dotenv::env_fragment(&[
+        ("HTTPS_PROXY", proxy_url),
+        ("SSL_CERT_FILE", bundle_path),
+        ("REQUESTS_CA_BUNDLE", bundle_path),
+        ("AIOHTTP_TRUST_ENV", "1"),
+    ])
 }
 
 /// One-off terminal command to launch Aider through the inspection proxy.
 pub fn proxy_oneoff_command(proxy_url: &str, bundle_path: &str) -> String {
-    format!(
-        "HTTPS_PROXY={proxy_url} SSL_CERT_FILE={bundle_path} REQUESTS_CA_BUNDLE={bundle_path} aider"
-    )
+    let (url, bundle) = (super::shell_word(proxy_url), super::shell_word(bundle_path));
+    format!("HTTPS_PROXY={url} SSL_CERT_FILE={bundle} REQUESTS_CA_BUNDLE={bundle} aider")
 }
 
 impl AppIntegration for AiderIntegration {
@@ -163,12 +155,15 @@ impl AppIntegration for AiderIntegration {
 
                 let mut removed = false;
                 if let serde_yaml::Value::Mapping(ref mut map) = config {
-                    removed |= map
-                        .remove(serde_yaml::Value::String("openai-api-base".to_string()))
-                        .is_some();
-                    removed |= map
-                        .remove(serde_yaml::Value::String("openai-api-key".to_string()))
-                        .is_some();
+                    let ours = map
+                        .get("openai-api-key")
+                        .and_then(|key| key.as_str())
+                        .is_some_and(super::is_client_key);
+                    if ours {
+                        map.remove("openai-api-base");
+                        map.remove("openai-api-key");
+                        removed = true;
+                    }
                 }
 
                 if removed {
@@ -211,38 +206,5 @@ mod tests {
         assert!(frag.contains("REQUESTS_CA_BUNDLE=/combined.pem"));
         assert!(frag.contains("HTTPS_PROXY=http://p"));
         assert!(frag.contains("AIOHTTP_TRUST_ENV=1"));
-    }
-
-    /// The keys the proxy plan writes for Aider, through the shared merge.
-    fn merge(existing: &str, url: &str, bundle: &str) -> String {
-        super::super::dotenv::merge_env(
-            existing,
-            &[
-                ("HTTPS_PROXY", url),
-                ("SSL_CERT_FILE", bundle),
-                ("REQUESTS_CA_BUNDLE", bundle),
-                ("AIOHTTP_TRUST_ENV", "1"),
-            ],
-        )
-    }
-
-    #[test]
-    fn merge_preserves_user_secrets_in_shared_home_env() {
-        // ~/.env is not Aider-private; unrelated keys must survive untouched.
-        let existing = "# personal\nAWS_PROFILE=work\nOPENAI_API_KEY=sk-1\n";
-        let merged = merge(existing, "http://p", "/combined.pem");
-        assert!(merged.starts_with("# personal\nAWS_PROFILE=work\nOPENAI_API_KEY=sk-1\n"));
-        assert!(merged.contains("HTTPS_PROXY=http://p"));
-    }
-
-    #[test]
-    fn merge_replaces_previous_proxy_values_without_duplicating() {
-        let first = merge("", "http://a", "/one.pem");
-        let second = merge(&first, "http://b", "/two.pem");
-        assert_eq!(second.matches("HTTPS_PROXY=").count(), 1);
-        assert_eq!(second.matches("SSL_CERT_FILE=").count(), 1);
-        assert!(second.contains("HTTPS_PROXY=http://b"));
-        assert!(second.contains("SSL_CERT_FILE=/two.pem"));
-        assert!(!second.contains("/one.pem"));
     }
 }

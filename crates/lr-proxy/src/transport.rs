@@ -20,7 +20,7 @@ use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use rustls_pki_types::ServerName;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
@@ -29,6 +29,7 @@ use crate::interceptor::{
     BodyPolicy, ClientCtx, ConnectDecision, ObservedExchange, PassthroughExchange,
     ProxyInterceptor, RequestAction, RequestHead,
 };
+use crate::passthrough::{forward_plain, tunnel, Counted, Ends};
 use crate::resolver::ClientResolver;
 use crate::tap::{RequestCaptureHandle, RequestTap};
 use crate::tls::TlsFactory;
@@ -38,6 +39,9 @@ use crate::{websocket, wire};
 const MAX_CAPTURE: usize = 1024 * 1024;
 /// Cap on the CONNECT header block, to bound a misbehaving client.
 const MAX_CONNECT_HEADER: usize = 16 * 1024;
+/// Longest wait for a new connection's request head. Nobody is authenticated
+/// before it arrived, so a silent connection must not be kept.
+const HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Cap on a buffered request body. Matches the websocket message cap: when
 /// Codex's websocket refuses a request it resends the same body over HTTPS,
 /// and long Codex sessions send whole conversations of tens of MiB.
@@ -63,24 +67,24 @@ pub struct ProxyContext {
 }
 
 /// A parsed `CONNECT` request line + relevant headers.
-struct ConnectReq {
-    host: String,
-    port: u16,
-    proxy_auth: Option<String>,
+pub(crate) struct ConnectReq {
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) proxy_auth: Option<String>,
 }
 
 /// A parsed absolute-form plain-HTTP proxy request (`GET http://host/p HTTP/1.1`),
 /// already rewritten into the origin-form head we send upstream.
-struct PlainReq {
-    method: String,
-    host: String,
-    port: u16,
+pub(crate) struct PlainReq {
+    pub(crate) method: String,
+    pub(crate) host: String,
+    pub(crate) port: u16,
     /// Origin-form target, query included (as sent upstream).
-    target: String,
+    pub(crate) target: String,
     proxy_auth: Option<String>,
     /// The full request head to write to the origin, verbatim apart from the
     /// rewritten request line and the removed hop-by-hop proxy headers.
-    head: Vec<u8>,
+    pub(crate) head: Vec<u8>,
 }
 
 /// What a client sent on a fresh proxy connection.
@@ -106,7 +110,10 @@ pub async fn handle_connection(client: TcpStream, ctx: Arc<ProxyContext>) {
 }
 
 async fn handle_inner(mut client: TcpStream, ctx: Arc<ProxyContext>) -> Result<(), ProxyError> {
-    let request = read_request_head(&mut client).await?;
+    let ends = Ends::of(&client)?;
+    let request = tokio::time::timeout(HEAD_TIMEOUT, read_request_head(&mut client))
+        .await
+        .map_err(|_| ProxyError::Protocol("client sent no complete request head".into()))??;
 
     // Authenticate via Proxy-Authorization (Basic client_id:secret).
     let client_ctx = match request
@@ -142,132 +149,18 @@ async fn handle_inner(mut client: TcpStream, ctx: Arc<ProxyContext>) -> Result<(
     let connect = match request {
         // Plain HTTP is never an LLM call for us (LLM APIs are HTTPS): forward
         // it untouched so the tool that sent it keeps working.
-        ProxyRequest::Plain(plain) => return forward_plain(client, plain, client_ctx, ctx).await,
+        ProxyRequest::Plain(plain) => {
+            return forward_plain(client, ends, plain, client_ctx, ctx).await
+        }
         ProxyRequest::Connect(c) => c,
     };
 
     match decision {
-        ConnectDecision::Tunnel => tunnel(client, &connect, &client_ctx, &ctx).await,
+        ConnectDecision::Tunnel => tunnel(client, ends, &connect, &client_ctx, &ctx).await,
         ConnectDecision::Mitm => mitm(client, connect, client_ctx, ctx).await,
         // Handled above.
         ConnectDecision::Reject(_) => Ok(()),
     }
-}
-
-/// Blind byte tunnel — no decryption. The destination is recorded as a
-/// passthrough (host/port and byte volume only) so accidental proxying is
-/// visible; nothing inside the tunnel is ever read.
-async fn tunnel(
-    mut client: TcpStream,
-    connect: &ConnectReq,
-    client_ctx: &ClientCtx,
-    ctx: &Arc<ProxyContext>,
-) -> Result<(), ProxyError> {
-    let started = std::time::Instant::now();
-    let mut ex = PassthroughExchange::tunnel(&client_ctx.client_id, &connect.host, connect.port);
-    let event_id = ctx.interceptor.begin_passthrough(&ex);
-
-    // Connect upstream *before* confirming the tunnel, so an unreachable host
-    // surfaces as a 502 the client understands rather than a tunnel that dies
-    // the moment it is used.
-    let mut upstream = match TcpStream::connect((connect.host.as_str(), connect.port)).await {
-        Ok(u) => u,
-        Err(e) => {
-            ex.error = Some(format!("upstream connect: {e}"));
-            ex.latency_ms = Some(started.elapsed().as_millis() as u64);
-            ctx.interceptor.end_passthrough(event_id, &ex);
-            write_status(&mut client, "502 Bad Gateway", "Connection: close\r\n").await?;
-            return Err(e.into());
-        }
-    };
-    client
-        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-        .await?;
-
-    let copied = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-    finish_passthrough(ctx, event_id, ex, copied, started);
-    Ok(())
-}
-
-/// Forward an absolute-form plain-HTTP request to the origin verbatim.
-///
-/// Some tools resolve `HTTPS_PROXY`/`ALL_PROXY` for `http://` URLs too; before
-/// this path existed those requests were dropped on the floor. The head is
-/// rewritten to origin-form with the hop-by-hop proxy headers removed — the
-/// minimum a forward proxy must do — and the rest of the connection is copied
-/// byte-for-byte in both directions.
-async fn forward_plain(
-    mut client: TcpStream,
-    plain: PlainReq,
-    client_ctx: ClientCtx,
-    ctx: Arc<ProxyContext>,
-) -> Result<(), ProxyError> {
-    let started = std::time::Instant::now();
-    let mut ex = PassthroughExchange {
-        client_id: client_ctx.client_id.clone(),
-        mode: lr_monitor::PassthroughMode::Http,
-        host: plain.host.clone(),
-        port: plain.port,
-        method: Some(plain.method.clone()),
-        path: Some(PassthroughExchange::strip_query(&plain.target)),
-        ..Default::default()
-    };
-    let event_id = ctx.interceptor.begin_passthrough(&ex);
-
-    let mut upstream = match TcpStream::connect((plain.host.as_str(), plain.port)).await {
-        Ok(u) => u,
-        Err(e) => {
-            ex.error = Some(format!("upstream connect: {e}"));
-            ex.latency_ms = Some(started.elapsed().as_millis() as u64);
-            ctx.interceptor.end_passthrough(event_id, &ex);
-            write_status(&mut client, "502 Bad Gateway", "Connection: close\r\n").await?;
-            return Err(e.into());
-        }
-    };
-    if let Err(e) = upstream.write_all(&plain.head).await {
-        ex.error = Some(format!("upstream write: {e}"));
-        ex.latency_ms = Some(started.elapsed().as_millis() as u64);
-        ctx.interceptor.end_passthrough(event_id, &ex);
-        return Err(e.into());
-    }
-    ex.bytes_sent = plain.head.len() as u64;
-
-    let copied = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-    finish_passthrough(&ctx, event_id, ex, copied, started);
-    Ok(())
-}
-
-/// Close out a passthrough event with the copied byte counts and duration.
-///
-/// A peer hanging up mid-copy is how connections normally end (TLS close
-/// without `close_notify`, a client Ctrl-C); those are not reported as errors,
-/// so the monitor only flags passthroughs that genuinely failed.
-fn finish_passthrough(
-    ctx: &Arc<ProxyContext>,
-    event_id: Option<String>,
-    mut ex: PassthroughExchange,
-    copied: std::io::Result<(u64, u64)>,
-    started: std::time::Instant,
-) {
-    match copied {
-        Ok((up, down)) => {
-            ex.bytes_sent += up;
-            ex.bytes_received += down;
-        }
-        Err(e) if is_normal_disconnect(&e) => {}
-        Err(e) => ex.error = Some(e.to_string()),
-    }
-    ex.latency_ms = Some(started.elapsed().as_millis() as u64);
-    ctx.interceptor.end_passthrough(event_id, &ex);
-}
-
-/// Whether an I/O error is just the other end going away.
-fn is_normal_disconnect(e: &std::io::Error) -> bool {
-    use std::io::ErrorKind::*;
-    matches!(
-        e.kind(),
-        ConnectionReset | ConnectionAborted | BrokenPipe | UnexpectedEof | NotConnected
-    )
 }
 
 /// Terminate the client's TLS with a forged leaf, then serve HTTP/1.1 and ferry
@@ -312,11 +205,62 @@ async fn mitm(
     Ok(())
 }
 
-type BoxedBody = http_body_util::combinators::UnsyncBoxBody<Bytes, std::io::Error>;
+pub(crate) type BoxedBody = http_body_util::combinators::UnsyncBoxBody<Bytes, std::io::Error>;
 /// The request body sent upstream: buffered bytes, or the client's body
 /// forwarded as it arrives.
-type UpstreamBody =
+pub(crate) type UpstreamBody =
     http_body_util::combinators::UnsyncBoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>;
+
+/// Whether a list-valued header names `token`.
+pub(crate) fn header_lists(
+    headers: &hyper::HeaderMap,
+    name: hyper::header::HeaderName,
+    token: &str,
+) -> bool {
+    headers
+        .get_all(name)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|part| part.trim().eq_ignore_ascii_case(token))
+}
+
+/// Whether a request opens a websocket, whose messages are judged one by one
+/// inside the connection. Anything else is judged as the request it is,
+/// whatever its `Upgrade` header says: one with a body, and one that reads a
+/// stored response.
+fn is_websocket_handshake(req: &Request<Incoming>, path: &str) -> bool {
+    let headers = req.headers();
+    req.method() == hyper::Method::GET
+        && header_lists(headers, hyper::header::UPGRADE, "websocket")
+        && header_lists(headers, hyper::header::CONNECTION, "upgrade")
+        && http_body::Body::size_hint(req.body()).exact() == Some(0)
+        && wire::response_id(path).is_none()
+}
+
+/// Remove an upgrade offer that is not taken up, so the upstream cannot
+/// answer it by leaving HTTP on a connection that is served as HTTP.
+fn remove_upgrade(headers: &mut hyper::HeaderMap) {
+    use hyper::header::{HeaderValue, CONNECTION, UPGRADE};
+    if headers.remove(UPGRADE).is_none() {
+        return;
+    }
+    let kept: Vec<String> = headers
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .filter(|token| !token.is_empty() && !token.eq_ignore_ascii_case("upgrade"))
+        .map(str::to_owned)
+        .collect();
+    headers.remove(CONNECTION);
+    if let Ok(value) = HeaderValue::from_str(&kept.join(", ")) {
+        if !kept.is_empty() {
+            headers.insert(CONNECTION, value);
+        }
+    }
+}
 
 /// Handle one decrypted request: forward it upstream verbatim, tee the response.
 async fn proxy_request(
@@ -338,14 +282,7 @@ async fn proxy_request(
     // A websocket upgrade (e.g. Codex's Responses transport). Grab the
     // client-side upgrade handle now — the upgraded byte stream only becomes
     // usable after we've returned the upstream's 101 to the client.
-    let is_ws_upgrade = req
-        .headers()
-        .get(hyper::header::UPGRADE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
-            v.split(',')
-                .any(|p| p.trim().eq_ignore_ascii_case("websocket"))
-        });
+    let is_ws_upgrade = is_websocket_handshake(&req, &path);
     let client_upgrade = is_ws_upgrade.then(|| hyper::upgrade::on(&mut req));
 
     let (mut parts, body) = req.into_parts();
@@ -370,6 +307,8 @@ async fn proxy_request(
         parts
             .headers
             .remove(hyper::header::SEC_WEBSOCKET_EXTENSIONS);
+    } else {
+        remove_upgrade(&mut parts.headers);
     }
 
     // Cross-hop trace: recognize a request an earlier LocalRouter hop already
@@ -836,8 +775,11 @@ async fn proxy_request(
                     return;
                 }
             };
-            websocket::relay(TokioIo::new(client_io), TokioIo::new(upstream_io), session).await;
+            let (client_io, volume) = Counted::new(TokioIo::new(client_io));
+            websocket::relay(client_io, TokioIo::new(upstream_io), session).await;
             if let Some((event_id, mut pt)) = passthrough {
+                pt.bytes_sent = volume.read();
+                pt.bytes_received = volume.written();
                 pt.latency_ms = Some(started.elapsed().as_millis() as u64);
                 ws_ctx.interceptor.end_passthrough(event_id, &pt);
             }
@@ -1207,7 +1149,7 @@ fn reject(
     response
 }
 
-fn bad_gateway(msg: &str) -> Response<BoxedBody> {
+pub(crate) fn bad_gateway(msg: &str) -> Response<BoxedBody> {
     tracing::warn!("proxy 502: {msg}");
     proxy_error(StatusCode::BAD_GATEWAY, msg)
 }
@@ -1332,6 +1274,11 @@ fn split_host_port(authority: &str) -> Result<(String, u16), ProxyError> {
     let port: u16 = port
         .parse()
         .map_err(|_| ProxyError::Protocol(format!("invalid CONNECT port: {port}")))?;
+    // An IPv6 address is written in brackets, but connected to without them.
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
     Ok((host.to_string(), port))
 }
 
@@ -1349,9 +1296,11 @@ fn split_absolute_uri(target: &str) -> Result<(String, u16, String), ProxyError>
             )))
         }
     };
-    let (authority, path) = match rest.find(['/', '?', '#']) {
+    // A fragment is the client's own; it is never sent.
+    let rest = rest.split('#').next().unwrap_or(rest);
+    let (authority, path) = match rest.find(['/', '?']) {
         Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
+        None => (rest, ""),
     };
     // Discard any userinfo — it belongs to the origin request line, not to us.
     let authority = authority.rsplit_once('@').map_or(authority, |(_, a)| a);
@@ -1371,7 +1320,12 @@ fn split_absolute_uri(target: &str) -> Result<(String, u16, String), ProxyError>
         )));
     }
     let host = host.trim_start_matches('[').trim_end_matches(']');
-    Ok((host.to_string(), port, path.to_string()))
+    // An origin-form target always has a path.
+    let path = match path.strip_prefix('/') {
+        Some(_) => path.to_string(),
+        None => format!("/{path}"),
+    };
+    Ok((host.to_string(), port, path))
 }
 
 /// Parse a `Basic base64(user:pass)` header value into (user, pass).
@@ -1387,8 +1341,8 @@ fn parse_basic_auth(header: &str) -> Option<(String, String)> {
     Some((user.to_string(), pass.to_string()))
 }
 
-async fn write_status(
-    client: &mut TcpStream,
+pub(crate) async fn write_status(
+    client: &mut (impl AsyncWrite + Unpin),
     status: &str,
     extra_headers: &str,
 ) -> Result<(), ProxyError> {
@@ -1398,8 +1352,76 @@ async fn write_status(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A context that records into `store`, with its root CA under `dir`.
+    pub(crate) fn context(
+        dir: &std::path::Path,
+        store: Arc<lr_monitor::MonitorEventStore>,
+    ) -> ProxyContext {
+        crate::tls::ensure_crypto_provider();
+        let ca = Arc::new(crate::cert::CertAuthority::load_or_create(dir).unwrap());
+        ProxyContext {
+            interceptor: Arc::new(crate::passive::PassiveInterceptor::new(store)),
+            resolver: Arc::new(crate::resolver::StaticResolver {
+                client_id: "cid".into(),
+                secret: "secret".into(),
+                proxy_enabled: true,
+            }),
+            tls: Arc::new(TlsFactory::with_upstream(ca, rustls::RootCertStore::empty()).unwrap()),
+            dedupe_enabled: Default::default(),
+            usage: None,
+            spill: None,
+            length_required: Default::default(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_connections_are_closed_but_open_tunnels_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Arc::new(context(
+            dir.path(),
+            Arc::new(lr_monitor::MonitorEventStore::new(4)),
+        ));
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = proxy.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((client, _)) = proxy.accept().await {
+                tokio::spawn(handle_connection(client, ctx.clone()));
+            }
+        });
+
+        for sent in ["", "CONNECT example.com:443 HTTP/1.1\r\n"] {
+            let started = tokio::time::Instant::now();
+            let mut client = TcpStream::connect(at).await.unwrap();
+            client.write_all(sent.as_bytes()).await.unwrap();
+            let mut answer = Vec::new();
+            let _ = client.read_to_end(&mut answer).await;
+            assert!(answer.is_empty());
+            assert!(started.elapsed() >= HEAD_TIMEOUT, "{sent:?}");
+        }
+
+        // In real time, so the pause cannot skip ahead of the sockets.
+        tokio::time::resume();
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(at).await.unwrap();
+        let connect = format!(
+            "CONNECT {} HTTP/1.1\r\nProxy-Authorization: Basic Y2lkOnNlY3JldA==\r\n\r\n",
+            origin.local_addr().unwrap()
+        );
+        client.write_all(connect.as_bytes()).await.unwrap();
+        let (mut origin, _) = origin.accept().await.unwrap();
+        let mut head = [0u8; 39];
+        client.read_exact(&mut head).await.unwrap();
+        assert!(head.starts_with(b"HTTP/1.1 200"));
+        tokio::time::pause();
+        tokio::time::sleep(10 * HEAD_TIMEOUT).await;
+        client.write_all(b"late").await.unwrap();
+        let mut late = [0u8; 4];
+        origin.read_exact(&mut late).await.unwrap();
+        assert_eq!(&late, b"late");
+    }
 
     fn connect(raw: &[u8]) -> ConnectReq {
         match parse_head(raw).unwrap() {
@@ -1478,7 +1500,11 @@ mod tests {
         // Query-only and IPv6 targets.
         assert_eq!(
             split_absolute_uri("http://example.com?a=1").unwrap(),
-            ("example.com".to_string(), 80, "?a=1".to_string())
+            ("example.com".to_string(), 80, "/?a=1".to_string())
+        );
+        assert_eq!(
+            split_absolute_uri("http://example.com#part").unwrap(),
+            ("example.com".to_string(), 80, "/".to_string())
         );
         assert_eq!(
             split_absolute_uri("http://[::1]:9000/p").unwrap(),
@@ -1501,6 +1527,15 @@ mod tests {
             split_host_port("example.com:8443").unwrap(),
             ("example.com".to_string(), 8443)
         );
+        for (authority, host, port) in [
+            ("[::1]:443", "::1", 443),
+            ("[2001:db8::1]:8443", "2001:db8::1", 8443),
+        ] {
+            assert_eq!(
+                split_host_port(authority).unwrap(),
+                (host.to_string(), port)
+            );
+        }
         assert!(split_host_port("noport").is_err());
     }
 

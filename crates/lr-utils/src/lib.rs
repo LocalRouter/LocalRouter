@@ -6,6 +6,7 @@ pub mod fs;
 pub mod install_source;
 pub mod machine;
 pub mod model_manifest;
+pub mod open_files;
 pub mod paths;
 pub mod sandbox;
 pub mod test_mode;

@@ -4,7 +4,8 @@ import './index.css'
 import App from './App'
 import { FirewallApproval } from './views/firewall-approval'
 import { SamplingApproval } from './views/sampling-approval'
-import { keepTypedText, markPhoneApp } from './lib/host'
+import { keepTypedText, markPhoneApp, phoneApp } from './lib/host'
+import { openLinksOutside } from './lib/open-link'
 import { ElicitationForm } from './views/elicitation-form'
 
 /** Shows the view that belongs to this window. */
@@ -21,6 +22,7 @@ async function main() {
   const root = createRoot(document.getElementById('root')!)
   if ('__TAURI_INTERNALS__' in window) {
     markPhoneApp()
+    if (phoneApp()) openLinksOutside()
   } else {
     // A browser, not the app.
     const { startBrowserUi } = await import('./browser/start')

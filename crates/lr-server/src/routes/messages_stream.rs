@@ -1,5 +1,5 @@
 //! Messages SSE adaptation around the shared router and stream finalizer.
-use std::{collections::BTreeMap, convert::Infallible, sync::Arc, time::Instant};
+use std::{collections::BTreeMap, convert::Infallible, sync::Arc};
 
 use axum::response::{
     sse::{Event, Sse},
@@ -10,67 +10,35 @@ use parking_lot::Mutex;
 use serde_json::{json, Value};
 
 use super::{
-    finalize::FinalizeInputs,
+    dispatch::Turn,
+    finalize::CallFailure,
+    monitor_helpers::LlmCallGuard,
     stream_usage::{finalize_stream, AbandonedStream, FinalizeOnDrop, StreamTracker},
 };
-use crate::{
-    middleware::error::{ApiErrorResponse, ApiResult},
-    state::{AppState, AuthContext},
-    types::ChatCompletionRequest,
-};
+use crate::middleware::error::{ApiErrorResponse, ApiResult};
 
 pub(crate) async fn stream_message(
-    state: AppState,
-    auth: AuthContext,
-    request: ChatCompletionRequest,
+    turn: Turn,
     provider_request: lr_providers::CompletionRequest,
-    event_id: String,
+    mut guard: LlmCallGuard,
 ) -> ApiResult<Response> {
     let model = provider_request.model.clone();
     let estimate = lr_providers::usage_estimate::prompt_tokens(
         &provider_request.messages,
         provider_request.tools.as_deref(),
     );
-    let generation_id = format!("gen-{}", uuid::Uuid::new_v4());
-    let started_at = Instant::now();
-    let created_at = chrono::Utc::now();
-    let (mut upstream, routing) = match state
-        .router
-        .stream_complete(&auth.api_key_id, provider_request.clone())
-        .await
-    {
-        Ok(value) => value,
-        Err(lr_types::AppError::FreeTierFallbackAvailable {
-            retry_after_secs,
-            exhausted_models,
-        }) => {
-            super::chat::check_free_tier_fallback(
-                &state,
-                &auth.api_key_id,
-                &exhausted_models,
-                retry_after_secs,
-            )
-            .await?;
-            state
-                .router
-                .stream_complete_with_paid_fallback(&auth.api_key_id, provider_request)
-                .await
-                .map_err(ApiErrorResponse::from)?
-        }
-        Err(error) => return Err(ApiErrorResponse::from(error)),
-    };
-    if let Some(routing) = &routing {
-        super::monitor_helpers::update_llm_call_routing(&state, &event_id, routing);
-    }
+    let (mut upstream, _) = turn.open_stream(provider_request, &mut guard).await?;
+    // From here the end of the stream completes the event.
+    let event_id = guard.into_event_id();
     let tracker = Arc::new(Mutex::new(StreamTracker::default()));
     let mut on_drop = FinalizeOnDrop::new(
         AbandonedStream {
-            state: state.clone(),
-            auth: auth.clone(),
+            state: turn.state.clone(),
+            auth: turn.auth.clone(),
             llm_event_id: event_id.clone(),
-            generation_id: generation_id.clone(),
-            started_at,
-            created_at,
+            generation_id: turn.generation_id.clone(),
+            started_at: turn.started_at,
+            created_at: turn.created_at,
             compression_tokens_saved: 0,
             model: model.clone(),
             prompt_estimate: estimate,
@@ -79,11 +47,13 @@ pub(crate) async fn stream_message(
         tracker.clone(),
     );
     let events = async_stream::stream! {
-        // Own the drop guard inside the stream even if no bytes are polled.
-        let _request=request;
         let mut translated=TranslatedStream::new(model.clone());
         let mut native=false;
+        // The provider's own error event, already sent to the client.
         let mut native_error=false;
+        // A client may hang up on an error event, which drops this stream
+        // right there: the failure is noted before the event goes out.
+        let fail=|failure| tracker.lock().fail(failure);
         let mut failed=false;
         while let Some(result)=upstream.next().await {
             match result {
@@ -93,18 +63,30 @@ pub(crate) async fn stream_message(
                         native=true;
                         let name=raw["name"].as_str().unwrap_or("error");
                         let data=raw["data"].as_str().unwrap_or("{}");
-                        native_error|=name=="error";
+                        if name=="error" {
+                            native_error=true;
+                            failed=true;
+                            fail(broken_stream(native_error_message(data)));
+                        }
                         yield Ok::<Event,Infallible>(Event::default().event(name).data(data));
                     } else if !native {
                         match translated.push(&chunk) {
                             Ok(values)=>for value in values {yield Ok(event(value));},
-                            Err(error)=> {yield Ok(error_event(&error));failed=true;break;}
+                            Err(error)=> {
+                                failed=true;
+                                let event=error_event(&error);
+                                fail(broken_stream(error));
+                                yield Ok(event);
+                                break;
+                            }
                         }
                     }
                 }
                 Err(error)=> {
-                    if !native_error {yield Ok(error_event(&error.to_string()));}
                     failed=true;
+                    let event=error_event(&error.to_string());
+                    fail(CallFailure::from(&ApiErrorResponse::from(error)));
+                    if !native_error {yield Ok(event);}
                     break;
                 }
             }
@@ -112,7 +94,11 @@ pub(crate) async fn stream_message(
         if !native && !failed {
             match translated.finish() {
                 Ok(values)=>for value in values {yield Ok(event(value));},
-                Err(error)=>yield Ok(error_event(&error)),
+                Err(error)=> {
+                    let event=error_event(&error);
+                    fail(broken_stream(error));
+                    yield Ok(event);
+                }
             }
         }
         let tracked=std::mem::take(&mut *tracker.lock());
@@ -120,11 +106,24 @@ pub(crate) async fn stream_message(
         // Complete local accounting even when the consumer disconnects after
         // the terminal event, while the finalizer is awaiting local work.
         let job=lr_types::spawn_traced(lr_router::AdmissionHandoff::hold_current(async move {
-            finalize_stream(FinalizeInputs {state:&state,auth:&auth,llm_event_id:&event_id,generation_id:&generation_id,started_at,created_at,prompt_tokens:0,compression_tokens_saved:0,routing_metadata:routing.as_ref(),user:None,streamed:true,skip_monitor_completion:false},&model,&tracked,estimate).await;
+            finalize_stream(turn.finalize_inputs(&event_id,0,true),&model,&tracked,estimate).await;
         }));
         if let Err(error)=job.await {tracing::warn!("Messages stream finalization failed: {error}");}
     };
     Ok(Sse::new(events).into_response())
+}
+
+/// An upstream stream that cannot be read to its end.
+fn broken_stream(message: String) -> CallFailure {
+    CallFailure::from(&ApiErrorResponse::bad_gateway(message))
+}
+
+/// The message of a provider's own `error` event.
+fn native_error_message(data: &str) -> String {
+    serde_json::from_str::<Value>(data)
+        .ok()
+        .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
+        .unwrap_or_else(|| "The provider ended the stream with an error".to_string())
 }
 
 fn event(value: Value) -> Event {

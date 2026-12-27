@@ -31,6 +31,7 @@ impl CodingAgentVirtualServer {
 /// Per-session state for coding agents.
 #[derive(Clone)]
 pub struct CodingAgentSessionState {
+    pub client_id: String,
     pub permission: lr_config::PermissionState,
     pub agent_type: Option<lr_config::CodingAgentType>,
     pub tool_prefix: String,
@@ -88,7 +89,7 @@ impl VirtualMcpServer for CodingAgentVirtualServer {
         &self,
         state: &dyn VirtualSessionState,
         tool_name: &str,
-        _arguments: Option<&Value>,
+        arguments: Option<&Value>,
         session_approved: bool,
         session_denied: bool,
     ) -> VirtualFirewallResult {
@@ -103,10 +104,16 @@ impl VirtualMcpServer for CodingAgentVirtualServer {
             return VirtualFirewallResult::Standard(FirewallCheckResult::Deny);
         }
 
-        // Only session creation (start tool) requires approval popup.
-        // All other tools (say, status, list) proceed freely.
+        // Session creation (start tool) requires an approval popup, and so
+        // does a message that frees a session from the mode it was approved
+        // with. All other calls (say, status, list) proceed freely.
         let start_name = mcp_tools::tool_name(&state.tool_prefix, "start");
-        if tool_name != start_name {
+        let say_name = mcp_tools::tool_name(&state.tool_prefix, "say");
+        let raises_mode = tool_name == say_name
+            && arguments.is_some_and(|arguments| {
+                mcp_tools::say_raises_permission_mode(&self.manager, &state.client_id, arguments)
+            });
+        if tool_name != start_name && !raises_mode {
             let result = match decision {
                 AccessDecision::Deny => FirewallCheckResult::Deny,
                 _ => FirewallCheckResult::Allow,
@@ -114,7 +121,7 @@ impl VirtualMcpServer for CodingAgentVirtualServer {
             return VirtualFirewallResult::Standard(result);
         }
 
-        // Start tool goes through normal permission flow
+        // These go through the normal permission flow
         let result = match decision {
             AccessDecision::Allow => FirewallCheckResult::Allow,
             AccessDecision::Deny => FirewallCheckResult::Deny,
@@ -225,6 +232,7 @@ impl VirtualMcpServer for CodingAgentVirtualServer {
 
     fn create_session_state(&self, client: &lr_config::Client) -> Box<dyn VirtualSessionState> {
         Box::new(CodingAgentSessionState {
+            client_id: client.id.clone(),
             permission: client.coding_agent_permission.clone(),
             agent_type: client.coding_agent_type,
             tool_prefix: self.manager.config().tool_prefix.clone(),
@@ -252,5 +260,75 @@ impl VirtualMcpServer for CodingAgentVirtualServer {
         let status_name = mcp_tools::tool_name(prefix, "status");
         let list_name = mcp_tools::tool_name(prefix, "list");
         tool_name == status_name || tool_name == list_name
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lr_coding_agents::types::{CodingSession, SessionConfig};
+    use lr_config::{CodingAgentType, CodingPermissionMode, PermissionState};
+
+    #[tokio::test]
+    async fn a_message_that_raises_the_mode_needs_the_same_approval_as_a_start() {
+        let manager = Arc::new(CodingAgentManager::new(Default::default()));
+        let server = CodingAgentVirtualServer::new(manager.clone());
+        let mut client = lr_config::Client::new_with_strategy("c".to_string(), "s".to_string());
+        client.coding_agent_type = Some(CodingAgentType::ClaudeCode);
+        client.coding_agent_permission = PermissionState::Ask;
+        manager.insert_session(CodingSession::new(
+            "session".to_string(),
+            CodingAgentType::ClaudeCode,
+            client.id.clone(),
+            std::path::PathBuf::new(),
+            SessionConfig {
+                model: None,
+                permission_mode: CodingPermissionMode::Plan,
+                env: Default::default(),
+            },
+            "test".to_string(),
+            10,
+        ));
+        let say = mcp_tools::tool_name(server.tool_prefix(), "say");
+        let mut state = server.create_session_state(&client);
+        let check = |state: &dyn VirtualSessionState, mode: Option<&str>, approved, denied| {
+            let mut arguments = json!({ "sessionId": "session", "message": "go on" });
+            if let Some(mode) = mode {
+                arguments["permissionMode"] = json!(mode);
+            }
+            match server.check_permissions(state, &say, Some(&arguments), approved, denied) {
+                VirtualFirewallResult::Standard(result) => result,
+                VirtualFirewallResult::Handled(_) => panic!("not decided by the firewall"),
+            }
+        };
+
+        for (mode, expected) in [
+            (None, FirewallCheckResult::Allow),
+            (Some("plan"), FirewallCheckResult::Allow),
+            (Some("supervised"), FirewallCheckResult::Ask),
+            (Some("auto"), FirewallCheckResult::Ask),
+        ] {
+            assert_eq!(
+                check(state.as_ref(), mode, false, false),
+                expected,
+                "{mode:?}"
+            );
+        }
+        let auto = Some("auto");
+        assert_eq!(
+            check(state.as_ref(), auto, true, false),
+            FirewallCheckResult::Allow
+        );
+        assert_eq!(
+            check(state.as_ref(), auto, false, true),
+            FirewallCheckResult::Deny
+        );
+
+        client.coding_agent_permission = PermissionState::Allow;
+        server.update_session_state(state.as_mut(), &client);
+        assert_eq!(
+            check(state.as_ref(), auto, false, false),
+            FirewallCheckResult::Allow
+        );
     }
 }

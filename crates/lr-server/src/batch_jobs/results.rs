@@ -5,7 +5,9 @@ use crate::{
     state::AppState,
 };
 use lr_batches::{BatchBilling, BatchCostSource, BatchJob, BatchResultKind, BatchUsage};
-use lr_providers::batches::{NativeBatchKind, NativeBatchObject, NativeBatchTransport};
+use lr_providers::batches::{
+    NativeBatchKind, NativeBatchObject, NativeBatchStatus, NativeBatchTransport,
+};
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -145,13 +147,71 @@ fn aggregate(
     let Some(counts) = &native.request_counts else {
         return Ok(None);
     };
-    if counts.total != job.rows || counts.completed.checked_add(counts.failed) != Some(job.rows) {
+    let Some(done) = counts.completed.checked_add(counts.failed) else {
         return Ok(None);
     };
+    // Fewer than were seen to run before: these are not the final counts.
+    if job
+        .request_counts
+        .as_ref()
+        .is_some_and(|seen| done < seen.completed + seen.failed)
+    {
+        return Ok(None);
+    }
+    let stopped = matches!(
+        native.status,
+        NativeBatchStatus::Failed | NativeBatchStatus::Cancelled | NativeBatchStatus::Expired
+    );
+    // A batch that ends before the provider has counted its rows never ran.
+    let uncounted = stopped && !openrouter && counts.total == 0;
+    if (counts.total != job.rows && !uncounted)
+        || done > counts.total
+        || (done < job.rows && !stopped)
+    {
+        return Ok(None);
+    };
+    let embedding = job.endpoint == "/v1/embeddings";
+    let nothing_ran = !openrouter
+        && done == 0
+        && rows.is_empty()
+        && native.output_file_id.is_none()
+        && native.error_file_id.is_none()
+        && native
+            .usage
+            .as_ref()
+            .is_none_or(|usage| tokens(usage, embedding) == Some((0, 0)));
+    if uncounted && !nothing_ran {
+        return Ok(None);
+    }
+    if nothing_ran {
+        return Ok(Some(BatchBilling {
+            source: BatchCostSource::NativePriceEstimate,
+            quota_usage: BatchUsage {
+                cost_usd: Some(0.0),
+                ..Default::default()
+            },
+            actual_input_tokens: Some(0),
+            actual_output_tokens: Some(0),
+            reported_charge_usd: None,
+            upstream_inference_estimate_usd: Some(0.0),
+            is_byok: None,
+            successful_requests: 0,
+            failed_requests: 0,
+        }));
+    }
     let mut input = 0u64;
     let mut output = 0u64;
     let mut seen = HashSet::new();
-    let mut usage_known = rows.len() == job.rows;
+    // Every request that ran has a row. Those that never ran may have one too,
+    // whether or not the provider counts them as failed.
+    let never_ran = |row: &Value| {
+        matches!(
+            row["error"]["code"].as_str(),
+            Some("batch_expired" | "batch_cancelled")
+        )
+    };
+    let mut usage_known =
+        rows.len() == job.rows || rows.iter().filter(|row| !never_ran(row)).count() >= done;
     for row in rows {
         let id = row["custom_id"]
             .as_str()
@@ -162,22 +222,18 @@ fn aggregate(
             ));
         }
         let body = &row["response"]["body"];
-        if let Some((i, o)) = tokens(&body["usage"], job.endpoint == "/v1/embeddings") {
+        if let Some((i, o)) = tokens(&body["usage"], embedding) {
             input = input
                 .checked_add(i)
                 .ok_or_else(|| ApiErrorResponse::bad_gateway("Invalid token totals"))?;
             output = output
                 .checked_add(o)
                 .ok_or_else(|| ApiErrorResponse::bad_gateway("Invalid token totals"))?;
-        } else if row["error"]["code"] != "batch_expired" {
+        } else if !never_ran(row) {
             usage_known = false;
         }
     }
-    if let Some((i, o)) = native
-        .usage
-        .as_ref()
-        .and_then(|u| tokens(u, job.endpoint == "/v1/embeddings"))
-    {
+    if let Some((i, o)) = native.usage.as_ref().and_then(|u| tokens(u, embedding)) {
         input = i;
         output = o;
         usage_known = true;
@@ -224,7 +280,7 @@ fn aggregate(
     Ok(Some(BatchBilling {
         source,
         quota_usage: BatchUsage {
-            requests: job.rows as u64,
+            requests: done as u64,
             input_tokens: input,
             output_tokens: output,
             cost_usd: cost,
@@ -296,6 +352,120 @@ mod tests {
         assert_eq!(billing.quota_usage.cost_usd, None);
         assert!(tokens(&json!({"prompt_tokens":3}), false).is_none());
         assert_eq!(tokens(&json!({"prompt_tokens":3}), true), Some((3, 0)));
+    }
+    fn stopped(status: &str, total: usize, completed: usize, failed: usize) -> NativeBatchObject {
+        let mut native = native();
+        native.status = serde_json::from_value(json!(status)).unwrap();
+        native.request_counts =
+            serde_json::from_value(json!({"total":total,"completed":completed,"failed":failed}))
+                .unwrap();
+        native
+    }
+    #[test]
+    fn a_stopped_batch_is_billed_for_the_requests_that_ran() {
+        let mut job = job();
+        job.rows = 3;
+        let reserve = BatchUsage {
+            requests: 3,
+            input_tokens: 600,
+            output_tokens: 150,
+            cost_usd: None,
+        };
+        let row = json!({"custom_id":"one","response":{"body":{"usage":{"prompt_tokens":3,"completion_tokens":2}}}});
+        let expired = |id: &str| json!({"custom_id":id,"error":{"code":"batch_expired"}});
+        let cancelled = json!({"custom_id":"two","error":{"code":"batch_cancelled"}});
+        for (status, rows) in [
+            ("cancelled", vec![row.clone()]),
+            ("cancelled", vec![row.clone(), cancelled]),
+            (
+                "expired",
+                vec![row.clone(), expired("two"), expired("three")],
+            ),
+        ] {
+            let bill = aggregate(
+                &job,
+                &stopped(status, 3, 1, 0),
+                &rows,
+                Some(&reserve),
+                false,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(bill.quota_usage.requests, 1, "{status}");
+            assert_eq!(bill.actual_input_tokens, Some(3), "{status}");
+            assert_eq!(bill.actual_output_tokens, Some(2), "{status}");
+        }
+
+        // A result is missing: the reserved bounds stay the known maximum.
+        let missing = [expired("two"), expired("three")];
+        for rows in [&[][..], &missing[..]] {
+            let bill = aggregate(
+                &job,
+                &stopped("cancelled", 3, 1, 0),
+                rows,
+                Some(&reserve),
+                false,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(bill.quota_usage.requests, 1);
+            assert_eq!(bill.quota_usage.input_tokens, 600);
+            assert_eq!(bill.actual_input_tokens, None);
+        }
+
+        // Counts of a batch that says it is complete must cover every row.
+        assert!(aggregate(
+            &job,
+            &stopped("completed", 3, 1, 0),
+            std::slice::from_ref(&row),
+            Some(&reserve),
+            false
+        )
+        .unwrap()
+        .is_none());
+    }
+    #[test]
+    fn a_batch_that_never_ran_costs_nothing() {
+        let mut job = job();
+        job.rows = 2;
+        let mut rejected = stopped("failed", 0, 0, 0);
+        for usage in [None, Some(json!({"input_tokens":0,"output_tokens":0}))] {
+            rejected.usage = usage;
+            let bill = aggregate(&job, &rejected, &[], None, false)
+                .unwrap()
+                .unwrap();
+            assert_eq!(bill.quota_usage, BatchUsage::default());
+        }
+        let bill = aggregate(&job, &stopped("cancelled", 2, 0, 0), &[], None, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(bill.quota_usage, BatchUsage::default());
+
+        // Nor are counts below the ones seen before.
+        let mut seen = job.clone();
+        seen.request_counts = Some(lr_batches::BatchRequestCounts {
+            total: 2,
+            completed: 1,
+            failed: 0,
+        });
+        for native in [&rejected, &stopped("cancelled", 2, 0, 0)] {
+            assert!(aggregate(&seen, native, &[], None, false)
+                .unwrap()
+                .is_none());
+        }
+
+        // Anything that hints at work, or at another batch, is no proof.
+        rejected.output_file_id = Some("file_output".into());
+        for (native, openrouter) in [
+            (&rejected, false),
+            (&stopped("completed", 0, 0, 0), false),
+            (&stopped("failed", 1, 0, 0), false),
+            (&stopped("failed", 0, 0, 0), true),
+        ] {
+            assert!(aggregate(&job, native, &[], None, openrouter)
+                .unwrap()
+                .is_none());
+        }
     }
     #[test]
     fn duplicate_rows_conflict_and_native_estimate_has_visible_provenance() {

@@ -10,6 +10,7 @@ pub mod manager;
 pub mod oauth;
 pub mod oauth_browser;
 pub mod protocol;
+mod sse_decoder;
 pub mod transport;
 
 pub use bridge::StdioBridge;

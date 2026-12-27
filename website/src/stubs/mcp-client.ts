@@ -241,9 +241,9 @@ class DemoMcpClient {
       return text(
         'Run ONE command below as a background task to wait for events. Pick by your harness:\n\n' +
         '▶ MULTI-SHOT (recommended) — stays armed and prints each event as a line:\n' +
-        "```bash\ncurl -sN \"" + url + "\" | grep --line-buffered '^data:'\n```\n\n" +
+        "```bash\ncurl -sSN \"" + url + "\" | grep --line-buffered '^data:'\n```\n\n" +
         '▶ ONE-SHOT — blocks until the next event, prints it, exits:\n' +
-        "```bash\ncurl -sN \"" + url + "\" | grep -m 1 --line-buffered '^data:'\n```",
+        "```bash\ncurl -sSN \"" + url + "\" | grep -m 1 --line-buffered '^data:'\n```",
       )
     }
     return text('This is a demo — tool calls are not executed. Download LocalRouter to try it out!')

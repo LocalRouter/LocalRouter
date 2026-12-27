@@ -2,7 +2,7 @@
 //! URL (SEP-3415 webhook delivery, Standard Webhooks signatures). Outbound
 //! only; LocalRouter never receives webhooks.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use ring::hmac;
@@ -10,6 +10,8 @@ use serde_json::{json, Value};
 
 /// Header carrying the subscription id on every delivery.
 pub const SUBSCRIPTION_ID_HEADER: &str = "x-mcp-subscription-id";
+/// How long a replaced signing secret still signs deliveries.
+const ROTATION_GRACE: Duration = Duration::from_secs(5 * 60);
 const SECRET_PREFIX: &str = "whsec_";
 const MAX_URL_LEN: usize = 4096;
 const MAX_CHALLENGE_RESPONSE: usize = 64 * 1024;
@@ -73,6 +75,51 @@ pub fn decode_secret(secret: &str) -> Result<Vec<u8>, WebhookInputError> {
     Ok(bytes)
 }
 
+/// One `v1,…` signature of a delivery.
+fn signature(body: &[u8], webhook_id: &str, secret: &[u8], timestamp: i64) -> String {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
+    let mut context = hmac::Context::with_key(&key);
+    context.update(format!("{webhook_id}.{timestamp}.").as_bytes());
+    context.update(body);
+    let signature = base64::engine::general_purpose::STANDARD.encode(context.sign().as_ref());
+    format!("v1,{signature}")
+}
+
+/// The signing secret of a subscription. After a rotation deliveries carry
+/// a signature of the old secret too for [`ROTATION_GRACE`], so a receiver
+/// that has not switched yet accepts them (SEP-3415 "Secret rotation").
+#[derive(Clone)]
+pub struct SigningSecret {
+    current: Vec<u8>,
+    previous: Option<(Vec<u8>, Instant)>,
+}
+
+impl SigningSecret {
+    pub fn new(secret: Vec<u8>) -> Self {
+        Self {
+            current: secret,
+            previous: None,
+        }
+    }
+
+    pub fn is(&self, secret: &[u8]) -> bool {
+        self.current == secret
+    }
+
+    pub fn rotate(&mut self, secret: Vec<u8>) {
+        let old = std::mem::replace(&mut self.current, secret);
+        self.previous = Some((old, Instant::now() + ROTATION_GRACE));
+    }
+
+    /// The old secret while deliveries are still signed with it.
+    fn previous(&self) -> Option<&[u8]> {
+        self.previous
+            .as_ref()
+            .filter(|(_, until)| *until > Instant::now())
+            .map(|(secret, _)| secret.as_slice())
+    }
+}
+
 /// Standard Webhooks headers for `body`: `webhook-id`, `webhook-timestamp`,
 /// `webhook-signature` (`v1,<base64 HMAC-SHA256 of "id.timestamp.body">`),
 /// plus the subscription id.
@@ -83,16 +130,12 @@ pub fn signed_headers(
     secret: &[u8],
     timestamp: i64,
 ) -> Vec<(&'static str, String)> {
-    let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
-    let mut context = hmac::Context::with_key(&key);
-    context.update(format!("{webhook_id}.{timestamp}.").as_bytes());
-    context.update(body);
-    let signature = base64::engine::general_purpose::STANDARD.encode(context.sign().as_ref());
+    let signature = signature(body, webhook_id, secret, timestamp);
     vec![
         ("content-type", "application/json".to_string()),
         ("webhook-id", webhook_id.to_string()),
         ("webhook-timestamp", timestamp.to_string()),
-        ("webhook-signature", format!("v1,{signature}")),
+        ("webhook-signature", signature),
         (SUBSCRIPTION_ID_HEADER, subscription_id.to_string()),
     ]
 }
@@ -113,16 +156,23 @@ async fn post(
     body: Vec<u8>,
     webhook_id: &str,
     subscription_id: &str,
-    secret: &[u8],
+    secret: &SigningSecret,
 ) -> Result<reqwest::Response, String> {
     let mut request = client.post(url);
-    for (name, value) in signed_headers(
+    let timestamp = chrono::Utc::now().timestamp();
+    for (name, mut value) in signed_headers(
         &body,
         webhook_id,
         subscription_id,
-        secret,
-        chrono::Utc::now().timestamp(),
+        &secret.current,
+        timestamp,
     ) {
+        if let ("webhook-signature", Some(previous)) = (name, secret.previous()) {
+            value = format!(
+                "{value} {}",
+                signature(&body, webhook_id, previous, timestamp)
+            );
+        }
         request = request.header(name, value);
     }
     let response = request.body(body).send().await.map_err(|e| {
@@ -151,7 +201,8 @@ pub async fn verify_endpoint(
     let body = serde_json::to_vec(&json!({"type": "verification", "challenge": challenge}))
         .map_err(|_| "encode_failed".to_string())?;
     let webhook_id = format!("verification_{}", uuid::Uuid::new_v4().simple());
-    let response = post(client, url, body, &webhook_id, subscription_id, secret).await?;
+    let secret = SigningSecret::new(secret.to_vec());
+    let response = post(client, url, body, &webhook_id, subscription_id, &secret).await?;
     let bytes = response
         .bytes()
         .await
@@ -174,7 +225,7 @@ pub async fn deliver_event(
     client: &reqwest::Client,
     url: &str,
     subscription_id: &str,
-    secret: &[u8],
+    secret: &SigningSecret,
     event_id: &str,
     body: &Value,
 ) -> Result<(), String> {
@@ -182,6 +233,20 @@ pub async fn deliver_event(
     post(client, url, body, event_id, subscription_id, secret)
         .await
         .map(|_| ())
+}
+
+/// Tell the receiver that events may have been skipped: the SEP-3415 `gap`
+/// control envelope with the cursor delivery continues from.
+pub async fn deliver_gap(
+    client: &reqwest::Client,
+    url: &str,
+    subscription_id: &str,
+    secret: &SigningSecret,
+    cursor: &str,
+) -> Result<(), String> {
+    let id = format!("gap_{}", uuid::Uuid::new_v4().simple());
+    let body = json!({"type": "gap", "cursor": cursor});
+    deliver_event(client, url, subscription_id, secret, &id, &body).await
 }
 
 #[cfg(test)]
@@ -240,5 +305,17 @@ mod tests {
         assert!(headers
             .iter()
             .any(|(n, v)| *n == SUBSCRIPTION_ID_HEADER && v == "sub"));
+    }
+
+    /// A receiver that has not switched yet still accepts what arrives.
+    #[test]
+    fn a_replaced_secret_signs_along_for_a_while() {
+        let mut secret = SigningSecret::new(vec![1; 24]);
+        assert!(secret.previous().is_none());
+        secret.rotate(vec![2; 24]);
+        assert!(secret.is(&[2; 24]));
+        assert_eq!(secret.previous(), Some(&[1u8; 24][..]));
+        secret.previous.as_mut().unwrap().1 = Instant::now();
+        assert!(secret.previous().is_none());
     }
 }

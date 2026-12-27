@@ -5466,6 +5466,7 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -5497,6 +5498,7 @@ dependencies = [
  "dashmap",
  "dirs 5.0.1",
  "executors",
+ "futures",
  "lr-config",
  "lr-types",
  "lr-utils",
@@ -5504,6 +5506,7 @@ dependencies = [
  "serde_json",
  "shlex 1.3.0",
  "sysinfo",
+ "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "tokio-util",
@@ -5612,6 +5615,7 @@ dependencies = [
  "chrono",
  "dashmap",
  "dirs 5.0.1",
+ "dotenvy",
  "futures",
  "futures-util",
  "gethostname",
@@ -5763,6 +5767,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "wiremock",
 ]
 
 [[package]]
@@ -5805,7 +5810,7 @@ version = "0.0.213"
 dependencies = [
  "anyhow",
  "chrono",
- "dashmap",
+ "futures",
  "lr-config",
  "lr-skills",
  "lr-types",
@@ -5815,12 +5820,14 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "shell-words",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
  "urlencoding",
  "uuid",
+ "wiremock",
 ]
 
 [[package]]
@@ -5838,6 +5845,7 @@ dependencies = [
  "futures-util",
  "jsonschema",
  "keyring",
+ "libc",
  "lr-api-keys",
  "lr-coding-agents",
  "lr-config",
@@ -5862,6 +5870,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "shell-words",
+ "tempfile",
  "tokio",
  "tokio-tungstenite 0.21.0",
  "tokio-util",
@@ -5869,6 +5878,7 @@ dependencies = [
  "urlencoding",
  "utoipa",
  "uuid",
+ "which 7.0.3",
 ]
 
 [[package]]
@@ -5930,7 +5940,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "tracing",
  "uuid",
 ]
 
@@ -5942,7 +5951,6 @@ dependencies = [
  "chrono",
  "dashmap",
  "dirs 5.0.1",
- "image",
  "lr-events",
  "lr-types",
  "parking_lot",
@@ -5992,7 +6000,6 @@ dependencies = [
  "futures-util",
  "http",
  "httpdate",
- "image",
  "indexmap 2.13.0",
  "jsonschema",
  "keyring",
@@ -6036,6 +6043,7 @@ dependencies = [
  "codex-client",
  "flate2",
  "futures",
+ "gethostname",
  "http",
  "http-body",
  "http-body-util",
@@ -6125,6 +6133,7 @@ dependencies = [
  "lr-monitoring",
  "lr-providers",
  "lr-types",
+ "lr-utils",
  "parking_lot",
  "serde",
  "serde_json",
@@ -6134,6 +6143,7 @@ dependencies = [
  "tracing",
  "utoipa",
  "uuid",
+ "wiremock",
 ]
 
 [[package]]
@@ -6220,6 +6230,8 @@ dependencies = [
  "tracing",
  "utoipa",
  "uuid",
+ "wiremock",
+ "x509-parser",
  "zeroize",
 ]
 
@@ -6319,6 +6331,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "tracing",
  "which 7.0.3",
  "winreg 0.55.0",

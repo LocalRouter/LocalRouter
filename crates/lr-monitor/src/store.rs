@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use uuid::Uuid;
 
 use crate::size::event_size;
@@ -38,13 +38,24 @@ struct TrimmedText {
     answer: String,
 }
 
+/// How an event's secrets are masked.
+///
+/// Masking converts and searches the whole event and may wait for the secret
+/// store, so it never runs while the lock over all events is held.
+struct Masking {
+    context: Arc<dyn lr_types::secret_context::SecretContext>,
+    /// Held while a changed copy of the event is masked and stored, so that
+    /// updates of one event build on each other.
+    edit: Mutex<()>,
+}
+
 /// One stored event plus the approximate heap cost charged for it, kept
 /// alongside so eviction never has to re-walk a body it is about to drop.
 struct Stored {
     event: MonitorEvent,
     size: usize,
     correlation: Option<crate::conversation::Correlation>,
-    secret_context: Option<Arc<dyn lr_types::secret_context::SecretContext>>,
+    masking: Option<Arc<Masking>>,
     /// Trimming was tried (successfully or not); not retried until the
     /// payload changes.
     trim_attempted: bool,
@@ -61,7 +72,12 @@ impl Stored {
             event,
             size,
             correlation: None,
-            secret_context,
+            masking: secret_context.map(|context| {
+                Arc::new(Masking {
+                    context,
+                    edit: Mutex::new(()),
+                })
+            }),
             trim_attempted: false,
             trimmed_text: None,
         }
@@ -304,14 +320,12 @@ impl MonitorEventStore {
         duration_ms: Option<u64>,
     ) -> String {
         let id = format!("mon-{}", Uuid::new_v4());
-        let sequence = self.next_sequence.fetch_add(1, Ordering::Relaxed);
-
         let mut event = MonitorEvent {
             conversation: None,
             payload_redacted: false,
             payload_trimmed: false,
             id: id.clone(),
-            sequence,
+            sequence: 0,
             timestamp: Utc::now(),
             event_type,
             client_id,
@@ -330,6 +344,8 @@ impl MonitorEventStore {
 
         {
             let mut events = self.events.write();
+            // Under the lock, so an event never appears behind a later number.
+            event.sequence = self.next_sequence.fetch_add(1, Ordering::Relaxed);
             let before = events.pending_requests;
             if !event.payload_redacted && event.session_id.is_some() {
                 event.conversation = events.queue.iter().rev().find_map(|s| {
@@ -461,6 +477,7 @@ impl MonitorEventStore {
         let session = events.queue[index].event.session_id.clone();
         events.queue[index].correlation = Some(correlation);
         let mut summaries = Vec::new();
+        let mut to_mask = Vec::new();
         let mut added = 0;
         let mut removed = 0;
         for stored in &mut events.queue {
@@ -474,24 +491,61 @@ impl MonitorEventStore {
             if stored.event.payload_redacted {
                 continue;
             }
-            stored.event.conversation = Some(conversation.clone());
-            crate::privacy::mask_secrets(&mut stored.event, stored.secret_context.as_deref());
+            let mut conversation = conversation.clone();
+            if let Some(masking) = &stored.masking {
+                // The title is a message excerpt: it follows once masked.
+                conversation.title.clear();
+                to_mask.push((stored.event.id.clone(), masking.clone()));
+            }
+            stored.event.conversation = Some(conversation);
             removed += stored.size;
             stored.size = stored.charged_size();
             added += stored.size;
-            summaries.push(stored.summary());
+            if stored.masking.is_none() {
+                summaries.push(stored.summary());
+            }
         }
         events.total_bytes = events.total_bytes + added - removed;
         let before = events.pending_requests;
         self.evict(&mut events);
         self.notify_pending(&events, before);
         drop(events);
+        for (id, masking) in to_mask {
+            let title = crate::privacy::mask_text(&conversation.title, &*masking.context);
+            summaries.extend(self.set_conversation_title(&id, title));
+        }
+        for summary in summaries {
+            self.emit_updated(&summary);
+        }
+    }
+
+    /// Set the masked title of an event's conversation. Without one the
+    /// secrets could not be masked, and the payload is dropped.
+    fn set_conversation_title(
+        &self,
+        id: &str,
+        title: Option<String>,
+    ) -> Option<MonitorEventSummary> {
+        let mut events = self.events.write();
+        let events = &mut *events;
+        let stored = events.queue.iter_mut().rev().find(|s| s.event.id == id)?;
+        match (title, &mut stored.event.conversation) {
+            (Some(title), Some(conversation)) => conversation.title = title,
+            (Some(_), None) => {}
+            (None, _) => crate::privacy::redact(&mut stored.event),
+        }
+        let old_size = stored.size;
+        stored.size = stored.charged_size();
+        events.total_bytes = events.total_bytes + stored.size - old_size;
+        Some(stored.summary())
+    }
+
+    fn emit_updated(&self, summary: &MonitorEventSummary) {
+        // Callbacks may reconfigure the store; release the emitter lock first.
         let emitter = self.emitter.read().clone();
         if let Some(emitter) = emitter {
-            for summary in summaries {
-                if let Ok(payload) = serde_json::to_string(&summary) {
-                    emitter("monitor-event-updated", payload);
-                }
+            if let Ok(payload) = serde_json::to_string(summary) {
+                emitter("monitor-event-updated", payload);
             }
         }
     }
@@ -536,55 +590,89 @@ impl MonitorEventStore {
     where
         F: FnOnce(&mut MonitorEvent),
     {
+        let masking = {
+            let events = self.events.read();
+            let Some(stored) = events.queue.iter().rev().find(|s| s.event.id == id) else {
+                return false;
+            };
+            stored.masking.clone()
+        };
+        let summary = match masking {
+            Some(masking) => self.update_masked(id, &masking, updater),
+            None => self.apply(id, updater),
+        };
+        if let Some(summary) = &summary {
+            self.emit_updated(summary);
+        }
+        summary.is_some()
+    }
+
+    /// Update a copy of the event and store it once its secrets are masked, so
+    /// no reader sees them and nobody waits for the masking but other updates
+    /// of the same event.
+    fn update_masked<F>(
+        &self,
+        id: &str,
+        masking: &Masking,
+        updater: F,
+    ) -> Option<MonitorEventSummary>
+    where
+        F: FnOnce(&mut MonitorEvent),
+    {
+        let _edit = masking.edit.lock();
+        let mut updated = self.get(id)?;
+        let conversation = updated.conversation.clone();
+        updater(&mut updated);
+        crate::privacy::mask_secrets(&mut updated, Some(&*masking.context));
+        self.apply(id, |event| {
+            // A conversation found meanwhile has its title masked already.
+            if !updated.payload_redacted && event.conversation != conversation {
+                updated.conversation = event.conversation.take();
+            }
+            *event = updated;
+        })
+    }
+
+    /// Change a stored event and bring the running totals up to date.
+    fn apply<F>(&self, id: &str, change: F) -> Option<MonitorEventSummary>
+    where
+        F: FnOnce(&mut MonitorEvent),
+    {
         let mut events = self.events.write();
         let before = events.pending_requests;
-        if let Some(stored) = events.queue.iter_mut().rev().find(|s| s.event.id == id) {
-            let was_pending = is_pending_request(&stored.event);
-            let was_redacted = stored.event.payload_redacted;
-            updater(&mut stored.event);
-            crate::privacy::mask_secrets(&mut stored.event, stored.secret_context.as_deref());
-            // An event created without capture stays protected even if its
-            // client later selects full capture. Old full captures are unchanged.
-            if was_redacted {
-                crate::privacy::redact(&mut stored.event);
-            }
-            let is_pending = is_pending_request(&stored.event);
-            // New payload may arrive after a trim; the list previews follow
-            // the new data, and the event may be trimmed again.
-            stored.trimmed_text = None;
-            stored.trim_attempted = false;
-            if is_pending != was_pending {
-                self.note_activity(&stored.event);
-            }
-            let updated_summary = to_summary(&stored.event);
-
-            // The response half is usually where the bulk of an LLM event
-            // arrives, so re-charge the entry and re-check the budget.
-            let old_size = stored.size;
-            let new_size = stored.charged_size();
-            stored.size = new_size;
-            events.total_bytes = events.total_bytes + new_size - old_size;
-            match (was_pending, is_pending) {
-                (true, false) => {
-                    events.pending_requests = events.pending_requests.saturating_sub(1)
-                }
-                (false, true) => events.pending_requests += 1,
-                _ => {}
-            }
-            self.evict(&mut events);
-            self.notify_pending(&events, before);
-            drop(events);
-
-            let emitter = self.emitter.read().clone();
-            if let Some(emitter) = emitter {
-                if let Ok(payload) = serde_json::to_string(&updated_summary) {
-                    emitter("monitor-event-updated", payload);
-                }
-            }
-            true
-        } else {
-            false
+        let stored = events.queue.iter_mut().rev().find(|s| s.event.id == id)?;
+        let was_pending = is_pending_request(&stored.event);
+        let was_redacted = stored.event.payload_redacted;
+        change(&mut stored.event);
+        // An event created without capture stays protected even if its
+        // client later selects full capture. Old full captures are unchanged.
+        if was_redacted {
+            crate::privacy::redact(&mut stored.event);
         }
+        let is_pending = is_pending_request(&stored.event);
+        // New payload may arrive after a trim; the list previews follow
+        // the new data, and the event may be trimmed again.
+        stored.trimmed_text = None;
+        stored.trim_attempted = false;
+        if is_pending != was_pending {
+            self.note_activity(&stored.event);
+        }
+        let summary = to_summary(&stored.event);
+
+        // The response half is usually where the bulk of an LLM event
+        // arrives, so re-charge the entry and re-check the budget.
+        let old_size = stored.size;
+        let new_size = stored.charged_size();
+        stored.size = new_size;
+        events.total_bytes = events.total_bytes + new_size - old_size;
+        match (was_pending, is_pending) {
+            (true, false) => events.pending_requests = events.pending_requests.saturating_sub(1),
+            (false, true) => events.pending_requests += 1,
+            _ => {}
+        }
+        self.evict(&mut events);
+        self.notify_pending(&events, before);
+        Some(summary)
     }
 
     /// Get paginated event summaries, newest first.
@@ -627,6 +715,17 @@ impl MonitorEventStore {
             .rev()
             .find(|s| s.event.id == id)
             .map(|s| s.event.clone())
+    }
+
+    /// Whether the event is still waiting for its result.
+    pub fn is_pending(&self, id: &str) -> bool {
+        let events = self.events.read();
+        events
+            .queue
+            .iter()
+            .rev()
+            .find(|s| s.event.id == id)
+            .is_some_and(|s| s.event.status == EventStatus::Pending)
     }
 
     /// Clear all events.
@@ -1092,6 +1191,24 @@ mod tests {
         // newest first: sequence descending
         assert!(result.events[0].sequence > result.events[1].sequence);
         assert!(result.events[1].sequence > result.events[2].sequence);
+    }
+
+    #[test]
+    fn events_are_stored_in_the_order_of_their_sequence() {
+        let store = make_store(10_000);
+        std::thread::scope(|scope| {
+            for thread in 0..8 {
+                let store = &store;
+                scope.spawn(move || {
+                    for i in 0..400 {
+                        push_llm_call(store, &"m".repeat((thread + i) % 50 * 40));
+                    }
+                });
+            }
+        });
+        let events = store.list(0, 10_000, None).events;
+        assert_eq!(events.len(), 3200);
+        assert!(events.windows(2).all(|w| w[0].sequence > w[1].sequence));
     }
 
     #[test]
@@ -1626,5 +1743,174 @@ mod tests {
         assert_eq!(store.pending_requests(), 0);
 
         assert_eq!(*seen.lock(), vec![0, 1, 2, 1, 2, 1, 0, 1, 0]);
+    }
+
+    /// Masks "hunter2" and, while told to, waits before it does.
+    #[derive(Default)]
+    struct TestMasker {
+        gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        waiting: AtomicUsize,
+        fails: std::sync::atomic::AtomicBool,
+    }
+    struct TestSecrets(Arc<TestMasker>);
+    impl lr_types::secret_context::SecretContext for TestSecrets {
+        fn register(&self, _: &str) -> lr_types::AppResult<()> {
+            Ok(())
+        }
+        fn protect(&self, _: &mut serde_json::Value) -> lr_types::AppResult<()> {
+            Ok(())
+        }
+        fn monitor_context(&self) -> Option<Arc<dyn lr_types::secret_context::SecretContext>> {
+            Some(Arc::new(TestSecrets(self.0.clone())))
+        }
+        fn redact_monitor(&self, value: &mut serde_json::Value) -> lr_types::AppResult<()> {
+            let gate = self.0.gate.lock().take();
+            if let Some(gate) = gate {
+                self.0.waiting.fetch_add(1, Ordering::SeqCst);
+                gate.recv().unwrap();
+            }
+            if self.0.fails.load(Ordering::SeqCst) {
+                return Err(lr_types::AppError::Internal("locked".into()));
+            }
+            let text = value.to_string().replace("hunter2", "[masked]");
+            *value = serde_json::from_str(&text).unwrap();
+            Ok(())
+        }
+        fn restore(&self, _: &mut serde_json::Value, _: bool) -> lr_types::AppResult<()> {
+            Ok(())
+        }
+        fn restore_text(&self, text: &str, _: bool) -> lr_types::AppResult<String> {
+            Ok(text.into())
+        }
+        fn active(&self) -> bool {
+            true
+        }
+    }
+
+    fn push_with_secrets(store: &MonitorEventStore, masker: &Arc<TestMasker>) -> String {
+        lr_types::secret_context::sync_scope(Some(Arc::new(TestSecrets(masker.clone()))), || {
+            push_llm_call(store, "test")
+        })
+    }
+
+    fn json(store: &MonitorEventStore, id: &str) -> String {
+        serde_json::to_string(&store.get(id).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn masking_an_update_does_not_hold_up_the_store() {
+        let store = make_store(20);
+        let masker = Arc::new(TestMasker::default());
+        let id = push_with_secrets(&store, &masker);
+        let (release, gate) = std::sync::mpsc::channel();
+        *masker.gate.lock() = Some(gate);
+
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                store.update(&id, |event| {
+                    event.status = EventStatus::Complete;
+                    if let MonitorEventData::LlmCall {
+                        content_preview, ..
+                    } = &mut event.data
+                    {
+                        *content_preview = Some("the password is hunter2".into());
+                    }
+                })
+            });
+            while masker.waiting.load(Ordering::SeqCst) == 0 {
+                std::thread::yield_now();
+            }
+            // A second update of the same event waits for the first one.
+            let second = scope.spawn(|| {
+                store.update(&id, |event| {
+                    if let MonitorEventData::LlmCall { provider, .. } = &mut event.data {
+                        *provider = Some("openai".into());
+                    }
+                })
+            });
+
+            // Everything else goes on, on a thread of its own so that a
+            // store that is held up fails the test instead of hanging it.
+            let (done, others) = std::sync::mpsc::channel();
+            let (store, id) = (&store, &id);
+            scope.spawn(move || {
+                let other = push_llm_call(store, "other");
+                store.update(&other, |event| event.status = EventStatus::Complete);
+                store.track_conversation(id, &serde_json::json!({"input": "hunter2 is it"}));
+                done.send((json(store, id), store.list(0, 10, None).total))
+                    .unwrap();
+            });
+            let others = others.recv_timeout(std::time::Duration::from_secs(10));
+            release.send(()).unwrap();
+            assert!(first.join().unwrap());
+            assert!(second.join().unwrap());
+
+            let (meanwhile, total) = others.expect("the store was held up by the masking");
+            assert_eq!(total, 2);
+            assert!(!meanwhile.contains("hunter2"));
+        });
+
+        let event = store.get(&id).unwrap();
+        assert_eq!(event.status, EventStatus::Complete);
+        assert_eq!(event.conversation.unwrap().title, "[masked] is it");
+        let MonitorEventData::LlmCall {
+            content_preview,
+            provider,
+            ..
+        } = event.data
+        else {
+            panic!("unexpected event type");
+        };
+        assert_eq!(content_preview.as_deref(), Some("the password is [masked]"));
+        assert_eq!(provider.as_deref(), Some("openai"));
+        assert_eq!(store.pending_requests(), 0);
+    }
+
+    #[test]
+    fn an_event_cleared_while_it_is_masked_does_not_come_back() {
+        let store = make_store(20);
+        let masker = Arc::new(TestMasker::default());
+        let id = push_with_secrets(&store, &masker);
+        let (release, gate) = std::sync::mpsc::channel();
+        *masker.gate.lock() = Some(gate);
+        std::thread::scope(|scope| {
+            let update =
+                scope.spawn(|| store.update(&id, |event| event.status = EventStatus::Complete));
+            while masker.waiting.load(Ordering::SeqCst) == 0 {
+                std::thread::yield_now();
+            }
+            store.clear();
+            release.send(()).unwrap();
+            assert!(!update.join().unwrap());
+        });
+        assert_eq!(store.stats().total_events, 0);
+        assert_eq!(store.stats().total_bytes, 0);
+        assert_eq!(store.pending_requests(), 0);
+    }
+
+    #[test]
+    fn a_secret_in_a_conversation_title_is_masked() {
+        let store = make_store(20);
+        let emissions = Arc::new(Mutex::new(Vec::new()));
+        let captured = emissions.clone();
+        store.set_emitter(move |_, json| captured.lock().push(json));
+        let masker = Arc::new(TestMasker::default());
+        let id = push_with_secrets(&store, &masker);
+        store.track_conversation(&id, &serde_json::json!({"input": "hunter2 is it"}));
+        assert_eq!(
+            store.get(&id).unwrap().conversation.unwrap().title,
+            "[masked] is it"
+        );
+        assert!(emissions.lock().last().unwrap().contains("[masked] is it"));
+        assert!(!emissions.lock().iter().any(|e| e.contains("hunter2")));
+
+        // Without its secrets, the event keeps no payload.
+        let id = push_with_secrets(&store, &masker);
+        masker.fails.store(true, Ordering::SeqCst);
+        store.track_conversation(&id, &serde_json::json!({"input": "hunter2 again"}));
+        let event = store.get(&id).unwrap();
+        assert!(event.payload_redacted);
+        assert!(event.conversation.is_none());
+        assert!(!emissions.lock().iter().any(|e| e.contains("hunter2")));
     }
 }

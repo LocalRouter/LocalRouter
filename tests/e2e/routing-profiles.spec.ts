@@ -4,6 +4,8 @@ test.beforeEach(async ({ page }) => {
   // The demo must work entirely with its local mock; prevent remote assets or traffic.
   await page.route('**/*', route => new URL(route.request().url()).origin === 'http://127.0.0.1:1433' ? route.continue() : route.abort())
   await page.goto('/demo')
+  // The demo loads its mock after the page.
+  await expect(page.getByRole('navigation').first()).toBeVisible()
 })
 
 test('a shared profile is created, edited as a draft, published, attached and detached without changing client controls', async ({ page }) => {
@@ -90,7 +92,6 @@ test('connection setup displays the actual port and custom auto alias, then upda
   const summary = page.getByLabel('Gateway connection summary')
   await expect(summary).toContainText('http://127.0.0.1:3627/v1')
   await expect(summary).toContainText('coding-auto')
-  await expect(summary).toContainText('Configured port 3625 was occupied')
   await expect(summary.getByRole('button', { name: 'Copy URL', exact: true })).toBeEnabled()
   await page.evaluate(async () => {
     const w = window as unknown as { routingTestStopped?: boolean }

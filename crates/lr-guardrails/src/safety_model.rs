@@ -107,7 +107,7 @@ impl fmt::Display for SafetyCategory {
 /// Config stores categories in serde format (e.g. "violent_crimes", "jailbreak"),
 /// while Display uses human-readable format (e.g. "Violent Crimes", "Jailbreak").
 /// This function returns the serde form for config comparisons.
-fn category_to_serde_name(category: &SafetyCategory) -> String {
+pub fn category_to_serde_name(category: &SafetyCategory) -> String {
     match serde_json::to_value(category) {
         Ok(serde_json::Value::String(s)) => s,
         // Custom("foo") serializes as {"custom": "foo"}
@@ -270,13 +270,12 @@ impl SafetyCheckResult {
         !self.actions_required.is_empty()
     }
 
-    /// Check if ALL flagged actions are "block" (no popup needed at all)
-    pub fn all_blocked(&self) -> bool {
-        !self.actions_required.is_empty()
-            && self
-                .actions_required
-                .iter()
-                .all(|a| matches!(a.action, CategoryAction::Block | CategoryAction::Allow))
+    /// Check if any flagged category is set to "block". One is enough to
+    /// refuse the content, whatever the other categories are set to.
+    pub fn has_block(&self) -> bool {
+        self.actions_required
+            .iter()
+            .any(|a| matches!(a.action, CategoryAction::Block))
     }
 
     /// Re-filter actions using merged category overrides.
@@ -483,7 +482,25 @@ mod tests {
             .actions_required
             .iter()
             .all(|a| matches!(a.action, CategoryAction::Block)));
-        assert!(result.all_blocked());
+        assert!(result.has_block());
+    }
+
+    #[test]
+    fn test_one_blocked_category_is_enough_to_block() {
+        for other in [
+            CategoryAction::Notify,
+            CategoryAction::Ask,
+            CategoryAction::Allow,
+        ] {
+            let result = make_result(vec![
+                (SafetyCategory::Hate, other.clone()),
+                (SafetyCategory::ViolentCrimes, CategoryAction::Block),
+            ]);
+            assert!(result.has_block(), "next to {other:?}");
+            let result = make_result(vec![(SafetyCategory::Hate, other.clone())]);
+            assert!(!result.has_block(), "{other:?} alone");
+        }
+        assert!(!make_result(vec![]).has_block());
     }
 
     #[test]

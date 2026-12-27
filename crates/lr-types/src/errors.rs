@@ -54,6 +54,11 @@ pub enum AppError {
     #[error("MCP upstream session expired; reconnect required")]
     McpSessionExpired,
 
+    /// An MCP server did not answer in time. Unlike a broken connection this
+    /// says nothing about its other requests, which may still be running.
+    #[error("MCP error: {0}")]
+    McpRequestTimeout(String),
+
     #[error("OAuth browser flow error: {0}")]
     OAuthBrowser(String),
 
@@ -62,6 +67,12 @@ pub enum AppError {
 
     #[error("Invalid parameters: {0}")]
     InvalidParams(String),
+
+    /// The request is valid, but this provider or model cannot take a part
+    /// of it (an image by URL where only image data is accepted). Another
+    /// model may, so routing moves on.
+    #[error("{0}")]
+    UnsupportedInput(String),
 
     #[error("Authentication failed")]
     Unauthorized,
@@ -80,9 +91,10 @@ pub enum AppError {
     RateLimitExceeded,
 
     /// A strategy rate limit refused the request: `limit` is what is limited
-    /// (`requests`, `tokens`, `cost`), `window` its period (`minute`,
-    /// `hour`, `day`), and `retry_after_secs` when enough recorded usage
-    /// will have left the window for the request to fit.
+    /// (`requests`, `tokens`, `input tokens`, `output tokens`, `cost`),
+    /// `window` its period (`minute`, `hour`, `day`), and
+    /// `retry_after_secs` when enough recorded usage will have left the
+    /// window for the request to fit.
     #[error(
         "Strategy rate limit exceeded ({limit} per {window}; retry after {retry_after_secs}s)"
     )]
@@ -148,5 +160,33 @@ pub type AppResult<T> = Result<T, AppError>;
 impl From<AppError> for String {
     fn from(err: AppError) -> String {
         err.to_string()
+    }
+}
+
+/// What was wrong with a JSON text and where. For the log: the error itself
+/// can quote the text, which may hold conversations or credentials.
+pub fn json_error_place(error: &serde_json::Error) -> String {
+    use serde_json::error::Category;
+    let kind = match error.classify() {
+        Category::Io => "read error",
+        Category::Syntax => "invalid JSON",
+        Category::Data => "unexpected data",
+        Category::Eof => "incomplete JSON",
+    };
+    format!("{kind} at line {}, column {}", error.line(), error.column())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_json_error_is_described_without_the_text_it_quotes() {
+        let error = serde_json::from_str::<u32>("\"secret text\"").unwrap_err();
+        assert!(error.to_string().contains("secret text"));
+        assert_eq!(
+            json_error_place(&error),
+            "unexpected data at line 1, column 13"
+        );
     }
 }

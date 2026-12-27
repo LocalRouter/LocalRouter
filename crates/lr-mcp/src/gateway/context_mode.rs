@@ -92,6 +92,10 @@ pub fn compression_preview_bytes(response_threshold_bytes: usize) -> usize {
     (response_threshold_bytes / 8).clamp(256, 2048)
 }
 
+/// Text of indexed responses one session keeps. The oldest responses go
+/// first; the read tool then tells the model to call the original tool again.
+pub const RESPONSE_INDEX_MAX_BYTES: usize = 32 * 1024 * 1024;
+
 /// Max bytes of section outline shown in a compressed-response placeholder.
 const PLACEHOLDER_OUTLINE_CAP: usize = 1536;
 
@@ -898,7 +902,7 @@ pub fn compress_client_tool_response(
     );
     let byte_size = full_text.len();
 
-    let index = match store.index(&source, full_text) {
+    let index = match store.index_bounded(&source, full_text, RESPONSE_INDEX_MAX_BYTES) {
         Ok(index) => index,
         Err(e) => {
             tracing::warn!(

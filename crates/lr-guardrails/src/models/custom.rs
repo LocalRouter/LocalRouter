@@ -69,7 +69,8 @@ impl CustomSafetyModel {
 
         // Use word-boundary check: the output must start with the safe indicator
         // (not just contain it, since "unsafe" contains "safe")
-        if trimmed.starts_with(&indicator) {
+        let rest = trimmed.strip_prefix(&indicator);
+        if rest.is_some_and(|rest| !rest.starts_with(char::is_alphanumeric)) {
             return (true, vec![]);
         }
 
@@ -214,6 +215,13 @@ mod tests {
         assert!(!is_safe);
         assert_eq!(flagged.len(), 1);
         assert_eq!(flagged[0].category, SafetyCategory::Hate);
+    }
+
+    #[test]
+    fn a_word_that_begins_with_the_safe_indicator_is_not_safe() {
+        let model = make_model();
+        assert!(!model.parse_output("Safety violation").0);
+        assert!(model.parse_output("safe.").0);
     }
 
     /// Bug fix test: output that literally says "unsafe" with no regex match

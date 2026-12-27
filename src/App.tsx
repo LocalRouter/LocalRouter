@@ -1,6 +1,6 @@
 import { useState, useEffect, lazy, Suspense } from 'react'
 import { listenSafe } from '@/hooks/useTauriListener'
-import { uiState } from '@/hooks/usePersistentUiState'
+import { readUiState, uiState, writeUiState } from '@/hooks/usePersistentUiState'
 import { invoke } from '@tauri-apps/api/core'
 import { check } from '@tauri-apps/plugin-updater'
 import { relaunch } from '@tauri-apps/plugin-process'
@@ -37,21 +37,7 @@ const DebugView = import.meta.env.DEV
   ? lazy(() => import('./views/debug').then(m => ({ default: m.DebugView })))
   : () => null
 
-import type { McpPermissions, SkillsPermissions, ModelPermissions, PermissionState } from '@/components/permissions'
-
-interface Client {
-  id: string
-  name: string
-  client_id: string
-  enabled: boolean
-  strategy_id: string
-  created_at: string
-  last_used: string | null
-  mcp_permissions: McpPermissions
-  skills_permissions: SkillsPermissions
-  model_permissions: ModelPermissions
-  marketplace_permission: PermissionState
-}
+import type { ConfigRecovery } from '@/types/tauri-commands'
 
 interface Location {
   view: View
@@ -61,6 +47,8 @@ interface Location {
 /** One toast slot for config-file reload results, so a fix replaces the error. */
 const CONFIG_RELOAD_TOAST_ID = 'config-file-reload'
 const CONFIG_MERGE_TOAST_ID = 'config-file-merge'
+const CONFIG_RECOVERY_TOAST_ID = 'config-file-recovery'
+const CONFIG_RECOVERY_SEEN_KEY = 'config-recovery-seen'
 
 function App() {
   const [activeView, setActiveView] = useState<View>('dashboard')
@@ -100,6 +88,32 @@ function App() {
       .catch((error) => console.error('Failed to check setup wizard status:', error))
   }, [epoch])
 
+  // The server started from a backup because settings.yaml was damaged.
+  useEffect(() => {
+    let current = true
+    Promise.all([invoke<ConfigRecovery | null>('get_config_recovery'), uiState.init()])
+      .then(([recovery]) => {
+        // A server may run for weeks: say it until it has been closed once.
+        if (!current || !recovery || readUiState(CONFIG_RECOVERY_SEEN_KEY, '') === recovery.at) return
+        const kept = recovery.kept_as ? ` The damaged file is kept as ${recovery.kept_as}.` : ''
+        toast.warning('Settings were restored from a backup', {
+          id: CONFIG_RECOVERY_TOAST_ID,
+          description: `settings.yaml could not be used, so the last changes may be missing.${kept} ${recovery.error}`,
+          duration: Infinity,
+          closeButton: true,
+          onDismiss: () => {
+            if (current) writeUiState(CONFIG_RECOVERY_SEEN_KEY, recovery.at)
+          },
+        })
+      })
+      // Servers of earlier versions do not know the question.
+      .catch(() => {})
+    return () => {
+      current = false
+      toast.dismiss(CONFIG_RECOVERY_TOAST_ID)
+    }
+  }, [epoch])
+
   const handleWizardComplete = async (clientId: string) => {
     try {
       await invoke('set_setup_wizard_shown')
@@ -121,11 +135,11 @@ function App() {
       // settings.yaml was edited outside the app but could not be applied.
       // The running configuration is unchanged; the toast stays until it is
       // dismissed or the file is fixed, since the next change made in the
-      // app would overwrite the edit.
+      // app would replace the edit.
       listenSafe<string>('config-reload-failed', (event) => {
         toast.error('settings.yaml was changed on disk but not applied', {
           id: CONFIG_RELOAD_TOAST_ID,
-          description: `${event.payload} — the running configuration is unchanged. Fix the file, or the next change made in the app will overwrite it.`,
+          description: `${event.payload} — the running configuration is unchanged. Fix the file, or the next change made in the app will replace it. A copy of it is then kept in the same folder.`,
           duration: Infinity,
           closeButton: true,
         })
@@ -155,28 +169,6 @@ function App() {
       // Subscribe to clients-changed events (for debugging)
       listenSafe('clients-changed', () => {
         console.log('Clients changed event received')
-      }),
-
-      // Subscribe to open-prioritized-list event from tray
-      listenSafe<string>('open-prioritized-list', async (event) => {
-        const clientId = event.payload
-        console.log('Opening prioritized list for client:', clientId)
-
-        try {
-          // Find the client by ID
-          const clients = await invoke<Client[]>('list_clients')
-          const client = clients.find((c) => c.id === clientId || c.client_id === clientId)
-
-          if (client) {
-            // Navigate to clients view with this client
-            setActiveView('clients')
-            setActiveSubTab(`${client.id}/models`)
-          } else {
-            console.warn('Client not found:', clientId)
-          }
-        } catch (err) {
-          console.error('Failed to load client:', err)
-        }
       }),
 
       // Subscribe to open-updates-tab event from tray menu
@@ -232,19 +224,6 @@ function App() {
         console.log('Opening Skills page from tray menu')
         setActiveView('skills')
         setActiveSubTab(null)
-      }),
-
-      // Subscribe to guardrail streaming response notification
-      listenSafe<string>('guardrail-response-flagged', (event) => {
-        try {
-          const data = typeof event.payload === 'string' ? JSON.parse(event.payload) : event.payload
-          const matchCount = data?.matches?.length || 0
-          toast.error(`GuardRail: ${matchCount} rule${matchCount !== 1 ? 's' : ''} triggered — stream aborted`, {
-            duration: 8000,
-          })
-        } catch {
-          toast.error('GuardRail: Response flagged — stream aborted', { duration: 8000 })
-        }
       }),
 
       // Subscribe to check-for-updates event from background timer

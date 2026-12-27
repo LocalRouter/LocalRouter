@@ -33,12 +33,6 @@ pub enum MarketplaceError {
     #[error("Install failed: {0}")]
     InstallError(String),
 
-    #[error("Install cancelled by user")]
-    InstallCancelled,
-
-    #[error("Install timed out")]
-    InstallTimeout,
-
     #[error("{0}")]
     NotEnabled(String),
 
@@ -225,6 +219,15 @@ pub struct SkillFileInfo {
 
     /// Raw download URL
     pub url: String,
+}
+
+/// The content of a skill file, shown before the skill is installed
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SkillFilePreview {
+    pub content: String,
+
+    /// Whether the file goes on after `content`
+    pub truncated: bool,
 }
 
 /// User-provided config for MCP server installation

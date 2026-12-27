@@ -388,6 +388,8 @@ fn create(model: &str, bytes: usize) -> String {
 
 /// Read client-bound messages until a `response.completed` or an error.
 async fn read_until_done(tls: &mut TlsStream<TcpStream>, decoder: &mut FrameDecoder) -> Vec<Value> {
+    // TLS may still hold the end of a large message.
+    tls.flush().await.unwrap();
     let mut messages = Vec::new();
     let mut buf = vec![0u8; 64 * 1024];
     tokio::time::timeout(WAIT, async {

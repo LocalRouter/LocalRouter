@@ -156,34 +156,9 @@ impl Default for GatewayConfig {
     }
 }
 
-/// Slugify a name for use as a namespace prefix and XML tag.
-///
-/// Produces a consistent kebab-case identifier from a human-readable name.
-/// Used for both tool namespace prefixes (e.g., `everything-mcp-server__echo`)
-/// and XML instruction tags (e.g., `<everything-mcp-server>`).
-///
-/// Examples:
-/// - "My MCP Server" → "my-mcp-server"
-/// - "filesystem" → "filesystem"
-/// - "GitHub  API" → "github-api"
-pub fn slugify(name: &str) -> String {
-    let mut slug = String::with_capacity(name.len());
-    let mut last_was_separator = true; // avoid leading dash
-    for ch in name.chars() {
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch.to_ascii_lowercase());
-            last_was_separator = false;
-        } else if !last_was_separator {
-            slug.push('-');
-            last_was_separator = true;
-        }
-    }
-    // trim trailing dash
-    if slug.ends_with('-') {
-        slug.pop();
-    }
-    slug
-}
+/// The namespace prefix of a server's tools, and its XML instruction tag
+/// (e.g., `everything-mcp-server__echo`, `<everything-mcp-server>`).
+pub use lr_config::mcp_server_slug as slugify;
 
 /// Parse namespaced name into (server_id, original_name)
 /// Example: "filesystem__read_file" -> ("filesystem", "read_file")
@@ -252,6 +227,16 @@ pub struct NamespacedResource {
     /// MIME type
     #[serde(rename = "mimeType", skip_serializing_if = "Option::is_none")]
     pub mime_type: Option<String>,
+}
+
+/// The upstream resource a name or URI refers to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceTarget {
+    pub server_id: String,
+    /// The server's own name for it (its URI when routed by a template).
+    pub original_name: String,
+    /// `None` when only a namespaced name is known that no list carries.
+    pub uri: Option<String>,
 }
 
 /// Namespaced prompt with metadata

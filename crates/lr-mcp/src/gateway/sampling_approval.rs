@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use tracing::{debug, error, info, warn};
 
+use super::pending_guard::PendingGuard;
 use crate::protocol::{JsonRpcNotification, SamplingRequest};
 use lr_types::{AppError, AppResult};
 
@@ -116,6 +117,12 @@ impl SamplingApprovalManager {
 
         // Store session
         self.pending.insert(request_id.clone(), session);
+        let _pending_guard = PendingGuard {
+            pending: self.pending.clone(),
+            id: request_id.clone(),
+            broadcast: self.notification_broadcast.clone(),
+            resolved: ("_sampling_approval", "sampling/approvalResolved"),
+        };
 
         info!(
             "Sampling approval request {} created for server {}",
@@ -151,13 +158,11 @@ impl SamplingApprovalManager {
                     "Received approval decision for request {}: {:?}",
                     request_id, action
                 );
-                self.pending.remove(&request_id);
                 Ok(action)
             }
             Ok(Err(_)) => {
                 // Channel closed without response (cancelled)
                 warn!("Sampling approval request {} was cancelled", request_id);
-                self.pending.remove(&request_id);
                 Err(AppError::Internal(
                     "Sampling approval request was cancelled".to_string(),
                 ))
@@ -165,7 +170,6 @@ impl SamplingApprovalManager {
             Err(_) => {
                 // Timeout
                 warn!("Sampling approval request {} timed out", request_id);
-                self.pending.remove(&request_id);
                 Err(AppError::Internal(format!(
                     "Sampling approval request timed out after {} seconds",
                     timeout
@@ -237,24 +241,12 @@ impl SamplingApprovalManager {
                 .rev()
                 .map(|msg| {
                     let content = match &msg.content {
-                        crate::protocol::SamplingContent::Text(text) => {
-                            if text.len() > 200 {
-                                format!("{}...", &text[..200])
-                            } else {
-                                text.clone()
-                            }
-                        }
+                        crate::protocol::SamplingContent::Text(text) => preview(text),
                         crate::protocol::SamplingContent::Structured(v) => {
                             // Try to extract text from structured content
                             v.get("text")
                                 .and_then(|t| t.as_str())
-                                .map(|s| {
-                                    if s.len() > 200 {
-                                        format!("{}...", &s[..200])
-                                    } else {
-                                        s.to_string()
-                                    }
-                                })
+                                .map(preview)
                                 .unwrap_or_else(|| "[structured content]".to_string())
                         }
                     };
@@ -311,6 +303,15 @@ impl SamplingApprovalManager {
     /// Get the number of pending requests
     pub fn pending_count(&self) -> usize {
         self.pending.len()
+    }
+}
+
+/// The first characters of a message, for the popup.
+fn preview(text: &str) -> String {
+    const MAX_CHARS: usize = 200;
+    match text.char_indices().nth(MAX_CHARS) {
+        Some((end, _)) => format!("{}...", &text[..end]),
+        None => text.to_string(),
     }
 }
 
@@ -399,6 +400,45 @@ mod tests {
             response_sender: None,
         };
         assert!(session.is_expired());
+    }
+
+    #[tokio::test]
+    async fn details_shorten_long_messages_between_characters() {
+        let manager = SamplingApprovalManager::new(120);
+        let long = format!("a{}", "\u{e9}".repeat(250));
+        let mut request = make_test_request();
+        let message = |content| SamplingMessage {
+            role: "user".to_string(),
+            content,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        };
+        request.messages = vec![
+            message(SamplingContent::Text(long.clone())),
+            message(SamplingContent::Structured(
+                serde_json::json!({ "type": "text", "text": long }),
+            )),
+            message(SamplingContent::Text("\u{e9}".repeat(200))),
+        ];
+        let waiting = manager.clone();
+        let handle = tokio::spawn(async move {
+            waiting
+                .request_approval("req-long".into(), "server-1".into(), request, None)
+                .await
+        });
+        while manager.pending_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        let previews = manager.get_details("req-long").unwrap().messages_preview;
+        let shortened = format!("a{}...", "\u{e9}".repeat(199));
+        assert_eq!(previews[0].content, shortened);
+        assert_eq!(previews[1].content, shortened);
+        assert_eq!(previews[2].content, "\u{e9}".repeat(200));
+
+        manager.cancel("req-long").unwrap();
+        assert!(handle.await.unwrap().is_err());
     }
 
     #[tokio::test]
@@ -497,5 +537,43 @@ mod tests {
 
         let result = handle.await.unwrap();
         assert!(result.is_err());
+    }
+
+    /// Methods announced so far, each for request `id`.
+    fn announced(
+        rx: &mut tokio::sync::broadcast::Receiver<(String, JsonRpcNotification)>,
+        id: &str,
+    ) -> Vec<String> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|(channel, notification)| {
+                assert_eq!(channel, "_sampling_approval");
+                assert_eq!(notification.params.unwrap()["request_id"], id);
+                notification.method
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_request_that_ends_without_an_answer_is_announced() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(10);
+        let manager = SamplingApprovalManager::new_with_broadcast(120, Arc::new(tx));
+        let ask = |id: &str, timeout| {
+            manager.request_approval(
+                id.to_string(),
+                "server-1".to_string(),
+                make_test_request(),
+                Some(timeout),
+            )
+        };
+        let expected = ["sampling/approvalRequired", "sampling/approvalResolved"];
+
+        assert!(ask("late", 0).await.is_err());
+        assert_eq!(announced(&mut rx, "late"), expected);
+
+        // The request that waited was dropped, as when its client goes away.
+        let waiting = tokio::time::timeout(Duration::from_millis(20), ask("gone", 60)).await;
+        assert!(waiting.is_err());
+        assert_eq!(announced(&mut rx, "gone"), expected);
+        assert_eq!(manager.pending_count(), 0);
     }
 }

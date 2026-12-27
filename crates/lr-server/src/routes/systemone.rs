@@ -147,7 +147,7 @@ pub(crate) async fn handle_decision(
             endpoint,
             &e.error.error.message,
             429,
-            None,
+            e.retry_after_secs,
         );
         return Err(llm_guard.capture_err(e));
     }
@@ -486,7 +486,7 @@ async fn apply_access_checks(
                 state,
                 client_auth.map(|e| &e.0),
                 model,
-                move || snapshot,
+                move || std::future::ready(snapshot),
                 false,
                 strategy_permission,
                 session_id,

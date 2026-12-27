@@ -5,6 +5,7 @@ pub mod audio;
 pub mod chat;
 pub mod completions;
 pub mod decisions;
+pub(crate) mod dispatch;
 pub mod embeddings;
 pub mod events_watch;
 pub mod files;

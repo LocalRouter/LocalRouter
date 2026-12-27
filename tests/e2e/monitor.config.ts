@@ -5,7 +5,9 @@ export default defineConfig({
   testDir: './monitor',
   workers: 1,
   timeout: 30_000,
-  use: { channel: process.env.PLAYWRIGHT_CHANNEL || 'chromium', baseURL: 'http://127.0.0.1:1432', viewport: { width: 1440, height: 1000 } },
+  // The first page waits for the demo to compile.
+  expect: { timeout: 15_000 },
+  use: { ...(process.env.PLAYWRIGHT_CHROME_EXECUTABLE ? { launchOptions: { executablePath: process.env.PLAYWRIGHT_CHROME_EXECUTABLE } } : { channel: process.env.PLAYWRIGHT_CHANNEL || 'chromium' }), baseURL: 'http://127.0.0.1:1432', viewport: { width: 1440, height: 1000 } },
   webServer: {
     command: 'npm --prefix website run dev -- --host 127.0.0.1 --port 1432 --strictPort',
     cwd: '../..',

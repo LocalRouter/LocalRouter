@@ -159,7 +159,8 @@ export function ClientCodingAgentsTab({ client, onUpdate }: CodingAgentsTabProps
               <span className="text-sm font-medium">Approval Popup Preview</span>
               <p className="text-xs text-muted-foreground mt-0.5">
                 Preview the popup shown when a client starts a coding agent session.
-                Only session creation requires approval &mdash; subsequent interactions proceed freely.
+                The client&apos;s later messages to the session need no approval; the tools of a
+                supervised agent do.
               </p>
             </div>
             <SamplePopupButton popupType="coding_agent" />

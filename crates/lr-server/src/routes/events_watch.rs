@@ -33,8 +33,9 @@ pub struct EventsWatchQuery {
 /// Streams every event the client may read in the token's scope as
 /// Server-Sent Events: `data: {"eventId", "name", "timestamp", "data",
 /// "cursor"}`, or `{"type": "gap", "truncated": true, "cursor"}` when events
-/// were dropped before they could be read. The connection ends after the
-/// configured watch lifetime.
+/// may have been missed. The connection ends after the watch lifetime, or
+/// with `{"type": "terminated", "reason": "off"}` once the client may no
+/// longer receive any of the events.
 #[utoipa::path(
     get,
     path = "/events/watch",
@@ -45,7 +46,8 @@ pub struct EventsWatchQuery {
         (status = 400, description = "Invalid cursor", body = crate::types::ErrorResponse),
         (status = 401, description = "Invalid or expired watch token", body = crate::types::ErrorResponse),
         (status = 403, description = "The events are no longer available to this client", body = crate::types::ErrorResponse),
-        (status = 404, description = "Push Relay is not running", body = crate::types::ErrorResponse)
+        (status = 404, description = "Push Relay is not running", body = crate::types::ErrorResponse),
+        (status = 429, description = "The client has too many watches open", body = crate::types::ErrorResponse)
     )
 )]
 pub async fn events_watch_handler(
@@ -71,6 +73,7 @@ pub async fn events_watch_handler(
                 }
                 WatchError::Forbidden => ApiErrorResponse::forbidden(message),
                 WatchError::BadCursor(_) => ApiErrorResponse::bad_request(message),
+                WatchError::TooMany(_) => ApiErrorResponse::rate_limited(message),
             }
             .into_response();
         }

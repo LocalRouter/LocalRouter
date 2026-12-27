@@ -408,8 +408,8 @@ impl McpOAuthManager {
         // Step 1: Fetch Protected Resource Metadata (RFC 9728)
         let discovery_url = build_well_known_url(base_url);
         tracing::info!(
-            "Discovering protected resource metadata at: {}",
-            discovery_url
+            "Discovering protected resource metadata of: {}",
+            crate::transport::url_origin(base_url)
         );
 
         let origin = reqwest::Url::parse(base_url)
@@ -739,19 +739,22 @@ impl McpOAuthManager {
         auth: &lr_config::McpAuthConfig,
         resource_url: &str,
     ) -> AppResult<String> {
-        self.browser_token(server_id, auth, resource_url, false)
+        self.browser_token(server_id, auth, resource_url, None)
             .await
     }
 
-    /// Refresh the browser token even if the stored one has not expired —
-    /// used after the server rejected it (revoked, or expiry clock skew).
+    /// A browser token other than `rejected`, which the server refused even
+    /// if it has not expired (revoked, or expiry clock skew). Refreshes it,
+    /// unless another request or a new login already replaced it: a provider
+    /// may invalidate that newer token on yet another refresh.
     pub async fn refresh_browser_token(
         &self,
         server_id: &str,
         auth: &lr_config::McpAuthConfig,
         resource_url: &str,
+        rejected: &str,
     ) -> AppResult<String> {
-        self.browser_token(server_id, auth, resource_url, true)
+        self.browser_token(server_id, auth, resource_url, Some(rejected))
             .await
     }
 
@@ -760,7 +763,7 @@ impl McpOAuthManager {
         server_id: &str,
         auth: &lr_config::McpAuthConfig,
         resource_url: &str,
-        force_refresh: bool,
+        rejected: Option<&str>,
     ) -> AppResult<String> {
         // TokenExchanger persists an expiry buffered by up to five minutes.
         // Do not subtract another minute: short-lived tokens would immediately
@@ -788,10 +791,11 @@ impl McpOAuthManager {
             .keychain
             .get(MCP_OAUTH_SERVICE, &format!("{server_id}_expires_at"))?
             .and_then(|value| value.parse::<i64>().ok());
-        if !force_refresh && expiry.is_none_or(|timestamp| timestamp > Utc::now().timestamp()) {
+        if expiry.is_none_or(|timestamp| timestamp > Utc::now().timestamp()) {
             if let Some(token) = self
                 .keychain
                 .get(MCP_OAUTH_SERVICE, &format!("{server_id}_access_token"))?
+                .filter(|token| Some(token.as_str()) != rejected)
             {
                 return Ok(token);
             }
@@ -1054,6 +1058,15 @@ impl McpOAuthManager {
             .ok();
     }
 
+    /// Forget everything stored for a server that is deleted, or no longer
+    /// used with a sign-in.
+    pub fn forget_server(&self, server_id: &str) {
+        self.clear_token(server_id);
+        self.keychain
+            .delete(MCP_OAUTH_SERVICE, &format!("{server_id}_issuer"))
+            .ok();
+    }
+
     /// Enforce that cached credentials are only reused with the authorization
     /// server that issued them (MCP spec / SEP-2352).
     ///
@@ -1150,40 +1163,6 @@ impl McpOAuthManager {
         self.browser_login_generations
             .get(server_id)
             .map_or(0, |entry| *entry)
-    }
-
-    /// Build authorization URL for OAuth authorization code flow with PKCE
-    ///
-    /// # Arguments
-    /// * `auth_url` - Authorization endpoint URL
-    /// * `client_id` - OAuth client ID
-    /// * `redirect_uri` - Redirect URI for callback
-    /// * `scopes` - Requested scopes
-    /// * `pkce` - PKCE challenge
-    /// * `state` - Random state parameter for CSRF protection
-    ///
-    /// # Returns
-    /// * Authorization URL
-    pub fn build_authorization_url(
-        auth_url: &str,
-        client_id: &str,
-        redirect_uri: &str,
-        scopes: &[String],
-        pkce: &PkceChallenge,
-        state: &str,
-    ) -> String {
-        let scope_str = scopes.join(" ");
-
-        format!(
-            "{}?response_type=code&client_id={}&redirect_uri={}&scope={}&code_challenge={}&code_challenge_method={}&state={}",
-            auth_url,
-            urlencoding::encode(client_id),
-            urlencoding::encode(redirect_uri),
-            urlencoding::encode(&scope_str),
-            urlencoding::encode(&pkce.code_challenge),
-            urlencoding::encode(&pkce.code_challenge_method),
-            urlencoding::encode(state),
-        )
     }
 }
 
@@ -1461,6 +1440,64 @@ mod tests {
                 .as_deref(),
             Some("rotated")
         );
+        task.abort();
+    }
+
+    /// Requests rejected together share one refresh: a second one could
+    /// invalidate the token the first is about to retry with.
+    #[tokio::test]
+    async fn a_rejected_token_is_replaced_once_for_all_its_requests() {
+        use axum::{routing::post, Json};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let count = Arc::new(AtomicUsize::new(0));
+        let requests = count.clone();
+        let app = Router::new().route(
+            "/token",
+            post(move || {
+                let n = requests.fetch_add(1, Ordering::SeqCst) + 1;
+                async move {
+                    Json(serde_json::json!({
+                        "access_token": format!("fresh-{n}"), "token_type": "Bearer",
+                        "expires_in": 3600, "refresh_token": format!("refresh-{n}")
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/token", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let manager = mock_manager();
+        let far_future = (Utc::now() + Duration::hours(1)).timestamp().to_string();
+        for (key, value) in [
+            ("srv_access_token", "revoked"),
+            ("srv_expires_at", far_future.as_str()),
+            ("srv_refresh_token", "refresh"),
+        ] {
+            manager
+                .keychain
+                .store(MCP_OAUTH_SERVICE, key, value)
+                .unwrap();
+        }
+        let mut auth = browser_config();
+        if let lr_config::McpAuthConfig::OAuthBrowser { token_url, .. } = &mut auth {
+            *token_url = endpoint;
+        }
+        let url = "https://example.test/mcp";
+        let (first, second) = tokio::join!(
+            manager.refresh_browser_token("srv", &auth, url, "revoked"),
+            manager.refresh_browser_token("srv", &auth, url, "revoked"),
+        );
+        assert_eq!(first.unwrap(), "fresh-1");
+        assert_eq!(second.unwrap(), "fresh-1");
+        // Its 401 arrived after the refresh was done
+        let late = manager.refresh_browser_token("srv", &auth, url, "revoked");
+        assert_eq!(late.await.unwrap(), "fresh-1");
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+
+        // The new token is rejected in turn
+        let next = manager.refresh_browser_token("srv", &auth, url, "fresh-1");
+        assert_eq!(next.await.unwrap(), "fresh-2");
+        assert_eq!(count.load(Ordering::SeqCst), 2);
         task.abort();
     }
 
@@ -1884,41 +1921,6 @@ mod tests {
         assert_ne!(pkce1.code_challenge, pkce2.code_challenge);
         assert_ne!(pkce1.code_challenge, pkce3.code_challenge);
         assert_ne!(pkce2.code_challenge, pkce3.code_challenge);
-    }
-
-    #[test]
-    fn test_build_authorization_url() {
-        let pkce = generate_pkce_challenge().unwrap();
-        let auth_url = "https://auth.example.com/authorize";
-        let client_id = "test_client_id";
-        let redirect_uri = "http://localhost:8080/callback";
-        let scopes = vec!["read".to_string(), "write".to_string()];
-        let state = "random_state_string";
-
-        let url = McpOAuthManager::build_authorization_url(
-            auth_url,
-            client_id,
-            redirect_uri,
-            &scopes,
-            &pkce,
-            state,
-        );
-
-        // Verify URL contains all required parameters
-        assert!(url.contains("response_type=code"));
-        assert!(url.contains(&format!("client_id={}", urlencoding::encode(client_id))));
-        assert!(url.contains(&format!(
-            "redirect_uri={}",
-            urlencoding::encode(redirect_uri)
-        )));
-        assert!(url.contains("scope=read%20write"));
-        assert!(url.contains(&format!(
-            "code_challenge={}",
-            urlencoding::encode(&pkce.code_challenge)
-        )));
-        assert!(url.contains("code_challenge_method=S256"));
-        assert!(url.contains(&format!("state={}", state)));
-        assert!(url.starts_with(auth_url));
     }
 
     #[test]

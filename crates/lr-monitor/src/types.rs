@@ -3,7 +3,7 @@ use lr_types::LlmApi;
 use serde::{Deserialize, Serialize};
 
 /// Local conversation identity, separate from the per-request session ID.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MonitorConversation {
     pub id: String,
     /// Excerpt of the first captured user message, not a provider-supplied title.

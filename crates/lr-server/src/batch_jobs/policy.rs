@@ -103,11 +103,7 @@ pub(crate) async fn validate_row(
         &mut guard,
         "/v1/batches",
         job.id.clone(),
-        PipelineCaps {
-            allow_compression: false,
-            allow_decision_routing: false,
-            parallel_guardrails: false,
-        },
+        PipelineCaps::checks_only(),
     )
     .await?;
     if turn.is_duplicate || turn.chat_req.model != qualified {

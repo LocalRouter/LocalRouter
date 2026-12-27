@@ -57,6 +57,10 @@ class ServerPlugin(private val activity: Activity) : Plugin(activity) {
   @Command
   fun watch(invoke: Invoke) = answer(invoke) { WatchService.refresh(activity) }
 
+  /** Keeps the app running while the user signs in with the browser. */
+  @Command
+  fun hold(invoke: Invoke) = answer(invoke) { WatchService.holdApp(activity) }
+
   /** Answers with the notification the app was opened from, and sends later ones. */
   @Command
   fun listen(invoke: Invoke) {

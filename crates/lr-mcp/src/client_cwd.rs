@@ -13,7 +13,7 @@ pub async fn detect(peer: SocketAddr, server_port: u16) -> Option<PathBuf> {
     }
     #[cfg(unix)]
     {
-        let output = tokio::process::Command::new(lsof_path())
+        let output = lsof()
             .args([
                 "-nP",
                 "-a",
@@ -27,7 +27,7 @@ pub async fn detect(peer: SocketAddr, server_port: u16) -> Option<PathBuf> {
             .ok()?;
         let sockets = String::from_utf8(output.stdout).ok()?;
         let pid = socket_owner(&sockets, peer, server_port)?;
-        let output = tokio::process::Command::new(lsof_path())
+        let output = lsof()
             .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
             .kill_on_drop(true)
             .output()
@@ -36,7 +36,7 @@ pub async fn detect(peer: SocketAddr, server_port: u16) -> Option<PathBuf> {
         let cwd = String::from_utf8(output.stdout).ok()?;
         // Recheck the socket after reading cwd: the peer may have disconnected
         // or its PID/port may have been reused while the lookup was in flight.
-        let output = tokio::process::Command::new(lsof_path())
+        let output = lsof()
             .args([
                 "-nP",
                 "-a",
@@ -79,12 +79,14 @@ pub fn valid_directory(value: &str) -> Option<PathBuf> {
 }
 
 #[cfg(unix)]
-fn lsof_path() -> &'static str {
-    if cfg!(target_os = "macos") {
+fn lsof() -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(if cfg!(target_os = "macos") {
         "/usr/sbin/lsof"
     } else {
         "lsof"
-    }
+    });
+    lr_utils::sandbox::use_host_environment(command.as_std_mut());
+    command
 }
 
 #[cfg(any(unix, test))]

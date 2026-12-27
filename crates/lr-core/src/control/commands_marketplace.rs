@@ -9,14 +9,12 @@ use crate::host::{AppHandle, State};
 use lr_config::ConfigManager;
 use lr_core_macros::command;
 use lr_marketplace::{
-    install_popup::{InstallAction, PendingInstallInfo},
     types::{
-        InstalledServer, InstalledSkill, McpInstallConfig, McpServerListing, SkillListing,
-        MCP_REGISTRY_SOURCE_ID,
+        InstalledServer, InstalledSkill, McpInstallConfig, McpServerListing, SkillFilePreview,
+        SkillListing, MCP_REGISTRY_SOURCE_ID,
     },
     MarketplaceService,
 };
-use serde_json::Value;
 
 use lr_config::MCP_KEYRING_SERVICE;
 
@@ -358,6 +356,29 @@ pub async fn marketplace_search_skills(
         .map_err(|e| e.to_string())
 }
 
+/// Read one file of a listed skill before installing it
+#[command]
+pub async fn marketplace_preview_skill_file(
+    source_url: String,
+    skill_name: String,
+    path: String,
+    marketplace_service: State<'_, Option<Arc<MarketplaceService>>>,
+) -> Result<SkillFilePreview, String> {
+    let service = marketplace_service
+        .inner()
+        .as_ref()
+        .ok_or_else(|| "Marketplace service not initialized".to_string())?;
+
+    if !service.is_skills_enabled() {
+        return Err("Skills marketplace is not enabled".to_string());
+    }
+
+    service
+        .preview_skill_file(&skill_name, &source_url, &path)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 // ============================================================================
 // Install Commands (Direct - for UI, not AI)
 // ============================================================================
@@ -386,7 +407,16 @@ pub async fn marketplace_install_mcp_server_direct(
     };
 
     // Create the server config
-    let server_config = create_mcp_server_config(&listing, &config).map_err(|e| e.to_string())?;
+    let mut server_config =
+        create_mcp_server_config(&listing, &config).map_err(|e| e.to_string())?;
+    server_config.name = lr_config::unique_mcp_server_name(
+        &server_config.name,
+        config_manager
+            .get()
+            .mcp_servers
+            .iter()
+            .map(|s| s.name.as_str()),
+    );
     let server_id = server_config.id.clone();
     let server_name = server_config.name.clone();
 
@@ -450,16 +480,10 @@ pub async fn marketplace_install_skill_direct(
         .as_ref()
         .ok_or_else(|| "Marketplace service not initialized".to_string())?;
 
-    // Search for the skill to get full listing
-    let results = service
-        .search_skills(Some(&skill_name), None)
+    let listing = service
+        .find_skill(&skill_name, &source_url)
         .await
         .map_err(|e| e.to_string())?;
-
-    let listing = results
-        .into_iter()
-        .find(|s| s.name == skill_name && s.skill_md_url == source_url)
-        .ok_or_else(|| format!("Skill '{}' not found", skill_name))?;
 
     // Reuse the same confinement, HTTP status checks, and download limits as
     // AI-triggered installs instead of writing untrusted listing paths here.
@@ -556,62 +580,6 @@ pub async fn marketplace_is_skill_from_marketplace(
     let skill_path_buf = std::path::PathBuf::from(&skill_path);
 
     Ok(super::skill_paths::managed_skill_directory(&skills_dir, &skill_path_buf).is_ok())
-}
-
-// ============================================================================
-// Install Popup Commands (for AI-triggered installs)
-// ============================================================================
-
-/// Get details of a pending install request
-#[command]
-pub async fn marketplace_get_pending_install(
-    request_id: String,
-    marketplace_service: State<'_, Option<Arc<MarketplaceService>>>,
-) -> Result<Option<PendingInstallInfo>, String> {
-    let service = marketplace_service
-        .inner()
-        .as_ref()
-        .ok_or_else(|| "Marketplace service not initialized".to_string())?;
-
-    Ok(service.install_manager().get_pending(&request_id))
-}
-
-/// List all pending install requests
-#[command]
-pub async fn marketplace_list_pending_installs(
-    marketplace_service: State<'_, Option<Arc<MarketplaceService>>>,
-) -> Result<Vec<PendingInstallInfo>, String> {
-    let service = marketplace_service
-        .inner()
-        .as_ref()
-        .ok_or_else(|| "Marketplace service not initialized".to_string())?;
-
-    Ok(service.install_manager().list_pending())
-}
-
-/// Respond to a pending install request
-#[command]
-pub async fn marketplace_install_respond(
-    request_id: String,
-    action: String,
-    config: Option<Value>,
-    marketplace_service: State<'_, Option<Arc<MarketplaceService>>>,
-) -> Result<(), String> {
-    let service = marketplace_service
-        .inner()
-        .as_ref()
-        .ok_or_else(|| "Marketplace service not initialized".to_string())?;
-
-    let install_action = match action.as_str() {
-        "install" => InstallAction::Install,
-        "cancel" => InstallAction::Cancel,
-        other => return Err(format!("Invalid action: {}", other)),
-    };
-
-    service
-        .install_manager()
-        .submit_response(&request_id, install_action, config)
-        .map_err(|e| e.to_string())
 }
 
 // ============================================================================

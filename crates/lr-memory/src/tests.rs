@@ -62,10 +62,7 @@ fn concurrent_requests_share_one_memory_session() {
         });
         assert_eq!(results.iter().filter(|(_, is_new)| *is_new).count(), 1);
         assert!(results.iter().all(|(path, _)| path == &results[0].0));
-        assert_eq!(
-            mgr.active_session_path(&client_id),
-            Some(results[0].0.clone())
-        );
+        assert!(mgr.is_active_path(&results[0].0));
     }
 }
 
@@ -562,17 +559,17 @@ fn session_manager_removes_expired_before_creating_new() {
 // ========================================================================
 
 #[test]
-fn active_session_path_returns_none_for_unknown_client() {
-    let mgr = SessionManager::new(make_config(3600, 28800));
-    assert!(mgr.active_session_path("unknown").is_none());
-}
-
-#[test]
-fn active_session_path_returns_path_for_active_session() {
+fn active_paths_are_those_of_running_sessions() {
     let mgr = SessionManager::new(make_config(3600, 28800));
     let dir = std::path::PathBuf::from("/tmp/test-sessions");
     let (path, _) = mgr.get_or_create_session("client-1", &dir, "test content", "test-folder");
-    assert_eq!(mgr.active_session_path("client-1"), Some(path));
+    assert!(mgr.is_active_path(&path));
+    assert!(!mgr.is_active_path(&dir.join("other.md")));
+
+    mgr.close_sessions_under(std::path::Path::new("/tmp/other"));
+    assert!(mgr.is_active_path(&path));
+    mgr.close_sessions_under(&dir);
+    assert!(!mgr.is_active_path(&path));
 }
 
 #[test]
@@ -1004,4 +1001,350 @@ async fn force_compact_with_llm_summarizes() {
     // Both raw and summary should exist in archive
     assert!(client_dir.join("archive/expired1.md").exists());
     assert!(client_dir.join("archive/expired1-summary.md").exists());
+}
+
+// ========================================================================
+// Sessions keyed by client id, folders named after the client
+// ========================================================================
+
+fn new_service(dir: &std::path::Path) -> std::sync::Arc<crate::MemoryService> {
+    std::sync::Arc::new(crate::MemoryService::new(
+        lr_config::MemoryConfig::default(),
+        dir.to_path_buf(),
+    ))
+}
+
+/// Set a file's modification time to `hours` ago.
+fn age_file(path: &std::path::Path, hours: u64) {
+    std::fs::File::options()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(hours * 3600))
+        .unwrap();
+}
+
+#[tokio::test]
+async fn compact_leaves_the_running_session_of_a_named_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = new_service(dir.path());
+    let active_dir = svc.ensure_client_dir("my-client").unwrap().join("active");
+    let (path, _) =
+        svc.session_manager
+            .get_or_create_session("client-id-1", &active_dir, "hello", "my-client");
+    std::fs::write(&path, "in use").unwrap();
+
+    let stats = svc.get_compaction_stats("my-client").unwrap();
+    assert_eq!((stats.active_sessions, stats.pending_compaction), (1, 0));
+
+    let result = svc.force_compact("my-client", |_, _| {}).await.unwrap();
+    assert_eq!(result.archived_count, 0);
+    assert!(path.exists());
+
+    svc.clear_memory("my-client").unwrap();
+    assert!(!svc.session_manager.is_active_path(&path));
+}
+
+#[tokio::test]
+async fn archiving_a_session_again_keeps_the_earlier_part() {
+    let dir = tempfile::tempdir().unwrap();
+    let active = dir.path().join("active");
+    let archive = dir.path().join("archive");
+    std::fs::create_dir_all(&active).unwrap();
+    let path = active.join("s.md");
+    let llm = MockLlm::new("summary of the first part");
+
+    std::fs::write(&path, "first part\n").unwrap();
+    crate::compaction::compact_session(&path, &archive, Some(&llm), Some("test/model"), false)
+        .await
+        .unwrap();
+    std::fs::write(&path, "second part\n").unwrap();
+    crate::compaction::compact_session(&path, &archive, None, None, false)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(archive.join("s.md")).unwrap(),
+        "first part\nsecond part\n"
+    );
+    assert!(!path.exists());
+    // The summary of the first part does not stand for the whole session.
+    assert!(!archive.join("s-summary.md").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_second_archiving_leaves_the_archive_as_it_was() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let active = dir.path().join("active");
+    let archive = dir.path().join("archive");
+    std::fs::create_dir_all(&active).unwrap();
+    std::fs::create_dir_all(&archive).unwrap();
+    let path = active.join("s.md");
+    std::fs::write(archive.join("s.md"), "first part\n").unwrap();
+    std::fs::write(archive.join("s-summary.md"), "summary").unwrap();
+    std::fs::write(&path, "second part\n").unwrap();
+
+    // Files in the folder can be read but not removed.
+    let set_mode =
+        |mode| std::fs::set_permissions(&active, std::fs::Permissions::from_mode(mode)).unwrap();
+    set_mode(0o555);
+    let failed = crate::compaction::compact_session(&path, &archive, None, None, false).await;
+    set_mode(0o755);
+    if failed.is_ok() {
+        return; // The superuser may remove them.
+    }
+    assert_eq!(
+        std::fs::read_to_string(archive.join("s.md")).unwrap(),
+        "first part\n"
+    );
+    assert!(archive.join("s-summary.md").exists());
+
+    crate::compaction::compact_session(&path, &archive, None, None, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(archive.join("s.md")).unwrap(),
+        "first part\nsecond part\n"
+    );
+}
+
+/// An LLM that takes a while: the conversation goes on before it answers.
+struct SlowLlm {
+    service: std::sync::Weak<crate::MemoryService>,
+    transcript: std::path::PathBuf,
+}
+
+#[async_trait::async_trait]
+impl crate::compaction::CompactionLlm for SlowLlm {
+    async fn summarize(
+        &self,
+        model: &str,
+        transcript: &str,
+        thinking: bool,
+    ) -> Result<crate::compaction::CompactionResult, String> {
+        assert!(!transcript.contains("laterword"));
+        let service = self.service.upgrade().unwrap();
+        service
+            .record_exchange("my-client", &self.transcript, "question", "laterword")
+            .await;
+        MockLlm::new("summaryword")
+            .summarize(model, transcript, thinking)
+            .await
+    }
+}
+
+#[tokio::test]
+async fn what_is_said_while_a_session_is_summarized_stays_searchable() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = new_service(dir.path());
+    let client_dir = svc.ensure_client_dir("my-client").unwrap();
+    let path = client_dir.join("active/s.md");
+    svc.update_config(lr_config::MemoryConfig {
+        compaction_enabled: true,
+        compaction_model: Some("test/model".to_string()),
+        ..Default::default()
+    });
+    svc.set_compaction_llm(std::sync::Arc::new(SlowLlm {
+        service: std::sync::Arc::downgrade(&svc),
+        transcript: path.clone(),
+    }));
+    svc.record_exchange("my-client", &path, "question", "earlierword")
+        .await;
+
+    let result = svc.force_compact("my-client", |_, _| {}).await.unwrap();
+    assert_eq!(result.summarized_count, 1);
+
+    let found = |word: &str| {
+        svc.search("my-client", word, 5)
+            .unwrap()
+            .iter()
+            .any(|r| r.content.contains(word))
+    };
+    assert!(found("summaryword"));
+    assert!(found("laterword"));
+    // The summary stands for the archived part.
+    assert!(!found("earlierword"));
+    assert!(std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("laterword"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sessions_archived_while_they_go_on_lose_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = new_service(dir.path());
+    let client_dir = svc.ensure_client_dir("my-client").unwrap();
+    let path = client_dir.join("active/s.md");
+    let archive = client_dir.join("archive");
+
+    let writer = {
+        let (svc, path) = (svc.clone(), path.clone());
+        tokio::spawn(async move {
+            for i in 0..200 {
+                svc.transcript
+                    .append_exchange(&path, "question", &format!("answer{i}."), "now")
+                    .await
+                    .unwrap();
+            }
+        })
+    };
+    while !writer.is_finished() {
+        svc.force_compact("my-client", |_, _| {}).await.unwrap();
+        tokio::task::yield_now().await;
+    }
+    writer.await.unwrap();
+    svc.force_compact("my-client", |_, _| {}).await.unwrap();
+
+    let archived = std::fs::read_to_string(archive.join("s.md")).unwrap();
+    for i in 0..200 {
+        assert!(archived.contains(&format!("answer{i}.")), "answer{i}");
+    }
+}
+
+#[tokio::test]
+async fn transcripts_of_an_earlier_run_are_archived() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = new_service(dir.path());
+    let client_dir = svc.ensure_client_dir("my-client").unwrap();
+    let active_dir = client_dir.join("active");
+
+    let old = active_dir.join("old.md");
+    let recent = active_dir.join("recent.md");
+    std::fs::write(&old, "old").unwrap();
+    std::fs::write(&recent, "recent").unwrap();
+    let (running, _) =
+        svc.session_manager
+            .get_or_create_session("client-id-1", &active_dir, "hello", "my-client");
+    std::fs::write(&running, "running").unwrap();
+    age_file(&old, 24);
+    age_file(&running, 24);
+
+    let mut failed = std::collections::HashSet::new();
+    svc.archive_ended_sessions(&mut failed).await;
+
+    assert!(failed.is_empty());
+    assert!(!old.exists());
+    assert!(client_dir.join("archive/old.md").exists());
+    assert!(recent.exists());
+    assert!(running.exists());
+}
+
+#[tokio::test]
+async fn a_transcript_that_cannot_be_archived_is_not_tried_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = new_service(dir.path());
+    let client_dir = svc.ensure_client_dir("my-client").unwrap();
+    let old = client_dir.join("active/old.md");
+    std::fs::write(&old, "old").unwrap();
+    age_file(&old, 24);
+    // A file where the archive folder should be.
+    std::fs::remove_dir(client_dir.join("archive")).unwrap();
+    std::fs::write(client_dir.join("archive"), "").unwrap();
+
+    let mut failed = std::collections::HashSet::new();
+    svc.archive_ended_sessions(&mut failed).await;
+    assert!(failed.contains(&old));
+
+    std::fs::remove_file(client_dir.join("archive")).unwrap();
+    svc.archive_ended_sessions(&mut failed).await;
+    assert!(old.exists());
+}
+
+#[tokio::test]
+async fn every_exchange_of_a_long_session_is_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = new_service(dir.path());
+    let active_dir = svc.ensure_client_dir("my-client").unwrap().join("active");
+    let (path, _) =
+        svc.session_manager
+            .get_or_create_session("client-id-1", &active_dir, "hello", "my-client");
+
+    for i in 0..60 {
+        let answer = format!("uniqueword{i} {}", "filler text here ".repeat(120));
+        svc.record_exchange("my-client", &path, "question", &answer)
+            .await;
+    }
+
+    for i in 0..60 {
+        let word = format!("uniqueword{i}");
+        let results = svc.search("my-client", &word, 5).unwrap();
+        assert!(
+            results.iter().any(|r| r.content.contains(&word)),
+            "{word} was not found"
+        );
+    }
+    let transcript = std::fs::read_to_string(&path).unwrap();
+    assert!(transcript.contains("uniqueword0 ") && transcript.contains("uniqueword59 "));
+}
+
+#[tokio::test]
+async fn a_conversation_is_recorded_after_its_memory_was_cleared() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = new_service(dir.path());
+    let active_dir = svc.ensure_client_dir("my-client").unwrap().join("active");
+    let (path, _) =
+        svc.session_manager
+            .get_or_create_session("client-id-1", &active_dir, "hello", "my-client");
+    svc.record_exchange("my-client", &path, "before", "answer")
+        .await;
+    svc.clear_memory("my-client").unwrap();
+    svc.record_exchange("my-client", &path, "after", "answer")
+        .await;
+
+    let transcript = std::fs::read_to_string(&path).unwrap();
+    assert!(transcript.contains("after") && !transcript.contains("before"));
+}
+
+#[test]
+fn clearing_a_folder_with_an_accented_name_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = new_service(dir.path());
+    // Byte 8 is inside a character.
+    let folder = "klienčžř";
+    assert!(!folder.is_char_boundary(8));
+    svc.ensure_client_dir(folder).unwrap();
+    svc.clear_memory(folder).unwrap();
+}
+
+#[tokio::test]
+async fn a_long_summary_with_accents_is_shown_in_the_monitor() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = new_service(dir.path());
+    let client_dir = svc.ensure_client_dir("my-client").unwrap();
+    std::fs::write(client_dir.join("active/s.md"), "conversation").unwrap();
+
+    let monitor = std::sync::Arc::new(lr_monitor::MonitorEventStore::new(10));
+    svc.set_monitor_store(monitor.clone());
+    let summary = format!("a{}", "é".repeat(6000));
+    svc.set_compaction_llm(std::sync::Arc::new(MockLlm::new(&summary)));
+    svc.update_config(lr_config::MemoryConfig {
+        compaction_enabled: true,
+        compaction_model: Some("test/model".to_string()),
+        ..Default::default()
+    });
+
+    let result = svc.force_compact("my-client", |_, _| {}).await.unwrap();
+    assert_eq!(result.summarized_count, 1);
+
+    let id = monitor.list(0, 10, None).events[0].id.clone();
+    let event = monitor.get(&id).unwrap();
+    let lr_monitor::MonitorEventData::MemoryCompaction {
+        content_preview: Some(preview),
+        ..
+    } = event.data
+    else {
+        panic!("no preview in {:?}", event.data);
+    };
+    assert_eq!(preview, format!("a{}...", "é".repeat(4999)));
+}
+
+#[test]
+fn long_summaries_are_shortened_between_characters() {
+    let long = format!("a{}", "\u{e9}".repeat(6000));
+    let preview = crate::summary_preview(&long);
+    assert_eq!(preview, format!("a{}...", "\u{e9}".repeat(4999)));
+    assert_eq!(crate::summary_preview("short"), "short");
 }

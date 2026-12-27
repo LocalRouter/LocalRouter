@@ -290,16 +290,20 @@ impl SessionManager {
         }
     }
 
-    /// Return the file path of the active session for a client, if any.
-    pub fn active_session_path(&self, client_id: &str) -> Option<PathBuf> {
+    /// Whether a running session writes to this transcript.
+    ///
+    /// Sessions are found by file: they are keyed by client id, while their
+    /// folders are named after the client.
+    pub fn is_active_path(&self, path: &Path) -> bool {
         self.active_sessions
-            .get(client_id)
-            .map(|s| s.file_path.clone())
+            .iter()
+            .any(|session| session.file_path == path)
     }
 
-    /// Force-close any active session for the given client.
-    pub fn force_close(&self, client_id: &str) {
-        self.active_sessions.remove(client_id);
+    /// Forget the sessions whose transcripts are below `dir`.
+    pub fn close_sessions_under(&self, dir: &Path) {
+        self.active_sessions
+            .retain(|_, session| !session.file_path.starts_with(dir));
     }
 
     /// Close expired sessions and return them for compaction.

@@ -48,6 +48,7 @@ host_commands![
     await_oauth_sign_in,
     set_start_on_boot,
     get_start_on_boot,
+    open_link,
     open_path,
     reveal_path,
     open_logs_folder,
@@ -392,6 +393,7 @@ pub async fn set_start_on_boot(
 async fn set_autolaunch(enabled: bool, backend: &Backend, app: &AppHandle) -> Result<(), String> {
     use tauri_plugin_autostart::ManagerExt;
 
+    let settings = backend.settings().await?;
     let autolaunch = app.autolaunch();
     if enabled {
         autolaunch
@@ -403,7 +405,6 @@ async fn set_autolaunch(enabled: bool, backend: &Backend, app: &AppHandle) -> Re
             .map_err(|e| format!("Failed to disable start-on-boot: {}", e))?;
     }
 
-    let settings = backend.settings().await?;
     settings
         .update(|cfg| {
             cfg.start_on_boot = enabled;
@@ -449,6 +450,26 @@ fn open_in_system(app: &AppHandle, path: &Path) -> Result<(), String> {
     app.shell()
         .open(canonical.to_string_lossy().as_ref(), None)
         .map_err(|e| format!("Failed to open path: {}", e))
+}
+
+/// Whether a link may leave the app: to the browser or the mail program.
+fn is_outside_link(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https" | "mailto"))
+}
+
+/// Open a web or mail address in the user's browser or mail program. On a
+/// phone only the plugin's Rust side can; its JavaScript side starts a program.
+#[tauri::command]
+pub async fn open_link(url: String, app: AppHandle) -> Result<(), String> {
+    use tauri_plugin_shell::ShellExt;
+
+    if !is_outside_link(&url) {
+        return Err("Only web and mail addresses can be opened".into());
+    }
+    #[allow(deprecated)]
+    app.shell()
+        .open(url, None)
+        .map_err(|e| format!("Failed to open the link: {e}"))
 }
 
 /// Open a file or folder path in the system file manager / default application
@@ -517,9 +538,10 @@ pub async fn reveal_path(path: String, backend: State<'_, Arc<Backend>>) -> Resu
         .spawn();
     #[cfg(target_os = "windows")]
     let result = {
-        let mut arg = std::ffi::OsString::from("/select,");
-        arg.push(&canonical);
-        std::process::Command::new("explorer").arg(arg).spawn()
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("explorer")
+            .raw_arg(explorer_select(&canonical))
+            .spawn()
     };
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let result = {
@@ -529,12 +551,29 @@ pub async fn reveal_path(path: String, backend: State<'_, Arc<Backend>>) -> Resu
         } else {
             canonical.parent().unwrap_or(canonical.as_path())
         };
-        std::process::Command::new("xdg-open").arg(dir).spawn()
+        let mut command = std::process::Command::new("xdg-open");
+        lr_utils::sandbox::use_host_environment(&mut command);
+        command.arg(dir).spawn()
     };
 
     result
         .map(|_| ())
         .map_err(|e| format!("Failed to reveal path: {}", e))
+}
+
+/// Explorer's argument for showing the canonical path `path` selected.
+///
+/// Explorer understands neither the verbatim form (`\\?\C:\…`) that
+/// canonicalizing yields nor quotes around the whole argument. A Windows path
+/// cannot contain quotes itself.
+#[cfg(any(windows, test))]
+fn explorer_select(path: &std::path::Path) -> std::ffi::OsString {
+    let path = path.to_string_lossy();
+    let path = match path.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => path.strip_prefix(r"\\?\").unwrap_or(&path).to_string(),
+    };
+    format!("/select,\"{path}\"").into()
 }
 
 /// Copy a base64-encoded PNG image to the system clipboard
@@ -643,10 +682,10 @@ pub async fn update_update_config(
 
 /// Report how LocalRouter was installed.
 ///
-/// The Updates settings tab uses this to hide the "Check for updates" control
-/// on package-managed installs and show the right upgrade command instead —
-/// a self-update on top of Homebrew or apt would desynchronise the package
-/// manager's recorded version from what is on disk.
+/// The Updates settings tab offers only what suits this install: a self-update
+/// on top of a package manager would desynchronise its recorded version from
+/// what is on disk, so there it shows the upgrade command, or where to
+/// download the new package if no repository has it.
 #[tauri::command]
 pub async fn get_install_source() -> Result<InstallSourceInfo, String> {
     let source = lr_utils::install_source::current();
@@ -654,6 +693,12 @@ pub async fn get_install_source() -> Result<InstallSourceInfo, String> {
         source,
         label: source.label().to_string(),
         self_updatable: source.is_self_updatable(),
+        checks_for_updates: source.checks_for_updates(),
+        #[cfg(desktop)]
+        installs_unattended: crate::updater::installs_unattended(),
+        #[cfg(mobile)]
+        installs_unattended: false,
+        download_url: source.download_url().map(str::to_string),
         upgrade_command: source.upgrade_command().map(str::to_string),
     })
 }
@@ -729,10 +774,17 @@ pub fn take_tapped_approval() -> Option<ApprovalClosed> {
 pub struct InstallSourceInfo {
     /// Machine-readable source identifier (e.g. "homebrew", "flatpak").
     pub source: lr_utils::install_source::InstallSource,
-    /// Human-readable name of the owning package manager.
+    /// Human-readable name of how it was installed.
     pub label: String,
     /// Whether the in-app updater may replace this installation.
     pub self_updatable: bool,
+    /// Whether the app looks for new versions. Without `self_updatable` it
+    /// only tells the user about them.
+    pub checks_for_updates: bool,
+    /// Whether an update installs without a question of the system.
+    pub installs_unattended: bool,
+    /// Where the user gets a new version if no package manager has it.
+    pub download_url: Option<String>,
     /// The command the user should run to upgrade, when one is known.
     pub upgrade_command: Option<String>,
 }
@@ -748,4 +800,46 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
     base64::engine::general_purpose::STANDARD
         .decode(raw)
         .map_err(|e| format!("Invalid base64: {}", e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_web_and_mail_addresses_leave_the_app() {
+        for url in [
+            "https://a.example/b?c=d",
+            "http://a.example",
+            "mailto:a@b.example",
+        ] {
+            assert!(is_outside_link(url), "{url}");
+        }
+        for url in [
+            "",
+            "/etc/passwd",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "--help",
+        ] {
+            assert!(!is_outside_link(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn explorer_gets_a_plain_quoted_path() {
+        for (canonical, argument) in [
+            (
+                r"\\?\C:\my skills\SKILL.md",
+                r#"/select,"C:\my skills\SKILL.md""#,
+            ),
+            (r"\\?\UNC\nas\skills\a.md", r#"/select,"\\nas\skills\a.md""#),
+            (r"C:\a.md", r#"/select,"C:\a.md""#),
+        ] {
+            assert_eq!(
+                explorer_select(std::path::Path::new(canonical)),
+                std::ffi::OsString::from(argument)
+            );
+        }
+    }
 }

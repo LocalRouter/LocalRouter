@@ -132,6 +132,10 @@ impl Router {
                         "No model given; using the only System One provider '{}'",
                         provider
                     );
+                    // The provider picks the model, so only its free tier
+                    // as a whole can answer whether the request is free.
+                    self.require_free_tier(&strategy, &provider, "default")
+                        .await?;
                     let strategy_admission = self.reserve_strategy_rate_limits(&strategy)?;
                     let result = self
                         .execute_systemone_request(
@@ -169,26 +173,8 @@ impl Router {
             (provider, model)
         };
 
-        if strategy.free_tier_only {
-            let exhausted = vec![(final_provider.clone(), final_model.clone())];
-            if let Some(backoff) = self
-                .free_tier_manager
-                .is_in_backoff(&final_provider, &final_model)
-            {
-                return Err(Self::free_tier_exhausted_error(
-                    &strategy,
-                    backoff.retry_after_secs,
-                    exhausted,
-                ));
-            }
-            if matches!(
-                self.classify_for_free_tier(&final_provider, &final_model)
-                    .await,
-                free_tier::ModelFreeStatus::NotFree
-            ) {
-                return Err(Self::free_tier_exhausted_error(&strategy, 0, exhausted));
-            }
-        }
+        self.require_free_tier(&strategy, &final_provider, &final_model)
+            .await?;
 
         let result = self
             .execute_systemone_request(
@@ -453,6 +439,7 @@ impl Router {
                 input,
                 output,
                 cost,
+                reported,
                 free_tier_only,
             )
             .await;
@@ -527,6 +514,7 @@ impl Router {
         input_tokens: u64,
         output_tokens: u64,
         cost: f64,
+        reported_cost: Option<f64>,
         free_tier_only: bool,
     ) {
         self.completed_usage(
@@ -538,6 +526,7 @@ impl Router {
                 output_tokens,
                 cost_usd: cost,
             },
+            reported_cost,
             free_tier_only,
         )
         .await;
@@ -811,7 +800,7 @@ impl Router {
         // The strategy's limits are the same for every candidate: a full
         // limit is answered at once (a 429 with its Retry-After) instead of
         // excluding every model.
-        self.check_strategy_rate_limits(strategy, "", "")?;
+        self.check_strategy_rate_limits(strategy)?;
         let routing_request = self.decision_routing_request(&request);
         let mut budget = super::adaptive::RoutingBudget::new(&auto_config.adaptive_routing);
         let (selected_models, routing_decision) = budget
@@ -866,21 +855,29 @@ impl Router {
         );
 
         let mut last_error = None;
+        let mut min_retry_after = None;
+        let facts = super::explanation::RequestFacts::within_limits(&routing_request);
         for (idx, (provider, model)) in selected_models.iter().enumerate() {
             if let Some(reason) = budget.exhausted() {
                 attempts
                     .push(serde_json::json!({"provider":provider,"model":model,"outcome":reason}));
+                // A model was left untried, so waiting is not what is needed.
+                min_retry_after = None;
                 break;
             }
-            let assessment = self.assess_candidate(
+            let assessment = self.assess_candidate_with(
                 strategy,
                 provider,
                 model,
                 &routing_request,
                 idx,
                 EndpointType::SystemOne,
+                facts,
             );
             if let Some(outcome) = assessment.exclusions.first() {
+                if let Some(wait) = super::rate_limit_wait(&assessment) {
+                    min_retry_after = super::sooner(min_retry_after, wait);
+                }
                 attempts.push(serde_json::json!({"provider":provider,"model":model,"outcome":outcome,"exclusions":assessment.exclusions,"unknown_checks":assessment.unknown_checks}));
                 continue;
             }
@@ -956,6 +953,7 @@ impl Router {
             }
             if let Some(backoff) = self.free_tier_manager.is_in_backoff(provider, model) {
                 debug!("Skipping {}/{}: {}", provider, model, backoff.reason);
+                min_retry_after = super::sooner(min_retry_after, backoff.retry_after_secs);
                 last_error = Some(RouterError::RateLimited {
                     provider: provider.clone(),
                     model: model.clone(),
@@ -1064,6 +1062,7 @@ impl Router {
                         retry_after_secs, ..
                     } = &router_error
                     {
+                        min_retry_after = super::sooner(min_retry_after, *retry_after_secs);
                         self.free_tier_manager.record_rate_limit_error(
                             provider,
                             model,
@@ -1078,13 +1077,7 @@ impl Router {
                         "Auto-routing System One attempt failed: {}",
                         router_error.to_log_string()
                     );
-                    if matches!(router_error, RouterError::EndpointNotSupported { .. }) {
-                        self.endpoint_cache.record_unsupported(
-                            provider,
-                            model,
-                            EndpointType::SystemOne,
-                        );
-                    }
+                    self.remember_unsupported(&router_error, EndpointType::SystemOne);
                     let retry = router_error.should_retry() || Self::is_emulation_parse_error(&e);
                     last_error = Some(router_error);
                     if !retry {
@@ -1139,15 +1132,17 @@ impl Router {
                 explanation: Box::new(metadata),
             });
         }
-        Err(AppError::RoutingExhausted {
-            message: format!(
+        Err(super::exhausted_error(
+            None,
+            min_retry_after,
+            format!(
                 "All auto-routing System One models failed. Last error: {}",
                 last_error
                     .map(|error| error.outcome_str().to_string())
                     .unwrap_or_else(|| "no eligible candidate".into())
             ),
-            explanation: Box::new(metadata),
-        })
+            metadata,
+        ))
     }
 
     /// A chat model that produced output we could not turn into answers:
@@ -1532,6 +1527,40 @@ mod tests {
         assert_eq!(resp.provider, "laya");
         // The provider applies its own default when no model is sent.
         assert_eq!(resp.model, "native-default");
+    }
+
+    /// Without a model the provider picks one; a strategy limited to free
+    /// tiers then needs the provider to have one.
+    #[tokio::test]
+    async fn missing_model_respects_free_tiers_only() {
+        for (free_tier, calls) in [
+            (lr_config::FreeTierKind::None, 0),
+            (lr_config::FreeTierKind::AlwaysFreeLocal, 1),
+        ] {
+            let h = harness(&[("laya", Kind::Native)], &[], |config| {
+                config.strategies.last_mut().unwrap().free_tier_only = true;
+                config.providers.push(lr_config::ProviderConfig {
+                    name: "laya".into(),
+                    free_tier: Some(free_tier.clone()),
+                    ..lr_config::ProviderConfig::default_ollama()
+                });
+            })
+            .await;
+            let result = h.router.systemone(&h.client_id, request(None)).await;
+            assert_eq!(result.is_ok(), calls == 1, "{free_tier:?}: {result:?}");
+            assert_eq!(h.native_calls.load(Ordering::SeqCst), calls);
+            if calls == 0 {
+                assert!(matches!(
+                    result,
+                    Err(AppError::FreeTierExhausted { .. }
+                        | AppError::FreeTierFallbackAvailable { .. })
+                ));
+                h.router
+                    .systemone_with_paid_fallback(&h.client_id, request(None))
+                    .await
+                    .unwrap();
+            }
+        }
     }
 
     #[tokio::test]
@@ -2502,6 +2531,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_rate_limit_is_passed_on_when_no_model_is_left() {
+        let h = harness(
+            &[("laya", Kind::Native), ("chat", Kind::ChatJson)],
+            &[("laya", "m1"), ("chat", "m1")],
+            |_| {},
+        )
+        .await;
+        for (provider, wait) in [("laya", 90), ("chat", 30)] {
+            h.router.free_tier_manager.record_rate_limit_error(
+                provider,
+                "m1",
+                429,
+                Some(wait),
+                None,
+                false,
+            );
+        }
+        let error = h
+            .router
+            .systemone(&h.client_id, request(Some("localrouter/auto")))
+            .await
+            .unwrap_err();
+        let AppError::RoutingFailure { error, explanation } = error else {
+            panic!("{error:?}")
+        };
+        assert!(
+            matches!(
+                *error,
+                AppError::RateLimitWithRetryAfter {
+                    retry_after_secs: 1..=30
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(explanation["attempts"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
     async fn total_deadline_stops_native_fallback_and_retains_explanation() {
         let h = harness(
             &[("slow", Kind::SlowNative), ("fast", Kind::Native)],
@@ -2622,6 +2689,7 @@ mod tests {
                 output_tokens: 3,
                 cost_usd: 0.02,
             },
+            None,
             false,
         );
         drop(work);
@@ -2664,6 +2732,7 @@ mod tests {
                         output_tokens: 3,
                         cost_usd: 0.02,
                     },
+                    None,
                     false,
                 )
                 .await;

@@ -76,6 +76,8 @@ interface ProviderModelsTabProps {
   discoveryValue?: string
   /** Save the "Discover models" switch (a provider config field) */
   onDiscoveryChange: (enabled: boolean) => void
+  /** The provider's config is not known, so it cannot be changed. */
+  discoveryDisabled?: boolean
   /** Prefill the search box (e.g. from the command palette) */
   initialSearch?: string
 }
@@ -88,6 +90,7 @@ export function ProviderModelsTab({
   instanceName,
   discoveryValue,
   onDiscoveryChange,
+  discoveryDisabled,
   initialSearch,
 }: ProviderModelsTabProps) {
   const [data, setData] = useState<ProviderManagedModels | null>(null)
@@ -268,6 +271,7 @@ export function ProviderModelsTab({
               </div>
               <Switch
                 checked={discoveryOn}
+                disabled={discoveryDisabled}
                 onCheckedChange={(on) => onDiscoveryChange(on)}
                 aria-label="Discover models"
               />

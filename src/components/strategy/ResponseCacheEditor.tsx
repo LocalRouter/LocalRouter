@@ -29,7 +29,9 @@ export function ResponseCacheEditor({
   const [stats, setStats] = useState<ResponseCacheStats | null>(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
-  useEffect(() => setDraft(value ?? DEFAULT_RESPONSE_CACHE), [value])
+  // The caller has a new object after every reload. Only another value replaces the draft.
+  const saved = JSON.stringify(value ?? DEFAULT_RESPONSE_CACHE)
+  useEffect(() => setDraft(JSON.parse(saved) as ResponseCacheConfig), [saved])
   const refresh = async () =>
     setStats(
       await invoke<ResponseCacheStats>('get_response_cache_stats', {

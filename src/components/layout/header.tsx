@@ -7,7 +7,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import { useTheme } from "@/hooks/use-theme"
-import { open } from "@tauri-apps/plugin-shell"
+import { openLink } from "@/lib/open-link"
 import { BugReportDialog } from "@/components/layout/BugReportDialog"
 import { ServerSwitcher } from "@/components/servers"
 import { useNarrow } from "@/hooks/use-narrow"
@@ -107,11 +107,11 @@ export function Header({ onOpenCommandPalette, onManageServers }: HeaderProps) {
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
-              <DropdownMenuItem onClick={() => open(REPOSITORY)}>
+              <DropdownMenuItem onClick={() => openLink(REPOSITORY)}>
                 <Github className="mr-2 h-4 w-4" />
                 GitHub repository
               </DropdownMenuItem>
-              <DropdownMenuItem onClick={() => open(HELP)}>
+              <DropdownMenuItem onClick={() => openLink(HELP)}>
                 <HelpCircle className="mr-2 h-4 w-4" />
                 Help
               </DropdownMenuItem>
@@ -120,13 +120,13 @@ export function Header({ onOpenCommandPalette, onManageServers }: HeaderProps) {
         ) : (
           <>
             {/* GitHub */}
-            <Button variant="ghost" size="icon" onClick={() => open(REPOSITORY)}>
+            <Button variant="ghost" size="icon" onClick={() => openLink(REPOSITORY)}>
               <Github className="h-4 w-4" />
               <span className="sr-only">GitHub repository</span>
             </Button>
 
             {/* Help */}
-            <Button variant="ghost" size="icon" onClick={() => open(HELP)}>
+            <Button variant="ghost" size="icon" onClick={() => openLink(HELP)}>
               <HelpCircle className="h-4 w-4" />
               <span className="sr-only">Help</span>
             </Button>

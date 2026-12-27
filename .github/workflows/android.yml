@@ -1,0 +1,140 @@
+name: Android app
+
+# The release calls this for the APK it attaches. Started by hand, it checks
+# that the phone app builds, which the workspace checks do not.
+on:
+  workflow_call:
+    inputs:
+      ref:
+        required: true
+        type: string
+    secrets:
+      # The keystore (PKCS #12, key "localrouter") as base64, and its password.
+      # An update installs only over an app with the same key: never replace it.
+      ANDROID_KEYSTORE:
+        required: true
+      ANDROID_KEYSTORE_PASSWORD:
+        required: true
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      NDK_VERSION: 27.1.12297006
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+          cache-dependency-path: |
+            package-lock.json
+            src-mobile/package-lock.json
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: aarch64-linux-android
+
+      - name: Cache model catalog
+        uses: actions/cache@v4
+        with:
+          path: crates/lr-catalog/catalog/
+          key: catalog-${{ github.run_id }}
+          restore-keys: catalog-
+
+      - name: Install the Android SDK
+        run: |
+          tools="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$tools" --licenses > /dev/null || true
+          "$tools" --install "platforms;android-36" "build-tools;36.0.0" "ndk;$NDK_VERSION" > /dev/null
+          ndk="$ANDROID_HOME/ndk/$NDK_VERSION"
+          echo "NDK_HOME=$ndk" >> "$GITHUB_ENV"
+          # The build of OpenSSL uses these tools of the NDK.
+          echo "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
+          echo "RANLIB_aarch64_linux_android=llvm-ranlib" >> "$GITHUB_ENV"
+
+      - name: Install frontend dependencies
+        run: |
+          npm ci
+          npm --prefix src-mobile ci
+
+      - name: Prepare the signing key
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+          PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          RELEASE: ${{ inputs.ref }}
+        run: |
+          if [ -z "$KEYSTORE" ] || [ -z "$PASSWORD" ]; then
+            if [ -n "$RELEASE" ]; then
+              echo "::error::A release needs the secrets ANDROID_KEYSTORE and ANDROID_KEYSTORE_PASSWORD"
+              exit 1
+            fi
+            echo "::notice::No signing key: the package gets a debug key"
+            exit 0
+          fi
+          umask 077
+          base64 -d <<< "$KEYSTORE" > "$RUNNER_TEMP/android.p12"
+          {
+            echo "storeFile=$RUNNER_TEMP/android.p12"
+            echo "storePassword=$PASSWORD"
+            echo "keyAlias=localrouter"
+            echo "keyPassword=$PASSWORD"
+          } > src-mobile/gen/android/keystore.properties
+
+      - name: Build
+        run: npm --prefix src-mobile run android:build
+
+      - name: Check and stage the package
+        env:
+          RELEASE: ${{ inputs.ref }}
+        run: |
+          mkdir -p staged
+          cp src-mobile/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk \
+            staged/LocalRouter.apk
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          "$tools/apksigner" verify --print-certs staged/LocalRouter.apk | tee certs.txt
+          "$tools/aapt2" dump badging staged/LocalRouter.apk > badging.txt
+          grep -E "^package:" badging.txt
+          if [ -n "$RELEASE" ]; then
+            if grep -q "CN=Android Debug" certs.txt; then
+              echo "::error::The package is signed with a debug key"
+              exit 1
+            fi
+            grep -qF "versionName='${RELEASE#v}'" badging.txt
+          fi
+
+      - name: Remove the signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/android.p12" src-mobile/gen/android/keystore.properties
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: artifacts-aarch64-linux-android
+          path: staged/LocalRouter.apk
+          retention-days: 1
+          if-no-files-found: error

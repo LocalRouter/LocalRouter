@@ -64,6 +64,7 @@ fn present_on_main_thread<R: tauri::Runtime>(window: &WebviewWindow<R>) -> Resul
         SESSION.with_borrow_mut(|session| session.present(window.label(), active));
     }
 
+    super::popups::presented(window.label());
     let result = window.show().and_then(|()| window.set_focus());
     #[cfg(target_os = "macos")]
     if result.is_err() {

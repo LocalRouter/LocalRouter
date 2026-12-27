@@ -8,9 +8,11 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.ServiceConnection
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -44,6 +46,7 @@ class WatchService : Service() {
     private const val EXTRA_TAGS = "tag"
     private const val ACTION_ANSWER = "ai.localrouter.app.ANSWER"
     private const val ACTION_TURN_OFF = "ai.localrouter.app.TURN_OFF"
+    private const val ACTION_HOLD_APP = "ai.localrouter.app.HOLD_APP"
     private const val ACTION_SWIPED = "ai.localrouter.app.SWIPED"
 
     private const val STATUS_CHANNEL = "status"
@@ -61,10 +64,21 @@ class WatchService : Service() {
     private const val MAX_SWIPED = 100
     /** Long enough to ask the server for details and show them. */
     private const val AWAKE_MS = 20_000L
+    /** As long as `SIGN_IN` in `backend/relay.rs`. */
+    private const val HOLD_MS = 900_000L
 
     /** Watches the servers as they are saved now. The service ends if none is on. */
     fun refresh(context: Context) {
       context.startForegroundService(Intent(context, WatchService::class.java))
+    }
+
+    /**
+     * Keeps the app itself running for a while when it is not on screen. The
+     * system pauses such an app, and with it what waits for the browser to
+     * return from a sign-in, unless a service like this one uses it.
+     */
+    fun holdApp(context: Context) {
+      context.startForegroundService(Intent(context, WatchService::class.java).setAction(ACTION_HOLD_APP))
     }
 
     /** Prepares the other calls; watches nothing yet. */
@@ -137,6 +151,18 @@ class WatchService : Service() {
   /** How often the list of servers was asked for and has not come yet. */
   private var reloads = 0
 
+  private var holding = false
+  private val app =
+    object : ServiceConnection {
+      override fun onServiceConnected(name: ComponentName, binder: IBinder) = Unit
+
+      override fun onServiceDisconnected(name: ComponentName) = Unit
+    }
+  private val letGo = Runnable {
+    if (holding) unbindService(app)
+    holding = false
+  }
+
   private val network = DefaultNetwork { changed ->
     retry(changed)
     main.postDelayed(SETTLE_MS) { if (service === this) problems.values.toList().forEach(::showProblems) }
@@ -205,6 +231,14 @@ class WatchService : Service() {
             intent.getStringExtra(EXTRA_REQUEST).orEmpty(),
             intent.getStringExtra(EXTRA_ANSWER).orEmpty())
         }
+      ACTION_HOLD_APP -> {
+        if (!holding) {
+          holding = true
+          bindService(Intent(this, AppService::class.java), app, BIND_AUTO_CREATE)
+        }
+        main.removeCallbacks(letGo)
+        main.postDelayed(letGo, HOLD_MS)
+      }
       ACTION_SWIPED -> {
         val tags = intent.getStringArrayExtra(EXTRA_TAGS)
         if (tags != null) rememberSwiped { addAll(tags) } else if (server != null) hidden += server
@@ -221,6 +255,8 @@ class WatchService : Service() {
   }
 
   override fun onDestroy() {
+    main.removeCallbacks(letGo)
+    letGo.run()
     network.leave(this)
     unregisterReceiver(screenOn)
     updates.clear()
@@ -463,6 +499,11 @@ class WatchService : Service() {
     val details = card.getString("details")
     val more = listOf(note, text, details).filter { !it.isNullOrBlank() }.joinToString("\n")
     val look = lookOf(if (card.isNull("topic")) null else card.getString("topic"))
+    val dialog =
+      open(server, request) {
+        putExtra(EXTRA_KIND, card.getString("kind"))
+        putExtra(EXTRA_REQUEST, card.getString("request_id"))
+      }
     val builder =
       NotificationCompat.Builder(this, APPROVAL_CHANNEL)
         .setSmallIcon(look.icon)
@@ -472,11 +513,7 @@ class WatchService : Service() {
         .setContentText(note ?: text)
         .setSubText(card.getString("server_name"))
         .setStyle(NotificationCompat.BigTextStyle().bigText(more))
-        .setContentIntent(
-          open(server, request) {
-            putExtra(EXTRA_KIND, card.getString("kind"))
-            putExtra(EXTRA_REQUEST, card.getString("request_id"))
-          })
+        .setContentIntent(dialog)
         .setDeleteIntent(send(ACTION_SWIPED, server, request) { putExtra(EXTRA_TAGS, arrayOf(request)) })
         .setOnlyAlertOnce(true)
         .setPriority(NotificationCompat.PRIORITY_HIGH)
@@ -496,15 +533,20 @@ class WatchService : Service() {
     for (i in 0 until actions.length()) {
       val action = actions.getJSONObject(i)
       val answer = action.getString("id")
+      val unlock = action.getBoolean("unlock")
+      // Android before 12 ignores setAuthenticationRequired and would send the
+      // answer from the lock screen. An activity it only opens once unlocked.
       val intent =
-        send(ACTION_ANSWER, server, "$request/$answer") {
-          putExtra(EXTRA_KIND, card.getString("kind"))
-          putExtra(EXTRA_REQUEST, card.getString("request_id"))
-          putExtra(EXTRA_ANSWER, answer)
-        }
+        if (unlock && Build.VERSION.SDK_INT < Build.VERSION_CODES.S) dialog
+        else
+          send(ACTION_ANSWER, server, "$request/$answer") {
+            putExtra(EXTRA_KIND, card.getString("kind"))
+            putExtra(EXTRA_REQUEST, card.getString("request_id"))
+            putExtra(EXTRA_ANSWER, answer)
+          }
       builder.addAction(
         NotificationCompat.Action.Builder(0, action.getString("label"), intent)
-          .setAuthenticationRequired(action.getBoolean("unlock"))
+          .setAuthenticationRequired(unlock)
           .build())
     }
     return builder.build()
@@ -566,7 +608,9 @@ private class Look(val icon: Int, val color: Long)
 /** As the dialogs of the app look: `FirewallApprovalCard.tsx` and the views of the last two. */
 private fun lookOf(topic: String?): Look =
   when (topic) {
-    "tool" -> Look(R.drawable.ic_mcp, 0xFF3B82F6)
+    "tool",
+    "resource",
+    "prompt" -> Look(R.drawable.ic_mcp, 0xFF3B82F6)
     "marketplace" -> Look(R.drawable.ic_store, 0xFFEC4899)
     "skill" -> Look(R.drawable.ic_skills, 0xFFA855F7)
     "model" -> Look(R.drawable.ic_providers, 0xFFF59E0B)

@@ -48,15 +48,42 @@ impl OAuthStorage {
             return Ok(());
         }
 
-        let content = fs::read_to_string(&self.storage_path)
+        let content = fs::read(&self.storage_path)
             .await
             .map_err(|e| AppError::Storage(format!("Failed to read OAuth storage: {}", e)))?;
 
-        let storage: StorageFormat = serde_json::from_str(&content)
-            .map_err(|e| AppError::Storage(format!("Failed to parse OAuth storage: {}", e)))?;
+        let storage: StorageFormat = match serde_json::from_slice(&content) {
+            Ok(storage) => storage,
+            Err(e) => return self.set_aside(&e).await,
+        };
 
         *self.cache.write().await = storage.credentials;
 
+        Ok(())
+    }
+
+    /// Start without credentials when the file is damaged, which is kept under
+    /// another name. The providers in it have to be signed in to again.
+    async fn set_aside(&self, error: &serde_json::Error) -> AppResult<()> {
+        let mut kept = self.storage_path.clone().into_os_string();
+        kept.push(
+            chrono::Utc::now()
+                .format(".damaged-%Y%m%d-%H%M%S")
+                .to_string(),
+        );
+        let kept = PathBuf::from(kept);
+        fs::rename(&self.storage_path, &kept).await.map_err(|e| {
+            AppError::Storage(format!("Failed to set aside damaged OAuth storage: {}", e))
+        })?;
+        // Not the message: it can quote a credential.
+        tracing::error!(
+            "{} is damaged (line {} column {}). Providers you signed in to need a new sign-in; \
+             the file is kept as {}",
+            self.storage_path.display(),
+            error.line(),
+            error.column(),
+            kept.display()
+        );
         Ok(())
     }
 
@@ -148,6 +175,21 @@ mod tests {
     use super::*;
     use chrono::Utc;
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn a_damaged_file_is_set_aside() {
+        for garbage in [&b"{\"credentials\": {"[..], b"\xff\xfe\0"] {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("oauth_credentials.json");
+            std::fs::write(&path, garbage).unwrap();
+
+            let storage = OAuthStorage::new(path.clone()).await.unwrap();
+            assert!(storage.list_providers().await.unwrap().is_empty());
+            assert!(!path.exists());
+            let kept = std::fs::read_dir(dir.path()).unwrap().next().unwrap();
+            assert_eq!(std::fs::read(kept.unwrap().path()).unwrap(), garbage);
+        }
+    }
 
     fn credentials(provider_id: &str) -> OAuthCredentials {
         OAuthCredentials {

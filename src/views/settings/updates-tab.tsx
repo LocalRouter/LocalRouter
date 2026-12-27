@@ -4,7 +4,8 @@ import { check, Update } from "@tauri-apps/plugin-updater"
 import { relaunch } from "@tauri-apps/plugin-process"
 import { installUpdate } from "@/lib/install-update"
 import { toast } from "sonner"
-import { RefreshCw, Download, SkipForward, Package } from "lucide-react"
+import { openLink } from "@/lib/open-link"
+import { RefreshCw, Download, ExternalLink, SkipForward, Package } from "lucide-react"
 import { Button } from "@/components/ui/Button"
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/Card"
 import { Badge } from "@/components/ui/Badge"
@@ -22,6 +23,16 @@ import ReactMarkdown from "react-markdown"
 import { markdownLinkComponents } from "@/components/shared/MarkdownLink"
 import type { InstallSourceInfo, UpdateConfig, UpdateUpdateConfigParams } from "@/types/tauri-commands"
 
+function DownloadPageButton({ url }: { url?: string | null }) {
+  if (!url) return null
+  return (
+    <Button onClick={() => openLink(url).catch(() => toast.error("Failed to open the download page"))}>
+      <ExternalLink className="h-4 w-4 mr-2" />
+      Open Download Page
+    </Button>
+  )
+}
+
 export function UpdatesTab() {
   const [currentVersion, setCurrentVersion] = useState<string>("")
   const [updateConfig, setUpdateConfig] = useState<UpdateConfig>({
@@ -38,9 +49,12 @@ export function UpdatesTab() {
   const [installSource, setInstallSource] = useState<InstallSourceInfo | null>(null)
 
   // A package manager owning this install means the in-app updater must stay
-  // out of the way: self-updating on top of brew/apt/flatpak leaves the
+  // out of the way: self-updating on top of brew/dpkg/flatpak leaves the
   // package manager describing a version that is no longer on disk.
-  const isManaged = installSource !== null && !installSource.self_updatable
+  const canInstall = installSource?.self_updatable ?? true
+  const installsUnattended = installSource?.installs_unattended ?? true
+  // With some of them nobody else announces new versions.
+  const canCheck = installSource?.checks_for_updates ?? true
 
   useEffect(() => {
     loadCurrentVersion()
@@ -51,10 +65,10 @@ export function UpdatesTab() {
   // Deliberately separate from the mount effect above: the automatic check
   // must not fire until we know whether a package manager owns this install.
   useEffect(() => {
-    if (installSource !== null && !isManaged) {
+    if (installSource?.checks_for_updates) {
       checkForUpdatesOnMount()
     }
-  }, [installSource, isManaged])
+  }, [installSource])
 
   const loadInstallSource = async () => {
     try {
@@ -67,6 +81,9 @@ export function UpdatesTab() {
         source: "direct",
         label: "Direct download",
         self_updatable: true,
+        checks_for_updates: true,
+        installs_unattended: true,
+        download_url: null,
         upgrade_command: null,
       })
     }
@@ -297,12 +314,13 @@ export function UpdatesTab() {
               )}
             </div>
             <div className="flex items-center gap-3">
-              {isManaged ? (
+              {!canInstall && (
                 <Badge variant="outline" className="gap-1">
                   <Package className="h-3 w-3" />
                   Installed via {installSource?.label}
                 </Badge>
-              ) : (
+              )}
+              {canCheck && (
                 <>
                   <span className="text-xs text-muted-foreground">
                     Last checked: {formatLastCheck(updateConfig.last_check)}
@@ -327,7 +345,7 @@ export function UpdatesTab() {
       </Card>
 
       {/* Managed by a package manager */}
-      {isManaged && (
+      {!canCheck && (
         <Card>
           <CardHeader className="pb-3">
             <CardTitle className="text-sm flex items-center gap-2">
@@ -376,11 +394,21 @@ export function UpdatesTab() {
               </div>
             )}
 
+            {!canInstall && (
+              <p className="text-sm text-muted-foreground">
+                Download the new version and install it over this one.
+              </p>
+            )}
+
             <div className="flex gap-2">
-              <Button onClick={handleUpdateNow}>
-                <Download className="h-4 w-4 mr-2" />
-                Update Now
-              </Button>
+              {canInstall ? (
+                <Button onClick={handleUpdateNow}>
+                  <Download className="h-4 w-4 mr-2" />
+                  Update Now
+                </Button>
+              ) : (
+                <DownloadPageButton url={installSource?.download_url} />
+              )}
               <Button variant="outline" onClick={handleSkipVersion}>
                 <SkipForward className="h-4 w-4 mr-2" />
                 Skip This Version
@@ -405,7 +433,7 @@ export function UpdatesTab() {
               )}
             </div>
             <CardDescription>
-              You previously skipped this version. You can still install it now.
+              You previously skipped this version. You can still get it now.
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
@@ -415,10 +443,14 @@ export function UpdatesTab() {
               </div>
             )}
 
-            <Button onClick={handleInstallSkippedVersion}>
-              <Download className="h-4 w-4 mr-2" />
-              Install Anyway
-            </Button>
+            {canInstall ? (
+              <Button onClick={handleInstallSkippedVersion}>
+                <Download className="h-4 w-4 mr-2" />
+                Install Anyway
+              </Button>
+            ) : (
+              <DownloadPageButton url={installSource?.download_url} />
+            )}
           </CardContent>
         </Card>
       )}
@@ -438,9 +470,8 @@ export function UpdatesTab() {
         </Card>
       )}
 
-      {/* Update Settings (inline) — meaningless when a package manager owns
-          the install, since no check will ever run. */}
-      <Card className={isManaged ? "hidden" : undefined}>
+      {/* Update Settings (inline) — meaningless when no check will ever run. */}
+      <Card className={canCheck ? undefined : "hidden"}>
         <CardHeader className="pb-3">
           <CardTitle className="text-sm">Update Settings</CardTitle>
           <CardDescription>
@@ -490,17 +521,19 @@ export function UpdatesTab() {
             </div>
           )}
 
-          {updateConfig.mode === "automatic" && (
+          {updateConfig.mode === "automatic" && canInstall && (
             <div className="flex items-center justify-between">
               <div className="space-y-0.5">
                 <Label>Install updates when idle</Label>
                 <p className="text-xs text-muted-foreground">
-                  Install new versions and restart after 5 hours without any
-                  client requests
+                  {installsUnattended
+                    ? "Install new versions and restart after 5 hours without any client requests"
+                    : "Not available with the .msi: Windows asks for an administrator before each update. The .exe installer updates without asking."}
                 </p>
               </div>
               <Switch
-                checked={updateConfig.auto_install}
+                checked={updateConfig.auto_install && installsUnattended}
+                disabled={!installsUnattended}
                 onCheckedChange={(checked) =>
                   handleUpdateConfig({ auto_install: checked })
                 }

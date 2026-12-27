@@ -202,7 +202,9 @@ impl From<AppError> for ApiErrorResponse {
             AppError::ApiKey(msg) => {
                 ApiErrorResponse::unauthorized(format!("API key error: {}", msg))
             }
-            AppError::Mcp(msg) => ApiErrorResponse::bad_gateway(format!("MCP error: {}", msg)),
+            AppError::Mcp(msg) | AppError::McpRequestTimeout(msg) => {
+                ApiErrorResponse::bad_gateway(format!("MCP error: {}", msg))
+            }
             AppError::Storage(msg) => {
                 ApiErrorResponse::internal_error(format!("Storage error: {}", msg))
             }
@@ -266,6 +268,7 @@ impl From<AppError> for ApiErrorResponse {
             AppError::InvalidParams(msg) => {
                 ApiErrorResponse::bad_request(format!("Invalid parameters: {}", msg))
             }
+            AppError::UnsupportedInput(msg) => ApiErrorResponse::bad_request(msg),
             // Typed provider errors surface as 400/404 so clients can react
             // to them distinctly from generic upstream failures.
             AppError::ContextLengthExceeded { .. } => {
@@ -395,6 +398,12 @@ mod tests {
         }
         .into();
         assert_eq!(resp403.status, StatusCode::FORBIDDEN);
+
+        // An image form no provider of the request takes is the client's to
+        // change.
+        let image: ApiErrorResponse =
+            AppError::UnsupportedInput("Ollama does not take images by URL".to_string()).into();
+        assert_eq!(image.status, StatusCode::BAD_REQUEST);
     }
 
     #[test]

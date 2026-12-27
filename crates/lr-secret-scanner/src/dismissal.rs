@@ -21,6 +21,8 @@ use ring::pbkdf2;
 use ring::rand::{SecureRandom, SystemRandom};
 use std::num::NonZeroU32;
 
+use crate::regex_engine::FULLY_MASKED_CHARS;
+
 /// PBKDF2 iterations for new entries (OWASP's PBKDF2-HMAC-SHA256 guidance).
 ///
 /// This is deliberately expensive. Callers must memoize verification per
@@ -117,6 +119,12 @@ fn hint_may_match(secret: &str, hint: Option<&str>) -> bool {
         return true;
     };
     let chars: Vec<_> = hint.chars().collect();
+    // Only a short value is masked completely. The number of stars says
+    // nothing more: the stored-secrets list shows eight for all of them.
+    // (More stars than that are the preview of a value made of stars.)
+    if (1..=FULLY_MASKED_CHARS).contains(&chars.len()) && chars.iter().all(|c| *c == '*') {
+        return secret.chars().count() <= FULLY_MASKED_CHARS;
+    }
     if chars.len() <= 10 {
         return true;
     }
@@ -337,7 +345,6 @@ mod hint_tests {
             "prefix**********ffix",
             "prefix...(24 chars)...ffix",
             "legacy hint",
-            "********",
         ] {
             let entries = [DismissedDigest {
                 hash: &hash,
@@ -358,5 +365,36 @@ mod hint_tests {
                 "unrelated-credential-r7nQ"
             ));
         }
+    }
+
+    #[test]
+    fn decisions_on_values_of_every_length_apply_to_the_next_request() {
+        let salt = new_salt().unwrap();
+        for length in 8..=17 {
+            let value: String = "r8nW4mQ2t7S9xK3vB".chars().take(length).collect();
+            let other: String = value.chars().rev().collect();
+            let hash = hash_secret(&value, &salt, 10).unwrap();
+            // As the scanner and as the stored-secrets list show the value.
+            let preview = crate::regex_engine::truncate_matched_text(&value, 40);
+            let listed = (length <= 16).then(|| "********".to_owned());
+            for hint in std::iter::once(preview).chain(listed) {
+                let entries = [DismissedDigest {
+                    hash: &hash,
+                    iterations: 10,
+                    hint: Some(&hint),
+                }];
+                let dismissed = |secret: &str| {
+                    DismissalCache::new().is_dismissed("client", Some(&salt), &entries, secret)
+                };
+                assert!(dismissed(&value), "{length} characters, hint {hint}");
+                assert!(!dismissed(&other), "{length} characters, hint {hint}");
+            }
+        }
+        // A long value needs no slow verification against such a hint.
+        assert!(!hint_may_match("r8nW4mQ2t7S9xK3vB", Some("********")));
+        // The preview of a long value can be all stars as well.
+        let stars = "*".repeat(20);
+        let preview = crate::regex_engine::truncate_matched_text(&stars, 40);
+        assert!(hint_may_match(&stars, Some(&preview)));
     }
 }

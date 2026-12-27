@@ -35,16 +35,16 @@ impl LocalAIProvider {
         Self {
             base_url: "http://localhost:8080/v1".to_string(),
             api_key: None,
-            client: crate::http_client::default_client(),
+            client: crate::http_client::loopback_client(),
         }
     }
 
     /// Creates a new LocalAI provider with custom base URL
     pub fn with_base_url(base_url: String) -> Self {
         Self {
+            client: crate::http_client::client_for(&base_url),
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key: None,
-            client: crate::http_client::default_client(),
         }
     }
 
@@ -128,6 +128,8 @@ struct LocalAIChatRequest {
     tools: Option<Vec<Tool>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<ToolChoice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_format: Option<serde_json::Value>,
     #[serde(default)]
     stream: bool,
 }
@@ -422,9 +424,15 @@ impl ModelProvider for LocalAIProvider {
         Ok(Box::pin(stream))
     }
 
-    async fn complete(&self, request: CompletionRequest) -> AppResult<CompletionResponse> {
+    fn enforces_json(&self) -> bool {
+        true
+    }
+
+    async fn complete(&self, mut request: CompletionRequest) -> AppResult<CompletionResponse> {
         debug!("Sending completion request to LocalAI: {}", self.base_url);
 
+        let response_format =
+            crate::chat_translate::json_setting(&mut request, |output| output.openai());
         let localai_request = LocalAIChatRequest {
             model: request.model.clone(),
             messages: request.messages.clone(),
@@ -436,6 +444,7 @@ impl ModelProvider for LocalAIProvider {
             stop: request.stop.clone(),
             tools: request.tools.clone(),
             tool_choice: request.tool_choice.clone(),
+            response_format,
             stream: false,
         };
 
@@ -452,15 +461,10 @@ impl ModelProvider for LocalAIProvider {
         let response = req
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("LocalAI request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("LocalAI request failed", e))?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "LocalAI API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("LocalAI", response).await);
         }
 
         let localai_response: LocalAIChatResponse = response
@@ -501,13 +505,15 @@ impl ModelProvider for LocalAIProvider {
 
     async fn stream_complete(
         &self,
-        request: CompletionRequest,
+        mut request: CompletionRequest,
     ) -> AppResult<Pin<Box<dyn Stream<Item = AppResult<CompletionChunk>> + Send>>> {
         debug!(
             "Sending streaming completion request to LocalAI: {}",
             self.base_url
         );
 
+        let response_format =
+            crate::chat_translate::json_setting(&mut request, |output| output.openai());
         let localai_request = LocalAIChatRequest {
             model: request.model.clone(),
             messages: request.messages.clone(),
@@ -519,6 +525,7 @@ impl ModelProvider for LocalAIProvider {
             stop: request.stop,
             tools: request.tools,
             tool_choice: request.tool_choice,
+            response_format,
             stream: true,
         };
 
@@ -532,18 +539,12 @@ impl ModelProvider for LocalAIProvider {
             req = req.header("Authorization", auth);
         }
 
-        let response = req
-            .send()
-            .await
-            .map_err(|e| AppError::Provider(format!("LocalAI streaming request failed: {}", e)))?;
+        let response = req.send().await.map_err(|e| {
+            crate::http_client::transport_error("LocalAI streaming request failed", e)
+        })?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "LocalAI streaming API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("LocalAI", response).await);
         }
 
         Ok(stream_usage::usage_once_at_end(parse_stream(
@@ -578,39 +579,38 @@ fn parse_line(line: &str) -> Option<AppResult<CompletionChunk>> {
     if json_str.trim() == "[DONE]" {
         return None;
     }
-    Some(match serde_json::from_str::<LocalAIStreamChunk>(json_str) {
-        Ok(chunk) => Ok(CompletionChunk {
-            id: chunk.id,
-            object: chunk.object,
-            created: chunk.created,
-            model: chunk.model,
-            choices: chunk
-                .choices
-                .into_iter()
-                .map(|choice| ChunkChoice {
-                    index: choice.index,
-                    delta: ChunkDelta {
-                        annotations: None,
-                        role: choice.delta.role,
-                        content: choice.delta.content,
-                        tool_calls: choice.delta.tool_calls,
-                        reasoning_content: None,
-                    },
-                    finish_reason: choice.finish_reason,
-                })
-                .collect(),
-            extensions: None,
-            usage: chunk
-                .usage
-                .as_ref()
-                .and_then(stream_usage::parse_openai_usage),
-            provider: None,
-        }),
-        Err(e) => Err(AppError::Provider(format!(
-            "Failed to parse LocalAI chunk: {}",
-            e
-        ))),
-    })
+    Some(
+        match crate::http_client::stream_payload::<LocalAIStreamChunk>(json_str) {
+            Ok(chunk) => Ok(CompletionChunk {
+                id: chunk.id,
+                object: chunk.object,
+                created: chunk.created,
+                model: chunk.model,
+                choices: chunk
+                    .choices
+                    .into_iter()
+                    .map(|choice| ChunkChoice {
+                        index: choice.index,
+                        delta: ChunkDelta {
+                            annotations: None,
+                            role: choice.delta.role,
+                            content: choice.delta.content,
+                            tool_calls: choice.delta.tool_calls,
+                            reasoning_content: None,
+                        },
+                        finish_reason: choice.finish_reason,
+                    })
+                    .collect(),
+                extensions: None,
+                usage: chunk
+                    .usage
+                    .as_ref()
+                    .and_then(stream_usage::parse_openai_usage),
+                provider: None,
+            }),
+            Err(e) => Err(e),
+        },
+    )
 }
 
 #[cfg(test)]

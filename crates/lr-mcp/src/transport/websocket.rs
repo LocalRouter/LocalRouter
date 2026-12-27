@@ -81,7 +81,10 @@ impl WebSocketTransport {
     /// # Returns
     /// * The transport instance with established connection
     pub async fn connect(url: String, headers: HashMap<String, String>) -> AppResult<Self> {
-        tracing::info!("Connecting to MCP WebSocket server: {}", url);
+        tracing::info!(
+            "Connecting to MCP WebSocket server: {}",
+            super::url_origin(&url)
+        );
 
         // Connect to WebSocket
         let mut handshake = url
@@ -154,19 +157,20 @@ impl WebSocketTransport {
                                     callback(notification);
                                 }
                             }
-                            Ok(JsonRpcMessage::Request(_)) => {
+                            Ok(JsonRpcMessage::Request(request)) => {
                                 // Unexpected: server shouldn't send requests to client
                                 tracing::warn!(
                                     "Received unexpected request from server (ignored): {}",
-                                    text
+                                    request.method
                                 );
                             }
                             Err(e) => {
                                 tracing::error!(
-                                    "Failed to parse JSON-RPC message: {}\nMessage: {}",
-                                    e,
-                                    text
+                                    "Failed to parse JSON-RPC message of {} bytes: {}",
+                                    text.len(),
+                                    lr_types::errors::json_error_place(&e)
                                 );
+                                tracing::trace!("Unparsed JSON-RPC message: {text}");
                             }
                         }
                     }
@@ -230,6 +234,8 @@ impl WebSocketTransport {
         tracing::info!("Closing MCP WebSocket connection");
 
         *self.closed.write() = true;
+        // No answer is read any more: fail the waiting requests now
+        self.pending.write().clear();
 
         // Take write handle and close it
         let write_handle = {
@@ -315,6 +321,11 @@ impl Transport for WebSocketTransport {
         self.pending.write().insert(request_id.clone(), tx);
         let _pending_guard = super::PendingRequestGuard::new(&self.pending, request_id.clone());
         let progress = self.progress.register(&request);
+        // Closing fails the requests it finds registered. One registered just
+        // after that would wait for its whole timeout.
+        if *self.closed.read() {
+            return Err(AppError::Mcp("Transport is closed".to_string()));
+        }
 
         // Serialize request to JSON
         let json = serde_json::to_string(&request).map_err(|e| {
@@ -345,7 +356,7 @@ impl Transport for WebSocketTransport {
         .await
         .ok_or_else(|| {
             self.pending.write().remove(&request_id);
-            AppError::Mcp(format!("Request timeout for ID: {}", request_id))
+            AppError::McpRequestTimeout(format!("Request timeout for ID: {}", request_id))
         })?
         .map_err(|_| AppError::Mcp(format!("Response channel closed for ID: {}", request_id)))?;
 
@@ -484,6 +495,40 @@ mod tests {
         })
         .await
         .expect("local WebSocket test timed out");
+    }
+
+    /// Disconnecting fails a request the server never answered at once.
+    #[tokio::test]
+    async fn disconnect_fails_waiting_requests() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            // Holds the connection open without reading it
+            std::future::pending::<()>().await;
+        });
+        let transport = Arc::new(
+            WebSocketTransport::connect(format!("ws://{address}"), HashMap::new())
+                .await
+                .unwrap(),
+        );
+        let calling = transport.clone();
+        let call = tokio::spawn(async move {
+            calling
+                .send_request(JsonRpcRequest::with_id(1, "tools/call".into(), None))
+                .await
+        });
+        while transport.pending.read().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        transport.disconnect().await.unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), call)
+            .await
+            .expect("the waiter is woken")
+            .unwrap();
+        assert!(result.is_err());
+        server.abort();
     }
 
     #[tokio::test]

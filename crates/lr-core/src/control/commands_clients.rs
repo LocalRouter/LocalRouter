@@ -37,6 +37,101 @@ fn guardrails_active_for(client: &lr_config::Client, config: &lr_config::AppConf
     ))
 }
 
+/// Let everything pass the client's guardrails. "Allow" is named for every
+/// category the global list names, because those would otherwise be inherited.
+fn allow_all_guardrails(client: &mut lr_config::Client, global: &[lr_config::CategoryActionEntry]) {
+    let mut actions: Vec<lr_config::CategoryActionEntry> = Vec::new();
+    let categories = global.iter().map(|entry| entry.category.as_str());
+    for category in std::iter::once(lr_guardrails::GLOBAL_DEFAULT_CATEGORY).chain(categories) {
+        if !actions.iter().any(|entry| entry.category == category) {
+            actions.push(lr_config::CategoryActionEntry {
+                category: category.to_string(),
+                action: "allow".to_string(),
+            });
+        }
+    }
+    client.guardrails.category_actions = Some(actions);
+}
+
+/// Set what happens to the categories a guardrail request was held for.
+fn set_flagged_categories(
+    client: &mut lr_config::Client,
+    details: &lr_mcp::gateway::firewall::GuardrailApprovalDetails,
+    action: &str,
+) {
+    let flagged = details
+        .actions_required
+        .iter()
+        .filter_map(|required| required.get("category").and_then(flagged_category_key));
+    let actions = client
+        .guardrails
+        .category_actions
+        .get_or_insert_with(Vec::new);
+    for category in flagged {
+        match actions.iter_mut().find(|entry| entry.category == category) {
+            Some(entry) => entry.action = action.to_string(),
+            None => actions.push(lr_config::CategoryActionEntry {
+                category,
+                action: action.to_string(),
+            }),
+        }
+    }
+}
+
+/// Give a client that was just added to the configuration its secret. Without
+/// one it cannot connect, so it is removed again if that fails.
+pub(crate) fn add_secret_or_remove_client(
+    client: &lr_config::Client,
+    client_manager: &lr_clients::ClientManager,
+    config_manager: &ConfigManager,
+) -> Result<String, String> {
+    client_manager
+        .add_client_with_secret(client.clone())
+        .map_err(|error| {
+            if let Err(e) = config_manager.delete_client(&client.id) {
+                tracing::error!("Failed to remove client {} without a key: {e}", client.id);
+            }
+            error.to_string()
+        })
+}
+
+/// Turn a client on or off in the settings and wherever it signs in.
+fn apply_client_enabled(
+    client_id: &str,
+    enabled: bool,
+    client_manager: &lr_clients::ClientManager,
+    config_manager: &ConfigManager,
+    token_store: &lr_clients::TokenStore,
+) -> Result<(), String> {
+    if !enabled {
+        // Access ends at once, even if the settings cannot be changed. A token
+        // issued until now is revoked, and no other can follow.
+        client_manager
+            .disable_client(client_id)
+            .map_err(|e| e.to_string())?;
+        token_store.revoke_client_tokens(client_id);
+    }
+    let mut found = false;
+    config_manager
+        .update(|cfg| {
+            if let Some(client) = cfg.clients.iter_mut().find(|c| c.id == client_id) {
+                client.enabled = enabled;
+                found = true;
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    if !found {
+        return Err(format!("Client not found: {client_id}"));
+    }
+    if enabled {
+        // Only now: the settings may refuse it, for example over its port.
+        client_manager
+            .enable_client(client_id)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// Metadata only: no secret or credential fingerprint is returned.
 #[derive(Debug, Clone, Serialize)]
 pub struct ClientSecurityStatus {
@@ -380,16 +475,14 @@ fn default_reverse_binding(
 
     let key = reverse_setup::provider_key_for_template(template_id)?;
     let (listen_port, upstream_port) = reverse_setup::default_ports(key)?;
-    let type_name = reverse_setup::provider_type_name(key);
     let provider_instance = config_manager
         .get()
         .providers
         .iter()
-        .find(|p| {
-            serde_json::to_value(p.provider_type)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_string))
-                .is_some_and(|t| t == type_name)
+        .find(|p| match reverse_setup::provider_type_id(key) {
+            Some(id) => p.provider_type.factory_id() == id,
+            // Any server may be wrapped: only what listens there is meant.
+            None => reverse_setup::is_local_on(p, &[listen_port]),
         })
         .map(|p| p.name.clone());
 
@@ -398,15 +491,15 @@ fn default_reverse_binding(
         listen_port,
         upstream_url: format!("http://127.0.0.1:{upstream_port}"),
         provider_instance,
+        paused: false,
     })
 }
 
 /// Create a new client
 ///
-/// Optionally accepts `client_mode` and `template_id` so the wizard can
-/// finish a client in a single round-trip. Previously the wizard chained
-/// `create_client` → `set_client_mode` → `set_client_template`, and any
-/// failure on the latter two left a half-configured client behind.
+/// Optionally accepts the modes, `template_id` and `reverse_proxy`, so the
+/// wizard finishes a client in a single round-trip: either the whole client
+/// exists afterwards, or none.
 #[command]
 pub async fn create_client(
     name: String,
@@ -420,15 +513,6 @@ pub async fn create_client(
 ) -> Result<(String, ClientInfo), String> {
     tracing::info!("Creating new client with name: {}", name);
 
-    // Create client with auto-created strategy
-    let (mut client, _strategy) = config_manager
-        .create_client_with_strategy(name.clone())
-        .map_err(|e| e.to_string())?;
-
-    tracing::info!("Client created: {} ({})", client.name, client.id);
-
-    // Apply optional mode/template in the same Tauri command so the
-    // client never leaves this command in a half-configured state.
     // A reverse-proxy client is invalid without its binding, so resolve the
     // template's defaults when the caller didn't supply one explicitly.
     let reverse_proxy = match (llm_mode, reverse_proxy, template_id.as_deref()) {
@@ -438,44 +522,24 @@ pub async fn create_client(
         (_, rp, _) => rp,
     };
 
-    if llm_mode.is_some() || mcp_mode.is_some() || template_id.is_some() || reverse_proxy.is_some()
-    {
-        let cid = client.id.clone();
-        let tid = template_id.clone();
-        let rp = reverse_proxy.clone();
-        config_manager
-            .update(|cfg| {
-                if let Some(c) = cfg.clients.iter_mut().find(|c| c.id == cid) {
-                    if let Some(m) = llm_mode {
-                        c.llm_mode = m;
-                    }
-                    if let Some(m) = mcp_mode {
-                        c.mcp_mode = m;
-                    }
-                    if let Some(t) = tid {
-                        c.template_id = Some(t);
-                    }
-                    if let Some(rp) = rp {
-                        c.reverse_proxy = Some(rp);
-                    }
-                }
-            })
-            .map_err(|e| e.to_string())?;
-        // Refresh local copy so the response reflects the applied values.
-        if let Some(updated) = config_manager
-            .get()
-            .clients
-            .into_iter()
-            .find(|c| c.id == client.id)
-        {
-            client = updated;
-        }
-    }
-
-    // Store client secret in keychain and add to client manager
-    let secret = client_manager
-        .add_client_with_secret(client.clone())
+    // One update adds the client with everything it was asked to have, so
+    // settings that are refused leave nothing behind.
+    let (client, _strategy) = config_manager
+        .create_client_with(name, |client| {
+            if let Some(mode) = llm_mode {
+                client.llm_mode = mode;
+            }
+            if let Some(mode) = mcp_mode {
+                client.mcp_mode = mode;
+            }
+            client.template_id = template_id;
+            client.reverse_proxy = reverse_proxy;
+        })
         .map_err(|e| e.to_string())?;
+
+    tracing::info!("Client created: {} ({})", client.name, client.id);
+
+    let secret = add_secret_or_remove_client(&client, &client_manager, &config_manager)?;
 
     // Persist to disk
     config_manager.save().await.map_err(|e| e.to_string())?;
@@ -548,11 +612,14 @@ pub async fn delete_client(
     token_store: State<'_, Arc<lr_clients::TokenStore>>,
     client_manager: State<'_, Arc<lr_clients::ClientManager>>,
     config_manager: State<'_, ConfigManager>,
+    provider_registry: State<'_, Arc<lr_providers::registry::ProviderRegistry>>,
     app: AppHandle,
 ) -> Result<(), String> {
     token_store.revoke_client_tokens(&client_id);
 
     tracing::info!("Deleting client: {}", client_id);
+
+    let synced_template = synced_template(&config_manager.get(), &client_id);
 
     // Delete from client manager (removes from keychain and in-memory)
     client_manager
@@ -566,6 +633,15 @@ pub async fn delete_client(
 
     // Persist to disk
     config_manager.save().await.map_err(|e| e.to_string())?;
+
+    if let Some(template_id) = synced_template {
+        release_synced_app(
+            &template_id,
+            &config_manager,
+            &client_manager,
+            &provider_registry,
+        );
+    }
 
     // Rebuild tray menu
     if let Err(e) = crate::control::tray::rebuild_tray_menu(&app) {
@@ -600,6 +676,75 @@ fn generate_clone_name(original_name: &str, existing_names: &[&str]) -> String {
     }
 }
 
+/// A new client with the settings of `source`; see [`clone_client`] for what
+/// is not taken over.
+fn cloned_client(
+    source: &lr_config::Client,
+    id: String,
+    name: String,
+    strategy_id: String,
+    memory_folder: String,
+) -> lr_config::Client {
+    lr_config::Client {
+        id,
+        name,
+        enabled: source.enabled,
+        strategy_id,
+        security: lr_config::ClientSecurityConfig {
+            privacy: source.security.privacy.clone(),
+            upstream_tools: source.security.upstream_tools.clone(),
+            ..Default::default()
+        },
+        allowed_llm_providers: Vec::new(),
+        mcp_server_access: lr_config::McpServerAccess::None,
+        context_management_enabled: source.context_management_enabled,
+        catalog_compression_enabled: source.catalog_compression_enabled,
+        client_tools_indexing: source.client_tools_indexing.clone(),
+        skills_access: lr_config::SkillsAccess::None,
+        created_at: chrono::Utc::now(),
+        last_used: None,
+        roots: source.roots.clone(),
+        mcp_sampling_permission: source.mcp_sampling_permission.clone(),
+        mcp_elicitation_permission: source.mcp_elicitation_permission.clone(),
+        mcp_sampling_max_tokens: source.mcp_sampling_max_tokens,
+        mcp_sampling_rate_limit: source.mcp_sampling_rate_limit,
+        mcp_sampling_enabled: false,
+        mcp_sampling_requires_approval: true,
+        firewall: source.firewall.clone(),
+        marketplace_enabled: false,
+        mcp_permissions: source.mcp_permissions.clone(),
+        skills_permissions: source.skills_permissions.clone(),
+        model_permissions: lr_config::ModelPermissions::default(), // model_permissions now lives on strategy
+        marketplace_permission: source.marketplace_permission.clone(),
+        coding_agents_permissions: lr_config::CodingAgentsPermissions::default(),
+        coding_agent_permission: source.coding_agent_permission.clone(),
+        coding_agent_type: source.coding_agent_type,
+        client_mode: source.client_mode,
+        llm_mode: if source.llm_mode == lr_config::LlmMode::ReverseProxy {
+            lr_config::LlmMode::Gateway
+        } else {
+            source.llm_mode
+        },
+        mcp_mode: source.mcp_mode,
+        template_id: source.template_id.clone(),
+        sync_config: false, // Disabled for clones to avoid conflicts
+        // A reverse-proxy binding owns a specific local port, so it must not be
+        // duplicated; the clone falls back to the native gateway instead.
+        reverse_proxy: None,
+        guardrails_enabled: None,
+        guardrails: source.guardrails.clone(),
+        prompt_compression: source.prompt_compression.clone(),
+        json_repair: source.json_repair.clone(),
+        secret_scanning: source.secret_scanning.clone(),
+        memory_enabled: source.memory_enabled,
+        memory_folder: Some(memory_folder),
+        push_permissions: source.push_permissions.clone(),
+        // Approved webhook URLs describe the original app's setup, not the
+        // clone's.
+        push_webhook_urls: Vec::new(),
+    }
+}
+
 /// Clone an existing client (deep copy with new identity)
 ///
 /// Creates a new client by cloning all settings from an existing client.
@@ -609,6 +754,8 @@ fn generate_clone_name(original_name: &str, existing_names: &[&str]) -> String {
 /// - Its own secret in the keychain (independent from source)
 /// - Its own strategy (deep-cloned from source)
 /// - sync_config = false (to avoid conflicts with source)
+/// - No administration rights, credential expiry or idle review: these were
+///   decided for the source and its credential
 /// - Fresh created_at timestamp, last_used = None
 #[command]
 pub async fn clone_client(
@@ -674,61 +821,13 @@ pub async fn clone_client(
         lr_config::unique_memory_folder(&clone_name, &existing_folders)
     };
 
-    // Clone the client with modifications
-    let new_client = lr_config::Client {
-        id: new_client_id.clone(),
-        name: clone_name,
-        enabled: source_client.enabled,
-        strategy_id: new_strategy_id,
-        security: Default::default(),
-        allowed_llm_providers: Vec::new(),
-        mcp_server_access: lr_config::McpServerAccess::None,
-        context_management_enabled: source_client.context_management_enabled,
-        catalog_compression_enabled: source_client.catalog_compression_enabled,
-        client_tools_indexing: source_client.client_tools_indexing.clone(),
-        skills_access: lr_config::SkillsAccess::None,
-        created_at: chrono::Utc::now(),
-        last_used: None,
-        roots: source_client.roots.clone(),
-        mcp_sampling_permission: source_client.mcp_sampling_permission.clone(),
-        mcp_elicitation_permission: source_client.mcp_elicitation_permission.clone(),
-        mcp_sampling_max_tokens: source_client.mcp_sampling_max_tokens,
-        mcp_sampling_rate_limit: source_client.mcp_sampling_rate_limit,
-        mcp_sampling_enabled: false,
-        mcp_sampling_requires_approval: true,
-        firewall: source_client.firewall.clone(),
-        marketplace_enabled: false,
-        mcp_permissions: source_client.mcp_permissions.clone(),
-        skills_permissions: source_client.skills_permissions.clone(),
-        model_permissions: lr_config::ModelPermissions::default(), // model_permissions now lives on strategy
-        marketplace_permission: source_client.marketplace_permission.clone(),
-        coding_agents_permissions: lr_config::CodingAgentsPermissions::default(),
-        coding_agent_permission: source_client.coding_agent_permission.clone(),
-        coding_agent_type: source_client.coding_agent_type,
-        client_mode: source_client.client_mode,
-        llm_mode: if source_client.llm_mode == lr_config::LlmMode::ReverseProxy {
-            lr_config::LlmMode::Gateway
-        } else {
-            source_client.llm_mode
-        },
-        mcp_mode: source_client.mcp_mode,
-        template_id: source_client.template_id.clone(),
-        sync_config: false, // Disabled for clones to avoid conflicts
-        // A reverse-proxy binding owns a specific local port, so it must not be
-        // duplicated; the clone falls back to the native gateway instead.
-        reverse_proxy: None,
-        guardrails_enabled: None,
-        guardrails: source_client.guardrails.clone(),
-        prompt_compression: source_client.prompt_compression.clone(),
-        json_repair: source_client.json_repair.clone(),
-        secret_scanning: source_client.secret_scanning.clone(),
-        memory_enabled: source_client.memory_enabled,
-        memory_folder: Some(new_memory_folder),
-        push_permissions: source_client.push_permissions.clone(),
-        // Approved webhook URLs describe the original app's setup, not the
-        // clone's.
-        push_webhook_urls: Vec::new(),
-    };
+    let new_client = cloned_client(
+        &source_client,
+        new_client_id,
+        clone_name,
+        new_strategy_id,
+        new_memory_folder,
+    );
 
     // Add to config
     config_manager
@@ -739,10 +838,7 @@ pub async fn clone_client(
         })
         .map_err(|e| e.to_string())?;
 
-    // Store new secret in keychain
-    let secret = client_manager
-        .add_client_with_secret(new_client.clone())
-        .map_err(|e| e.to_string())?;
+    let secret = add_secret_or_remove_client(&new_client, &client_manager, &config_manager)?;
 
     // Persist to disk
     config_manager.save().await.map_err(|e| e.to_string())?;
@@ -819,11 +915,6 @@ pub async fn update_client_name(
 ) -> Result<(), String> {
     tracing::info!("Updating client {} name to: {}", client_id, name);
 
-    // Update in client manager (in-memory)
-    client_manager
-        .update_client(&client_id, Some(name.clone()), None)
-        .map_err(|e| e.to_string())?;
-
     // Update in config
     let mut strategies_renamed = false;
     config_manager
@@ -840,6 +931,11 @@ pub async fn update_client_name(
                 }
             }
         })
+        .map_err(|e| e.to_string())?;
+
+    // Update in client manager (in-memory)
+    client_manager
+        .update_client(&client_id, Some(name), None)
         .map_err(|e| e.to_string())?;
 
     // Persist to disk
@@ -873,37 +969,15 @@ pub async fn toggle_client_enabled(
     config_manager: State<'_, ConfigManager>,
     app: AppHandle,
 ) -> Result<(), String> {
-    if !enabled {
-        token_store.revoke_client_tokens(&client_id);
-    }
-
     tracing::info!("Setting client {} enabled: {}", client_id, enabled);
 
-    // Update in client manager
-    if enabled {
-        client_manager
-            .enable_client(&client_id)
-            .map_err(|e| e.to_string())?;
-    } else {
-        client_manager
-            .disable_client(&client_id)
-            .map_err(|e| e.to_string())?;
-    }
-
-    // Update in config
-    let mut found = false;
-    config_manager
-        .update(|cfg| {
-            if let Some(client) = cfg.clients.iter_mut().find(|c| c.id == client_id) {
-                client.enabled = enabled;
-                found = true;
-            }
-        })
-        .map_err(|e| e.to_string())?;
-
-    if !found {
-        return Err(format!("Client not found: {}", client_id));
-    }
+    apply_client_enabled(
+        &client_id,
+        enabled,
+        &client_manager,
+        &config_manager,
+        &token_store,
+    )?;
 
     // Persist to disk
     config_manager.save().await.map_err(|e| e.to_string())?;
@@ -941,13 +1015,13 @@ pub async fn rotate_client_secret(
     provider_registry: State<'_, Arc<lr_providers::registry::ProviderRegistry>>,
     app: AppHandle,
 ) -> Result<String, String> {
-    token_store.revoke_client_tokens(&client_id);
-
     tracing::info!("Rotating secret for client: {}", client_id);
 
     let new_secret = client_manager
         .rotate_secret(&client_id)
         .map_err(|e| e.to_string())?;
+    // Afterwards: until then the old secret still obtained tokens.
+    token_store.revoke_client_tokens(&client_id);
 
     // A tool configured for the HTTPS proxy carries the secret in its proxy
     // URL; rewrite it, or the tool is locked out until reconfigured by hand.
@@ -959,19 +1033,12 @@ pub async fn rotate_client_secret(
     let config = config_manager.get();
     if let Some(client) = config.clients.iter().find(|c| c.id == client_id) {
         if client.sync_config && client.template_id.is_some() {
-            let cm = config_manager.inner().clone();
-            let cmgr = client_manager.inner().clone();
-            let pr = provider_registry.inner().clone();
-            let cid = client_id.clone();
-            tokio::spawn(async move {
-                if let Err(e) = sync_client_config_inner(&cid, &cm, &cmgr, &pr).await {
-                    tracing::warn!(
-                        "Failed to sync config after secret rotation for {}: {}",
-                        cid,
-                        e
-                    );
-                }
-            });
+            sync_client_config_in_background(
+                client_id,
+                &config_manager,
+                &client_manager,
+                &provider_registry,
+            );
         }
     }
 
@@ -1823,7 +1890,8 @@ async fn answer_firewall_approval(
         .list_pending()
         .iter()
         .any(|pending| {
-            pending.request_id == request_id && pending.server_name == super::admin_mcp::ID
+            pending.request_id == request_id
+                && lr_mcp::gateway::firewall::is_one_shot(&pending.server_name)
         })
     {
         let action = if action == FirewallApprovalAction::AllowOnce && edited_arguments.is_none() {
@@ -1914,366 +1982,273 @@ async fn answer_firewall_approval(
     let is_push_relay_request = pending_info
         .as_ref()
         .is_some_and(|info| info.is_push_event_request);
+    let changes_settings = pending_info.is_some()
+        && !is_push_relay_request
+        && matches!(
+            action,
+            FirewallApprovalAction::AllowPermanent
+                | FirewallApprovalAction::DenyAlways
+                | FirewallApprovalAction::BlockCategories
+                | FirewallApprovalAction::AllowCategories
+                | FirewallApprovalAction::DisableClient
+        );
     let phase1_err = async {
-    if is_push_relay_request {
-        return Ok::<(), String>(());
-    }
-    match action {
-        FirewallApprovalAction::AllowPermanent => {
-            if let Some(ref info) = pending_info {
-                if info.is_guardrail_request {
-                    // Clear all category actions for this client permanently (disables guardrails)
-                    config_manager
-                        .update(|cfg| {
-                            if let Some(client) =
-                                cfg.clients.iter_mut().find(|c| c.id == info.client_id)
-                            {
-                                client.guardrails.category_actions = None;
-                            }
-                        })
-                        .map_err(|e| e.to_string())?;
-                    config_manager.save().await.map_err(|e| e.to_string())?;
-                    tracing::info!(
-                        "Cleared guardrails category actions permanently for client {}",
-                        info.client_id
-                    );
-                } else if info.is_auto_router_request {
-                    // Set auto_config.permission to Allow permanently
-                    update_auto_router_permission(
-                        &app,
-                        &config_manager,
-                        &info.client_id,
-                        lr_config::PermissionState::Allow,
-                    )
-                    .await?;
-                } else if info.is_free_tier_fallback {
-                    // Set free_tier_fallback to Allow permanently
-                    update_free_tier_fallback_config(
-                        &app,
-                        &config_manager,
-                        &info.client_id,
-                        lr_config::FreeTierFallback::Allow,
-                    )
-                    .await?;
-                } else if info.is_model_request {
-                    // Update model permissions to Allow
-                    update_model_permission_for_allow_permanent(&app, &config_manager, info)
+        if is_push_relay_request {
+            return Ok::<(), String>(());
+        }
+        match action {
+            FirewallApprovalAction::AllowPermanent => {
+                if let Some(ref info) = pending_info {
+                    if info.is_guardrail_request {
+                        config_manager
+                            .update(|cfg| {
+                                let global = &cfg.guardrails.category_actions;
+                                if let Some(client) =
+                                    cfg.clients.iter_mut().find(|c| c.id == info.client_id)
+                                {
+                                    allow_all_guardrails(client, global);
+                                }
+                            })
+                            .map_err(|e| e.to_string())?;
+                        config_manager.save().await.map_err(|e| e.to_string())?;
+                        tracing::info!(
+                            "Guardrails allow everything for client {} from now on",
+                            info.client_id
+                        );
+                    } else if info.is_auto_router_request {
+                        // Set auto_config.permission to Allow permanently
+                        update_auto_router_permission(
+                            &config_manager,
+                            &info.client_id,
+                            lr_config::PermissionState::Allow,
+                        )
                         .await?;
+                    } else if info.is_free_tier_fallback {
+                        // Set free_tier_fallback to Allow permanently
+                        update_free_tier_fallback_config(
+                            &config_manager,
+                            &info.client_id,
+                            lr_config::FreeTierFallback::Allow,
+                        )
+                        .await?;
+                    } else if info.is_model_request {
+                        // Update model permissions to Allow
+                        update_model_permission_for_allow_permanent(&config_manager, info).await?;
+                    } else {
+                        // Update MCP/skill tool permissions to Allow
+                        update_permission_for_allow_permanent(&config_manager, info).await?;
+                    }
                 } else {
-                    // Update MCP/skill tool permissions to Allow
-                    update_permission_for_allow_permanent(&app, &config_manager, info).await?;
-                }
-            } else {
-                tracing::warn!(
-                    "AllowPermanent requested but couldn't find pending info for request {}",
-                    request_id
-                );
-            }
-        }
-        FirewallApprovalAction::Allow1Minute => {
-            if let Some(ref info) = pending_info {
-                if info.is_guardrail_request {
-                    state
-                        .guardrail_approval_tracker
-                        .add_1_minute_bypass(&info.client_id);
-                    tracing::info!(
-                        "Added 1-minute guardrail bypass for client {}",
-                        info.client_id
-                    );
-                } else if info.is_auto_router_request {
-                    state
-                        .auto_router_approval_tracker
-                        .add_1_minute_approval(&info.client_id);
-                    tracing::info!(
-                        "Added 1-minute auto-router approval for client {}",
-                        info.client_id
-                    );
-                } else if info.is_free_tier_fallback {
-                    state
-                        .free_tier_approval_tracker
-                        .add_1_minute_approval(&info.client_id);
-                    tracing::info!(
-                        "Added 1-minute free-tier fallback approval for client {}",
-                        info.client_id
-                    );
-                } else if info.is_model_request {
-                    state.model_approval_tracker.add_1_minute_approval(
-                        &info.client_id,
-                        &info.server_name,
-                        &info.tool_name,
-                    );
-                    tracing::info!(
-                        "Added 1-minute model approval for client {} model {}__{}",
-                        info.client_id,
-                        info.server_name,
-                        info.tool_name
+                    tracing::warn!(
+                        "AllowPermanent requested but couldn't find pending info for request {}",
+                        request_id
                     );
                 }
-            } else {
-                tracing::warn!(
-                    "Allow1Minute requested but couldn't find pending info for request {}",
-                    request_id
-                );
             }
-        }
-        FirewallApprovalAction::Allow1Hour => {
-            if let Some(ref info) = pending_info {
-                if info.is_guardrail_request {
-                    // Add time-based guardrail bypass (1 hour)
-                    state
-                        .guardrail_approval_tracker
-                        .add_1_hour_bypass(&info.client_id);
-                    tracing::info!(
-                        "Added 1-hour guardrail bypass for client {}",
-                        info.client_id
-                    );
-                } else if info.is_auto_router_request {
-                    // Add time-based auto-router approval (1 hour)
-                    state
-                        .auto_router_approval_tracker
-                        .add_1_hour_approval(&info.client_id);
-                    tracing::info!(
-                        "Added 1-hour auto-router approval for client {}",
-                        info.client_id
-                    );
-                } else if info.is_free_tier_fallback {
-                    // Add time-based free-tier fallback approval (1 hour)
-                    state
-                        .free_tier_approval_tracker
-                        .add_1_hour_approval(&info.client_id);
-                    tracing::info!(
-                        "Added 1-hour free-tier fallback approval for client {}",
-                        info.client_id
-                    );
-                } else if info.is_model_request {
-                    // Add time-based model approval (1 hour)
-                    // server_name contains provider, tool_name contains model_id
-                    state.model_approval_tracker.add_1_hour_approval(
-                        &info.client_id,
-                        &info.server_name,
-                        &info.tool_name,
-                    );
-                    tracing::info!(
-                        "Added 1-hour model approval for client {} model {}__{}",
-                        info.client_id,
-                        info.server_name,
-                        info.tool_name
-                    );
-                } else if info.is_secret_scan_request {
-                    // Add time-based secret scan bypass (1 hour)
-                    state
-                        .secret_scan_approval_tracker
-                        .add_1_hour_bypass(&info.client_id);
-                    tracing::info!(
-                        "Added 1-hour secret scan bypass for client {}",
-                        info.client_id
+            FirewallApprovalAction::Allow1Minute => {
+                if let Some(ref info) = pending_info {
+                    if info.is_guardrail_request {
+                        state
+                            .guardrail_approval_tracker
+                            .add_1_minute_bypass(&info.client_id);
+                        tracing::info!(
+                            "Added 1-minute guardrail bypass for client {}",
+                            info.client_id
+                        );
+                    } else if info.is_auto_router_request {
+                        state
+                            .auto_router_approval_tracker
+                            .add_1_minute_approval(&info.client_id);
+                        tracing::info!(
+                            "Added 1-minute auto-router approval for client {}",
+                            info.client_id
+                        );
+                    } else if info.is_free_tier_fallback {
+                        state
+                            .free_tier_approval_tracker
+                            .add_1_minute_approval(&info.client_id);
+                        tracing::info!(
+                            "Added 1-minute free-tier fallback approval for client {}",
+                            info.client_id
+                        );
+                    } else if info.is_model_request {
+                        state.model_approval_tracker.add_1_minute_approval(
+                            &info.client_id,
+                            &info.server_name,
+                            &info.tool_name,
+                        );
+                        tracing::info!(
+                            "Added 1-minute model approval for client {} model {}__{}",
+                            info.client_id,
+                            info.server_name,
+                            info.tool_name
+                        );
+                    }
+                } else {
+                    tracing::warn!(
+                        "Allow1Minute requested but couldn't find pending info for request {}",
+                        request_id
                     );
                 }
-                // Note: Allow1Hour for MCP/skill tools is not applicable (they use AllowSession)
-            } else {
-                tracing::warn!(
-                    "Allow1Hour requested but couldn't find pending info for request {}",
-                    request_id
-                );
             }
-        }
-        FirewallApprovalAction::DenyAlways => {
-            if let Some(ref info) = pending_info {
-                if info.is_guardrail_request {
-                    // Disable guardrails for this client (clear category actions)
-                    config_manager
-                        .update(|cfg| {
-                            if let Some(client) =
-                                cfg.clients.iter_mut().find(|c| c.id == info.client_id)
-                            {
-                                client.guardrails.category_actions = None;
-                            }
-                        })
-                        .map_err(|e| e.to_string())?;
-                    config_manager.save().await.map_err(|e| e.to_string())?;
-                    tracing::info!(
-                        "Cleared guardrails category actions for client {} (DenyAlways → disable guardrails for client)",
-                        info.client_id
+            FirewallApprovalAction::Allow1Hour => {
+                if let Some(ref info) = pending_info {
+                    if info.is_guardrail_request {
+                        // Add time-based guardrail bypass (1 hour)
+                        state
+                            .guardrail_approval_tracker
+                            .add_1_hour_bypass(&info.client_id);
+                        tracing::info!(
+                            "Added 1-hour guardrail bypass for client {}",
+                            info.client_id
+                        );
+                    } else if info.is_auto_router_request {
+                        // Add time-based auto-router approval (1 hour)
+                        state
+                            .auto_router_approval_tracker
+                            .add_1_hour_approval(&info.client_id);
+                        tracing::info!(
+                            "Added 1-hour auto-router approval for client {}",
+                            info.client_id
+                        );
+                    } else if info.is_free_tier_fallback {
+                        // Add time-based free-tier fallback approval (1 hour)
+                        state
+                            .free_tier_approval_tracker
+                            .add_1_hour_approval(&info.client_id);
+                        tracing::info!(
+                            "Added 1-hour free-tier fallback approval for client {}",
+                            info.client_id
+                        );
+                    } else if info.is_model_request {
+                        // Add time-based model approval (1 hour)
+                        // server_name contains provider, tool_name contains model_id
+                        state.model_approval_tracker.add_1_hour_approval(
+                            &info.client_id,
+                            &info.server_name,
+                            &info.tool_name,
+                        );
+                        tracing::info!(
+                            "Added 1-hour model approval for client {} model {}__{}",
+                            info.client_id,
+                            info.server_name,
+                            info.tool_name
+                        );
+                    } else if info.is_secret_scan_request {
+                        // Add time-based secret scan bypass (1 hour)
+                        state
+                            .secret_scan_approval_tracker
+                            .add_1_hour_bypass(&info.client_id);
+                        tracing::info!(
+                            "Added 1-hour secret scan bypass for client {}",
+                            info.client_id
+                        );
+                    }
+                    // Note: Allow1Hour for MCP/skill tools is not applicable (they use AllowSession)
+                } else {
+                    tracing::warn!(
+                        "Allow1Hour requested but couldn't find pending info for request {}",
+                        request_id
                     );
-                } else if info.is_auto_router_request {
-                    // Set auto_config.permission to Off permanently
-                    update_auto_router_permission(
-                        &app,
-                        &config_manager,
-                        &info.client_id,
-                        lr_config::PermissionState::Off,
-                    )
-                    .await?;
-                } else if info.is_free_tier_fallback {
-                    // Set free_tier_fallback to Off permanently
-                    update_free_tier_fallback_config(
-                        &app,
-                        &config_manager,
-                        &info.client_id,
-                        lr_config::FreeTierFallback::Off,
-                    )
-                    .await?;
-                } else if info.is_secret_scan_request {
-                    // Disable secret scanning for this client
-                    config_manager
-                        .update(|cfg| {
-                            if let Some(client) =
-                                cfg.clients.iter_mut().find(|c| c.id == info.client_id)
-                            {
-                                client.secret_scanning.action =
-                                    Some(lr_config::SecretScanAction::Off);
-                            }
-                        })
-                        .map_err(|e| e.to_string())?;
-                    config_manager.save().await.map_err(|e| e.to_string())?;
-                    tracing::info!(
+                }
+            }
+            FirewallApprovalAction::DenyAlways => {
+                if let Some(ref info) = pending_info {
+                    if info.is_guardrail_request {
+                        update_flagged_categories(&config_manager, info, "block").await?;
+                    } else if info.is_auto_router_request {
+                        // Set auto_config.permission to Off permanently
+                        update_auto_router_permission(
+                            &config_manager,
+                            &info.client_id,
+                            lr_config::PermissionState::Off,
+                        )
+                        .await?;
+                    } else if info.is_free_tier_fallback {
+                        // Set free_tier_fallback to Off permanently
+                        update_free_tier_fallback_config(
+                            &config_manager,
+                            &info.client_id,
+                            lr_config::FreeTierFallback::Off,
+                        )
+                        .await?;
+                    } else if info.is_secret_scan_request {
+                        // Disable secret scanning for this client
+                        config_manager
+                            .update(|cfg| {
+                                if let Some(client) =
+                                    cfg.clients.iter_mut().find(|c| c.id == info.client_id)
+                                {
+                                    client.secret_scanning.action =
+                                        Some(lr_config::SecretScanAction::Off);
+                                }
+                            })
+                            .map_err(|e| e.to_string())?;
+                        config_manager.save().await.map_err(|e| e.to_string())?;
+                        tracing::info!(
                         "Disabled secret scanning for client {} (DenyAlways → set action to Off)",
                         info.client_id
                     );
-                } else if info.is_model_request {
-                    // Update model permissions to Off
-                    update_model_permission_for_deny_permanent(&app, &config_manager, info).await?;
+                    } else if info.is_model_request {
+                        // Update model permissions to Off
+                        update_model_permission_for_deny_permanent(&config_manager, info).await?;
+                    } else {
+                        // Update MCP/skill tool permissions to Off
+                        update_permission_for_deny_permanent(&config_manager, info).await?;
+                    }
                 } else {
-                    // Update MCP/skill tool permissions to Off
-                    update_permission_for_deny_permanent(&app, &config_manager, info).await?;
+                    tracing::warn!(
+                        "DenyAlways requested but couldn't find pending info for request {}",
+                        request_id
+                    );
                 }
-            } else {
-                tracing::warn!(
-                    "DenyAlways requested but couldn't find pending info for request {}",
-                    request_id
-                );
             }
-        }
-        FirewallApprovalAction::BlockCategories => {
-            if let Some(ref info) = pending_info {
-                if info.is_guardrail_request {
-                    // Extract flagged categories from the guardrail details
-                    if let Some(ref details) = info.guardrail_details {
-                        let flagged_categories: Vec<String> = details
-                            .actions_required
-                            .iter()
-                            .filter_map(|a| a.get("category").and_then(flagged_category_key))
-                            .collect();
-
-                        config_manager
-                            .update(|cfg| {
-                                if let Some(client) =
-                                    cfg.clients.iter_mut().find(|c| c.id == info.client_id)
-                                {
-                                    for category in &flagged_categories {
-                                        // Update or add the category action to "block"
-                                        let actions = client
-                                            .guardrails
-                                            .category_actions
-                                            .get_or_insert_with(Vec::new);
-                                        if let Some(existing) =
-                                            actions.iter_mut().find(|a| a.category == *category)
-                                        {
-                                            existing.action = "block".to_string();
-                                        } else {
-                                            actions.push(lr_config::CategoryActionEntry {
-                                                category: category.clone(),
-                                                action: "block".to_string(),
-                                            });
-                                        }
-                                    }
-                                }
-                            })
-                            .map_err(|e| e.to_string())?;
-                        config_manager.save().await.map_err(|e| e.to_string())?;
+            FirewallApprovalAction::BlockCategories => {
+                if let Some(ref info) = pending_info {
+                    update_flagged_categories(&config_manager, info, "block").await?;
+                }
+            }
+            FirewallApprovalAction::AllowCategories => {
+                if let Some(ref info) = pending_info {
+                    update_flagged_categories(&config_manager, info, "allow").await?;
+                }
+            }
+            FirewallApprovalAction::Deny1Hour => {
+                if let Some(ref info) = pending_info {
+                    if info.is_guardrail_request {
+                        // Add time-based guardrail denial (1 hour auto-deny)
+                        state
+                            .guardrail_denial_tracker
+                            .add_1_hour_denial(&info.client_id);
                         tracing::info!(
-                            "Set flagged categories to 'block' for client {}",
+                            "Added 1-hour guardrail denial for client {}",
                             info.client_id
                         );
                     }
                 }
             }
-        }
-        FirewallApprovalAction::AllowCategories => {
-            if let Some(ref info) = pending_info {
-                if info.is_guardrail_request {
-                    // Extract flagged categories and set them to "allow"
-                    if let Some(ref details) = info.guardrail_details {
-                        let flagged_categories: Vec<String> = details
-                            .actions_required
-                            .iter()
-                            .filter_map(|a| a.get("category").and_then(flagged_category_key))
-                            .collect();
-
-                        config_manager
-                            .update(|cfg| {
-                                if let Some(client) =
-                                    cfg.clients.iter_mut().find(|c| c.id == info.client_id)
-                                {
-                                    for category in &flagged_categories {
-                                        // Update or add the category action to "allow"
-                                        let actions = client
-                                            .guardrails
-                                            .category_actions
-                                            .get_or_insert_with(Vec::new);
-                                        if let Some(existing) =
-                                            actions.iter_mut().find(|a| a.category == *category)
-                                        {
-                                            existing.action = "allow".to_string();
-                                        } else {
-                                            actions.push(lr_config::CategoryActionEntry {
-                                                category: category.clone(),
-                                                action: "allow".to_string(),
-                                            });
-                                        }
-                                    }
-                                }
-                            })
-                            .map_err(|e| e.to_string())?;
-                        config_manager.save().await.map_err(|e| e.to_string())?;
-                        tracing::info!(
-                            "Set flagged categories to 'allow' for client {}",
-                            info.client_id
-                        );
-                    }
-                }
-            }
-        }
-        FirewallApprovalAction::Deny1Hour => {
-            if let Some(ref info) = pending_info {
-                if info.is_guardrail_request {
-                    // Add time-based guardrail denial (1 hour auto-deny)
-                    state
-                        .guardrail_denial_tracker
-                        .add_1_hour_denial(&info.client_id);
+            FirewallApprovalAction::DisableClient => {
+                if let Some(ref info) = pending_info {
+                    apply_client_enabled(
+                        &info.client_id,
+                        false,
+                        &client_manager,
+                        &config_manager,
+                        &state.token_store,
+                    )?;
+                    config_manager.save().await.map_err(|e| e.to_string())?;
                     tracing::info!(
-                        "Added 1-hour guardrail denial for client {}",
+                        "Disabled client {} via guardrail DisableClient action",
                         info.client_id
                     );
                 }
             }
+            _ => {}
         }
-        FirewallApprovalAction::DisableClient => {
-            if let Some(ref info) = pending_info {
-                // Disable the client entirely
-                client_manager
-                    .disable_client(&info.client_id)
-                    .map_err(|e| e.to_string())?;
-                config_manager
-                    .update(|cfg| {
-                        if let Some(client) =
-                            cfg.clients.iter_mut().find(|c| c.id == info.client_id)
-                        {
-                            client.enabled = false;
-                        }
-                    })
-                    .map_err(|e| e.to_string())?;
-                config_manager.save().await.map_err(|e| e.to_string())?;
-                tracing::info!(
-                    "Disabled client {} via guardrail DisableClient action",
-                    info.client_id
-                );
-            }
-        }
-        _ => {}
+        Ok::<(), String>(())
     }
-    Ok::<(), String>(())
-    }.await.err();
+    .await
+    .err();
 
     if let Some(ref e) = phase1_err {
         tracing::error!(
@@ -2284,11 +2259,22 @@ async fn answer_firewall_approval(
 
     // Phase 2: Submit the response to the firewall manager (unblocks the gateway).
     // Config/trackers are already updated, so the next request will see the new permissions.
-    state
+    let submitted = state
         .mcp_gateway
         .firewall_manager
         .submit_response(&request_id, submit_action, edited_args_value)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string());
+
+    // Announced only now: listeners re-evaluate every pending request, and
+    // this one is answered by the user, not by the permission it changed.
+    if changes_settings {
+        for event in ["strategies-changed", "clients-changed"] {
+            if let Err(e) = app.emit(event, ()) {
+                tracing::error!("Failed to emit {event} event: {e}");
+            }
+        }
+    }
+    submitted?;
 
     // Phase 3: Re-evaluate remaining pending approvals that might now be auto-resolvable
     reevaluate_pending_approvals(
@@ -2313,7 +2299,27 @@ async fn answer_firewall_approval(
     Ok(())
 }
 
+/// The tool's own name: the gateway shows it as `slug__name`. A slug has no
+/// underscore, the name may have any number.
+fn own_tool_name(info: &lr_mcp::gateway::firewall::PendingApprovalInfo) -> &str {
+    info.tool_name
+        .split_once("__")
+        .map_or(info.tool_name.as_str(), |(_, name)| name)
+}
+
+/// The skill a pending call of the skill tool is about. The call names it in
+/// its arguments; the tool is the same for all skills.
+fn requested_skill(info: &lr_mcp::gateway::firewall::PendingApprovalInfo) -> Option<String> {
+    let arguments: serde_json::Value =
+        serde_json::from_str(info.full_arguments.as_deref()?).ok()?;
+    let name = arguments.get("name").or_else(|| arguments.get("skill"))?;
+    Some(name.as_str()?.to_string())
+}
+
 /// Re-evaluate all pending firewall approval sessions after a permission change.
+///
+/// Every request is judged by the setting it was held for, as at the place
+/// that held it.
 ///
 /// Uses the unified `check_needs_approval` for clients found in config.
 /// If a client is not found in config or the check returns `Ask`, the popup stays open.
@@ -2328,9 +2334,10 @@ pub(crate) fn reevaluate_pending_approvals(
     auto_router_approval_tracker: &lr_server::state::AutoRouterApprovalTracker,
 ) {
     use lr_mcp::gateway::access_control::{
-        check_needs_approval, FirewallCheckContext, FirewallCheckResult,
+        check_coding_agent_access, check_marketplace_install, check_needs_approval, AccessDecision,
+        FirewallCheckContext, FirewallCheckResult,
     };
-    use lr_mcp::gateway::firewall::FirewallApprovalAction;
+    use lr_mcp::gateway::firewall::{FirewallApprovalAction, InterceptCategory};
 
     let pending = firewall_manager.list_pending();
     if pending.is_empty() {
@@ -2346,130 +2353,149 @@ pub(crate) fn reevaluate_pending_approvals(
 
         // Secret-scan sessions (Ask popups and notify-only notifications) are
         // not derived from client permissions — no config change can resolve
-        // them, and the fallback MCP-tool context below would misread their
-        // "Secret Scan" server name as a real MCP server.
+        // them, and their "Secret Scan" server name is no MCP server.
         // Push Relay re-evaluates its own held events against push permissions
         if info.is_secret_scan_request
             || info.is_notify_only
             || info.is_push_event_request
-            || info.server_name == super::admin_mcp::ID
+            || lr_mcp::gateway::firewall::is_one_shot(&info.server_name)
         {
             continue;
         }
 
-        // Configured source of a skill tool's skill, for source-level permissions
-        let skill_source = if info.tool_name.starts_with("skill_") {
-            app.try_state::<Arc<lr_skills::SkillManager>>()
-                .and_then(|m| m.get(&info.server_name))
-                .map(|s| s.source_path)
-                .unwrap_or_default()
-        } else {
-            String::new()
+        let strategy = config
+            .strategies
+            .iter()
+            .find(|s| s.id == client.strategy_id);
+        let decided = |decision| match decision {
+            AccessDecision::Allow => FirewallCheckResult::Allow,
+            AccessDecision::Deny => FirewallCheckResult::Deny,
+            AccessDecision::Ask => FirewallCheckResult::Ask,
         };
 
-        let ctx = if info.is_auto_router_request {
-            let strategy = config
-                .strategies
-                .iter()
-                .find(|s| s.id == client.strategy_id);
-            if let Some(strategy) = strategy {
-                if let Some(ref auto_config) = strategy.auto_config {
-                    FirewallCheckContext::AutoRouter {
-                        permission: &auto_config.permission,
-                        has_time_based_approval: auto_router_approval_tracker
-                            .has_valid_approval(&info.client_id),
-                    }
-                } else {
-                    continue;
-                }
-            } else {
+        // The decision, and the Monitor intercept that holds such requests
+        // even when they are allowed
+        let (result, category) = if info.is_auto_router_request {
+            let Some(auto_config) = strategy.and_then(|s| s.auto_config.as_ref()) else {
                 continue;
-            }
+            };
+            let result = check_needs_approval(&FirewallCheckContext::AutoRouter {
+                permission: &auto_config.permission,
+                has_time_based_approval: auto_router_approval_tracker
+                    .has_valid_approval(&info.client_id),
+            });
+            (result, Some(InterceptCategory::Llm))
         } else if info.is_free_tier_fallback {
-            let strategy = config
-                .strategies
-                .iter()
-                .find(|s| s.id == client.strategy_id);
-            if let Some(strategy) = strategy {
-                FirewallCheckContext::FreeTierFallback {
-                    fallback_mode: &strategy.free_tier_fallback,
-                    has_time_based_approval: free_tier_approval_tracker
-                        .has_valid_approval(&info.client_id),
-                }
-            } else {
+            let Some(strategy) = strategy else {
                 continue;
-            }
+            };
+            let result = check_needs_approval(&FirewallCheckContext::FreeTierFallback {
+                fallback_mode: &strategy.free_tier_fallback,
+                has_time_based_approval: free_tier_approval_tracker
+                    .has_valid_approval(&info.client_id),
+            });
+            (result, None)
         } else if info.is_guardrail_request {
-            FirewallCheckContext::Guardrail {
+            // Like the request pipeline: a client without rules of its own has
+            // the global ones
+            let actions = effective_guardrail_actions(client, &config);
+            let result = check_needs_approval(&FirewallCheckContext::Guardrail {
                 has_time_based_bypass: guardrail_approval_tracker.has_valid_bypass(&info.client_id),
                 has_time_based_denial: guardrail_denial_tracker.has_valid_denial(&info.client_id),
-                category_actions_empty: client
-                    .guardrails
-                    .category_actions
-                    .as_ref()
-                    .is_none_or(|a| a.is_empty()),
-            }
+                category_actions_empty: actions.is_empty()
+                    || lr_server::routes::pipeline::guardrails_allow_everything(&actions),
+            });
+            (result, Some(InterceptCategory::Guardrails))
         } else if info.is_model_request {
-            let strategy = config
-                .strategies
-                .iter()
-                .find(|s| s.id == client.strategy_id);
-            if let Some(strategy) = strategy {
-                FirewallCheckContext::Model {
-                    permissions: &strategy.model_permissions,
-                    provider: &info.server_name,
-                    model_id: &info.tool_name,
-                    has_time_based_approval: model_approval_tracker.has_valid_approval(
-                        &info.client_id,
-                        &info.server_name,
-                        &info.tool_name,
-                    ),
-                }
-            } else {
+            let Some(strategy) = strategy else {
                 continue;
-            }
-        } else if info.tool_name.starts_with("skill_") {
-            FirewallCheckContext::SkillTool {
-                permissions: &client.skills_permissions,
-                skill_source: &skill_source,
-                skill_name: &info.server_name,
-                tool_name: &info.tool_name,
-                session_approved: false,
-                session_denied: false,
-            }
-        } else {
-            let original_name = info.tool_name.split("__").nth(1).unwrap_or(&info.tool_name);
-            FirewallCheckContext::McpTool {
+            };
+            let result = check_needs_approval(&FirewallCheckContext::Model {
+                permissions: &strategy.model_permissions,
+                provider: &info.server_name,
+                model_id: &info.tool_name,
+                has_time_based_approval: model_approval_tracker.has_valid_approval(
+                    &info.client_id,
+                    &info.server_name,
+                    &info.tool_name,
+                ),
+            });
+            (result, Some(InterceptCategory::Llm))
+        } else if let Some(item) = &info.mcp_item {
+            // The Monitor never holds the reading of a resource or prompt
+            let result = check_needs_approval(&FirewallCheckContext::McpItem {
                 permissions: &client.mcp_permissions,
                 server_id: &info.server_name,
-                original_tool_name: original_name,
+                item,
                 session_approved: false,
                 session_denied: false,
+            });
+            (result, None)
+        } else {
+            // Tools. LocalRouter's own servers have permissions of their own
+            match info.server_name.as_str() {
+                "_coding_agents" => (
+                    decided(check_coding_agent_access(&client.coding_agent_permission)),
+                    Some(InterceptCategory::CodingAgent),
+                ),
+                "_marketplace" => {
+                    let permission = &client.marketplace_permission;
+                    // A search is only ever held by the Monitor
+                    let search = info.tool_name == config.marketplace.search_tool_name;
+                    let result = if search && permission.is_enabled() {
+                        FirewallCheckResult::Allow
+                    } else {
+                        check_marketplace_install(permission, false)
+                    };
+                    (result, Some(InterceptCategory::Marketplace))
+                }
+                "_skills" => {
+                    let Some(skill_name) = requested_skill(info) else {
+                        continue;
+                    };
+                    let skill_source = app
+                        .try_state::<Arc<lr_skills::SkillManager>>()
+                        .and_then(|skills| skills.get(&skill_name))
+                        .map(|skill| skill.source_path)
+                        .unwrap_or_default();
+                    let result = check_needs_approval(&FirewallCheckContext::SkillTool {
+                        permissions: &client.skills_permissions,
+                        skill_source: &skill_source,
+                        skill_name: &skill_name,
+                        tool_name: &info.tool_name,
+                        session_approved: false,
+                        session_denied: false,
+                    });
+                    (result, Some(InterceptCategory::Skill))
+                }
+                // No MCP server has such an id, so no permission is known
+                own if own.starts_with('_') => continue,
+                server_id => {
+                    let result = check_needs_approval(&FirewallCheckContext::McpTool {
+                        permissions: &client.mcp_permissions,
+                        server_id,
+                        original_tool_name: own_tool_name(info),
+                        session_approved: false,
+                        session_denied: false,
+                    });
+                    (result, Some(InterceptCategory::Mcp))
+                }
             }
         };
 
-        let auto_action = match check_needs_approval(&ctx) {
+        let auto_action = match result {
+            // Keep the popup open while the Monitor holds such requests
+            FirewallCheckResult::Allow
+                if category.is_some_and(|category| {
+                    firewall_manager.should_intercept(&info.client_id, category)
+                }) =>
+            {
+                None
+            }
             FirewallCheckResult::Allow => Some(FirewallApprovalAction::AllowOnce),
             FirewallCheckResult::Deny => Some(FirewallApprovalAction::Deny),
             FirewallCheckResult::Ask => None,
         };
-
-        // Guard: if monitor intercept is active and would match, don't auto-resolve Allow
-        if auto_action == Some(FirewallApprovalAction::AllowOnce) {
-            use lr_mcp::gateway::firewall::InterceptCategory;
-            let category = if info.is_model_request || info.is_auto_router_request {
-                InterceptCategory::Llm
-            } else if info.is_guardrail_request {
-                InterceptCategory::Guardrails
-            } else if info.is_secret_scan_request {
-                InterceptCategory::SecretScan
-            } else {
-                InterceptCategory::Mcp
-            };
-            if firewall_manager.should_intercept(&info.client_id, category) {
-                continue; // Keep popup open — intercept is still active
-            }
-        }
 
         if let Some(action) = auto_action {
             tracing::info!(
@@ -2488,9 +2514,32 @@ pub(crate) fn reevaluate_pending_approvals(
     }
 }
 
+/// Set what happens to the categories a guardrail request was held for.
+async fn update_flagged_categories(
+    config_manager: &ConfigManager,
+    info: &lr_mcp::gateway::firewall::PendingApprovalInfo,
+    action: &str,
+) -> Result<(), String> {
+    let Some(details) = &info.guardrail_details else {
+        return Ok(());
+    };
+    config_manager
+        .update(|cfg| {
+            if let Some(client) = cfg.clients.iter_mut().find(|c| c.id == info.client_id) {
+                set_flagged_categories(client, details, action);
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    config_manager.save().await.map_err(|e| e.to_string())?;
+    tracing::info!(
+        "Set flagged categories to '{action}' for client {}",
+        info.client_id
+    );
+    Ok(())
+}
+
 /// Helper to update model permissions when AllowPermanent is selected for a model request
 async fn update_model_permission_for_allow_permanent(
-    app: &AppHandle,
     config_manager: &ConfigManager,
     info: &lr_mcp::gateway::firewall::PendingApprovalInfo,
 ) -> Result<(), String> {
@@ -2541,17 +2590,11 @@ async fn update_model_permission_for_allow_permanent(
         .await
         .map_err(|e: lr_types::AppError| e.to_string())?;
 
-    // Emit clients-changed event
-    if let Err(e) = app.emit("clients-changed", ()) {
-        tracing::error!("Failed to emit clients-changed event: {}", e);
-    }
-
     Ok(())
 }
 
 /// Helper to update the free_tier_fallback setting on a client's strategy
 async fn update_free_tier_fallback_config(
-    app: &AppHandle,
     config_manager: &ConfigManager,
     client_id: &str,
     fallback: lr_config::FreeTierFallback,
@@ -2575,20 +2618,11 @@ async fn update_free_tier_fallback_config(
 
     config_manager.save().await.map_err(|e| e.to_string())?;
 
-    if let Err(e) = app.emit("strategies-changed", ()) {
-        tracing::error!("Failed to emit strategies-changed event: {}", e);
-    }
-    // Also emit clients-changed so pending approvals are re-evaluated
-    if let Err(e) = app.emit("clients-changed", ()) {
-        tracing::error!("Failed to emit clients-changed event: {}", e);
-    }
-
     Ok(())
 }
 
 /// Helper to update auto-router permission on a client's strategy
 async fn update_auto_router_permission(
-    app: &AppHandle,
     config_manager: &ConfigManager,
     client_id: &str,
     permission: lr_config::PermissionState,
@@ -2613,19 +2647,12 @@ async fn update_auto_router_permission(
 
     config_manager.save().await.map_err(|e| e.to_string())?;
 
-    if let Err(e) = app.emit("strategies-changed", ()) {
-        tracing::error!("Failed to emit strategies-changed event: {}", e);
-    }
-    if let Err(e) = app.emit("clients-changed", ()) {
-        tracing::error!("Failed to emit clients-changed event: {}", e);
-    }
-
     Ok(())
 }
 
 /// Apply a permanent permission update to a client for an MCP/skill tool.
 ///
-/// Dispatches based on virtual server ID:
+/// A resource or prompt is set as such. Otherwise dispatches based on virtual server ID:
 /// - `_skills`: extracts skill name from arguments, updates `skills_permissions.tools`
 /// - `_marketplace`: updates `marketplace_permission` directly
 /// - `_coding_agents`: updates `coding_agent_permission` directly
@@ -2635,22 +2662,16 @@ fn apply_tool_permission_to_client(
     info: &lr_mcp::gateway::firewall::PendingApprovalInfo,
     permission: PermissionState,
 ) {
-    if info.server_name == "_skills" {
-        // Extract skill name from the full_arguments JSON.
-        // For skills, info.server_name is "_skills" and info.tool_name is
-        // the meta-tool name (e.g. "SkillRead"). The actual skill name
-        // must be extracted from full_arguments (the "name" parameter).
-        let skill_name = info
-            .full_arguments
-            .as_ref()
-            .and_then(|args_str| serde_json::from_str::<serde_json::Value>(args_str).ok())
-            .and_then(|args| {
-                args.get("name")
-                    .or_else(|| args.get("skill"))
-                    .and_then(|v| v.as_str().map(|s| s.to_string()))
-            });
-
-        if let Some(skill_name) = skill_name {
+    if let Some(item) = &info.mcp_item {
+        tracing::info!(
+            "Set permission to {:?}: {:?} of {}",
+            permission,
+            item,
+            info.server_name
+        );
+        item.set_permission(&mut client.mcp_permissions, &info.server_name, permission);
+    } else if info.server_name == "_skills" {
+        if let Some(skill_name) = requested_skill(info) {
             let key = format!("{}__{}", skill_name, info.tool_name);
             client
                 .skills_permissions
@@ -2689,8 +2710,7 @@ fn apply_tool_permission_to_client(
         // MCP tool — info.server_name is the server UUID,
         // info.tool_name is the namespaced name (slug__original_name).
         // Permission key must be UUID__original_name to match resolve_tool() and UI.
-        let original_name = info.tool_name.split("__").nth(1).unwrap_or(&info.tool_name);
-        let key = format!("{}__{}", info.server_name, original_name);
+        let key = format!("{}__{}", info.server_name, own_tool_name(info));
         client
             .mcp_permissions
             .tools
@@ -2701,7 +2721,6 @@ fn apply_tool_permission_to_client(
 
 /// Helper to update client permissions when AllowPermanent is selected for MCP/skill tools
 async fn update_permission_for_allow_permanent(
-    app: &AppHandle,
     config_manager: &ConfigManager,
     info: &lr_mcp::gateway::firewall::PendingApprovalInfo,
 ) -> Result<(), String> {
@@ -2731,17 +2750,11 @@ async fn update_permission_for_allow_permanent(
         .await
         .map_err(|e: lr_types::AppError| e.to_string())?;
 
-    // Emit clients-changed event
-    if let Err(e) = app.emit("clients-changed", ()) {
-        tracing::error!("Failed to emit clients-changed event: {}", e);
-    }
-
     Ok(())
 }
 
 /// Helper to update model permissions when DenyAlways is selected for a model request
 async fn update_model_permission_for_deny_permanent(
-    app: &AppHandle,
     config_manager: &ConfigManager,
     info: &lr_mcp::gateway::firewall::PendingApprovalInfo,
 ) -> Result<(), String> {
@@ -2791,20 +2804,11 @@ async fn update_model_permission_for_deny_permanent(
         .await
         .map_err(|e: lr_types::AppError| e.to_string())?;
 
-    // Emit clients-changed and strategies-changed events
-    if let Err(e) = app.emit("clients-changed", ()) {
-        tracing::error!("Failed to emit clients-changed event: {}", e);
-    }
-    if let Err(e) = app.emit("strategies-changed", ()) {
-        tracing::error!("Failed to emit strategies-changed event: {}", e);
-    }
-
     Ok(())
 }
 
 /// Helper to update client permissions when DenyAlways is selected for MCP/skill tools
 async fn update_permission_for_deny_permanent(
-    app: &AppHandle,
     config_manager: &ConfigManager,
     info: &lr_mcp::gateway::firewall::PendingApprovalInfo,
 ) -> Result<(), String> {
@@ -2830,11 +2834,6 @@ async fn update_permission_for_deny_permanent(
         .save()
         .await
         .map_err(|e: lr_types::AppError| e.to_string())?;
-
-    // Emit clients-changed event
-    if let Err(e) = app.emit("clients-changed", ()) {
-        tracing::error!("Failed to emit clients-changed event: {}", e);
-    }
 
     Ok(())
 }
@@ -3262,6 +3261,7 @@ pub async fn set_client_admin_mcp_access(
                 .mcp_gateway
                 .firewall_manager
                 .clear_client_intercept(&client_id);
+            let _ = app.emit(super::commands_monitor::INTERCEPT_CHANGED, ());
         }
     }
     let _ = app.emit("clients-changed", ());
@@ -3782,8 +3782,14 @@ async fn apply_client_mode_change(
     config_manager
         .update(|cfg| {
             if let Some(client) = cfg.clients.iter_mut().find(|c| c.id == client_id) {
+                let was_wrapper = client.llm_reverse_proxy_enabled();
                 if let Some(f) = mutate.take() {
                     f(client);
+                }
+                if client.llm_reverse_proxy_enabled() && !was_wrapper {
+                    if let Some(binding) = &mut client.reverse_proxy {
+                        binding.paused = false;
+                    }
                 }
                 if client.llm_mode == LlmMode::ReverseProxy && client.reverse_proxy.is_none() {
                     client.reverse_proxy = fallback_binding.clone();
@@ -3950,11 +3956,10 @@ pub async fn configure_client_proxy(
     client_manager: State<'_, Arc<lr_clients::ClientManager>>,
     config_manager: State<'_, ConfigManager>,
 ) -> Result<LaunchResult, String> {
-    use crate::launcher::proxy_setup;
+    use crate::launcher::{proxy_setup, proxy_sync};
 
-    let template_id = config_manager
-        .get()
-        .clients
+    let clients = config_manager.get().clients;
+    let template_id = clients
         .iter()
         .find(|c| c.id == client_id)
         .and_then(|c| c.template_id.clone());
@@ -3979,27 +3984,15 @@ pub async fn configure_client_proxy(
     if plan.ca_bundle.is_some() {
         crate::launcher::ca_bundle::ensure_combined_bundle(std::path::Path::new(&ca_cert_path))?;
     }
-    let result = {
-        let _guard = crate::launcher::EXTERNAL_CONFIG_LOCK.lock();
-        proxy_setup::apply(&plan)?
-    };
-    // Recorded after the config lock is released (the sync takes its state
-    // lock first): later passes know this file is configured for this client.
-    if let (Some(file), Some(template_id), Some(state_path)) = (
-        plan.file.clone(),
-        template_id.as_deref(),
-        crate::launcher::proxy_sync::default_state_path(),
-    ) {
-        crate::launcher::proxy_sync::record_configured(
-            &state_path,
-            file,
-            &client_id,
-            template_id,
-            &proxy_url,
-            plan.ca_bundle.as_deref(),
-        );
-    }
-    Ok(result)
+    proxy_sync::configure(
+        &proxy_sync::Places::default(),
+        &plan,
+        &clients,
+        &ca_cert_path,
+        &client_id,
+        template_id.as_deref().unwrap_or_default(),
+        &proxy_url,
+    )
 }
 
 /// Remove the proxy configuration LocalRouter wrote for a client's tool.
@@ -4009,34 +4002,31 @@ pub async fn unconfigure_client_proxy(
     app: AppHandle,
     config_manager: State<'_, ConfigManager>,
 ) -> Result<LaunchResult, String> {
-    use crate::launcher::proxy_setup;
+    use crate::launcher::{proxy_setup, proxy_sync};
 
-    let template_id = config_manager
-        .get()
-        .clients
+    let clients = config_manager.get().clients;
+    let template_id = clients
         .iter()
         .find(|c| c.id == client_id)
         .and_then(|c| c.template_id.clone());
 
-    let ca_cert_path = app
-        .try_state::<Arc<crate::launcher::proxy::ProxyService>>()
-        .map(|p| p.ca_cert_path().display().to_string())
-        .unwrap_or_default();
+    // Without the proxy its CA is still at the usual place, and has to be
+    // known to tell our setting from the user's.
+    let ca_cert_path = match app.try_state::<Arc<crate::launcher::proxy::ProxyService>>() {
+        Some(proxy) => proxy.ca_cert_path(),
+        None => crate::launcher::proxy::default_ca_cert_path().map_err(|e| e.to_string())?,
+    };
+    let ca_cert_path = ca_cert_path.display().to_string();
 
     // Undo does not need a running proxy — the config may well be why the
     // user's tool is broken.
     let plan = proxy_setup::plan_for(template_id.as_deref(), None, &ca_cert_path);
-    let result = {
-        let _guard = crate::launcher::EXTERNAL_CONFIG_LOCK.lock();
-        proxy_setup::unapply(&plan)?
-    };
-    if let (Some(file), Some(state_path)) = (
-        plan.file.as_deref(),
-        crate::launcher::proxy_sync::default_state_path(),
-    ) {
-        crate::launcher::proxy_sync::record_unconfigured(&state_path, file);
-    }
-    Ok(result)
+    proxy_sync::unconfigure(
+        &proxy_sync::Places::default(),
+        &plan,
+        &clients,
+        &ca_cert_path,
+    )
 }
 
 /// Current trust state of the proxy's root CA in the OS trust store.
@@ -4085,6 +4075,8 @@ pub async fn set_client_template(
     client_id: String,
     template_id: Option<String>,
     config_manager: State<'_, ConfigManager>,
+    client_manager: State<'_, Arc<lr_clients::ClientManager>>,
+    provider_registry: State<'_, Arc<lr_providers::registry::ProviderRegistry>>,
     app: AppHandle,
 ) -> Result<(), String> {
     tracing::info!(
@@ -4093,6 +4085,7 @@ pub async fn set_client_template(
         template_id
     );
 
+    let previous = synced_template(&config_manager.get(), &client_id);
     let mut found = false;
     config_manager
         .update(|cfg| {
@@ -4108,6 +4101,24 @@ pub async fn set_client_template(
     }
 
     config_manager.save().await.map_err(|e| e.to_string())?;
+
+    if previous != template_id {
+        if let Some(previous) = previous {
+            release_synced_app(
+                &previous,
+                &config_manager,
+                &client_manager,
+                &provider_registry,
+            );
+        }
+        // Does nothing unless the client keeps its app configured
+        sync_client_config_in_background(
+            client_id,
+            &config_manager,
+            &client_manager,
+            &provider_registry,
+        );
+    }
 
     if let Err(e) = app.emit("clients-changed", ()) {
         tracing::error!("Failed to emit clients-changed event: {}", e);
@@ -4393,12 +4404,14 @@ async fn build_integration_model_list(
 }
 
 /// Coding assistants need a chat model, including when access is granted to a
-/// whole provider with no individually prioritized models.
+/// whole provider with no individually prioritized models. Sorted, because the
+/// registry lists providers in no fixed order and the same models must give
+/// the same file.
 fn integration_chat_models(
     all_models: &[lr_providers::ModelInfo],
     strategy: Option<&lr_config::Strategy>,
 ) -> Vec<String> {
-    all_models
+    let mut models: Vec<String> = all_models
         .iter()
         .filter(|m| {
             lr_providers::EndpointType::Chat.is_compatible_with(&m.capabilities)
@@ -4407,7 +4420,9 @@ fn integration_chat_models(
                     .unwrap_or(true)
         })
         .map(|m| format!("{}/{}", m.provider, m.id))
-        .collect()
+        .collect();
+    models.sort();
+    models
 }
 
 /// Inner helper to sync a single client's external config.
@@ -4469,7 +4484,84 @@ pub async fn sync_client_config_inner(
     // HTTPS-proxy config is not written here: it is applied explicitly
     // (`configure_client_proxy`) and kept current by `launcher::proxy_sync`.
     let _guard = launcher::EXTERNAL_CONFIG_LOCK.lock();
+    // The client may have been deleted or given another app since.
+    if synced_template(&config_manager.get(), client_id).as_deref() != Some(template_id) {
+        return Ok(None);
+    }
     integration.sync_config(&ctx).map(Some)
+}
+
+/// The template of a client whose app is kept configured for it.
+fn synced_template(config: &lr_config::AppConfig, client_id: &str) -> Option<String> {
+    let client = config.clients.iter().find(|c| c.id == client_id)?;
+    client.template_id.clone().filter(|_| client.sync_config)
+}
+
+/// The app of `template_id` lost the client it was configured for: remove
+/// LocalRouter's entries, whose key no longer works, or write those of
+/// another client that keeps this app configured.
+fn release_synced_app(
+    template_id: &str,
+    config_manager: &ConfigManager,
+    client_manager: &Arc<lr_clients::ClientManager>,
+    provider_registry: &Arc<lr_providers::registry::ProviderRegistry>,
+) {
+    use crate::launcher;
+
+    let guard = launcher::EXTERNAL_CONFIG_LOCK.lock();
+    let config = config_manager.get();
+    let next = config
+        .clients
+        .iter()
+        .find(|c| c.sync_config && c.template_id.as_deref() == Some(template_id));
+    if let Some(next) = next {
+        drop(guard);
+        sync_client_config_in_background(
+            next.id.clone(),
+            config_manager,
+            client_manager,
+            provider_registry,
+        );
+        return;
+    }
+    let Some(integration) = launcher::get_integration(template_id) else {
+        return;
+    };
+    let nothing = launcher::ConfigSyncContext {
+        base_url: String::new(),
+        client_secret: String::new(),
+        client_id: String::new(),
+        models: vec![],
+        llm_mode: LlmMode::Off,
+        mcp_mode: McpMode::Off,
+    };
+    if let Err(e) = integration.sync_config(&nothing) {
+        tracing::warn!("Failed to remove LocalRouter from the config of {template_id}: {e}");
+    }
+}
+
+/// [`sync_client_config_inner`] for callers whose own result does not depend
+/// on it.
+fn sync_client_config_in_background(
+    client_id: String,
+    config_manager: &ConfigManager,
+    client_manager: &Arc<lr_clients::ClientManager>,
+    provider_registry: &Arc<lr_providers::registry::ProviderRegistry>,
+) {
+    let config_manager = config_manager.clone();
+    let client_manager = client_manager.clone();
+    let provider_registry = provider_registry.clone();
+    tokio::spawn(async move {
+        let synced = sync_client_config_inner(
+            &client_id,
+            &config_manager,
+            &client_manager,
+            &provider_registry,
+        );
+        if let Err(e) = synced.await {
+            tracing::warn!("Failed to sync the app config of client {client_id}: {e}");
+        }
+    });
 }
 
 /// Sync all clients that have sync_config enabled.
@@ -4689,6 +4781,9 @@ pub async fn update_client_json_repair_config(
 }
 
 #[cfg(test)]
+mod state_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use lr_mcp::gateway::firewall::PendingApprovalInfo;
@@ -4730,6 +4825,7 @@ mod tests {
             is_push_event_request: false,
             push_event_details: None,
             request_preview: None,
+            mcp_item: None,
         }
     }
 
@@ -4869,13 +4965,19 @@ mod tests {
             capabilities,
             detailed_capabilities: None,
         };
-        let models = vec![
+        let mut models = vec![
             model("Ollama", "llama3.2:1b", vec![Capability::Chat]),
             model("ChatGPT Plus", "gpt-5.6-sol", vec![Capability::Chat]),
             model("ChatGPT Plus", "embedding", vec![Capability::Embedding]),
             model("ChatGPT Plus", "decision", vec![Capability::Decision]),
             model("ChatGPT Plus", "unknown", vec![]),
         ];
+        assert_eq!(
+            integration_chat_models(&models, Some(&strategy)),
+            vec!["ChatGPT Plus/gpt-5.6-sol", "ChatGPT Plus/unknown"]
+        );
+        // Whatever order the registry lists them in.
+        models.reverse();
         assert_eq!(
             integration_chat_models(&models, Some(&strategy)),
             vec!["ChatGPT Plus/gpt-5.6-sol", "ChatGPT Plus/unknown"]
@@ -5108,6 +5210,77 @@ mod tests {
             Some(&PermissionState::Allow),
             "When tool_name has no __, should use the full name as the original"
         );
+    }
+
+    /// "Allow always" for a resource sets that resource, not a tool of its
+    /// name, and answers the other popups about it.
+    #[tokio::test]
+    async fn answers_about_resources_apply_to_the_resource() {
+        use lr_mcp::gateway::firewall::{FirewallApprovalAction, FirewallManager, McpItem};
+        use lr_server::state::*;
+        let item = McpItem::Resource {
+            uri: "file:///skill__a".to_string(),
+        };
+        let mut client = test_client("c1");
+        client.mcp_permissions.global = PermissionState::Ask;
+        let mut info = make_info("c1", "file:///skill__a", "srv-uuid", None);
+        info.mcp_item = Some(item.clone());
+        apply_tool_permission_to_client(&mut client, &info, PermissionState::Allow);
+        assert!(client.mcp_permissions.tools.is_empty());
+        assert_eq!(
+            client
+                .mcp_permissions
+                .resolve_resource("srv-uuid", "file:///skill__a"),
+            PermissionState::Allow
+        );
+
+        let firewall = Arc::new(FirewallManager::new(30));
+        let ask = |item: McpItem| {
+            let firewall = firewall.clone();
+            tokio::spawn(async move {
+                firewall
+                    .request_mcp_item_approval(
+                        "c1".into(),
+                        "test".into(),
+                        "file:///skill__a".into(),
+                        "srv-uuid".into(),
+                        item,
+                        "{}".into(),
+                        None,
+                    )
+                    .await
+                    .unwrap()
+                    .action
+            })
+        };
+        let allowed = ask(item);
+        ask(McpItem::Resource {
+            uri: "file:///other".to_string(),
+        });
+        while firewall.list_pending().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let config = ConfigManager::new(
+            lr_config::AppConfig {
+                clients: vec![client],
+                ..Default::default()
+            },
+            dir.path().join("settings.yaml"),
+        );
+        reevaluate_pending_approvals(
+            &AppHandle::new(tokio::runtime::Handle::current()),
+            &firewall,
+            &config,
+            &ModelApprovalTracker::default(),
+            &GuardrailApprovalTracker::default(),
+            &GuardrailDenialTracker::default(),
+            &FreeTierApprovalTracker::default(),
+            &AutoRouterApprovalTracker::default(),
+        );
+        assert_eq!(allowed.await.unwrap(), FirewallApprovalAction::AllowOnce);
+        let left = firewall.list_pending();
+        assert_eq!(left.len(), 1, "the other resource still asks");
     }
 
     #[test]

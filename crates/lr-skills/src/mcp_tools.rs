@@ -346,22 +346,20 @@ pub async fn handle_skill_tool_call(
         return Ok(Some(SkillToolResult::Response(response)));
     }
 
-    // Try exact match first (fast path)
-    if let Some(skill) = skill_manager.get(skill_name) {
-        if !permissions.has_any_enabled_for_skill(&skill.source_path, skill_name) {
-            return Err(format!("Skill '{}' is not permitted", skill_name));
+    match skill_manager.resolve(skill_name) {
+        Some((skill, crate::fuzzy::MatchKind::Exact)) => {
+            if !permissions.has_any_enabled_for_skill(&skill.source_path, skill_name) {
+                return Err(format!("Skill '{}' is not permitted", skill_name));
+            }
+            if !skill.enabled {
+                return Err(format!("Skill '{}' is disabled", skill_name));
+            }
+            let known = accessible_skills(skill_manager, permissions);
+            let known: Vec<&SkillDefinition> = known.iter().collect();
+            let response = build_skill_read_response(&skill, configured_tool_name, style, &known);
+            Ok(Some(SkillToolResult::Response(response)))
         }
-        if !skill.enabled {
-            return Err(format!("Skill '{}' is disabled", skill_name));
-        }
-        let known = accessible_skills(skill_manager, permissions);
-        let known: Vec<&SkillDefinition> = known.iter().collect();
-        let response = build_skill_read_response(&skill, configured_tool_name, style, &known);
-        return Ok(Some(SkillToolResult::Response(response)));
-    }
-
-    // Exact match failed — try fuzzy matching
-    match skill_manager.find_closest(skill_name) {
+        // No skill of that name: the closest one answers
         Some((skill, match_kind)) => {
             let resolved_name = &skill.metadata.name;
 
@@ -408,30 +406,28 @@ pub fn read_skill_file(
     }
 
     // Resolve skill: exact match first, then fuzzy fallback
-    let (skill, correction_note) = if let Some(skill) = skill_manager.get(skill_name) {
-        if !permissions.has_any_enabled_for_skill(&skill.source_path, skill_name) {
-            return Err(format!("Skill '{}' is not permitted", skill_name));
-        }
-        if !skill.enabled {
-            return Err(format!("Skill '{}' is disabled", skill_name));
-        }
-        (skill, None)
-    } else {
-        // Fuzzy fallback
-        match skill_manager.find_closest(skill_name) {
-            Some((skill, match_kind)) if !matches!(match_kind, crate::fuzzy::MatchKind::Exact) => {
-                let resolved = &skill.metadata.name;
-                if !permissions.has_any_enabled_for_skill(&skill.source_path, resolved) {
-                    return Err(not_found_error(skill_name, skill_manager, permissions));
-                }
-                let note = format!(
-                    "Note: No skill named '{}' was found. Reading from skill '{}' instead.\n\n",
-                    skill_name, resolved
-                );
-                (skill, Some(note))
+    let (skill, correction_note) = match skill_manager.resolve(skill_name) {
+        Some((skill, crate::fuzzy::MatchKind::Exact)) => {
+            if !permissions.has_any_enabled_for_skill(&skill.source_path, skill_name) {
+                return Err(format!("Skill '{}' is not permitted", skill_name));
             }
-            _ => return Err(not_found_error(skill_name, skill_manager, permissions)),
+            if !skill.enabled {
+                return Err(format!("Skill '{}' is disabled", skill_name));
+            }
+            (skill, None)
         }
+        Some((skill, _)) => {
+            let resolved = &skill.metadata.name;
+            if !permissions.has_any_enabled_for_skill(&skill.source_path, resolved) {
+                return Err(not_found_error(skill_name, skill_manager, permissions));
+            }
+            let note = format!(
+                "Note: No skill named '{}' was found. Reading from skill '{}' instead.\n\n",
+                skill_name, resolved
+            );
+            (skill, Some(note))
+        }
+        None => return Err(not_found_error(skill_name, skill_manager, permissions)),
     };
 
     // Treat ".", "", "/" as directory-listing requests — return the file listing

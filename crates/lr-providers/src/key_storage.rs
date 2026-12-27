@@ -12,24 +12,38 @@
 use lr_api_keys::keychain_trait::{CachedKeychain, KeychainStorage};
 use lr_config::PROVIDER_KEYRING_SERVICE;
 use lr_types::errors::AppResult;
-use std::sync::OnceLock;
+use parking_lot::RwLock;
+use std::collections::HashMap;
 use tracing::{debug, warn};
 
 /// Global cached keychain instance for provider keys
 /// This ensures all provider key access goes through a single cached instance
-static PROVIDER_KEYCHAIN: OnceLock<CachedKeychain> = OnceLock::new();
+static PROVIDER_KEYCHAIN: RwLock<Option<CachedKeychain>> = RwLock::new(None);
 
 /// Get the global provider keychain instance (with caching)
-fn get_keychain() -> &'static CachedKeychain {
-    PROVIDER_KEYCHAIN.get_or_init(|| {
-        CachedKeychain::auto().unwrap_or_else(|e| {
-            warn!(
-                "Failed to create auto keychain: {}, falling back to system",
-                e
-            );
-            CachedKeychain::system()
+fn get_keychain() -> CachedKeychain {
+    if let Some(keychain) = &*PROVIDER_KEYCHAIN.read() {
+        return keychain.clone();
+    }
+    PROVIDER_KEYCHAIN
+        .write()
+        .get_or_insert_with(|| {
+            CachedKeychain::auto().unwrap_or_else(|e| {
+                warn!(
+                    "Failed to create auto keychain: {}, falling back to system",
+                    e
+                );
+                CachedKeychain::system()
+            })
         })
-    })
+        .clone()
+}
+
+/// Read keys from the store again from now on: another process (the
+/// background service) may have changed them, or moved them to another store,
+/// while no server ran in this one.
+pub fn reload() {
+    *PROVIDER_KEYCHAIN.write() = None;
 }
 
 /// Keyring account name holding a provider instance's custom HTTP headers.
@@ -38,7 +52,18 @@ fn get_keychain() -> &'static CachedKeychain {
 /// gateway token), so their values are kept in the keyring next to the API
 /// key instead of the plaintext config file.
 pub fn custom_headers_account(provider_name: &str) -> String {
-    format!("{}:custom_headers", provider_name)
+    lr_config::provider_headers_account(provider_name)
+}
+
+/// Refuse a new provider name that is the account of another provider's
+/// custom headers: the keyring would then return those as its API key. The
+/// one of Windows does not tell upper from lower case.
+pub fn check_provider_name(name: &str) -> Result<(), String> {
+    let reserved = custom_headers_account("");
+    if name.trim().to_ascii_lowercase().ends_with(&reserved) {
+        return Err(format!("A provider name cannot end in '{reserved}'"));
+    }
+    Ok(())
 }
 
 /// Store a provider API key in the system keyring
@@ -91,6 +116,35 @@ pub fn get_provider_key(provider_name: &str) -> AppResult<Option<String>> {
     Ok(result)
 }
 
+/// Add the secrets of a provider instance that are stored in the keyring to
+/// its configuration: the API key if there is none in it, or an empty one,
+/// and the custom headers if they are not mentioned. One that cannot be read
+/// does not keep the other out.
+pub fn add_stored_secrets(
+    provider_name: &str,
+    config: &mut HashMap<String, String>,
+) -> AppResult<()> {
+    let secrets = [
+        ("api_key", provider_name.to_string()),
+        ("custom_headers", custom_headers_account(provider_name)),
+    ];
+    let mut result = Ok(());
+    for (field, account) in secrets {
+        let given = match config.get(field) {
+            Some(value) => field != "api_key" || !value.is_empty(),
+            None => false,
+        };
+        if given {
+            continue;
+        }
+        match get_provider_key(&account) {
+            Ok(secret) => config.extend(secret.map(|secret| (field.to_string(), secret))),
+            Err(e) => result = Err(e),
+        }
+    }
+    result
+}
+
 /// Delete a provider API key from the system keyring
 ///
 /// # Arguments
@@ -138,6 +192,15 @@ mod tests {
         let _ = delete_provider_key(TEST_PROVIDER);
     }
 
+    #[test]
+    fn a_name_cannot_be_the_account_of_custom_headers() {
+        assert!(check_provider_name("OpenAI").is_ok());
+        assert!(check_provider_name("OpenAI:custom").is_ok());
+        assert!(check_provider_name(&custom_headers_account("OpenAI")).is_err());
+        assert!(check_provider_name("OpenAI:custom_headers ").is_err());
+        assert!(check_provider_name("OpenAI:Custom_Headers").is_err());
+    }
+
     // Note: Keyring tests may fail in automated/CI environments due to:
     // - macOS: Keychain access requires user authorization (Touch ID/password)
     // - Linux: Secret Service D-Bus may not be available in headless environments
@@ -170,6 +233,29 @@ mod tests {
         assert!(retrieved.is_some(), "Key was stored but could not be retrieved - this may indicate keyring access issues on your system");
         assert_eq!(retrieved.unwrap(), TEST_API_KEY);
 
+        cleanup_test_key();
+    }
+
+    /// A key another process replaced is read after `reload`.
+    #[test]
+    #[serial]
+    fn a_key_changed_by_another_process_is_read_after_a_reload() {
+        cleanup_test_key();
+        store_provider_key(TEST_PROVIDER, "old").unwrap();
+        // Another process has a keychain of its own on the same store.
+        CachedKeychain::auto()
+            .unwrap()
+            .store(PROVIDER_KEYRING_SERVICE, TEST_PROVIDER, "new")
+            .unwrap();
+        assert_eq!(
+            get_provider_key(TEST_PROVIDER).unwrap().as_deref(),
+            Some("old")
+        );
+        reload();
+        assert_eq!(
+            get_provider_key(TEST_PROVIDER).unwrap().as_deref(),
+            Some("new")
+        );
         cleanup_test_key();
     }
 

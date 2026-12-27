@@ -6,7 +6,7 @@ The gateway handles connection lifecycle, transport differences, authentication,
 
 <!-- @entry tool-namespacing -->
 
-To avoid naming collisions across MCP servers, the gateway prefixes every tool name with the server's ID using a double-underscore separator: `{server_id}__{tool_name}`. For example, a `search` tool from a server named `brave` becomes `brave__search`.
+To avoid naming collisions across MCP servers, the gateway prefixes every tool name with the server's name, in lowercase letters, digits and dashes, using a double-underscore separator. For example, a `search` tool from a server named `Brave Search` becomes `brave-search__search`. Two servers cannot share a prefix: adding `gmail` next to `Gmail` names it `gmail (2)`, with the prefix `gmail-2`.
 
 When a `tools/call` request arrives, the gateway strips the prefix to identify the target server and original tool name. This namespacing is transparent to upstream servers — they receive calls with their original tool names.
 

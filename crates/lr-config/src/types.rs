@@ -9,6 +9,12 @@ pub(crate) const CONFIG_VERSION: u32 = 35;
 /// Keyring service name for provider API keys
 pub const PROVIDER_KEYRING_SERVICE: &str = "LocalRouter-Providers";
 
+/// Account of [`PROVIDER_KEYRING_SERVICE`] that holds a provider's custom HTTP
+/// headers.
+pub fn provider_headers_account(provider_name: &str) -> String {
+    format!("{provider_name}:custom_headers")
+}
+
 /// Keyring service name for MCP server secrets
 pub const MCP_KEYRING_SERVICE: &str = "LocalRouter-McpServers";
 
@@ -75,6 +81,59 @@ pub fn unique_memory_folder(name: &str, existing: &[String]) -> String {
         }
         n += 1;
     }
+}
+
+/// The prefix the gateway gives an MCP server's tools, from the server's name.
+///
+/// - "My MCP Server" → "my-mcp-server"
+/// - "GitHub  API" → "github-api"
+///
+/// Only ASCII letters and digits count: LLM APIs take no others in tool names.
+pub fn mcp_server_slug(name: &str) -> String {
+    let mut slug = String::with_capacity(name.len());
+    let mut last_was_separator = true; // avoid leading dash
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_was_separator = false;
+        } else if !last_was_separator {
+            slug.push('-');
+            last_was_separator = true;
+        }
+    }
+    // trim trailing dash
+    if slug.ends_with('-') {
+        slug.pop();
+    }
+    slug
+}
+
+/// `name`, or `name` with a number if its [`mcp_server_slug`] is empty or that
+/// of one of `others`: servers with the same slug would offer their tools
+/// under the same names, and only one of them would get the calls.
+pub fn unique_mcp_server_name<'a>(name: &str, others: impl IntoIterator<Item = &'a str>) -> String {
+    let taken: Vec<String> = others.into_iter().map(mcp_server_slug).collect();
+    let is_free = |name: &String| {
+        let slug = mcp_server_slug(name);
+        !slug.is_empty() && !taken.contains(&slug)
+    };
+    let name = name.trim().to_string();
+    if is_free(&name) {
+        return name;
+    }
+    let nothing_left = mcp_server_slug(&name).is_empty();
+    let numbered = |n: usize| {
+        if nothing_left {
+            format!("{name} (mcp-{n})").trim_start().to_string()
+        } else {
+            format!("{name} ({n})")
+        }
+    };
+    let first = if nothing_left { 1 } else { 2 };
+    (first..)
+        .map(numbered)
+        .find(is_free)
+        .expect("some number is free")
 }
 
 /// Time window for rate limits
@@ -2215,15 +2274,38 @@ impl ModelPermissions {
             .unwrap_or(self.global.clone())
     }
 
+    /// The entry for a model, under whichever spelling the client uses.
+    ///
+    /// Providers accept a model id in any letter case, and Ollama also
+    /// without its `:latest` tag. The entry with the exact spelling counts
+    /// first; of several other spellings, the most restrictive one.
+    pub fn model_entry(&self, provider_name: &str, model_id: &str) -> Option<PermissionState> {
+        fn untagged(id: &str) -> &str {
+            const LATEST: &str = ":latest";
+            match id.len().checked_sub(LATEST.len()) {
+                Some(end) if id.is_char_boundary(end) && id[end..].eq_ignore_ascii_case(LATEST) => {
+                    &id[..end]
+                }
+                _ => id,
+            }
+        }
+        let model_key = format!("{}__{}", provider_name, model_id);
+        if let Some(state) = self.models.get(&model_key) {
+            return Some(state.clone());
+        }
+        self.models
+            .iter()
+            .filter(|(key, _)| untagged(key).eq_ignore_ascii_case(untagged(&model_key)))
+            .map(|(_, state)| state.clone())
+            .reduce(|a, b| a.min(&b))
+    }
+
     /// Resolve the effective permission for a model
     ///
     /// Resolution order: model -> provider -> global
     pub fn resolve_model(&self, provider_name: &str, model_id: &str) -> PermissionState {
-        let model_key = format!("{}__{}", provider_name, model_id);
-        if let Some(state) = self.models.get(&model_key) {
-            return state.clone();
-        }
-        self.resolve_provider(provider_name)
+        self.model_entry(provider_name, model_id)
+            .unwrap_or_else(|| self.resolve_provider(provider_name))
     }
 
     /// Check if a provider has any enabled permissions (provider-level or model-level)
@@ -2396,7 +2478,8 @@ pub enum CodingAgentApprovalMode {
     Allow,
     /// Show approval popup in LocalRouter UI
     Ask,
-    /// Forward via MCP elicitation to the client (falls back to Ask if unsupported)
+    /// Forward via MCP elicitation to the client. Not available for the tools
+    /// of a session, which runs on after the client's call: those use Ask.
     #[default]
     Elicitation,
 }
@@ -3731,6 +3814,10 @@ pub struct ClientReverseProxy {
     /// own `base_url` pointing at the new upstream.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_instance: Option<String>,
+    /// The user stopped the listener or undid the wrapping: it stays off,
+    /// also after a restart, until they start or wrap again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
 }
 
 fn default_reverse_listen_host() -> String {
@@ -4683,7 +4770,7 @@ pub struct ProviderConfig {
     /// **OpenAI:**
     /// ```yaml
     /// provider_config:
-    ///   endpoint: "https://api.openai.com/v1"  # Custom endpoint
+    ///   base_url: "https://api.openai.com/v1"  # Custom endpoint
     ///   organization: "org-xyz"                 # Organization ID
     ///   timeout_seconds: 30                     # Request timeout
     /// ```
@@ -4691,7 +4778,7 @@ pub struct ProviderConfig {
     /// **Anthropic:**
     /// ```yaml
     /// provider_config:
-    ///   endpoint: "https://api.anthropic.com/v1"
+    ///   base_url: "https://api.anthropic.com/v1"
     ///   version: "2023-06-01"                   # API version
     /// ```
     ///

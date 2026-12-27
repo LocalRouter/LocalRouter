@@ -923,6 +923,7 @@ mod tests {
             listen_port,
             upstream_url: format!("http://127.0.0.1:{}", listen_port + 1),
             provider_instance: Some("Ollama".to_string()),
+            paused: false,
         });
         c
     }

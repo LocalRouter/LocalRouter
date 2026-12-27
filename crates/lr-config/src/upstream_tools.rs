@@ -20,7 +20,8 @@ impl UpstreamToolsPolicy {
                 || !model.contains('/')
                 || model.starts_with('/')
                 || model.ends_with('/')
-                || model.chars().any(char::is_whitespace)
+                || model.trim() != model
+                || model.chars().any(char::is_control)
         }) {
             return Err(
                 "Default search model must be a qualified provider/model up to 512 bytes".into(),
@@ -48,6 +49,18 @@ mod tests {
         ).unwrap();
         assert_eq!(legacy.max_tool_calls, Some(8));
         assert_eq!(legacy.default_search_model.as_deref(), Some("gw/search"));
+        for (model, valid) in [
+            ("Clone of gw/search", true),
+            ("search", false),
+            (" gw/search", false),
+            ("gw/sea\nrch", false),
+        ] {
+            let policy = UpstreamToolsPolicy {
+                default_search_model: Some(model.into()),
+                ..Default::default()
+            };
+            assert_eq!(policy.validate().is_ok(), valid, "{model:?}");
+        }
         for count in [0, 31, u32::MAX] {
             assert!(UpstreamToolsPolicy {
                 max_tool_calls: Some(count),

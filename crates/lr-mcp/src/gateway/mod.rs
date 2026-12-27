@@ -14,7 +14,9 @@ mod gateway;
 mod gateway_prompts;
 mod gateway_resources;
 mod gateway_tools;
+mod listen_subscriptions;
 mod merger;
+mod pending_guard;
 pub mod push_relay;
 mod resource_routing;
 pub mod router;
@@ -38,6 +40,7 @@ mod tests;
 // Re-export public API
 pub use gateway::{ActiveSessionInfo, CatalogSourceEntry, McpGateway};
 pub use gateway_tools::FirewallDecisionResult;
+pub use listen_subscriptions::ListenSubscriptions;
 pub use merger::{
     build_gateway_instructions, build_preview_instructions_context, build_preview_mock_realistic,
     build_preview_mock_tool_catalog, compress_tool_definition, compute_catalog_compression_plan,

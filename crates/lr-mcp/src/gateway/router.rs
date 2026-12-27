@@ -179,6 +179,7 @@ pub async fn broadcast_request(
 fn is_retryable(error: &AppError) -> bool {
     match error {
         // Network errors are typically retryable
+        AppError::McpRequestTimeout(_) => true,
         AppError::Mcp(msg) if msg.contains("timeout") => true,
         AppError::Mcp(msg) if msg.contains("connection") => true,
 

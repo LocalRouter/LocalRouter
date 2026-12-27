@@ -52,9 +52,11 @@ pub fn plugin_file_path() -> PathBuf {
 
 /// One-off terminal command to launch opencode through the inspection proxy.
 pub fn proxy_oneoff_command(proxy_url: &str, ca_cert_path: &str) -> String {
-    format!(
-        "HTTPS_PROXY={proxy_url} NO_PROXY={PROXY_NO_PROXY} {PROXY_CA_ENV_VAR}={ca_cert_path} opencode"
-    )
+    let (url, ca) = (
+        super::shell_word(proxy_url),
+        super::shell_word(ca_cert_path),
+    );
+    format!("HTTPS_PROXY={url} NO_PROXY={PROXY_NO_PROXY} {PROXY_CA_ENV_VAR}={ca} opencode")
 }
 
 /// Body of the auto-loaded plugin. This file is entirely LocalRouter-owned and

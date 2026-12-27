@@ -2,7 +2,7 @@ import { useState, useCallback } from "react"
 import { Bug, ExternalLink, Check, Camera, FileCode } from "lucide-react"
 import { toPng } from "html-to-image"
 import { invoke } from "@tauri-apps/api/core"
-import { open } from "@tauri-apps/plugin-shell"
+import { openLink } from "@/lib/open-link"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/Button"
 import {
@@ -13,26 +13,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { Separator } from "@/components/ui/separator"
-
-const SENSITIVE_KEY_PATTERN =
-  /api_key|^secret$|client_secret|^token$|^password$|^key$|auth_header|credential|private_key/i
-
-function sanitizeConfig(obj: unknown): unknown {
-  if (obj === null || obj === undefined) return obj
-  if (Array.isArray(obj)) return obj.map(sanitizeConfig)
-  if (typeof obj === "object") {
-    const result: Record<string, unknown> = {}
-    for (const [key, value] of Object.entries(obj as Record<string, unknown>)) {
-      if (SENSITIVE_KEY_PATTERN.test(key)) {
-        result[key] = "[REDACTED]"
-      } else {
-        result[key] = sanitizeConfig(value)
-      }
-    }
-    return result
-  }
-  return obj
-}
+import { sanitizeConfig } from "@/utils/sanitize-config"
 
 export function BugReportDialog() {
   const [dialogOpen, setDialogOpen] = useState(false)
@@ -59,7 +40,7 @@ export function BugReportDialog() {
   }, [])
 
   const handleOpenIssue = useCallback(async () => {
-    await open("https://github.com/LocalRouter/LocalRouter/issues/new")
+    await openLink("https://github.com/LocalRouter/LocalRouter/issues/new")
   }, [])
 
   const handleCopyScreenshot = useCallback(async () => {

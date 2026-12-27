@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from "react"
 import { invoke } from "@tauri-apps/api/core"
+import { usePendingSave } from "@/hooks/use-pending-save"
 import { toast } from "sonner"
 import { Monitor, BarChart3, ArrowUp, ArrowDown, X } from "lucide-react"
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/Card"
@@ -243,7 +244,14 @@ function TrayStatsCard({ graphEnabled, refreshRateSecs }: { graphEnabled: boolea
   const [usage, setUsage] = useState<UsageSnapshot | null>(null)
   const { models } = useIncrementalModels({ refreshOnMount: false })
   const loaded = useRef(false)
-  const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const saves = usePendingSave<TrayStatsConfig>(400, async (_, config) => {
+    try {
+      await invoke("update_tray_stats_config", { config } satisfies UpdateTrayStatsConfigParams)
+    } catch (error: any) {
+      console.error("Failed to save tray stats settings:", error)
+      toast.error(`Failed to save: ${error.message || error}`)
+    }
+  })
 
   useEffect(() => {
     ;(async () => {
@@ -325,19 +333,8 @@ function TrayStatsCard({ graphEnabled, refreshRateSecs }: { graphEnabled: boolea
   // Debounced auto-save (label typing would otherwise save every keystroke)
   useEffect(() => {
     if (!loaded.current || !config) return
-    if (saveTimer.current) clearTimeout(saveTimer.current)
-    saveTimer.current = setTimeout(async () => {
-      try {
-        await invoke("update_tray_stats_config", { config } satisfies UpdateTrayStatsConfigParams)
-      } catch (error: any) {
-        console.error("Failed to save tray stats settings:", error)
-        toast.error(`Failed to save: ${error.message || error}`)
-      }
-    }, 400)
-    return () => {
-      if (saveTimer.current) clearTimeout(saveTimer.current)
-    }
-  }, [config])
+    saves.add("tray", config)
+  }, [config, saves])
 
   if (!config || !platform) return null
 

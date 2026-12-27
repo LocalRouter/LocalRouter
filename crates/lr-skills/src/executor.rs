@@ -149,7 +149,9 @@ impl ScriptExecutor {
         let temp_base = std::env::temp_dir().join("localrouter-skills");
         let _ = std::fs::create_dir_all(&temp_base);
 
-        let child = Command::new(&cmd)
+        let mut command = Command::new(&cmd);
+        lr_utils::sandbox::use_host_environment(command.as_std_mut());
+        let child = command
             .args(&args)
             .current_dir(skill_dir)
             .stdout(Stdio::piped())

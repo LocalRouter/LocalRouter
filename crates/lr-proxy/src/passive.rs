@@ -255,8 +255,9 @@ impl PassiveInterceptor {
                 && (resp_meta.input_tokens.is_some() || resp_meta.output_tokens.is_some()));
         // A duplicate hop was counted by the first hop; recording it again
         // would double every tier. A request LocalRouter refused itself never
-        // reached the upstream: it is no request against any limit.
-        let counted = !ex.is_duplicate_hop() && !ex.refused_locally;
+        // reached the upstream: it is no request against any limit. Neither
+        // is a token count, which generates nothing.
+        let counted = !ex.is_duplicate_hop() && !ex.refused_locally && !format.is_token_count();
 
         let metrics = self.metrics.as_ref().filter(|_| counted);
         // The strategy the request was admitted under (its reservation's),
@@ -891,7 +892,7 @@ fn duplicate_label(ex: &ObservedExchange) -> Option<Vec<String>> {
 /// Monitor protocol marker for a wire format.
 fn protocol_for(format: WireFormat) -> LlmProtocol {
     match format {
-        WireFormat::AnthropicMessages => LlmProtocol::Anthropic,
+        WireFormat::AnthropicMessages | WireFormat::AnthropicCountTokens => LlmProtocol::Anthropic,
         WireFormat::OpenAiChat
         | WireFormat::OpenAiResponses
         | WireFormat::CodexSearch
@@ -907,7 +908,9 @@ fn protocol_for(format: WireFormat) -> LlmProtocol {
 /// The API a recognized wire format belongs to.
 fn api_for(format: WireFormat) -> LlmApi {
     match format {
-        WireFormat::AnthropicMessages => LlmApi::AnthropicMessages,
+        WireFormat::AnthropicMessages | WireFormat::AnthropicCountTokens => {
+            LlmApi::AnthropicMessages
+        }
         WireFormat::OpenAiChat => LlmApi::ChatCompletions,
         WireFormat::OpenAiResponses => LlmApi::Responses,
         WireFormat::CodexSearch => LlmApi::Search,
@@ -1987,6 +1990,17 @@ mod admission_tests {
                 cost_usd: 1.0
             }]
         );
+        assert!(!ex.admission.is_held());
+    }
+
+    #[test]
+    fn token_counts_are_neither_usage_nor_requests() {
+        let f = fixture();
+        let ex = f.exchange("/v1/messages/count_tokens", json!({"input_tokens": 2095}));
+        let id = f.recorder.emit_pending(&ex).unwrap();
+        f.recorder.complete(&id, &ex);
+        assert_eq!(f.strategy_usage(), (0, 0, 0.0));
+        assert!(f.settled().iter().all(|usage| !usage.billed));
         assert!(!ex.admission.is_held());
     }
 

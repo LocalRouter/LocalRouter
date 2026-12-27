@@ -16,6 +16,10 @@ use crate::{anthropic, ollama, openai, systemone};
 pub enum WireFormat {
     /// Anthropic Messages (`POST /v1/messages`) — Claude Code, Claude SDKs.
     AnthropicMessages,
+    /// Token count of a Messages request (`POST /v1/messages/count_tokens`):
+    /// the content of the conversation, answered with a number. Plain JSON,
+    /// free of charge and no request against any usage limit.
+    AnthropicCountTokens,
     /// OpenAI Chat Completions (`POST .../chat/completions`).
     OpenAiChat,
     /// OpenAI Responses API (`POST .../responses`) — Codex CLI.
@@ -32,6 +36,14 @@ pub enum WireFormat {
     /// or Laya / Kev behind the reverse proxy. Plain JSON, never streamed.
     SystemOne,
     Decisions,
+}
+
+impl WireFormat {
+    /// The call generates nothing and is not billed: it counts toward no
+    /// metric, usage ledger or rate limit.
+    pub fn is_token_count(self) -> bool {
+        self == Self::AnthropicCountTokens
+    }
 }
 
 /// Request-side metadata extracted from an intercepted LLM request body.
@@ -73,6 +85,8 @@ pub fn detect(path: &str) -> Option<WireFormat> {
         Some(WireFormat::Images)
     } else if anthropic::is_messages_path(path) {
         Some(WireFormat::AnthropicMessages)
+    } else if anthropic::is_count_tokens_path(path) {
+        Some(WireFormat::AnthropicCountTokens)
     } else if path.ends_with("/completions") {
         Some(WireFormat::OpenAiChat)
     } else if path.ends_with("/responses")
@@ -225,6 +239,7 @@ pub fn is_terminal_event(format: WireFormat, event: &Value) -> bool {
         // connection end instead. Neither does Ollama's native API — the
         // reverse proxy sees plain HTTP request/response pairs.
         WireFormat::OpenAiChat
+        | WireFormat::AnthropicCountTokens
         | WireFormat::CodexSearch
         | WireFormat::Images
         | WireFormat::Ollama(_)
@@ -255,7 +270,9 @@ pub fn terminal_status(_format: WireFormat, event: &Value) -> u16 {
 /// Extract request metadata from a parsed request body.
 pub fn parse_request(format: WireFormat, body: &Value) -> RequestMeta {
     match format {
-        WireFormat::AnthropicMessages => anthropic::parse_request(body),
+        WireFormat::AnthropicMessages | WireFormat::AnthropicCountTokens => {
+            anthropic::parse_request(body)
+        }
         WireFormat::OpenAiChat => openai::parse_chat_request(body),
         WireFormat::OpenAiResponses => openai::parse_responses_request(body),
         WireFormat::CodexSearch => crate::codex_search::parse_request(body),
@@ -303,6 +320,8 @@ pub fn request_meta_from_sniffed(
 pub fn parse_response(format: WireFormat, body: &Value) -> ResponseMeta {
     match format {
         WireFormat::AnthropicMessages => anthropic::parse_response(body),
+        // The answer is a count of the request, not tokens that were used.
+        WireFormat::AnthropicCountTokens => ResponseMeta::default(),
         WireFormat::OpenAiChat => openai::parse_chat_response(body),
         WireFormat::OpenAiResponses => openai::parse_responses_response(body),
         WireFormat::CodexSearch => crate::codex_search::parse_response(body),
@@ -322,6 +341,10 @@ pub fn reconstruct_sse(format: WireFormat, raw: &str) -> (ResponseMeta, Value) {
         // Ollama never sends SSE on its native API; treat a mislabeled stream
         // as NDJSON rather than losing the exchange.
         WireFormat::Ollama(endpoint) => ollama::reconstruct_ndjson(endpoint, raw),
+        WireFormat::AnthropicCountTokens => (
+            ResponseMeta::default(),
+            serde_json::from_str(raw.trim()).unwrap_or(Value::Null),
+        ),
         // System One never streams; if a body was captured as a stream, parse
         // it as the single JSON object it is.
         WireFormat::Decisions => match serde_json::from_str::<Value>(raw.trim()) {
@@ -364,6 +387,13 @@ mod tests {
             detect("/v1/messages?beta=true"),
             Some(WireFormat::AnthropicMessages)
         );
+        for path in [
+            "/v1/messages/count_tokens",
+            "/v1/messages/count_tokens?beta=true",
+        ] {
+            assert_eq!(detect(path), Some(WireFormat::AnthropicCountTokens));
+        }
+        assert_eq!(detect("/v1/messages/batches"), None);
         assert_eq!(detect("/v1/chat/completions"), Some(WireFormat::OpenAiChat));
         assert_eq!(detect("/v1/responses"), Some(WireFormat::OpenAiResponses));
         // Codex's ChatGPT-subscription backend.

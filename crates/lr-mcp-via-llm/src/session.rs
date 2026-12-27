@@ -24,14 +24,16 @@ pub struct PendingMixedExecution {
     pub client_tool_call_ids: Vec<String>,
     /// Messages as they were before the mixed tool call (for history reconstruction)
     pub messages_before_mixed: Vec<ChatMessage>,
-    /// When the mixed execution started
-    pub started_at: Instant,
+    /// When the turn stopped for the client's tools
+    pub waiting_since: Instant,
     /// What the tool loop did before it stopped for the client's tools
     /// (iterations, tokens, gateway tools), so the resumed loop reports the
     /// whole turn.
     pub prior: PriorTurnTotals,
     /// `McpViaLlmSession::id` of the session that created this pending execution
     pub session_id: String,
+    /// `McpViaLlmSession::client_message_hashes` of the request that stopped
+    pub client_message_hashes: Vec<u64>,
 }
 
 /// Totals of a tool loop carried across a mixed tool call: the loop stops
@@ -191,9 +193,10 @@ impl PendingMixedExecution {
             mcp_handles,
             client_tool_call_ids: stored.client_tool_call_ids,
             messages_before_mixed: stored.messages_before_mixed,
-            started_at: Instant::now(),
+            waiting_since: Instant::now(),
             prior: stored.prior,
             session_id,
+            client_message_hashes: Vec::new(),
         }
     }
 }
@@ -213,6 +216,11 @@ pub struct SessionHistory {
     /// assistant message is the last message), not with one still running,
     /// failed, or stopped for a mixed tool call.
     pub finished: bool,
+    /// While the turn is not finished: the hash of the last message of the
+    /// client's request. The messages after it are ones the client never saw,
+    /// so when the turn fails and the client sends the request again, this
+    /// message is the anchor.
+    pub request_anchor: Option<u64>,
 }
 
 impl SessionHistory {
@@ -221,6 +229,7 @@ impl SessionHistory {
             full_messages: Vec::new(),
             reply_text: None,
             finished: false,
+            request_anchor: None,
         }
     }
 
@@ -229,6 +238,14 @@ impl SessionHistory {
         self.full_messages = messages;
         self.reply_text = None;
         self.finished = false;
+        self.request_anchor = None;
+    }
+
+    /// Record the messages of a turn that is still running, for a request
+    /// whose last message has the hash `request_anchor`.
+    pub fn set_running_turn(&mut self, messages: Vec<ChatMessage>, request_anchor: Option<u64>) {
+        self.set_messages(messages);
+        self.request_anchor = request_anchor;
     }
 
     /// Record a finished turn: its history, its final assistant message,
@@ -244,6 +261,21 @@ impl SessionHistory {
         self.full_messages.push(final_message);
         self.reply_text = reply_text;
         self.finished = true;
+        self.request_anchor = None;
+    }
+
+    /// The hash of the last message of the client's conversation that this
+    /// history covers.
+    fn anchor_hash(&self) -> Option<u64> {
+        self.request_anchor.or_else(|| {
+            let last = self.full_messages.last()?;
+            Some(match &self.reply_text {
+                Some(text) => {
+                    compute_message_hash(&last.role, &ChatMessageContent::Text(text.clone()))
+                }
+                None => compute_message_hash(&last.role, &last.content),
+            })
+        })
     }
 }
 
@@ -295,6 +327,9 @@ pub struct McpViaLlmSession {
     /// once the turn succeeded. `None` for chat completions sessions and
     /// for keyed sessions whose turn has not finished (or failed).
     pub explicit_key: Option<String>,
+    /// Created to list the tools for an approval popup. The first turn that
+    /// needs a new session takes it over, with the servers it started.
+    pub preview: bool,
     /// Created for a keyed (Responses API) turn. Keyed sessions are found
     /// only by `explicit_key`, never by message hashes.
     pub keyed: bool,
@@ -330,6 +365,7 @@ impl McpViaLlmSession {
             memory_folder: None,
             client_message_hashes: Vec::new(),
             explicit_key,
+            preview: false,
             keyed: false,
             instructions_head: None,
         }
@@ -351,19 +387,33 @@ impl McpViaLlmSession {
                 full_messages: self.history.full_messages.clone(),
                 reply_text: self.history.reply_text.clone(),
                 finished: self.history.finished,
+                request_anchor: self.history.request_anchor,
             },
             last_activity: Instant::now(),
             transcript_path: self.transcript_path.clone(),
             memory_folder: self.memory_folder.clone(),
             client_message_hashes: self.client_message_hashes.clone(),
             explicit_key: None,
+            preview: false,
             keyed: self.keyed,
             instructions_head: self.instructions_head.clone(),
         }
     }
 
+    /// Id and request hashes for an execution that stops in this session.
+    pub fn pending_origin(&self) -> (String, Vec<u64>) {
+        (self.id.clone(), self.client_message_hashes.clone())
+    }
+
     pub fn touch(&mut self) {
         self.last_activity = Instant::now();
+    }
+
+    /// Where the memory of this conversation is recorded: the transcript file
+    /// and the memory folder. `None` when memory is off.
+    pub fn transcript_target(&self) -> Option<(PathBuf, String)> {
+        let folder = self.memory_folder.as_ref().unwrap_or(&self.client_id);
+        Some((self.transcript_path.clone()?, folder.clone()))
     }
 
     pub fn is_expired(&self, ttl: std::time::Duration) -> bool {
@@ -452,39 +502,21 @@ pub fn score_session_match(stored: &[u64], incoming: &[u64]) -> f64 {
 /// messages contain only the "visible" subset plus new messages for this turn.
 ///
 /// Algorithm:
-/// 1. Find the anchor: hash the last message in full_messages (the final assistant
-///    response returned to the client) and find it in incoming
+/// 1. Find the anchor in incoming: the last message in full_messages (the final
+///    assistant response returned to the client), or for a turn that did not
+///    finish, the last message of its request
 /// 2. Take full_messages (which includes hidden MCP interactions)
 /// 3. Append new messages from incoming after the anchor
 /// 4. Strip previously-injected server instructions (they'll be re-injected fresh)
 /// 5. Use the client's current system message (in case it changed)
-#[cfg(test)]
 pub fn reconstruct_history(
-    full_messages: &[ChatMessage],
+    history: &SessionHistory,
     incoming: &[ChatMessage],
     gateway_instructions: Option<&str>,
 ) -> Vec<ChatMessage> {
-    reconstruct_history_with_reply(full_messages, None, incoming, gateway_instructions)
-}
-
-/// [`reconstruct_history`] for a history whose final assistant message
-/// reached the client as `reply_text` (see `SessionHistory::reply_text`).
-pub fn reconstruct_history_with_reply(
-    full_messages: &[ChatMessage],
-    reply_text: Option<&str>,
-    incoming: &[ChatMessage],
-    gateway_instructions: Option<&str>,
-) -> Vec<ChatMessage> {
-    if full_messages.is_empty() {
+    let full_messages = &history.full_messages;
+    let Some(anchor_hash) = history.anchor_hash() else {
         return incoming.to_vec();
-    }
-
-    // Hash the last message in full_messages (the anchor — typically the final
-    // assistant response that was returned to the client), as the client saw it
-    let anchor = full_messages.last().unwrap();
-    let anchor_hash = match reply_text {
-        Some(text) => compute_message_hash(&anchor.role, &ChatMessageContent::Text(text.into())),
-        None => compute_message_hash(&anchor.role, &anchor.content),
     };
 
     // Find anchor in incoming (search from end for robustness)
@@ -539,36 +571,37 @@ pub fn reconstruct_history_with_reply(
 
 /// Keyed (Responses API) variant of [`reconstruct_history`].
 ///
-/// `full_messages` is the history of exactly the response the turn
-/// continues from. `instructions` apply to one request only: the stored
-/// turn's instructions (`stored_instructions`, its leading system message)
-/// are dropped, and this turn's own (`incoming[0]` when
-/// `leading_instructions`) lead the result. Other system messages of the
-/// conversation are kept as they are.
+/// `history` is that of exactly the response the turn continues from.
+/// `instructions` apply to one request only: the stored turn's instructions
+/// (`stored_instructions`, its leading system message) are dropped, and this
+/// turn's own (`incoming[0]` when `leading_instructions`) lead the result.
+/// Other system messages of the conversation are kept as they are.
 pub fn reconstruct_keyed_history(
-    full_messages: &[ChatMessage],
+    history: &SessionHistory,
     incoming: &[ChatMessage],
     gateway_instructions: Option<&str>,
     stored_instructions: Option<&str>,
     leading_instructions: bool,
 ) -> Vec<ChatMessage> {
-    let mut history: &[ChatMessage] = full_messages;
-    if let (Some(stored), Some(first)) = (stored_instructions, history.first()) {
+    let mut messages: &[ChatMessage] = &history.full_messages;
+    if let (Some(stored), Some(first)) = (stored_instructions, messages.first()) {
         if first.role == "system" && first.content.as_text() == stored {
-            history = &history[1..];
+            messages = &messages[1..];
         }
     }
-    let history: Vec<ChatMessage> = history
+    let messages: Vec<ChatMessage> = messages
         .iter()
         .filter(|m| {
             !(m.role == "system" && gateway_instructions.is_some_and(|g| m.content.as_text() == g))
         })
         .cloned()
         .collect();
-    let Some(anchor) = history.last() else {
+    let Some(anchor) = messages.last() else {
         return incoming.to_vec();
     };
-    let anchor_hash = compute_message_hash(&anchor.role, &anchor.content);
+    let anchor_hash = history
+        .request_anchor
+        .unwrap_or_else(|| compute_message_hash(&anchor.role, &anchor.content));
     let Some(pos) = incoming
         .iter()
         .rposition(|m| compute_message_hash(&m.role, &m.content) == anchor_hash)
@@ -578,13 +611,13 @@ pub fn reconstruct_keyed_history(
         );
         return incoming.to_vec();
     };
-    let mut result = Vec::with_capacity(history.len() + incoming.len() - pos);
+    let mut result = Vec::with_capacity(messages.len() + incoming.len() - pos);
     if leading_instructions {
         if let Some(current) = incoming.first().filter(|m| m.role == "system") {
             result.push(current.clone());
         }
     }
-    result.extend(history);
+    result.extend(messages);
     result.extend_from_slice(&incoming[pos + 1..]);
     result
 }
@@ -637,12 +670,13 @@ mod persistence_tests {
                 msg("system", "Another system message"),
                 msg("user", "Do it"),
             ],
-            started_at: Instant::now(),
+            waiting_since: Instant::now(),
             prior: PriorTurnTotals {
                 iterations: 2,
                 ..Default::default()
             },
             session_id: "s".into(),
+            client_message_hashes: Vec::new(),
         }
     }
 

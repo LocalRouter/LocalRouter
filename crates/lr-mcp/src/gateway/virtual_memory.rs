@@ -8,7 +8,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{Datelike, Utc};
 use serde_json::Value;
 
 use super::gateway_tools::FirewallDecisionResult;
@@ -180,7 +180,8 @@ impl VirtualMcpServer for MemoryVirtualServer {
         _session_approved: bool,
         _session_denied: bool,
     ) -> VirtualFirewallResult {
-        // Memory tools are always allowed when enabled — no firewall popup
+        // Memory tools are always allowed when enabled — no firewall popup.
+        // `handle_tool_call` refuses them while memory is off.
         VirtualFirewallResult::Handled(FirewallDecisionResult::Proceed)
     }
 
@@ -189,15 +190,19 @@ impl VirtualMcpServer for MemoryVirtualServer {
         state: Box<dyn VirtualSessionState>,
         tool_name: &str,
         arguments: Value,
-        client_id: &str,
+        _client_id: &str,
         _client_name: &str,
     ) -> VirtualToolCallResult {
-        // Resolve memory folder from session state
-        let memory_folder = state
-            .as_any()
-            .downcast_ref::<MemorySessionState>()
-            .map(|s| s.memory_folder.as_str())
-            .unwrap_or(client_id);
+        // The tools are listed only while memory is on, but a client can call
+        // them by name at any time
+        let memory_folder = match state.as_any().downcast_ref::<MemorySessionState>() {
+            Some(state) if state.enabled => state.memory_folder.as_str(),
+            _ => {
+                return VirtualToolCallResult::ToolError(
+                    "Memory is not enabled for this client".to_string(),
+                );
+            }
+        };
 
         // Ensure client directory exists
         if let Err(e) = self.memory_service.ensure_client_dir(memory_folder) {
@@ -266,6 +271,7 @@ impl VirtualMcpServer for MemoryVirtualServer {
     ) {
         if let Some(state) = state.as_any_mut().downcast_mut::<MemorySessionState>() {
             state.enabled = client.memory_enabled.unwrap_or(false);
+            state.memory_folder = client.memory_folder_name().to_string();
             let config = self.memory_service.config();
             state.search_tool_name = config.recall_tool_name.clone();
             state.read_tool_name = derive_read_tool_name(&state.search_tool_name);
@@ -513,23 +519,24 @@ fn resolve_time(input: &str) -> Result<String, String> {
 }
 
 /// Parse a relative offset like "2d", "6h", "30m", "1w" into an absolute UTC datetime string.
+/// `None` when it is not one, or when it lies outside the range of dates.
 fn parse_relative_offset(s: &str) -> Option<String> {
-    if s.len() < 2 {
-        return None;
-    }
-
-    let (num_str, unit) = s.split_at(s.len() - 1);
-    let num: i64 = num_str.parse().ok()?;
+    let (unit_at, unit) = s.char_indices().next_back()?;
+    let num: i64 = s[..unit_at].parse().ok().filter(|num| *num >= 0)?;
 
     let duration = match unit {
-        "m" => chrono::TimeDelta::minutes(num),
-        "h" => chrono::TimeDelta::hours(num),
-        "d" => chrono::TimeDelta::days(num),
-        "w" => chrono::TimeDelta::weeks(num),
+        'm' => chrono::TimeDelta::try_minutes(num)?,
+        'h' => chrono::TimeDelta::try_hours(num)?,
+        'd' => chrono::TimeDelta::try_days(num)?,
+        'w' => chrono::TimeDelta::try_weeks(num)?,
         _ => return None,
     };
 
-    let resolved = Utc::now() - duration;
+    let resolved = Utc::now().checked_sub_signed(duration)?;
+    // Times are compared as text, which needs a year of four digits
+    if resolved.year() < 0 {
+        return None;
+    }
     Some(resolved.format("%Y-%m-%d %H:%M:%S").to_string())
 }
 
@@ -597,6 +604,77 @@ mod tests {
         assert!(resolve_time("invalid").is_err());
         assert!(resolve_time("").is_err());
         assert!(resolve_time("abc123").is_err());
+    }
+
+    #[test]
+    fn times_out_of_range_or_with_other_characters_are_invalid() {
+        for input in [
+            "2日",
+            "2026年3月20日",
+            "日",
+            "99999999999999w",
+            "9223372036854775807m",
+            "-9223372036854775808m",
+            "99999999d",
+            "3000000d",
+            "-999999999d",
+            "-1d",
+        ] {
+            let error = resolve_time(input).unwrap_err();
+            assert!(error.contains("Invalid time format"), "{input}: {error}");
+        }
+    }
+
+    fn memory_server(root: &std::path::Path) -> MemoryVirtualServer {
+        MemoryVirtualServer::new(Arc::new(lr_memory::MemoryService::new(
+            lr_config::MemoryConfig::default(),
+            root.to_path_buf(),
+        )))
+    }
+
+    fn client(enabled: bool, folder: &str) -> lr_config::Client {
+        let mut client = lr_config::Client::new_with_strategy("c".to_string(), "s".to_string());
+        client.memory_enabled = Some(enabled);
+        client.memory_folder = Some(folder.to_string());
+        client
+    }
+
+    #[tokio::test]
+    async fn memory_tools_are_refused_while_memory_is_off() {
+        let root = tempfile::tempdir().unwrap();
+        let server = memory_server(root.path());
+        let call = |state: Box<dyn VirtualSessionState>, tool: &'static str| {
+            let server = &server;
+            async move {
+                server
+                    .handle_tool_call(
+                        state,
+                        tool,
+                        serde_json::json!({ "query": "notes", "label": "session/a" }),
+                        "c",
+                        "c",
+                    )
+                    .await
+            }
+        };
+
+        let mut state = server.create_session_state(&client(false, "first"));
+        for tool in [DEFAULT_SEARCH_TOOL, DEFAULT_READ_TOOL] {
+            assert!(matches!(
+                call(state.clone_box(), tool).await,
+                VirtualToolCallResult::ToolError(e) if e.contains("not enabled")
+            ));
+        }
+        assert!(!root.path().join("first").exists());
+
+        // Turned on with another folder, an open session uses that one
+        server.update_session_state(state.as_mut(), &client(true, "second"));
+        assert!(matches!(
+            call(state.clone_box(), DEFAULT_SEARCH_TOOL).await,
+            VirtualToolCallResult::Success(_)
+        ));
+        assert!(root.path().join("second").exists());
+        assert!(!root.path().join("first").exists());
     }
 
     #[test]

@@ -92,6 +92,8 @@ futures-util = { workspace = true }
 tokio-tungstenite = { workspace = true }
 keyring = { workspace = true }
 tokio-util = { workspace = true }
+# The parser Codex reads its .env file with.
+dotenvy = "0.15"
 
 # Local TLS provider for full proxy + installed-client lifecycle tests.
 zstd = "0.13"

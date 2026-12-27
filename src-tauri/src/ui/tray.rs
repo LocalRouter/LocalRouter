@@ -180,8 +180,16 @@ async fn menu(app: &AppHandle) -> Vec<TrayMenuEntry> {
     };
     let mut entries = if backend.is_available() {
         let args = json!({ "updateAvailable": update_available(app) });
-        match backend.call("get_tray_menu", args).await {
-            Ok(entries) => entries,
+        match backend
+            .call::<Vec<TrayMenuEntry>>("get_tray_menu", args)
+            .await
+        {
+            Ok(mut entries) => {
+                if !lr_utils::install_source::current().is_self_updatable() {
+                    only_announce_update(&mut entries);
+                }
+                entries
+            }
             Err(e) => {
                 debug!("No tray menu from the server: {e}");
                 offline_menu(Some(&backend))
@@ -227,6 +235,19 @@ fn item(id: &str, label: &str) -> TrayMenuEntry {
         label: label.into(),
         enabled: true,
         icon: None,
+    }
+}
+
+/// For an installation the updater must not replace, the entry leads to the
+/// Updates page, which says how to get the new version.
+fn only_announce_update(entries: &mut [TrayMenuEntry]) {
+    for entry in entries {
+        if let TrayMenuEntry::Item { id, label, .. } = entry {
+            if id == "update_and_restart" {
+                *id = "open_updates_tab".into();
+                *label = label.replace("Update and restart", "Update available");
+            }
+        }
     }
 }
 
@@ -664,5 +685,20 @@ mod tests {
         let mut empty = Vec::new();
         insert_before_quit(&mut empty, TrayMenuEntry::Separator);
         assert_eq!(empty.len(), 1);
+    }
+
+    #[test]
+    fn an_update_is_only_announced_where_the_updater_must_not_run() {
+        let mut entries = vec![
+            item("open_dashboard", "Open..."),
+            item("update_and_restart", "  Update and restart"),
+        ];
+        only_announce_update(&mut entries);
+        let TrayMenuEntry::Item { id, label, .. } = &entries[1] else {
+            panic!("not an item");
+        };
+        assert_eq!(id, "open_updates_tab");
+        assert_eq!(label, "  Update available");
+        assert!(matches!(&entries[0], TrayMenuEntry::Item { id, .. } if id == "open_dashboard"));
     }
 }

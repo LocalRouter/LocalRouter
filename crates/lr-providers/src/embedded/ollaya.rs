@@ -516,6 +516,9 @@ pub struct OllayaEmbeddedProvider {
     settings: OllayaSettings,
     supervisor: Arc<Supervisor>,
     clients: SystemOneClientCache,
+    /// For Ollaya's library on GitHub.
+    github: reqwest::Client,
+    /// For the engine: no proxy, so its traffic stays on this machine.
     http: reqwest::Client,
     pulls: Arc<Mutex<HashMap<String, Pull>>>,
     loaded: Arc<Mutex<LoadedCache>>,
@@ -531,6 +534,13 @@ pub struct OllayaEmbeddedProvider {
     extra_env: Vec<(String, String)>,
 }
 
+/// No overall timeout: pulls run for as long as the download takes.
+fn client() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(300))
+}
+
 impl OllayaEmbeddedProvider {
     pub fn new(instance: String, settings: OllayaSettings, supervisor: Arc<Supervisor>) -> Self {
         Self {
@@ -538,14 +548,12 @@ impl OllayaEmbeddedProvider {
             settings,
             supervisor,
             clients: SystemOneClientCache::default(),
-            // No overall timeout: pulls run for as long as the download takes.
             // GitHub's API refuses requests without a User-Agent.
-            http: reqwest::Client::builder()
+            github: client()
                 .user_agent(concat!("LocalRouter/", env!("CARGO_PKG_VERSION")))
-                .connect_timeout(Duration::from_secs(10))
-                .read_timeout(Duration::from_secs(300))
                 .build()
                 .unwrap_or_default(),
+            http: client().no_proxy().build().unwrap_or_default(),
             pulls: Arc::default(),
             loaded: Arc::default(),
             last_handle: Mutex::new(None),
@@ -608,7 +616,7 @@ impl OllayaEmbeddedProvider {
             self.registry.lock().refreshing = false;
             return;
         };
-        let http = self.http.clone();
+        let http = self.github.clone();
         let cache = self.registry.clone();
         let binary_path = self.settings.binary_path.clone();
         let fixed_tag = self.fixed_engine_tag.clone();
@@ -924,6 +932,9 @@ impl super::EmbeddedControl for OllayaEmbeddedProvider {
         else {
             return Vec::new();
         };
+        if p.state == EngineState::Starting {
+            return Vec::new(); // no model is loaded yet
+        }
         let state = |model: String| super::EmbeddedModelState {
             model,
             state: p.state,

@@ -8,6 +8,7 @@ import { LogicalSize } from "@tauri-apps/api/dpi"
 import { Button } from "@/components/ui/Button"
 import { APPROVAL_TYPES } from "@/constants/approval-types"
 import { ProvidersIcon } from "@/components/icons/category-icons"
+import { requestEnded } from "@/utils/elicitation"
 
 export function SamplingApproval() {
   const approvalWindow = useApprovalWindow()
@@ -15,6 +16,7 @@ export function SamplingApproval() {
   const [loading, setLoading] = useState(true)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [submitError, setSubmitError] = useState<string | null>(null)
   const [buttonsReady, setButtonsReady] = useState(false)
 
   useEffect(() => {
@@ -35,6 +37,7 @@ export function SamplingApproval() {
       } catch (err) {
         console.error("Failed to load sampling approval details:", err)
         setError(typeof err === "string" ? err : "Failed to load approval details")
+        await approvalWindow.present().catch(() => {})
       } finally {
         setLoading(false)
       }
@@ -69,6 +72,7 @@ export function SamplingApproval() {
   const handleAction = async (action: "allow" | "deny") => {
     if (!details) return
     setSubmitting(true)
+    setSubmitError(null)
     try {
       await invoke("submit_sampling_approval", {
         requestId: details.request_id,
@@ -77,7 +81,7 @@ export function SamplingApproval() {
       await approvalWindow.close()
     } catch (err) {
       console.error("Failed to submit sampling approval:", err)
-      setError(typeof err === "string" ? err : "Failed to submit response")
+      setSubmitError(typeof err === "string" ? err : "Failed to submit response")
       setSubmitting(false)
     }
   }
@@ -94,11 +98,13 @@ export function SamplingApproval() {
     return (
       <div className="flex flex-col h-full bg-background p-4">
         <p className="text-sm text-destructive text-center">{error || "Request not found"}</p>
+        <Button className="mt-4" onClick={() => void approvalWindow.close()}>Dismiss</Button>
       </div>
     )
   }
 
   const disabled = !buttonsReady || submitting
+  const ended = submitError !== null && requestEnded(submitError)
 
   return (
     <div className="flex flex-col h-full bg-background overflow-hidden">
@@ -113,6 +119,12 @@ export function SamplingApproval() {
             {APPROVAL_TYPES.sampling.description}
           </p>
         </div>
+
+        {submitError && (
+          <p role="alert" className="mb-2 max-h-24 flex-shrink-0 overflow-auto break-words text-xs text-destructive">
+            {ended ? "This request is no longer waiting for an answer." : submitError}
+          </p>
+        )}
 
         {/* Details Grid */}
         <div className="flex-1 overflow-auto">
@@ -134,11 +146,7 @@ export function SamplingApproval() {
           {details.system_prompt && (
             <div className="mt-2">
               <span className="text-[10px] font-semibold text-muted-foreground uppercase">System prompt</span>
-              <div className="text-xs mt-0.5 bg-muted/50 rounded p-2 max-h-16 overflow-auto font-mono">
-                {details.system_prompt.length > 200
-                  ? details.system_prompt.slice(0, 200) + "..."
-                  : details.system_prompt}
-              </div>
+              <SectionedText text={details.system_prompt} label="System prompt" className="mt-0.5 max-h-16 rounded bg-muted/50 p-2" />
             </div>
           )}
 
@@ -158,6 +166,9 @@ export function SamplingApproval() {
         </div>
 
         {/* Action Buttons */}
+        {ended ? (
+          <Button className="mt-3 h-10 flex-shrink-0" onClick={() => void approvalWindow.close()}>Dismiss</Button>
+        ) : (
         <div className="flex gap-2 pt-3 mt-auto flex-shrink-0">
           <Button
             variant="destructive"
@@ -175,6 +186,7 @@ export function SamplingApproval() {
             {APPROVAL_TYPES.sampling.actions.allow}
           </Button>
         </div>
+        )}
       </div>
     </div>
   )
