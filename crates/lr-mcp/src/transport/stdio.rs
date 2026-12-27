@@ -162,15 +162,13 @@ impl StdioTransport {
 
         // MCP servers (`npx`, `uvx`, …) live on the host. Inside a Flatpak
         // sandbox they are not on our filesystem at all, so this rewrites the
-        // invocation to proxy through `flatpak-spawn --host`. Outside a
-        // sandbox it is a pass-through.
+        // invocation to proxy through `flatpak-spawn --host`. From a Snap or
+        // AppImage they run without the package's libraries.
         let invocation = sandbox::host_invocation(&command, env, cwd.as_deref());
 
         // Spawn the child process
-        let mut cmd = Command::new(&invocation.program);
-        cmd.args(&invocation.leading_args)
-            .args(&args)
-            .envs(invocation.envs.clone())
+        let mut cmd = Command::from(invocation.command());
+        cmd.args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null()) // Discard stderr to prevent pipe buffer deadlock

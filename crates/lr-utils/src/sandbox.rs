@@ -11,14 +11,18 @@
 //!   in the manifest.
 //! - **Snap** is packaged with `confinement: classic` (the same precedent as
 //!   VS Code, another dev tool that must drive host toolchains). Classic snaps
-//!   run unconfined, so no rewriting is needed — detection exists only so the
-//!   updater can tell that the Snap Store owns this install.
+//!   run unconfined, so commands need no rewriting.
+//! - **Snap and AppImage** start LocalRouter with an environment that leads to
+//!   the libraries and data inside the package. LocalRouter's own helper
+//!   processes need it, but it breaks programs of the host, so those get it
+//!   without the package's entries ([`use_host_environment`]).
 //!
 //! Everything here is a pure function over injected inputs, with thin cached
 //! wrappers that read the real process environment. That keeps the precedence
 //! rules testable from macOS, where neither sandbox exists.
 
 use std::path::Path;
+use std::process::Command;
 use std::sync::OnceLock;
 
 /// Which application sandbox, if any, this process is confined by.
@@ -93,6 +97,88 @@ pub struct HostInvocation {
     /// `flatpak-spawn` process itself would configure the proxy rather than
     /// the host program.
     pub envs: Vec<(String, String)>,
+    /// Inherited environment variables the spawned process must not get.
+    pub removed_envs: Vec<String>,
+}
+
+impl HostInvocation {
+    /// The command, to which the caller adds its own arguments. The working
+    /// directory is left to the caller too.
+    pub fn command(&self) -> Command {
+        let mut command = Command::new(&self.program);
+        command.args(&self.leading_args);
+        for name in &self.removed_envs {
+            command.env_remove(name);
+        }
+        for (name, value) in &self.envs {
+            command.env(name, value);
+        }
+        command
+    }
+}
+
+/// What to change in this process's environment for a program of the host: a
+/// value to set, or `None` to remove the variable.
+///
+/// Empty unless LocalRouter runs from a Snap or an AppImage. Under Flatpak
+/// `flatpak-spawn` forwards none of this environment anyway.
+pub fn host_env_fixes() -> Vec<(String, Option<String>)> {
+    let root = match current() {
+        Sandbox::Flatpak => None,
+        Sandbox::Snap => std::env::var("SNAP").ok(),
+        // Set by the AppImage runtime to where the image is mounted.
+        Sandbox::None => std::env::var("APPDIR").ok(),
+    };
+    let Some(root) = root else {
+        return Vec::new();
+    };
+    let env = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)));
+    build_host_env_fixes(&root, env)
+}
+
+/// Pure form of [`host_env_fixes`], for a package unpacked at `root`.
+pub(crate) fn build_host_env_fixes(
+    root: &str,
+    env: impl IntoIterator<Item = (String, String)>,
+) -> Vec<(String, Option<String>)> {
+    let root = root.trim_end_matches('/');
+    if root.is_empty() {
+        return Vec::new();
+    }
+    let in_package = |entry: &str| {
+        entry
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    env.into_iter()
+        .filter_map(|(name, value)| {
+            // The dynamic linker also takes a list with spaces.
+            let separators: &[char] = if name == "LD_PRELOAD" {
+                &[':', ' ']
+            } else {
+                &[':']
+            };
+            let entries = || value.split(separators).filter(|entry| !entry.is_empty());
+            if !entries().any(in_package) {
+                return None;
+            }
+            let rest: Vec<&str> = entries().filter(|entry| !in_package(entry)).collect();
+            Some((name, (!rest.is_empty()).then(|| rest.join(":"))))
+        })
+        .collect()
+}
+
+/// Have `command`, a program of the host, not inherit what leads into the
+/// package. For commands that do not come from [`host_invocation`]. Call it
+/// before setting configured variables, which win.
+pub fn use_host_environment(command: &mut Command) {
+    for (name, value) in host_env_fixes() {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
 }
 
 /// Rewrite a command so it runs on the host, escaping the Flatpak sandbox.
@@ -102,13 +188,14 @@ pub struct HostInvocation {
 /// `flatpak-spawn` does not forward the sandbox's environment or cwd to the
 /// host process, so anything set on the proxy process is silently lost.
 ///
-/// Outside a sandbox this is a pass-through: the program and environment come
-/// back unchanged and `leading_args` is empty.
+/// Otherwise the program comes back unchanged and `leading_args` is empty. In
+/// a Snap or AppImage the environment additionally loses the package's own
+/// entries, except in variables given in `envs`.
 pub fn host_invocation<I>(program: &str, envs: I, cwd: Option<&Path>) -> HostInvocation
 where
     I: IntoIterator<Item = (String, String)>,
 {
-    build_host_invocation(current(), program, envs, cwd)
+    build_host_invocation(current(), program, envs, cwd, host_env_fixes())
 }
 
 /// Pure form of [`host_invocation`], parameterised over the sandbox.
@@ -117,17 +204,29 @@ pub(crate) fn build_host_invocation<I>(
     program: &str,
     envs: I,
     cwd: Option<&Path>,
+    env_fixes: Vec<(String, Option<String>)>,
 ) -> HostInvocation
 where
     I: IntoIterator<Item = (String, String)>,
 {
-    let envs: Vec<(String, String)> = envs.into_iter().collect();
+    let mut envs: Vec<(String, String)> = envs.into_iter().collect();
 
     if !sandbox.needs_host_proxy() {
+        let mut removed_envs = Vec::new();
+        for (name, value) in env_fixes {
+            if envs.iter().any(|(given, _)| *given == name) {
+                continue;
+            }
+            match value {
+                Some(value) => envs.push((name, value)),
+                None => removed_envs.push(name),
+            }
+        }
         return HostInvocation {
             program: program.to_string(),
             leading_args: Vec::new(),
             envs,
+            removed_envs,
         };
     }
 
@@ -155,6 +254,7 @@ where
         program: "flatpak-spawn".to_string(),
         leading_args,
         envs: Vec::new(),
+        removed_envs: Vec::new(),
     }
 }
 
@@ -237,6 +337,7 @@ mod tests {
             "npx",
             [("FOO".to_string(), "bar".to_string())],
             Some(Path::new("/work")),
+            Vec::new(),
         );
         assert_eq!(inv.program, "npx");
         assert!(inv.leading_args.is_empty());
@@ -245,7 +346,7 @@ mod tests {
 
     #[test]
     fn classic_snap_is_also_a_passthrough() {
-        let inv = build_host_invocation(Sandbox::Snap, "claude", [], None);
+        let inv = build_host_invocation(Sandbox::Snap, "claude", [], None, Vec::new());
         assert_eq!(inv.program, "claude");
         assert!(inv.leading_args.is_empty());
     }
@@ -257,6 +358,7 @@ mod tests {
             "npx",
             [("FOO".to_string(), "bar".to_string())],
             Some(Path::new("/work/project")),
+            Vec::new(),
         );
         assert_eq!(inv.program, "flatpak-spawn");
         assert_eq!(
@@ -275,7 +377,7 @@ mod tests {
 
     #[test]
     fn flatpak_invocation_without_cwd_omits_directory() {
-        let inv = build_host_invocation(Sandbox::Flatpak, "claude", [], None);
+        let inv = build_host_invocation(Sandbox::Flatpak, "claude", [], None, Vec::new());
         assert_eq!(
             inv.leading_args,
             vec![
@@ -296,7 +398,109 @@ mod tests {
                 ("B".to_string(), "2".to_string()),
             ],
             Some(Path::new("/tmp")),
+            Vec::new(),
         );
         assert_eq!(inv.leading_args.last().unwrap(), "uvx");
+    }
+
+    fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn entries_of_the_package_leave_the_environment() {
+        let root = "/snap/localrouter/42";
+        let fixes = build_host_env_fixes(
+            root,
+            pairs(&[
+                ("SNAP", root),
+                (
+                    "LD_LIBRARY_PATH",
+                    "/snap/localrouter/42/usr/lib:/snap/localrouter/42/lib:/opt/mine",
+                ),
+                ("WEBKIT_EXEC_PATH", "/snap/localrouter/42/usr/lib/webkit"),
+                (
+                    "XDG_DATA_DIRS",
+                    "/snap/localrouter/42/usr/share:/usr/local/share:/usr/share",
+                ),
+                ("LD_PRELOAD", "/snap/localrouter/42/a.so /usr/lib/b.so"),
+                ("PATH", "/usr/bin:/snap/bin"),
+                ("OTHER", "/snap/localrouter/420/usr/lib"),
+            ]),
+        );
+        let expected = [
+            ("SNAP", None),
+            ("LD_LIBRARY_PATH", Some("/opt/mine")),
+            ("WEBKIT_EXEC_PATH", None),
+            ("XDG_DATA_DIRS", Some("/usr/local/share:/usr/share")),
+            ("LD_PRELOAD", Some("/usr/lib/b.so")),
+        ];
+        assert_eq!(
+            fixes,
+            expected.map(|(name, value)| (name.to_string(), value.map(str::to_string)))
+        );
+    }
+
+    #[test]
+    fn an_appimage_without_a_library_path_of_the_user_leaves_none() {
+        // AppRun appends the inherited, here empty, value.
+        let fixes = build_host_env_fixes(
+            "/tmp/.mount_LocalRab12/",
+            pairs(&[(
+                "LD_LIBRARY_PATH",
+                "/tmp/.mount_LocalRab12/usr/lib:/tmp/.mount_LocalRab12/lib:",
+            )]),
+        );
+        assert_eq!(fixes, [("LD_LIBRARY_PATH".to_string(), None)]);
+        assert!(build_host_env_fixes("/", pairs(&[("PATH", "/usr/bin")])).is_empty());
+    }
+
+    #[test]
+    fn a_configured_variable_wins_over_the_fix() {
+        let fixes = || {
+            vec![
+                ("LD_LIBRARY_PATH".to_string(), None),
+                ("LD_PRELOAD".to_string(), None),
+                ("XDG_DATA_DIRS".to_string(), Some("/usr/share".to_string())),
+            ]
+        };
+        let configured = pairs(&[("LD_LIBRARY_PATH", "/opt/cuda")]);
+        let inv = build_host_invocation(Sandbox::Snap, "npx", configured.clone(), None, fixes());
+        assert_eq!(
+            inv.envs,
+            pairs(&[
+                ("LD_LIBRARY_PATH", "/opt/cuda"),
+                ("XDG_DATA_DIRS", "/usr/share")
+            ])
+        );
+        assert_eq!(inv.removed_envs, ["LD_PRELOAD"]);
+
+        let proxied = build_host_invocation(Sandbox::Flatpak, "npx", configured, None, fixes());
+        assert!(proxied.removed_envs.is_empty());
+        assert!(!proxied
+            .leading_args
+            .iter()
+            .any(|arg| arg.contains("XDG_DATA_DIRS")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_command_carries_the_environment_of_the_invocation() {
+        // Every test process has a PATH.
+        let inv = HostInvocation {
+            program: "/usr/bin/env".to_string(),
+            leading_args: Vec::new(),
+            envs: pairs(&[("LR_TEST_SET", "1")]),
+            removed_envs: vec!["PATH".to_string()],
+        };
+        let output = inv.command().output().unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.lines().any(|line| line == "LR_TEST_SET=1"), "{text}");
+        assert!(
+            !text.lines().any(|line| line.starts_with("PATH=")),
+            "{text}"
+        );
     }
 }

@@ -192,7 +192,7 @@ fn existing_fallback_dirs() -> Vec<PathBuf> {
 /// full environment from the registry.
 #[cfg(unix)]
 fn login_shell_path() -> Option<String> {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
 
@@ -204,8 +204,8 @@ fn login_shell_path() -> Option<String> {
     // Discard stdin so an interactive profile that tries to read from the
     // terminal gets EOF instead of blocking, and drop stderr so shell noise
     // ("you have mail", instrumentation banners) never reaches the parser.
-    let mut child = Command::new(&invocation.program)
-        .args(&invocation.leading_args)
+    let mut child = invocation
+        .command()
         .args(["-lic", "echo $PATH"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -493,7 +493,7 @@ pub fn find_binary(name: &str) -> Option<PathBuf> {
 /// [`crate::sandbox::host_invocation`] rather than executing it directly.
 #[cfg(unix)]
 fn find_binary_on_host(name: &str) -> Option<PathBuf> {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
     let invocation = crate::sandbox::host_invocation(&shell, [], None);
@@ -502,8 +502,8 @@ fn find_binary_on_host(name: &str) -> Option<PathBuf> {
     // positional argument rather than interpolated into the script — `$1` is
     // never re-parsed as shell syntax. `--` stops `command` from reading a
     // leading dash as a flag.
-    let mut child = Command::new(&invocation.program)
-        .args(&invocation.leading_args)
+    let mut child = invocation
+        .command()
         .args(["-lic", "command -v -- \"$1\"", "lr-probe", name])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

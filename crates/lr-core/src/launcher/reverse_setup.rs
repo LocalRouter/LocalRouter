@@ -792,6 +792,7 @@ async fn wait_for_port(port: u16, want_in_use: bool, limit: Duration) -> bool {
 fn run_one(cmd: &Cmd) -> Result<(), String> {
     let mut command = Command::new(&cmd.program);
     command.args(&cmd.args);
+    lr_utils::sandbox::use_host_environment(&mut command);
     for (k, v) in &cmd.env {
         match v {
             Some(v) => command.env(k, v),
