@@ -6125,6 +6125,7 @@ dependencies = [
  "lr-monitoring",
  "lr-providers",
  "lr-types",
+ "lr-utils",
  "parking_lot",
  "serde",
  "serde_json",

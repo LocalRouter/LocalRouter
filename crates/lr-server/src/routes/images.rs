@@ -27,6 +27,7 @@ use crate::types::{ImageData, ImageGenerationRequest, ImageGenerationResponse};
         (status = 200, description = "Successful response", body = ImageGenerationResponse),
         (status = 400, description = "Bad request", body = crate::types::ErrorResponse),
         (status = 401, description = "Unauthorized", body = crate::types::ErrorResponse),
+        (status = 402, description = "Free tier exhausted and the client may not pay", body = crate::types::ErrorResponse),
         (status = 429, description = "Client or strategy rate limit exceeded", body = crate::types::ErrorResponse,
             headers(("Retry-After" = u64, description = "Seconds until the request can be retried, when known"))),
         (status = 502, description = "Provider error", body = crate::types::ErrorResponse),
@@ -170,7 +171,7 @@ pub async fn image_generations(
     };
 
     // Client and strategy rate limits, reserved until the request is done.
-    let admission = admit(&state, &auth)
+    let admission = admit(&state, &auth, &provider_name, &provider_request.model)
         .await
         .map_err(|e| llm_guard.capture_err(e))?;
 
@@ -329,14 +330,38 @@ fn validate_size(size: &str) -> ApiResult<()> {
 }
 
 /// Admit an image request against the client's and the strategy's rate
-/// limits (one request each). Image providers are called directly, not
+/// limits (one request each) and, for a strategy that uses free tiers only,
+/// the provider's free tier. Image providers are called directly, not
 /// through the router, so the admission is taken here.
-async fn admit(state: &AppState, auth: &AuthContext) -> ApiResult<lr_router::DirectAdmission> {
-    state
-        .router
-        .admit_direct_request(&auth.api_key_id)
-        .await
-        .map_err(ApiErrorResponse::from)
+async fn admit(
+    state: &AppState,
+    auth: &AuthContext,
+    provider: &str,
+    model: &str,
+) -> ApiResult<lr_router::DirectAdmission> {
+    let client_id = &auth.api_key_id;
+    let admit = |paid| {
+        state
+            .router
+            .admit_direct_model_request(client_id, provider, model, paid)
+    };
+    match admit(false).await {
+        Err(lr_types::AppError::FreeTierFallbackAvailable {
+            retry_after_secs,
+            exhausted_models,
+        }) => {
+            super::chat::check_free_tier_fallback(
+                state,
+                client_id,
+                &exhausted_models,
+                retry_after_secs,
+            )
+            .await?;
+            admit(true).await
+        }
+        other => other,
+    }
+    .map_err(ApiErrorResponse::from)
 }
 
 /// Largest single uploaded image or mask.
@@ -379,6 +404,7 @@ pub struct ImageEditForm {
         (status = 200, description = "Successful response", body = ImageGenerationResponse),
         (status = 400, description = "Bad request", body = crate::types::ErrorResponse),
         (status = 401, description = "Unauthorized", body = crate::types::ErrorResponse),
+        (status = 402, description = "Free tier exhausted and the client may not pay", body = crate::types::ErrorResponse),
         (status = 403, description = "Forbidden", body = crate::types::ErrorResponse),
         (status = 429, description = "Client or strategy rate limit exceeded", body = crate::types::ErrorResponse,
             headers(("Retry-After" = u64, description = "Seconds until the request can be retried, when known"))),
@@ -604,7 +630,7 @@ pub async fn image_edits(
         ));
     }
 
-    let admission = admit(&state, &auth)
+    let admission = admit(&state, &auth, &provider_name, &model_name)
         .await
         .map_err(|e| llm_guard.capture_err(e))?;
     let started_at = Instant::now();

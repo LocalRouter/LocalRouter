@@ -31,6 +31,7 @@ use crate::types::{AudioTranscriptionResponse, SpeechRequest, TokenUsage};
         (status = 200, description = "Successful transcription. With `response_format` `text`, `srt` or `vtt` the body is that text as `text/plain`.", body = AudioTranscriptionResponse),
         (status = 400, description = "Bad request", body = crate::types::ErrorResponse),
         (status = 401, description = "Unauthorized", body = crate::types::ErrorResponse),
+        (status = 402, description = "Free tier exhausted and the client may not pay", body = crate::types::ErrorResponse),
         (status = 502, description = "Provider error", body = crate::types::ErrorResponse)
     ),
     security(
@@ -345,11 +346,31 @@ pub async fn audio_transcriptions(
 
     let model_for_log = provider_request.model.clone();
 
-    let response = match state
+    let outcome = match state
         .router
-        .transcribe(&auth.api_key_id, provider_request)
+        .transcribe(&auth.api_key_id, provider_request.clone())
         .await
     {
+        Err(lr_types::AppError::FreeTierFallbackAvailable {
+            retry_after_secs,
+            exhausted_models,
+        }) => {
+            super::chat::check_free_tier_fallback(
+                &state,
+                &auth.api_key_id,
+                &exhausted_models,
+                retry_after_secs,
+            )
+            .await
+            .map_err(|e| llm_guard.capture_err(e))?;
+            state
+                .router
+                .transcribe_with_paid_fallback(&auth.api_key_id, provider_request)
+                .await
+        }
+        other => other,
+    };
+    let response = match outcome {
         Ok(resp) => resp,
         Err(e) => {
             let err_text = e.to_string();
@@ -515,6 +536,7 @@ fn transcript_response(
         (status = 200, description = "Successful translation. With `response_format` `text`, `srt` or `vtt` the body is that text as `text/plain`.", body = AudioTranscriptionResponse),
         (status = 400, description = "Bad request", body = crate::types::ErrorResponse),
         (status = 401, description = "Unauthorized", body = crate::types::ErrorResponse),
+        (status = 402, description = "Free tier exhausted and the client may not pay", body = crate::types::ErrorResponse),
         (status = 502, description = "Provider error", body = crate::types::ErrorResponse)
     ),
     security(
@@ -786,11 +808,31 @@ pub async fn audio_translations(
 
     let model_for_log = provider_request.model.clone();
 
-    let response = match state
+    let outcome = match state
         .router
-        .translate_audio(&auth.api_key_id, provider_request)
+        .translate_audio(&auth.api_key_id, provider_request.clone())
         .await
     {
+        Err(lr_types::AppError::FreeTierFallbackAvailable {
+            retry_after_secs,
+            exhausted_models,
+        }) => {
+            super::chat::check_free_tier_fallback(
+                &state,
+                &auth.api_key_id,
+                &exhausted_models,
+                retry_after_secs,
+            )
+            .await
+            .map_err(|e| llm_guard.capture_err(e))?;
+            state
+                .router
+                .translate_audio_with_paid_fallback(&auth.api_key_id, provider_request)
+                .await
+        }
+        other => other,
+    };
+    let response = match outcome {
         Ok(resp) => resp,
         Err(e) => {
             let err_text = e.to_string();
@@ -932,6 +974,7 @@ pub async fn audio_translations(
         (status = 200, description = "Audio data", content_type = "audio/mpeg"),
         (status = 400, description = "Bad request", body = crate::types::ErrorResponse),
         (status = 401, description = "Unauthorized", body = crate::types::ErrorResponse),
+        (status = 402, description = "Free tier exhausted and the client may not pay", body = crate::types::ErrorResponse),
         (status = 502, description = "Provider error", body = crate::types::ErrorResponse)
     ),
     security(
@@ -998,11 +1041,31 @@ pub async fn audio_speech(
         speed: request.speed,
     };
 
-    let response = match state
+    let outcome = match state
         .router
-        .speech(&auth.api_key_id, provider_request)
+        .speech(&auth.api_key_id, provider_request.clone())
         .await
     {
+        Err(lr_types::AppError::FreeTierFallbackAvailable {
+            retry_after_secs,
+            exhausted_models,
+        }) => {
+            super::chat::check_free_tier_fallback(
+                &state,
+                &auth.api_key_id,
+                &exhausted_models,
+                retry_after_secs,
+            )
+            .await
+            .map_err(|e| llm_guard.capture_err(e))?;
+            state
+                .router
+                .speech_with_paid_fallback(&auth.api_key_id, provider_request)
+                .await
+        }
+        other => other,
+    };
+    let response = match outcome {
         Ok(resp) => resp,
         Err(e) => {
             let err_text = e.to_string();

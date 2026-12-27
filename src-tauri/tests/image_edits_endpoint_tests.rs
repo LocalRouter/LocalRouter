@@ -9,16 +9,17 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::Stream;
 use localrouter::clients::{ClientManager, TokenStore};
-use localrouter::config::{AppConfig, Client, ConfigManager, Strategy};
+use localrouter::config::{AppConfig, Client, ConfigManager, FreeTierFallback, Strategy};
 use localrouter::mcp::McpServerManager;
 use localrouter::monitoring::metrics::MetricsCollector;
 use localrouter::monitoring::storage::MetricsDatabase;
 use localrouter::providers::factory::{ProviderCategory, ProviderFactory, SetupParameter};
 use localrouter::providers::registry::ProviderRegistry;
 use localrouter::providers::{
-    CompletionChunk, CompletionRequest, CompletionResponse, GeneratedImage, HealthStatus,
-    ImageEditRequest, ImageGenerationResponse, ModelInfo, ModelProvider, PricingInfo,
-    ProviderHealth,
+    CompletionChunk, CompletionRequest, CompletionResponse, EmbeddingRequest, EmbeddingResponse,
+    EmbeddingUsage, GeneratedImage, HealthStatus, ImageEditRequest, ImageGenerationRequest,
+    ImageGenerationResponse, ModelInfo, ModelProvider, PricingInfo, ProviderHealth, SpeechRequest,
+    SpeechResponse,
 };
 use localrouter::router::{RateLimiterManager, Router};
 use localrouter::server;
@@ -26,7 +27,8 @@ use lr_types::{AppError, AppResult};
 use serde_json::Value;
 use tokio::time::{sleep, Duration};
 
-/// Answers edits with a description of what it received.
+/// Answers edits with a description of what it received, and image, embedding
+/// and speech requests with something short.
 struct EchoEditor {
     edits: bool,
 }
@@ -58,6 +60,36 @@ impl ModelProvider for EchoEditor {
         _r: CompletionRequest,
     ) -> AppResult<Pin<Box<dyn Stream<Item = AppResult<CompletionChunk>> + Send>>> {
         Err(AppError::Provider("no chat".into()))
+    }
+    async fn generate_image(
+        &self,
+        _r: ImageGenerationRequest,
+    ) -> AppResult<ImageGenerationResponse> {
+        Ok(ImageGenerationResponse {
+            created: 7,
+            data: vec![GeneratedImage {
+                url: None,
+                b64_json: Some("aW1n".into()),
+                revised_prompt: None,
+            }],
+        })
+    }
+    async fn embed(&self, r: EmbeddingRequest) -> AppResult<EmbeddingResponse> {
+        Ok(EmbeddingResponse {
+            object: "list".into(),
+            data: vec![],
+            model: r.model,
+            usage: EmbeddingUsage {
+                prompt_tokens: 1,
+                total_tokens: 1,
+            },
+        })
+    }
+    async fn speech(&self, _r: SpeechRequest) -> AppResult<SpeechResponse> {
+        Ok(SpeechResponse {
+            audio_data: vec![1, 2, 3],
+            content_type: "audio/mpeg".into(),
+        })
     }
     fn supports_image_edits(&self) -> bool {
         self.edits
@@ -121,12 +153,20 @@ impl ProviderFactory for EchoFactory {
     }
 }
 
-async fn start_server() -> (String, String) {
-    let mut client = Client::new_with_strategy("Test".to_string(), "default".to_string());
+/// A running server and the bearer tokens it accepts.
+struct TestServer {
+    base: String,
+    /// Stands for no client, so no strategy applies.
+    internal_token: String,
+    client_token: String,
+}
+
+async fn start_server(strategy: Strategy) -> TestServer {
+    let mut client = Client::new_with_strategy("Test".to_string(), strategy.id.clone());
     client.id = "test-api-key".to_string();
     let config = AppConfig {
         clients: vec![client.clone()],
-        strategies: vec![Strategy::new("Default".to_string())],
+        strategies: vec![strategy],
         ..Default::default()
     };
     let config_manager = Arc::new(ConfigManager::new(
@@ -159,6 +199,11 @@ async fn start_server() -> (String, String) {
         metrics.clone(),
         Arc::new(lr_router::FreeTierManager::new(None)),
     ));
+    let client_manager = Arc::new(ClientManager::with_keychain(
+        vec![],
+        Arc::new(lr_api_keys::MockKeychain::new()),
+    ));
+    let client_token = client_manager.add_client_with_secret(client).unwrap();
     let (state, _handle, port, _shutdown) = server::start_server(
         server::ServerConfig {
             host: "127.0.0.1".to_string(),
@@ -172,7 +217,7 @@ async fn start_server() -> (String, String) {
         rate_limiter,
         registry,
         config_manager,
-        Arc::new(ClientManager::new(vec![client])),
+        client_manager,
         Arc::new(TokenStore::new()),
         metrics,
         None,
@@ -180,10 +225,11 @@ async fn start_server() -> (String, String) {
     .await
     .expect("server");
     sleep(Duration::from_millis(200)).await;
-    (
-        format!("http://127.0.0.1:{port}"),
-        state.get_internal_test_secret(),
-    )
+    TestServer {
+        base: format!("http://127.0.0.1:{port}"),
+        internal_token: state.get_internal_test_secret(),
+        client_token,
+    }
 }
 
 fn png(bytes: usize, name: &str) -> reqwest::multipart::Part {
@@ -207,7 +253,11 @@ async fn post(base: &str, key: &str, path: &str, form: reqwest::multipart::Form)
 
 #[tokio::test]
 async fn image_edits_end_to_end() {
-    let (base, key) = start_server().await;
+    let TestServer {
+        base,
+        internal_token: key,
+        ..
+    } = start_server(Strategy::new("Default".to_string())).await;
 
     // Two images (one above axum's 2 MB multipart default), a mask, options.
     let form = reqwest::multipart::Form::new()
@@ -305,4 +355,56 @@ async fn image_edits_end_to_end() {
         .unwrap();
     assert!(spec["paths"]["/v1/images/edits"]["post"].is_object());
     assert!(spec["paths"]["/v1/images/generations"]["post"].is_object());
+}
+
+/// Statuses of an image edit, an image, an embedding and a speech request to
+/// a provider without a free tier.
+async fn statuses_on_free_tiers_only(fallback: FreeTierFallback) -> Vec<u16> {
+    let mut strategy = Strategy::new("Free".to_string());
+    strategy.free_tier_only = true;
+    strategy.free_tier_fallback = fallback;
+    let server = start_server(strategy).await;
+    let (base, key) = (&server.base, &server.client_token);
+
+    let form = reqwest::multipart::Form::new()
+        .text("model", "editor/m")
+        .text("prompt", "p")
+        .part("image", png(4, "x.png"));
+    let mut statuses = vec![post(base, key, "/v1/images/edits", form).await.0];
+    for (path, body) in [
+        (
+            "/v1/images/generations",
+            serde_json::json!({"model": "editor/m", "prompt": "p"}),
+        ),
+        (
+            "/v1/embeddings",
+            serde_json::json!({"model": "editor/m", "input": "text"}),
+        ),
+        (
+            "/v1/audio/speech",
+            serde_json::json!({"model": "editor/m", "input": "text", "voice": "alloy"}),
+        ),
+    ] {
+        let response = reqwest::Client::new()
+            .post(format!("{base}{path}"))
+            .bearer_auth(key)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        statuses.push(response.status().as_u16());
+    }
+    statuses
+}
+
+#[tokio::test]
+async fn free_tiers_only_applies_the_clients_choice_for_paid_models() {
+    assert_eq!(
+        statuses_on_free_tiers_only(FreeTierFallback::Off).await,
+        [402; 4]
+    );
+    assert_eq!(
+        statuses_on_free_tiers_only(FreeTierFallback::Allow).await,
+        [200; 4]
+    );
 }
