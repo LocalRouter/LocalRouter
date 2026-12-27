@@ -3262,6 +3262,7 @@ pub async fn set_client_admin_mcp_access(
                 .mcp_gateway
                 .firewall_manager
                 .clear_client_intercept(&client_id);
+            let _ = app.emit(super::commands_monitor::INTERCEPT_CHANGED, ());
         }
     }
     let _ = app.emit("clients-changed", ());

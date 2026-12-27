@@ -35,7 +35,7 @@ import type { ClaudeCodeMcpSetup, ClientPushSettings, McpServerPushStatus, Pendi
 import { mockClientPrivacy, mockClientSecurity, mockClientSecrets } from './mockClientPolicies'
 import { routingPolicyIssue } from '@app/components/strategy/routing-policy-status'
 import { matchesFilter } from '@app/views/monitor/monitor-events'
-import type { MonitorEventFilter, MonitorEventSummary, SetUiStateParams, UiStateMap } from '@app/types/tauri-commands'
+import type { MonitorEventFilter, MonitorEventSummary, MonitorIntercept, SetMonitorInterceptRuleParams, SetUiStateParams, UiStateMap } from '@app/types/tauri-commands'
 // Types for mock return values - see src/types/tauri-commands.ts for full type definitions
 import type { RoutingPolicyPreview, GraphData, TrafficTimeline, ProviderFeatureSupport, FeatureEndpointMatrix, InstallSourceInfo, RequestDedupeConfig } from '@app/types/tauri-commands'
 import type {
@@ -532,6 +532,7 @@ function queueMockPopupRequest<T extends { request_id: string; timeout_seconds: 
   setTimeout(() => pending.delete(details.request_id), details.timeout_seconds * 1000)
 }
 const mockUiState = new Map<string, unknown>()
+let mockIntercept: MonitorIntercept | null = null
 
 // Helper to generate a random ID
 const generateId = () => Math.random().toString(36).substring(2, 15)
@@ -5901,7 +5902,16 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
     events_by_type: {},
   }),
   'set_monitor_max_capacity': () => null,
-  'set_monitor_intercept_rule': () => null,
+  'get_monitor_intercept_rule': (): MonitorIntercept | null => mockIntercept,
+  'set_monitor_intercept_rule': (args): string | null => {
+    const { rule, ruleId } = args as unknown as SetMonitorInterceptRuleParams
+    if (rule) {
+      mockIntercept = { id: crypto.randomUUID(), rule, expires_in_ms: null }
+      return mockIntercept.id
+    }
+    if (!ruleId || ruleId === mockIntercept?.id) mockIntercept = null
+    return null
+  },
 
   // ============================================================================
   // Durable UI state (in memory; the page mirrors it to localStorage)

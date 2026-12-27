@@ -167,6 +167,7 @@ pub static TABLE: &[CommandSpec] = command_table! {
         crate::control::commands_monitor::get_monitor_event_detail,
         crate::control::commands_monitor::clear_monitor_events,
         crate::control::commands_monitor::get_monitor_stats,
+        crate::control::commands_monitor::get_monitor_intercept_rule,
         crate::control::commands_monitor::set_monitor_max_capacity,
         crate::control::commands::get_logs_folder,
         crate::control::commands::get_memory_folder,

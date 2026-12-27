@@ -367,21 +367,36 @@ pub struct InterceptRule {
 /// Reserved server name for explicit, one-shot administrative confirmations.
 pub const ADMIN_MCP_SERVER_ID: &str = "_localrouter_admin";
 
+/// The intercept rule in force, as a UI shows it.
+#[derive(Debug, Clone, Serialize)]
+pub struct MonitorIntercept {
+    pub id: String,
+    pub rule: InterceptRule,
+    /// Set for the temporary rule of an MCP client.
+    pub expires_in_ms: Option<u64>,
+}
+
 #[derive(Clone)]
 struct ActiveIntercept {
+    id: String,
     rule: InterceptRule,
     owner: Option<InterceptOwner>,
 }
 
 #[derive(Clone)]
 struct InterceptOwner {
-    id: String,
     client_id: String,
     started: Instant,
     expires: Instant,
 }
 
 impl ActiveIntercept {
+    fn owned_by(&self, client_id: &str) -> bool {
+        self.owner
+            .as_ref()
+            .is_some_and(|owner| owner.client_id == client_id)
+    }
+
     fn active(&self) -> bool {
         self.owner
             .as_ref()
@@ -1278,9 +1293,38 @@ impl Clone for FirewallManager {
 // ============================================================================
 
 impl FirewallManager {
-    /// Set the active monitor intercept rule (or clear with `None`).
-    pub fn set_intercept_rule(&self, rule: Option<InterceptRule>) {
-        *self.intercept_rule.write() = rule.map(|rule| ActiveIntercept { rule, owner: None });
+    /// Set the active monitor intercept rule (or clear with `None`). Returns
+    /// the id of the new rule.
+    pub fn set_intercept_rule(&self, rule: Option<InterceptRule>) -> Option<String> {
+        let rule = rule.map(|rule| ActiveIntercept {
+            id: Uuid::new_v4().to_string(),
+            rule,
+            owner: None,
+        });
+        let id = rule.as_ref().map(|entry| entry.id.clone());
+        *self.intercept_rule.write() = rule;
+        id
+    }
+
+    /// Clear the intercept rule only while it is still the one with this id.
+    pub fn clear_intercept_rule(&self, id: &str) {
+        self.intercept_rule.write().take_if(|entry| entry.id == id);
+    }
+
+    /// The active intercept rule, whoever set it, and what is left of its time.
+    pub fn active_intercept(&self) -> Option<MonitorIntercept> {
+        let active = self.intercept_rule.read();
+        let entry = active.as_ref().filter(|entry| entry.active())?;
+        Some(MonitorIntercept {
+            id: entry.id.clone(),
+            rule: entry.rule.clone(),
+            expires_in_ms: entry.owner.as_ref().map(|owner| {
+                owner
+                    .expires
+                    .saturating_duration_since(Instant::now())
+                    .as_millis() as u64
+            }),
+        })
     }
 
     /// Get the current monitor intercept rule.
@@ -1314,10 +1358,10 @@ impl FirewallManager {
         let id = Uuid::new_v4().to_string();
         let now = Instant::now();
         *active = Some(ActiveIntercept {
+            id: id.clone(),
             rule,
             owner: Some(InterceptOwner {
                 client_id: client_id.into(),
-                id: id.clone(),
                 started: now,
                 expires: now + Duration::from_secs(seconds),
             }),
@@ -1329,18 +1373,15 @@ impl FirewallManager {
         self.intercept_rule
             .read()
             .as_ref()
-            .filter(|entry| entry.active())
-            .and_then(|entry| entry.owner.as_ref())
-            .filter(|owner| owner.client_id == client_id)
-            .map(|owner| owner.id.clone())
+            .filter(|entry| entry.active() && entry.owned_by(client_id))
+            .map(|entry| entry.id.clone())
     }
 
     pub fn stop_owned_intercept(&self, client_id: &str, rule_id: &str) -> AppResult<()> {
         let mut active = self.intercept_rule.write();
         if !active
             .as_ref()
-            .and_then(|entry| entry.owner.as_ref())
-            .is_some_and(|owner| owner.client_id == client_id && owner.id == rule_id)
+            .is_some_and(|entry| entry.owned_by(client_id) && entry.id == rule_id)
         {
             return Err(AppError::InvalidParams("Intercept rule has changed".into()));
         }
@@ -2543,5 +2584,30 @@ mod secret_scan_availability_tests {
             assert_eq!(result.action, FirewallApprovalAction::ContinueWithRedaction);
             assert!(manager.list_pending().is_empty());
         }
+    }
+
+    #[test]
+    fn a_ui_clears_only_the_intercept_rule_it_set() {
+        let manager = FirewallManager::new(300);
+        let rule = InterceptRule {
+            categories: vec![InterceptCategory::Llm],
+            client_ids: vec!["c1".to_string()],
+        };
+        let first = manager.set_intercept_rule(Some(rule.clone())).unwrap();
+        let second = manager.set_intercept_rule(Some(rule.clone())).unwrap();
+        manager.clear_intercept_rule(&first);
+        let active = manager.active_intercept().unwrap();
+        assert_eq!(active.id, second);
+        assert_eq!(active.expires_in_ms, None);
+        manager.clear_intercept_rule(&second);
+        assert!(manager.active_intercept().is_none());
+
+        let owned = manager.start_owned_intercept("operator", rule, 60).unwrap();
+        manager.clear_intercept_rule(&second);
+        let active = manager.active_intercept().unwrap();
+        assert_eq!(active.id, owned);
+        assert!(active
+            .expires_in_ms
+            .is_some_and(|ms| (1..=60_000).contains(&ms)));
     }
 }

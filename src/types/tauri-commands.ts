@@ -5534,6 +5534,16 @@ export interface InterceptRule {
 /** Params for set_monitor_intercept_rule */
 export interface SetMonitorInterceptRuleParams {
   rule: InterceptRule | null
+  /** Without a rule: clear only the rule with this id. */
+  ruleId?: string | null
+}
+
+/** Rust: crates/lr-mcp/src/gateway/firewall.rs - MonitorIntercept struct */
+export interface MonitorIntercept {
+  id: string
+  rule: InterceptRule
+  /** Set for the temporary rule of an MCP client. */
+  expires_in_ms: number | null
 }
 
 /** Rust: crates/lr-replay/src/types.rs. Nested replay payloads use Rust's snake_case wire fields. */
