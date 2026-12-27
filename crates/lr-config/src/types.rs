@@ -118,7 +118,7 @@ pub fn unique_mcp_server_name<'a>(name: &str, others: impl IntoIterator<Item = &
     let nothing_left = mcp_server_slug(&name).is_empty();
     let numbered = |n: usize| {
         if nothing_left {
-            format!("{name} (mcp-{n})")
+            format!("{name} (mcp-{n})").trim_start().to_string()
         } else {
             format!("{name} ({n})")
         }

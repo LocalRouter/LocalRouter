@@ -897,6 +897,18 @@ pub async fn check_single_mcp_health(
     Ok(())
 }
 
+/// The name a server gets when it is saved as `name`: one with a tool prefix
+/// of its own. A name that did not change stays, so that saving other settings
+/// never renames the server's tools.
+fn renamed_mcp_server(config: &lr_config::AppConfig, server_id: &str, name: &str) -> String {
+    let (this, others): (Vec<_>, Vec<_>) =
+        config.mcp_servers.iter().partition(|s| s.id == server_id);
+    if this.iter().any(|server| server.name == name) {
+        return name.to_string();
+    }
+    lr_config::unique_mcp_server_name(name, others.iter().map(|s| s.name.as_str()))
+}
+
 /// Update an MCP server with partial updates
 ///
 /// This command allows updating individual fields without requiring all fields.
@@ -964,10 +976,7 @@ pub async fn update_mcp_server(
     // Update in config file
     config_manager
         .update(|cfg| {
-            let name = name_update.map(|name| {
-                let others = cfg.mcp_servers.iter().filter(|s| s.id != server_id);
-                lr_config::unique_mcp_server_name(name, others.map(|s| s.name.as_str()))
-            });
+            let name = name_update.map(|name| renamed_mcp_server(cfg, &server_id, name));
             if let Some(server) = cfg.mcp_servers.iter_mut().find(|s| s.id == server_id) {
                 // Update name if provided
                 if let Some(name) = name {
@@ -1766,6 +1775,34 @@ mod auth_update_tests {
                 .unwrap_err()
                 .contains("Client Secret is required")
         );
+    }
+
+    #[test]
+    fn a_server_is_renamed_only_when_its_name_changed() {
+        let server = |id: &str, name: &str| {
+            let mut server = McpServerConfig::new(
+                name.to_string(),
+                McpTransportType::Stdio,
+                McpTransportConfig::Stdio {
+                    command: "true".to_string(),
+                    args: vec![],
+                    env: Default::default(),
+                    cwd: None,
+                },
+            );
+            server.id = id.to_string();
+            server
+        };
+        let config = lr_config::AppConfig {
+            mcp_servers: vec![server("a", "Gmail"), server("b", "猫")],
+            ..Default::default()
+        };
+        let renamed = |id: &str, name: &str| renamed_mcp_server(&config, id, name);
+        assert_eq!(renamed("a", "Gmail"), "Gmail");
+        assert_eq!(renamed("a", "GMAIL"), "GMAIL");
+        assert_eq!(renamed("b", "gmail"), "gmail (2)");
+        assert_eq!(renamed("b", "猫"), "猫", "saved with other settings");
+        assert_eq!(renamed("b", "犬"), "犬 (mcp-1)");
     }
 
     #[test]
