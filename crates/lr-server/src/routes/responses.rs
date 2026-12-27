@@ -1503,11 +1503,10 @@ fn build_stream_response(
     // already sent `response.completed`).
     let mut saw_native_envelope = false;
     // Captures the last `response.completed` (or `response.incomplete`)
-    // envelope when in native
-    // pass-through mode. Used as the wire_body for telemetry so the
-    // monitor UI shows the upstream's canonical response object —
-    // including reasoning items the emitter's synthesized
-    // `final_response_object` would lose.
+    // envelope when in native pass-through mode. Used as the wire_body
+    // for telemetry so the monitor UI shows the upstream's canonical
+    // response object — including reasoning items the emitter's
+    // synthesized `final_response_object` would lose.
     let mut native_completed_envelope: Option<Value> = None;
     // The MCP-via-LLM tool loop's metadata, reported on the response.
     let mut mcp_via_llm_meta: Option<Value> = None;
