@@ -192,9 +192,11 @@ export function FirewallApproval() {
               const listings = await invoke<McpServerListing[]>("marketplace_search_mcp_servers", { query: name })
               const listing = listings.find((l) => l.name === name)
               if (listing) {
+                const packaged = listing.packages.find((p) => p.command)
                 setMarketplaceListing({
                   name: listing.name,
                   description: listing.description,
+                  runs: packaged ? [packaged.command, ...packaged.args].join(" ") : listing.remotes[0]?.url,
                   homepage: listing.homepage,
                   vendor: listing.vendor,
                   install_type: "mcp_server",

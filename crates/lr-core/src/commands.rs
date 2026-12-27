@@ -261,8 +261,6 @@ pub static TABLE: &[CommandSpec] = command_table! {
         crate::control::commands_marketplace::marketplace_search_mcp_servers,
         crate::control::commands_marketplace::marketplace_search_skills,
         crate::control::commands_marketplace::marketplace_is_skill_from_marketplace,
-        crate::control::commands_marketplace::marketplace_get_pending_install,
-        crate::control::commands_marketplace::marketplace_list_pending_installs,
         crate::control::commands_coding_agents::set_coding_agent_tool_prefix,
     }
     Providers {
@@ -382,7 +380,6 @@ pub static TABLE: &[CommandSpec] = command_table! {
         crate::control::commands_marketplace::marketplace_install_mcp_server_direct,
         crate::control::commands_marketplace::marketplace_install_skill_direct,
         crate::control::commands_marketplace::marketplace_delete_skill,
-        crate::control::commands_marketplace::marketplace_install_respond,
         crate::control::commands_coding_agents::end_coding_session,
         crate::control::commands_coding_agents::set_max_coding_sessions,
         crate::control::commands_coding_agents::set_client_coding_agent_permission,

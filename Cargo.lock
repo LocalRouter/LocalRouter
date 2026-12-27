@@ -5805,7 +5805,6 @@ version = "0.0.212"
 dependencies = [
  "anyhow",
  "chrono",
- "dashmap",
  "lr-config",
  "lr-skills",
  "lr-types",

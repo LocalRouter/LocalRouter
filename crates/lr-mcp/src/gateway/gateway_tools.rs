@@ -1170,7 +1170,8 @@ impl McpGateway {
                 }
             };
 
-            let result = if is_internal_test {
+            // Installing asks even in Try It Out, where a model may call the tool
+            let result = if is_internal_test && vs.id() != "_marketplace" {
                 VirtualFirewallResult::Handled(FirewallDecisionResult::Proceed)
             } else {
                 let approved = session_read.firewall_session_approvals.contains(tool_name);

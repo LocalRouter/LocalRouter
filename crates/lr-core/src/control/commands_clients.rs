@@ -2333,7 +2333,7 @@ pub(crate) fn reevaluate_pending_approvals(
     auto_router_approval_tracker: &lr_server::state::AutoRouterApprovalTracker,
 ) {
     use lr_mcp::gateway::access_control::{
-        check_coding_agent_access, check_marketplace_access, check_needs_approval, AccessDecision,
+        check_coding_agent_access, check_marketplace_install, check_needs_approval, AccessDecision,
         FirewallCheckContext, FirewallCheckResult,
     };
     use lr_mcp::gateway::firewall::{FirewallApprovalAction, InterceptCategory};
@@ -2428,7 +2428,7 @@ pub(crate) fn reevaluate_pending_approvals(
                     Some(InterceptCategory::CodingAgent),
                 ),
                 "_marketplace" => (
-                    decided(check_marketplace_access(&client.marketplace_permission)),
+                    check_marketplace_install(&client.marketplace_permission, false),
                     Some(InterceptCategory::Marketplace),
                 ),
                 "_skills" => {

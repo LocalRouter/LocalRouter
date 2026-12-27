@@ -87,7 +87,7 @@ impl VirtualMcpServer for MarketplaceVirtualServer {
         state: &dyn VirtualSessionState,
         tool_name: &str,
         _arguments: Option<&Value>,
-        session_approved: bool,
+        _session_approved: bool,
         session_denied: bool,
     ) -> VirtualFirewallResult {
         let state = state
@@ -95,32 +95,19 @@ impl VirtualMcpServer for MarketplaceVirtualServer {
             .downcast_ref::<MarketplaceSessionState>()
             .expect("wrong state type for MarketplaceVirtualServer");
 
-        let decision = access_control::check_marketplace_access(&state.permission);
-
         // Search tools are read-only and never need approval
         if self.service.is_marketplace_search_tool(tool_name) {
-            let result = match decision {
+            let result = match access_control::check_marketplace_access(&state.permission) {
                 AccessDecision::Deny => FirewallCheckResult::Deny,
                 _ => FirewallCheckResult::Allow,
             };
             return VirtualFirewallResult::Standard(result);
         }
 
-        // Install tools go through normal permission flow
-        let result = match decision {
-            AccessDecision::Allow => FirewallCheckResult::Allow,
-            AccessDecision::Deny => FirewallCheckResult::Deny,
-            AccessDecision::Ask => {
-                if session_denied {
-                    FirewallCheckResult::Deny
-                } else if session_approved {
-                    FirewallCheckResult::Allow
-                } else {
-                    FirewallCheckResult::Ask
-                }
-            }
-        };
-        VirtualFirewallResult::Standard(result)
+        VirtualFirewallResult::Standard(access_control::check_marketplace_install(
+            &state.permission,
+            session_denied,
+        ))
     }
 
     async fn handle_tool_call(
@@ -225,5 +212,50 @@ impl VirtualMcpServer for MarketplaceVirtualServer {
     fn is_tool_indexable(&self, tool_name: &str) -> bool {
         // Only the search tool produces indexable results; install is an action tool
         tool_name == self.service.search_tool_name()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lr_config::PermissionState;
+
+    #[test]
+    fn every_install_is_asked_about() {
+        let service = Arc::new(MarketplaceService::new(
+            Default::default(),
+            std::env::temp_dir().join("localrouter-marketplace-never-created"),
+        ));
+        let (search, install) = (service.search_tool_name(), service.install_tool_name());
+        let server = MarketplaceVirtualServer::new(service);
+        let check = |permission: PermissionState, tool: &str, approved, denied| {
+            let state = MarketplaceSessionState { permission };
+            match server.check_permissions(&state, tool, None, approved, denied) {
+                VirtualFirewallResult::Standard(result) => result,
+                VirtualFirewallResult::Handled(_) => panic!("decided by the server itself"),
+            }
+        };
+        for permission in [PermissionState::Allow, PermissionState::Ask] {
+            for approved in [false, true] {
+                assert_eq!(
+                    check(permission.clone(), &install, approved, false),
+                    FirewallCheckResult::Ask
+                );
+            }
+            assert_eq!(
+                check(permission.clone(), &install, false, true),
+                FirewallCheckResult::Deny
+            );
+            assert_eq!(
+                check(permission, &search, false, false),
+                FirewallCheckResult::Allow
+            );
+        }
+        for tool in [&search, &install] {
+            assert_eq!(
+                check(PermissionState::Off, tool, true, false),
+                FirewallCheckResult::Deny
+            );
+        }
     }
 }

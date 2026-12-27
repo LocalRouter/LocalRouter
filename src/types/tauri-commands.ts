@@ -2543,6 +2543,9 @@ export interface McpPackage {
   version?: string | null
   runtime?: string | null
   license?: string | null
+  /** Program that runs the package, when known */
+  command?: string | null
+  args: string[]
 }
 
 /**
@@ -2723,24 +2726,6 @@ export interface McpOAuthDiscovery {
   scopes_supported: string[]
   grant_types_supported: string[]
   discovered_at: string
-}
-
-// =============================================================================
-// Pending Install Types (Marketplace)
-// Rust: crates/lr-marketplace/src/types.rs
-// =============================================================================
-
-/**
- * Pending install information for marketplace items.
- * Rust: crates/lr-marketplace/src/service.rs - PendingInstallInfo struct
- */
-export interface PendingInstallInfo {
-  request_id: string
-  install_type: 'mcp_server' | 'skill'
-  name: string
-  description?: string | null
-  source: string
-  created_at: string
 }
 
 // =============================================================================
@@ -3832,18 +3817,6 @@ export interface MarketplaceDeleteSkillParams {
 /** Params for marketplace_is_skill_from_marketplace */
 export interface MarketplaceIsSkillFromMarketplaceParams {
   skillPath: string
-}
-
-/** Params for marketplace_get_pending_install */
-export interface MarketplaceGetPendingInstallParams {
-  requestId: string
-}
-
-/** Params for marketplace_install_respond */
-export interface MarketplaceInstallRespondParams {
-  requestId: string
-  action: string
-  config?: Record<string, unknown> | null
 }
 
 // =============================================================================

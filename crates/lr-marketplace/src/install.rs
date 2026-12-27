@@ -115,60 +115,11 @@ pub fn create_mcp_server_config(
     })
 }
 
-/// Generate a default MCP install config from a listing
+/// The install config that follows from a listing alone: its first package
+/// that can be run, or else its first remote. With neither, the command and
+/// the URL are both missing.
 pub fn generate_default_mcp_config(listing: &McpServerListing) -> McpInstallConfig {
-    // Prefer stdio transport with first available package
-    if let Some(pkg) = listing.packages.first() {
-        let (command, args) = if let Some(ref cmd) = pkg.command {
-            (Some(cmd.clone()), pkg.args.clone())
-        } else {
-            // Generate default based on registry
-            match pkg.registry.as_str() {
-                "npm" => (
-                    Some("npx".to_string()),
-                    vec!["-y".to_string(), pkg.name.clone()],
-                ),
-                "pypi" => (Some("uvx".to_string()), vec![pkg.name.clone()]),
-                _ => (None, vec![]),
-            }
-        };
-
-        return McpInstallConfig {
-            name: listing.name.clone(),
-            transport: "stdio".to_string(),
-            command,
-            args,
-            url: None,
-            env: pkg.env.clone(),
-            cwd: None,
-            auth_type: "none".to_string(),
-            bearer_token: None,
-        };
-    }
-
-    // Fall back to first remote
-    if let Some(remote) = listing.remotes.first() {
-        let transport = match remote.transport.as_str() {
-            "sse" | "http" => "http_sse",
-            "websocket" | "ws" => "websocket",
-            other => other,
-        };
-
-        return McpInstallConfig {
-            name: listing.name.clone(),
-            transport: transport.to_string(),
-            command: None,
-            args: vec![],
-            url: Some(remote.url.clone()),
-            env: HashMap::new(),
-            cwd: None,
-            auth_type: remote.auth.clone().unwrap_or_else(|| "none".to_string()),
-            bearer_token: None,
-        };
-    }
-
-    // Empty config (user must fill in)
-    McpInstallConfig {
+    let mut config = McpInstallConfig {
         name: listing.name.clone(),
         transport: "stdio".to_string(),
         command: None,
@@ -178,7 +129,25 @@ pub fn generate_default_mcp_config(listing: &McpServerListing) -> McpInstallConf
         cwd: None,
         auth_type: "none".to_string(),
         bearer_token: None,
+    };
+
+    if let Some(package) = listing.packages.iter().find(|p| p.command.is_some()) {
+        config.command = package.command.clone();
+        config.args = package.args.clone();
+        config.env = package.env.clone();
+    } else if let Some(remote) = listing.remotes.first() {
+        config.transport = match remote.transport.as_str() {
+            "sse" | "http" | "streamable-http" => "http_sse",
+            "websocket" | "ws" => "websocket",
+            other => other,
+        }
+        .to_string();
+        config.url = Some(remote.url.clone());
+        if let Some(auth) = &remote.auth {
+            config.auth_type = auth.clone();
+        }
     }
+    config
 }
 
 #[cfg(test)]
@@ -285,8 +254,11 @@ mod tests {
                 name: "@anthropic/mcp-server-filesystem".to_string(),
                 version: Some("1.0.0".to_string()),
                 runtime: Some("node".to_string()),
-                command: None,
-                args: vec![],
+                command: Some("npx".to_string()),
+                args: vec![
+                    "-y".to_string(),
+                    "@anthropic/mcp-server-filesystem".to_string(),
+                ],
                 env: HashMap::new(),
             }],
             remotes: vec![],

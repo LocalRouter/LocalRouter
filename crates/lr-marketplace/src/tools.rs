@@ -2,7 +2,7 @@
 //!
 //! Defines the 2 marketplace tools (search + install) and handles tool calls.
 
-use crate::{MarketplaceError, MarketplaceService};
+use crate::{install, InstalledToolInfo, MarketplaceError, MarketplaceService};
 use serde_json::{json, Value};
 use tracing::{debug, info};
 
@@ -310,6 +310,8 @@ async fn handle_install(
     }
 }
 
+/// Install a server with the settings of its listing. The approval of the
+/// tool call is the user's consent.
 async fn handle_install_mcp_server(
     service: &MarketplaceService,
     search_tool_name: &str,
@@ -336,72 +338,57 @@ async fn handle_install_mcp_server(
             ))
         })?;
 
-    // Request user approval via popup
-    let install_manager = service.install_manager();
-    let response = install_manager
-        .request_mcp_install(
-            listing.clone(),
-            client_id.to_string(),
-            client_name.to_string(),
-        )
-        .await?;
-
-    match response.action {
-        crate::install_popup::InstallAction::Install => {
-            let config = response.config.ok_or_else(|| {
-                MarketplaceError::InstallError("No config provided by user".to_string())
-            })?;
-
-            // Perform actual installation via callback
-            if let Some(callback) = service.mcp_install_callback() {
-                let result = callback(
-                    listing,
-                    config,
-                    client_id.to_string(),
-                    client_name.to_string(),
-                )
-                .await
-                .map_err(MarketplaceError::InstallError)?;
-
-                let tools_summary: Vec<Value> = result
-                    .tools
-                    .iter()
-                    .map(|t| {
-                        json!({
-                            "name": t.name,
-                            "description": t.description,
-                        })
-                    })
-                    .collect();
-
-                let tool_names: Vec<&str> = result.tools.iter().map(|t| t.name.as_str()).collect();
-
-                Ok(json!({
-                    "status": "installed",
-                    "server_id": result.server_id,
-                    "server_name": result.server_name,
-                    "tools": tools_summary,
-                    "instructions": result.instructions,
-                    "message": format!(
-                        "MCP server '{}' installed and ready. Available tools: {}. These tools are now available for immediate use.",
-                        result.server_name,
-                        tool_names.join(", ")
-                    )
-                }))
-            } else {
-                // No callback set — fall back to old behavior (approved but not installed)
-                Ok(json!({
-                    "status": "approved",
-                    "message": format!("Installation of '{}' from '{}' approved by user", name, source),
-                    "config": config,
-                    "next_step": "The server is being installed and will be available shortly"
-                }))
-            }
-        }
-        crate::install_popup::InstallAction::Cancel => Err(MarketplaceError::InstallCancelled),
+    let config = install::generate_default_mcp_config(&listing);
+    if config.command.is_none() && config.url.is_none() {
+        return Err(MarketplaceError::InstallError(format!(
+            "The listing of '{name}' does not say how to run it. The user can add it in LocalRouter under MCP Servers."
+        )));
     }
+    if !matches!(config.auth_type.as_str(), "none" | "") {
+        return Err(MarketplaceError::InstallError(format!(
+            "'{name}' needs credentials ({}). The user can add it in LocalRouter under MCP Servers.",
+            config.auth_type
+        )));
+    }
+    let config =
+        serde_json::to_value(config).map_err(|e| MarketplaceError::Internal(e.to_string()))?;
+
+    let callback = service
+        .mcp_install_callback()
+        .ok_or_else(|| MarketplaceError::Internal("Installing is not available".to_string()))?;
+    let result = callback(
+        listing,
+        config,
+        client_id.to_string(),
+        client_name.to_string(),
+    )
+    .await
+    .map_err(MarketplaceError::InstallError)?;
+
+    let message = if result.tools.is_empty() {
+        format!(
+            "MCP server '{}' was added, but it reported no tools. The user can check it in LocalRouter under MCP Servers.",
+            result.server_name
+        )
+    } else {
+        format!(
+            "MCP server '{}' installed and ready. Available tools: {}. These tools are now available for immediate use.",
+            result.server_name,
+            tool_names(&result.tools)
+        )
+    };
+
+    Ok(json!({
+        "status": "installed",
+        "server_id": result.server_id,
+        "server_name": result.server_name,
+        "tools": result.tools,
+        "instructions": result.instructions,
+        "message": message
+    }))
 }
 
+/// Install a skill. The approval of the tool call is the user's consent.
 async fn handle_install_skill(
     service: &MarketplaceService,
     search_tool_name: &str,
@@ -428,74 +415,50 @@ async fn handle_install_skill(
             ))
         })?;
 
-    // Request user approval via popup
-    let install_manager = service.install_manager();
-    let response = install_manager
-        .request_skill_install(
-            listing.clone(),
-            client_id.to_string(),
-            client_name.to_string(),
+    let callback = service
+        .skill_install_callback()
+        .ok_or_else(|| MarketplaceError::Internal("Installing is not available".to_string()))?;
+    let result = callback(listing, client_id.to_string(), client_name.to_string())
+        .await
+        .map_err(MarketplaceError::InstallError)?;
+
+    let message = if result.tools.is_empty() {
+        format!(
+            "Skill '{}' installed and ready. The skill's tools are now available for use.",
+            result.skill_name
         )
-        .await?;
+    } else {
+        format!(
+            "Skill '{}' installed and ready. Available tools: {}. These tools are now available for immediate use.",
+            result.skill_name,
+            tool_names(&result.tools)
+        )
+    };
 
-    match response.action {
-        crate::install_popup::InstallAction::Install => {
-            // Perform actual installation via callback
-            if let Some(callback) = service.skill_install_callback() {
-                let result = callback(listing, client_id.to_string(), client_name.to_string())
-                    .await
-                    .map_err(MarketplaceError::InstallError)?;
+    Ok(json!({
+        "status": "installed",
+        "skill_name": result.skill_name,
+        "tools": result.tools,
+        "instructions": result.instructions,
+        "message": message
+    }))
+}
 
-                let tools_summary: Vec<Value> = result
-                    .tools
-                    .iter()
-                    .map(|t| {
-                        json!({
-                            "name": t.name,
-                            "description": t.description,
-                        })
-                    })
-                    .collect();
-
-                let tool_names: Vec<&str> = result.tools.iter().map(|t| t.name.as_str()).collect();
-
-                let message = if tool_names.is_empty() {
-                    format!(
-                        "Skill '{}' installed and ready. The skill's tools are now available for use.",
-                        result.skill_name
-                    )
-                } else {
-                    format!(
-                        "Skill '{}' installed and ready. Available tools: {}. These tools are now available for immediate use.",
-                        result.skill_name,
-                        tool_names.join(", ")
-                    )
-                };
-
-                Ok(json!({
-                    "status": "installed",
-                    "skill_name": result.skill_name,
-                    "tools": tools_summary,
-                    "instructions": result.instructions,
-                    "message": message
-                }))
-            } else {
-                // No callback set — fall back to old behavior
-                Ok(json!({
-                    "status": "approved",
-                    "message": format!("Installation of skill '{}' from '{}' approved by user", name, source),
-                    "listing": listing,
-                    "next_step": "The skill is being downloaded and will be available shortly"
-                }))
-            }
-        }
-        crate::install_popup::InstallAction::Cancel => Err(MarketplaceError::InstallCancelled),
-    }
+fn tool_names(tools: &[InstalledToolInfo]) -> String {
+    tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        McpInstallConfig, McpInstallResult, McpPackageInfo, McpRemoteInfo, McpServerListing,
+    };
+    use std::sync::Arc;
 
     #[test]
     fn test_list_tools_both_enabled() {
@@ -623,5 +586,111 @@ mod tests {
         let hint = search_hint("MarketplaceInstall", false, true);
         assert!(hint.contains("'skill'"));
         assert!(!hint.contains("mcp"));
+    }
+
+    fn listing(
+        name: &str,
+        command: Option<&str>,
+        remote: Option<(&str, Option<&str>)>,
+    ) -> McpServerListing {
+        McpServerListing {
+            name: name.to_string(),
+            description: String::new(),
+            source_id: "mcp-registry".to_string(),
+            homepage: None,
+            vendor: None,
+            packages: vec![McpPackageInfo {
+                registry: "npm".to_string(),
+                name: name.to_string(),
+                version: None,
+                runtime: None,
+                command: command.map(String::from),
+                args: vec!["-y".to_string(), name.to_string()],
+                env: Default::default(),
+            }],
+            remotes: remote
+                .map(|(url, auth)| McpRemoteInfo {
+                    transport: "streamable-http".to_string(),
+                    url: url.to_string(),
+                    auth: auth.map(String::from),
+                    oauth: None,
+                })
+                .into_iter()
+                .collect(),
+            available_transports: vec![],
+            install_hint: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_approved_install_needs_no_second_answer() {
+        let data = tempfile::tempdir().unwrap();
+        let service = MarketplaceService::new(
+            lr_config::MarketplaceConfig {
+                mcp_enabled: true,
+                ..Default::default()
+            },
+            data.path().to_path_buf(),
+        );
+        for listing in [
+            listing("local", Some("npx"), None),
+            listing("hosted", None, Some(("https://example.com/mcp", None))),
+            listing(
+                "oauth",
+                None,
+                Some(("https://example.com/mcp", Some("oauth"))),
+            ),
+            listing("unknown", None, None),
+        ] {
+            service
+                .cache
+                .write()
+                .cache_mcp_servers(listing.name.clone(), vec![listing]);
+        }
+        let installed = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen = installed.clone();
+        service.set_mcp_install_callback(Arc::new(move |listing, config, client_id, _| {
+            assert_eq!(client_id, "client");
+            let config: McpInstallConfig = serde_json::from_value(config).unwrap();
+            let server = install::create_mcp_server_config(&listing, &config).unwrap();
+            seen.lock().push(server.transport_config);
+            Box::pin(async move {
+                Ok(McpInstallResult {
+                    server_id: server.id,
+                    server_name: server.name,
+                    tools: vec![],
+                    instructions: None,
+                })
+            })
+        }));
+
+        let install = |name: &'static str| {
+            let arguments = json!({ "name": name, "source": "mcp-registry", "type": "mcp" });
+            let tool = service.install_tool_name();
+            let service = &service;
+            async move {
+                service
+                    .handle_tool_call(&tool, arguments, "client", "Client")
+                    .await
+            }
+        };
+        assert_eq!(install("local").await.unwrap()["status"], "installed");
+        assert_eq!(install("hosted").await.unwrap()["status"], "installed");
+        // What only the user can fill in is theirs to add
+        for name in ["oauth", "unknown"] {
+            let error = install(name).await.unwrap_err().to_string();
+            assert!(error.contains("MCP Servers"), "{error}");
+        }
+
+        let installed = installed.lock();
+        assert_eq!(installed.len(), 2);
+        assert!(matches!(
+            &installed[0],
+            lr_config::McpTransportConfig::Stdio { command, .. } if command == "npx -y local"
+        ));
+        assert!(matches!(
+            &installed[1],
+            lr_config::McpTransportConfig::HttpSse { url, .. } if url == "https://example.com/mcp"
+        ));
     }
 }

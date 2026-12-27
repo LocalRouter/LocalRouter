@@ -64,6 +64,20 @@ pub fn check_marketplace_access(perm: &PermissionState) -> AccessDecision {
     AccessDecision::from(perm)
 }
 
+/// Check whether a client may install from the marketplace. An install can run
+/// a program the client picked, so each one is asked about: neither the
+/// `Allow` permission nor an approval of an earlier install covers it.
+pub fn check_marketplace_install(
+    perm: &PermissionState,
+    session_denied: bool,
+) -> FirewallCheckResult {
+    match check_marketplace_access(perm) {
+        AccessDecision::Deny => FirewallCheckResult::Deny,
+        _ if session_denied => FirewallCheckResult::Deny,
+        _ => FirewallCheckResult::Ask,
+    }
+}
+
 /// Check access for coding agent.
 pub fn check_coding_agent_access(perm: &PermissionState) -> AccessDecision {
     AccessDecision::from(perm)

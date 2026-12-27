@@ -33,12 +33,6 @@ pub enum MarketplaceError {
     #[error("Install failed: {0}")]
     InstallError(String),
 
-    #[error("Install cancelled by user")]
-    InstallCancelled,
-
-    #[error("Install timed out")]
-    InstallTimeout,
-
     #[error("{0}")]
     NotEnabled(String),
 
