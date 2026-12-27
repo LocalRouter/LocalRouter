@@ -200,7 +200,7 @@ pub(crate) fn warn_about_expiry(config: &GatewayTlsConfig) {
 /// Connections of one listener that have sent nothing yet, or are still in
 /// their TLS handshake.
 const MAX_PENDING: usize = 1024;
-/// Of one other machine.
+/// Of one address of another machine.
 const MAX_PENDING_PER_PEER: usize = 128;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -235,7 +235,7 @@ struct Limits {
 type OpenConnections = Arc<parking_lot::Mutex<HashMap<IpAddr, usize>>>;
 
 /// Bounds the connections in [`GatewayListener::pending`]. Other machines
-/// cannot take the places of this one, nor one machine those of the others.
+/// cannot take the places of this one, nor one address those of the others.
 struct PendingLimits {
     remote: Limits,
     local: Limits,

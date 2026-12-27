@@ -250,6 +250,9 @@ pub async fn serve_state(
         ),
         lr_config::GatewayTlsConfig::Off => (None, false),
     };
+    // The bounds on pending connections keep other machines from shutting
+    // local apps out only while the process can open that many.
+    lr_utils::open_files::raise_limit();
     // Bind every selected address before starting any server tasks. If port
     // zero was requested, reuse the first socket's OS-assigned port.
     let mut port = config.port;
