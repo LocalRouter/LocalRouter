@@ -2641,6 +2641,20 @@ pub struct ToolCallDelta {
     pub function: Option<FunctionCallDelta>,
 }
 
+/// Tool calls one answer may hold. Their number comes from the upstream, and a
+/// list is kept up to the highest index.
+pub const MAX_STREAMED_TOOL_CALLS: usize = 1024;
+
+impl ToolCallDelta {
+    /// Where the call belongs in a list of the answer's calls; `None` when the
+    /// index is out of range (see [`MAX_STREAMED_TOOL_CALLS`]).
+    pub fn slot(&self) -> Option<usize> {
+        usize::try_from(self.index)
+            .ok()
+            .filter(|index| *index < MAX_STREAMED_TOOL_CALLS)
+    }
+}
+
 /// Function call delta for streaming
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct FunctionCallDelta {

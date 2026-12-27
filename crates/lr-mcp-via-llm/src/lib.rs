@@ -9,6 +9,7 @@ pub(crate) mod gateway_client;
 mod manager;
 pub(crate) mod orchestrator;
 mod orchestrator_stream;
+pub(crate) mod pending;
 pub(crate) mod session;
 
 #[cfg(test)]

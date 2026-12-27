@@ -46,6 +46,9 @@ const CLIENT_TOOL: &str = "get_weather";
 #[path = "turn_tests.rs"]
 mod turn_tests;
 
+#[path = "tool_loop_tests.rs"]
+mod tool_loop_tests;
+
 // ── Scripted provider ──────────────────────────────────────────────────────
 
 /// How a stream goes on after its first piece of text.
@@ -80,6 +83,8 @@ struct ScriptedProvider {
     /// With `stream_usage`: the usage goes in `extensions.usage` (OpenAI
     /// shape) instead of `usage`, as some providers report it.
     usage_in_extensions: std::sync::atomic::AtomicBool,
+    /// The index a stream gives the first of its tool calls.
+    first_call_index: std::sync::atomic::AtomicU32,
     /// Events of a Responses API upstream: when there are any, a stream
     /// consists of them instead of the next scripted response.
     native_events: Mutex<Vec<Value>>,
@@ -256,6 +261,14 @@ impl ModelProvider for ScriptedProvider {
         let ending = std::mem::take(&mut *self.ending.lock());
         let response = self.complete(request).await?;
         let mut chunks = as_chunks(&response);
+        let first = self
+            .first_call_index
+            .load(std::sync::atomic::Ordering::Relaxed);
+        for chunk in &mut chunks {
+            for call in chunk.choices[0].delta.tool_calls.iter_mut().flatten() {
+                call.index += first;
+            }
+        }
         if ending != Ending::Complete {
             // The role and the first piece of text
             let start = futures::stream::iter(chunks.into_iter().take(2).map(Ok));
@@ -442,6 +455,8 @@ struct FileServer {
     /// are in flight (admitted, usage not yet recorded) as it runs.
     in_flight_probe: Mutex<Option<(Arc<lr_router::RateLimiterManager>, String)>>,
     in_flight_seen: Mutex<Vec<u64>>,
+    /// How long a tool call takes.
+    delay: Mutex<Duration>,
 }
 
 #[async_trait]
@@ -495,6 +510,10 @@ impl VirtualMcpServer for FileServer {
         if let Some((limits, client_id)) = self.in_flight_probe.lock().as_ref() {
             let in_flight = limits.api_key_in_flight(client_id).requests;
             self.in_flight_seen.lock().push(in_flight);
+        }
+        let delay = *self.delay.lock();
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
         }
         VirtualToolCallResult::Success(json!({
             "content": [{"type": "text", "text": "FILE-CONTENTS-42"}]
@@ -621,6 +640,7 @@ async fn harness(
         decisions: Default::default(),
         stream_usage: Default::default(),
         usage_in_extensions: Default::default(),
+        first_call_index: Default::default(),
         native_events: Default::default(),
     });
     let providers = Arc::new(lr_providers::registry::ProviderRegistry::new());

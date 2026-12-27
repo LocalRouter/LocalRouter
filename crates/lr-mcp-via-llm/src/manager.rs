@@ -16,10 +16,11 @@ use lr_router::Router;
 
 use crate::orchestrator::{self, OrchestratorResult};
 use crate::orchestrator_stream;
+use crate::pending::{client_tool_results, PendingExecutions};
 use crate::session::{
-    compute_message_hashes, reconstruct_history_with_reply, reconstruct_keyed_history,
-    score_session_match, McpViaLlmSession, PendingMixedExecution, PendingPersistence,
-    PriorTurnTotals, StoredPendingMixed,
+    compute_message_hashes, reconstruct_history, reconstruct_keyed_history, score_session_match,
+    McpViaLlmSession, PendingMixedExecution, PendingPersistence, PriorTurnTotals,
+    StoredPendingMixed,
 };
 
 /// Sessions kept per client; the least recently active one goes first.
@@ -38,6 +39,12 @@ enum PreparedTurn {
         request: CompletionRequest,
         client_tool_results: Vec<ChatMessage>,
     },
+}
+
+/// Whether a session was idle for `ttl`. One with a running turn is not idle,
+/// however long its tool runs or waits for the user's approval.
+fn is_unused(session: &Arc<RwLock<McpViaLlmSession>>, ttl: Duration) -> bool {
+    Arc::strong_count(session) == 1 && session.read().is_expired(ttl)
 }
 
 /// The turn succeeded: from now on the session holds the history of the
@@ -89,9 +96,8 @@ pub type MonitorUpdateFn =
 pub struct McpViaLlmManager {
     /// Sessions indexed by client_id
     pub(crate) sessions_by_client: DashMap<String, Vec<Arc<RwLock<McpViaLlmSession>>>>,
-    /// Pending mixed tool executions indexed by client_id
-    /// (one pending execution per client at most)
-    pub(crate) pending_executions: Arc<DashMap<String, PendingMixedExecution>>,
+    /// Mixed tool executions waiting for their clients' tool results
+    pub(crate) pending_executions: Arc<PendingExecutions>,
     /// Configuration
     config: RwLock<McpViaLlmConfig>,
     /// Context management configuration (for client tool indexing)
@@ -110,7 +116,7 @@ impl McpViaLlmManager {
     pub fn new(config: McpViaLlmConfig) -> Self {
         Self {
             sessions_by_client: DashMap::new(),
-            pending_executions: Arc::new(DashMap::new()),
+            pending_executions: Arc::default(),
             config: RwLock::new(config),
             context_management_config: RwLock::new(lr_config::ContextManagementConfig::default()),
             seen_client_tools: DashMap::new(),
@@ -173,8 +179,9 @@ impl McpViaLlmManager {
     /// and message truncation). Keyed sessions (Responses API) never match
     /// by hash: they are found only by their key (`keyed_session`).
     ///
-    /// When `None` (e.g., preview), falls back to the first available
-    /// session.
+    /// When `None` (listing the tools for an approval popup), falls back to
+    /// the first available session, or creates one for the next turn that
+    /// needs a new session (`McpViaLlmSession::preview`).
     pub(crate) fn get_or_create_session(
         &self,
         client_id: &str,
@@ -188,7 +195,7 @@ impl McpViaLlmManager {
             .or_default();
 
         // Clean expired sessions
-        sessions.retain(|s| !s.read().is_expired(ttl));
+        sessions.retain(|s| !is_unused(s, ttl));
 
         // If no messages provided (preview) or empty, return first available or create new
         let incoming_messages = match incoming_messages {
@@ -198,7 +205,9 @@ impl McpViaLlmManager {
                     session.write().touch();
                     return session.clone();
                 }
-                return self.create_new_session(&mut sessions, client_id, false);
+                let session = self.create_new_session(&mut sessions, client_id, false);
+                session.write().preview = true;
+                return session;
             }
         };
 
@@ -237,14 +246,38 @@ impl McpViaLlmManager {
             }
         }
 
-        // No match — create new session
+        // No match — start a new conversation
         tracing::info!(
             "MCP via LLM: creating new session for client {} (best score={:.2}, {} existing sessions)",
             &client_id[..8.min(client_id.len())],
             best_score,
             sessions.len()
         );
-        self.create_new_session(&mut sessions, client_id, false)
+        self.unused_session(&mut sessions, client_id, false)
+    }
+
+    /// The session for a new conversation: the one an approval popup started
+    /// the servers for, else a new one.
+    fn unused_session(
+        &self,
+        sessions: &mut Vec<Arc<RwLock<McpViaLlmSession>>>,
+        client_id: &str,
+        keyed: bool,
+    ) -> Arc<RwLock<McpViaLlmSession>> {
+        let preview = sessions.iter().find(|s| {
+            let s = s.read();
+            s.preview && s.gateway_initialized
+        });
+        let Some(session) = preview.cloned() else {
+            return self.create_new_session(sessions, client_id, keyed);
+        };
+        {
+            let mut s = session.write();
+            s.preview = false;
+            s.keyed = keyed;
+            s.touch();
+        }
+        session
     }
 
     /// Session for a keyed (Responses API) turn.
@@ -267,7 +300,7 @@ impl McpViaLlmManager {
             .sessions_by_client
             .entry(client_id.to_string())
             .or_default();
-        sessions.retain(|s| !s.read().is_expired(ttl));
+        sessions.retain(|s| !is_unused(s, ttl));
 
         let parent = resume_key.and_then(|key| {
             sessions
@@ -276,7 +309,7 @@ impl McpViaLlmManager {
                 .cloned()
         });
         let Some(parent) = parent else {
-            let session = self.create_new_session(&mut sessions, client_id, true);
+            let session = self.unused_session(&mut sessions, client_id, true);
             // The response's history from the response store: the turn
             // continues from it as it would from the session in memory.
             if let Some(history) = resume_key.and(resume_history).filter(|h| !h.is_empty()) {
@@ -407,31 +440,23 @@ impl McpViaLlmManager {
             .and_then(|sessions| sessions.iter().find(|s| s.read().id == session_id).cloned())
     }
 
-    /// Check if the incoming request contains tool results that match a pending
-    /// mixed execution for this client.
+    /// The pending mixed execution whose client calls the request answers,
+    /// removed so that it is resumed once, and the answers.
     pub(crate) fn take_pending_if_matching(
         &self,
         client_id: &str,
         request: &CompletionRequest,
+        options: &TurnOptions,
     ) -> Option<(PendingMixedExecution, Vec<ChatMessage>)> {
-        // Check if there's a pending execution for this client
-        let dashmap::mapref::entry::Entry::Occupied(pending_entry) =
-            self.pending_executions.entry(client_id.to_string())
-        else {
-            return None;
-        };
-        let client_tool_results =
-            client_tool_results(request, &pending_entry.get().client_tool_call_ids);
-
-        // If we found at least one matching tool result, this is a resume
-        if !client_tool_results.is_empty() {
-            // Match and remove under the same shard lock. Otherwise a new
-            // execution installed after lookup could be resumed with old results.
-            let pending = pending_entry.remove();
-            Some((pending, client_tool_results))
-        } else {
-            None
-        }
+        let session_id = options.resume_session_key.as_deref().and_then(|key| {
+            self.sessions_by_client
+                .get(client_id)?
+                .iter()
+                .find(|s| s.read().explicit_key.as_deref() == Some(key))
+                .map(|s| s.read().id.clone())
+        });
+        self.pending_executions
+            .take_answered(client_id, request, session_id.as_deref())
     }
 
     /// The stored pending execution of the response a keyed turn continues
@@ -442,7 +467,7 @@ impl McpViaLlmManager {
         request: &CompletionRequest,
     ) -> Option<(PendingMixedExecution, Vec<ChatMessage>)> {
         let stored = options.resume_pending.as_ref()?;
-        let results = client_tool_results(request, &stored.client_tool_call_ids);
+        let results = client_tool_results(&request.messages, &stored.client_tool_call_ids);
         if results.is_empty() {
             return None;
         }
@@ -547,7 +572,9 @@ impl McpViaLlmManager {
                     client_tool_results,
                     &config,
                     allowed_servers,
+                    guardrail_gate,
                     &cm_config,
+                    self.memory_service(),
                     monitor,
                     options.separate_assistant_messages,
                 )
@@ -655,7 +682,7 @@ impl McpViaLlmManager {
         // The one in memory, else the one stored with the response the
         // turn continues from (the app restarted since).
         let resume = self
-            .take_pending_if_matching(&client.id, &request)
+            .take_pending_if_matching(&client.id, &request, options)
             .or_else(|| {
                 keyed
                     .then(|| Self::stored_pending_if_matching(options, &request))
@@ -712,16 +739,15 @@ impl McpViaLlmManager {
             if !s.history.full_messages.is_empty() {
                 let reconstructed = if keyed {
                     reconstruct_keyed_history(
-                        &s.history.full_messages,
+                        &s.history,
                         &request.messages,
                         s.gateway_instructions.as_deref(),
                         s.instructions_head.as_deref(),
                         current_instructions.is_some(),
                     )
                 } else {
-                    reconstruct_history_with_reply(
-                        &s.history.full_messages,
-                        s.history.reply_text.as_deref(),
+                    reconstruct_history(
+                        &s.history,
                         &request.messages,
                         s.gateway_instructions.as_deref(),
                     )
@@ -737,21 +763,25 @@ impl McpViaLlmManager {
         PreparedTurn::Run { session, request }
     }
 
-    /// Initialize the memory transcript if memory is enabled for this client.
+    /// Set where this turn's exchange is recorded in memory: the transcript of
+    /// the client's current memory session. That session ends at its own time,
+    /// also in the middle of a conversation, so each turn asks for it.
     async fn init_memory_transcript(
         &self,
         client: &Client,
         session: &Arc<RwLock<McpViaLlmSession>>,
         request: &CompletionRequest,
     ) {
-        let Some(svc) = self.memory_service() else {
+        let service = self
+            .memory_service()
+            .filter(|_| client.memory_enabled.unwrap_or(false));
+        let Some(svc) = service else {
+            session.write().transcript_path = None;
             return;
         };
-        if !client.memory_enabled.unwrap_or(false) || session.read().transcript_path.is_some() {
-            return;
-        }
         let memory_folder = client.memory_folder_name();
         let Ok(client_dir) = svc.ensure_client_dir(memory_folder) else {
+            session.write().transcript_path = None;
             return;
         };
         let active_dir = client_dir.join("active");
@@ -805,16 +835,7 @@ impl McpViaLlmManager {
                     &client_id[..8.min(client_id.len())],
                     pending.mcp_handles.len()
                 );
-                // Insert replaces any existing entry; Drop impl on PendingMixedExecution
-                // aborts old background tasks automatically.
-                if self.pending_executions.contains_key(client_id) {
-                    tracing::warn!(
-                        "MCP via LLM: replacing existing pending execution for client {} — previous background tasks will be aborted",
-                        &client_id[..8.min(client_id.len())]
-                    );
-                }
-                self.pending_executions
-                    .insert(client_id.to_string(), pending);
+                self.pending_executions.insert(client_id, pending);
                 Ok(client_response)
             }
         }
@@ -873,7 +894,9 @@ impl McpViaLlmManager {
                     client_tool_results,
                     &config,
                     allowed_servers.clone(),
+                    guardrail_gate,
                     &cm_config,
+                    self.memory_service(),
                     monitor,
                     options.separate_assistant_messages,
                 )
@@ -915,42 +938,13 @@ impl McpViaLlmManager {
     pub fn cleanup_expired_sessions(&self) {
         let ttl = Duration::from_secs(self.config.read().session_ttl_seconds);
         self.sessions_by_client.retain(|_, sessions| {
-            sessions.retain(|s| !s.read().is_expired(ttl));
+            sessions.retain(|s| !is_unused(s, ttl));
             !sessions.is_empty()
         });
 
-        // Also clean up pending executions that have been waiting too long
-        // Drop impl on PendingMixedExecution will abort background tasks.
-        let timeout = Duration::from_secs(self.config.read().max_loop_timeout_seconds);
-        self.pending_executions.retain(|client_id, pending| {
-            let expired = pending.started_at.elapsed() >= timeout;
-            if expired {
-                tracing::warn!(
-                    "MCP via LLM: cleaning up timed-out pending execution for client {} ({} background tasks aborted, waited {:.1}s)",
-                    &client_id[..8.min(client_id.len())],
-                    pending.mcp_handles.len(),
-                    pending.started_at.elapsed().as_secs_f64()
-                );
-            }
-            !expired
-        });
+        // A mixed tool call waits as long as its session does.
+        self.pending_executions.remove_expired(ttl);
     }
-}
-
-/// The tool messages of `request` that answer the calls `call_ids`.
-fn client_tool_results(request: &CompletionRequest, call_ids: &[String]) -> Vec<ChatMessage> {
-    request
-        .messages
-        .iter()
-        .filter(|msg| {
-            msg.role == "tool"
-                && msg
-                    .tool_call_id
-                    .as_ref()
-                    .is_some_and(|id| call_ids.contains(id))
-        })
-        .cloned()
-        .collect()
 }
 
 /// Convert a CompletionResponse to a single CompletionChunk (for streaming resume)
