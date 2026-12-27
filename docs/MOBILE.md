@@ -125,6 +125,11 @@ keyAlias=…
 keyPassword=…
 ```
 
+Releases are signed in `.github/workflows/android.yml` with the key in the
+repository secret `ANDROID_KEYSTORE` (a PKCS #12 keystore as base64, with the
+key `localrouter`) and its password in `ANDROID_KEYSTORE_PASSWORD`. Keep a copy
+of both: without them no installed app can be updated.
+
 Android installs an update only if it has the same key as the installed app and
 its version is not older. The version comes from the root `package.json`, which
 a release updates.

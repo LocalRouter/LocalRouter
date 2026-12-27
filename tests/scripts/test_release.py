@@ -113,7 +113,7 @@ class WorkflowTests(unittest.TestCase):
         found = 0
         for workflow in WORKFLOWS.glob("*.yml"):
             for action in re.findall(r"uses:\s*(\S+)", workflow.read_text()):
-                if action.startswith("actions/"):
+                if action.startswith(("actions/", "./")):
                     continue
                 found += 1
                 with self.subTest(workflow=workflow.name, action=action):

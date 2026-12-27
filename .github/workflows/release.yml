@@ -33,6 +33,17 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
+      # Before anything is tagged. The website links to the APK of the latest
+      # release, so none goes out without it.
+      - name: Check that the Android signing key is there
+        env:
+          FOUND: ${{ secrets.ANDROID_KEYSTORE != '' && secrets.ANDROID_KEYSTORE_PASSWORD != '' }}
+        run: |
+          if [ "$FOUND" != "true" ]; then
+            echo "::error::Set the secrets ANDROID_KEYSTORE and ANDROID_KEYSTORE_PASSWORD (docs/MOBILE.md)"
+            exit 1
+          fi
+
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
@@ -313,9 +324,19 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+  build-android:
+    name: Build - Android
+    needs: version-bump
+    uses: ./.github/workflows/android.yml
+    with:
+      ref: v${{ needs.version-bump.outputs.version }}
+    secrets:
+      ANDROID_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+
   create-release:
     name: Create GitHub Release
-    needs: [version-bump, build-binaries]
+    needs: [version-bump, build-binaries, build-android]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -426,6 +447,10 @@ jobs:
             done
           fi
 
+          # --- Android ---
+          cp artifacts/artifacts-aarch64-linux-android/LocalRouter.apk \
+            "release-assets/LocalRouter_${VERSION}_android.apk"
+
           # --- Server without a UI (scripts/package-server.sh names the archives) ---
           find artifacts -type f -path "*/server/localrouterd-*" -exec cp {} release-assets/ \;
 
@@ -435,6 +460,7 @@ jobs:
           for f in *_x64.dmg; do [ -f "$f" ] && cp "$f" "LocalRouter_x64.dmg"; done
           for f in *_x64-setup.exe; do [ -f "$f" ] && cp "$f" "LocalRouter_x64-setup.exe"; done
           for f in *_x64_en-US.msi; do [ -f "$f" ] && cp "$f" "LocalRouter_x64.msi"; done
+          cp "LocalRouter_${VERSION}_android.apk" LocalRouter_android.apk
           for f in *_amd64.deb; do [ -f "$f" ] && cp "$f" "LocalRouter_amd64.deb"; done
           for f in *_amd64.AppImage; do [ -f "$f" ] && cp "$f" "LocalRouter_amd64.AppImage"; done
           for f in *_arm64.deb; do [ -f "$f" ] && cp "$f" "LocalRouter_arm64.deb"; done
