@@ -373,10 +373,10 @@ impl AdminMcp {
                         Ok(view)
                     })
                     .map_err(display)?;
-                config.save().await.map_err(display)?;
                 if !find_client(&config.get(), id)?.enabled {
                     state.token_store.revoke_client_tokens(id);
                 }
+                config.save().await.map_err(display)?;
                 let _ = self.app.emit("clients-changed", ());
                 // As in the desktop: a synced app's config follows the
                 // client's modes, strategy and sync setting (skipped unless
