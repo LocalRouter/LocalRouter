@@ -209,10 +209,12 @@ async fn mcp_bodies_follow_the_configured_limit() {
         .config_manager
         .update(|config| config.server.max_request_body_bytes = 2 * MIB as u64)
         .unwrap();
-    let response = server.post("/", &token, &sized(3 * MIB)).await;
-    assert_eq!(response.status(), 413);
-    let body: Value = response.json().await.unwrap();
-    assert_eq!(body["error"]["code"], "request_too_large");
+    for path in ["/", "/mcp", lr_mcp::gateway::types::LOCALROUTER_MCP_PATH] {
+        let response = server.post(path, &token, &sized(3 * MIB)).await;
+        assert_eq!(response.status(), 413, "{path}");
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "request_too_large", "{path}");
+    }
 }
 
 /// Nobody else's body is read, or judged by its size.
@@ -285,6 +287,50 @@ async fn restricted_clients_are_refused_on_every_mcp_route() {
             .status();
         assert_eq!(models, 200, "{id}");
     }
+}
+
+/// What arrives while the client is restricted is left out of its stream.
+#[tokio::test]
+async fn an_open_stream_follows_the_privacy_profile() {
+    let server = start(vec![client("a")], None).await;
+    let mut stream = server
+        .http
+        .get(&server.url)
+        .bearer_auth(server.token("a"))
+        .header("accept", "text/event-stream")
+        .send()
+        .await
+        .unwrap();
+    let mut received = String::new();
+    for (restricted, method) in [
+        (false, "test/one"),
+        (true, "test/two"),
+        (false, "test/three"),
+    ] {
+        server
+            .state
+            .config_manager
+            .update(|config| config.clients[0].security.privacy.no_retention = restricted)
+            .unwrap();
+        let _ = server.state.mcp_notification_broadcast.send((
+            session_notification_key("a"),
+            lr_mcp::protocol::JsonRpcNotification::new(method.into(), None),
+        ));
+        if restricted {
+            // Access is decided when the stream takes the notification.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            continue;
+        }
+        while !received.contains(method) {
+            let chunk = tokio::time::timeout(TWO_SECONDS, stream.chunk())
+                .await
+                .expect("the notification arrives")
+                .unwrap()
+                .expect("the stream stays open");
+            received.push_str(std::str::from_utf8(&chunk).unwrap());
+        }
+    }
+    assert!(!received.contains("test/two"), "{received}");
 }
 
 #[tokio::test]
