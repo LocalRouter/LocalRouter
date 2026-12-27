@@ -1,7 +1,9 @@
 use super::{
     api::conflict,
     context::{self, NativeContext},
-    policy, rows, BatchWorkerGuard,
+    policy, rows,
+    types::InputRow,
+    BatchWorkerGuard,
 };
 use crate::{
     middleware::error::{ApiErrorResponse, ApiResult},
@@ -133,6 +135,42 @@ pub(crate) fn start_admitted(
     });
     Ok(())
 }
+/// Rows validated between two saves of the progress. Every save is a
+/// transaction of its own, and a batch can have thousands of rows.
+const PROGRESS_ROWS: usize = 100;
+
+/// How many rows of a draft are validated, and how many of those its record
+/// tells of.
+#[derive(Default)]
+struct Progress {
+    validated: usize,
+    saved: usize,
+}
+impl Progress {
+    /// Save that `validated` rows are done, after the last of them if the user
+    /// or a policy edited it.
+    async fn save(
+        &mut self,
+        state: &AppState,
+        job: &BatchJob,
+        validated: usize,
+        edited: Option<&InputRow>,
+    ) -> ApiResult<()> {
+        let store = state.batch_store.clone();
+        let (owner, id) = (job.owner.clone(), job.id.clone());
+        let edited = edited.map(|row| (row.custom_id.clone(), row.body.clone()));
+        blocking(move || {
+            if let Some((row, body)) = edited {
+                store.save_row_edit(&owner, &id, &row, &body)?;
+            }
+            store.validation_progress(&owner, &id, validated)
+        })
+        .await?;
+        self.validated = validated;
+        self.saved = validated;
+        Ok(())
+    }
+}
 fn running(guard: &BatchWorkerGuard) -> ApiResult<()> {
     if guard.token.is_cancelled() {
         Err(conflict("Batch worker stopped"))
@@ -172,45 +210,63 @@ async fn run(
         })
         .await?;
         let (mut input, _) = rows::parse_input(&bytes, &job.endpoint)?;
-        for (index, row) in input.iter_mut().enumerate() {
-            running(guard)?;
-            // A resume rechecks every row, beginning with the last saved edit.
-            if let Some(body) = edits.get(&row.custom_id) {
-                row.body = body.clone();
-            }
-            row.body["model"] = serde_json::Value::String(job.model.clone());
-            let current = context::seal(state, auth, &context)?;
-            if current.fingerprint != seal.fingerprint {
-                return Err(conflict("Policy changed during native validation"));
-            }
-            let checked = tokio::select! { _=guard.token.cancelled()=>return Err(conflict("Validation stopped")), result=policy::validate_row(state,auth,&job,&row.body,&row.custom_id)=>result? };
-            running(guard)?;
-            let after = context::seal(state, auth, &context)?;
-            if after.fingerprint != seal.fingerprint {
-                if !context::approval_relaxation(&seal, &after) {
+        let mut progress = Progress::default();
+        let validation: ApiResult<()> = async {
+            for (index, row) in input.iter_mut().enumerate() {
+                running(guard)?;
+                // A resume rechecks every row, beginning with the last saved edit.
+                if let Some(body) = edits.get(&row.custom_id) {
+                    row.body = body.clone();
+                }
+                // What validation sets on every row is no edit of it.
+                row.body["model"] = serde_json::Value::String(job.model.clone());
+                if job.endpoint != "/v1/embeddings" && row.body.get("store").is_none() {
+                    row.body["store"] = serde_json::Value::Bool(false);
+                }
+                let current = context::seal(state, auth, &context)?;
+                if current.fingerprint != seal.fingerprint {
                     return Err(conflict("Policy changed during native validation"));
                 }
-                let store = state.batch_store.clone();
-                let saved = job.clone();
-                let fingerprint = after.fingerprint.clone();
-                job = blocking(move || {
-                    store.update_draft_policy(&saved.owner, &saved.id, &fingerprint)
-                })
-                .await?;
-                seal = after;
+                let checked = tokio::select! { _=guard.token.cancelled()=>return Err(conflict("Validation stopped")), result=policy::validate_row(state,auth,&job,&row.body,&row.custom_id)=>result? };
+                running(guard)?;
+                let after = context::seal(state, auth, &context)?;
+                if after.fingerprint != seal.fingerprint {
+                    if !context::approval_relaxation(&seal, &after) {
+                        return Err(conflict("Policy changed during native validation"));
+                    }
+                    let store = state.batch_store.clone();
+                    let saved = job.clone();
+                    let fingerprint = after.fingerprint.clone();
+                    job = blocking(move || {
+                        store.update_draft_policy(&saved.owner, &saved.id, &fingerprint)
+                    })
+                    .await?;
+                    seal = after;
+                    // The store counts from the start again under another policy.
+                    progress.saved = 0;
+                }
+                context::validate_kind(context.transport.kind(), &job.endpoint, &checked)?;
+                if checked != row.body {
+                    row.body = checked;
+                    progress.save(state, &job, index + 1, Some(row)).await?;
+                    continue;
+                }
+                progress.validated = index + 1;
+                if progress.validated - progress.saved >= PROGRESS_ROWS {
+                    progress.save(state, &job, index + 1, None).await?;
+                }
             }
-            row.body = checked;
-            context::validate_kind(context.transport.kind(), &job.endpoint, &row.body)?;
-            let store = state.batch_store.clone();
-            let saved = job.clone();
-            let row_id = row.custom_id.clone();
-            let body = row.body.clone();
-            blocking(move || {
-                store.save_row_edit(&saved.owner, &saved.id, &row_id, &body)?;
-                store.validation_progress(&saved.owner, &saved.id, index + 1)
-            })
-            .await?;
+            Ok(())
         }
+        .await;
+        // Also when validation stops early: the job tells how far it came.
+        if progress.saved != progress.validated {
+            let saved = progress.save(state, &job, progress.validated, None).await;
+            if validation.is_ok() {
+                saved?;
+            }
+        }
+        validation?;
         running(guard)?;
         let mut snapshot = Vec::new();
         for row in &input {
@@ -434,6 +490,17 @@ pub(crate) async fn observe(
     let store = state.batch_store.clone();
     let saved = job.clone();
     let native = native.clone();
+    let rejected = native.status == NativeBatchStatus::Failed
+        && native
+            .errors
+            .as_ref()
+            .is_some_and(|errors| !errors.is_null());
+    // The provider's own text may quote rows, so it is not kept.
+    let error = rejected.then(|| BatchJobError {
+        code: "native_validation_failed".into(),
+        message: "The provider rejected the batch. Check that its rows are valid for the model and endpoint, then create a new batch.".into(),
+        row: None,
+    });
     blocking(move || {
         store.observe_status(&saved.owner, &saved.id, &native.id, status(native.status))?;
         store.record_remote_details(
@@ -442,14 +509,17 @@ pub(crate) async fn observe(
             &native.id,
             native.output_file_id.as_deref(),
             native.error_file_id.as_deref(),
+            // Zero in total is the answer until the provider has counted the
+            // rows, which it never does for a batch that fails validation.
             native
                 .request_counts
+                .filter(|c| c.total > 0)
                 .map(|c| lr_batches::BatchRequestCounts {
                     total: c.total,
                     completed: c.completed,
                     failed: c.failed,
                 }),
-            None,
+            error,
         )?;
         Ok(())
     })
