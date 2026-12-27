@@ -3353,6 +3353,8 @@ impl Router {
         );
 
         let mut last_error = None;
+        // Only some providers take token ids; the others refuse them.
+        let mut token_ids_refused = None;
 
         for (idx, (provider, model)) in selected_models.iter().enumerate() {
             if !strategy.is_model_allowed(provider, model)
@@ -3452,6 +3454,13 @@ impl Router {
 
                     last_error = Some(router_error.clone());
 
+                    if matches!(e, AppError::InvalidParams(_))
+                        && matches!(request.input, lr_providers::EmbeddingInput::Tokens(_))
+                    {
+                        token_ids_refused = Some(e);
+                        continue;
+                    }
+
                     // Continue to next model on retryable errors
                     if !router_error.should_retry() {
                         error!(
@@ -3465,6 +3474,9 @@ impl Router {
         }
 
         // All models failed
+        if let Some(refusal) = token_ids_refused {
+            return Err(refusal);
+        }
         if strategy.free_tier_only {
             let retry_after = self
                 .free_tier_manager

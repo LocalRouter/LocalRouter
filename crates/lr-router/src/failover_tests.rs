@@ -193,6 +193,9 @@ impl ModelProvider for MockProvider {
     fn name(&self) -> &str {
         "mock"
     }
+    fn supports_embeddings(&self) -> bool {
+        true
+    }
     async fn health_check(&self) -> ProviderHealth {
         ProviderHealth {
             status: if self.0.healthy {
@@ -213,7 +216,7 @@ impl ModelProvider for MockProvider {
             parameter_count: None,
             context_window: 4096,
             supports_streaming: true,
-            capabilities: vec![Capability::Chat],
+            capabilities: vec![Capability::Chat, Capability::Embedding],
             detailed_capabilities: None,
         }])
     }
@@ -2022,4 +2025,30 @@ async fn custom_tools_go_only_to_responses_upstreams() {
     let refused = h.router.complete(&h.client_id, with_tool("a/m")).await;
     assert!(matches!(refused, Err(AppError::InvalidParams(_))));
     assert_eq!(h.order(), ["responses", "responses"]);
+}
+
+/// Auto routing passes over the models that cannot embed token ids; when none
+/// can, their refusal is the answer.
+#[tokio::test]
+async fn token_ids_are_embedded_by_the_first_model_that_takes_them() {
+    let h = harness(vec![failing("a", Fail::InvalidParams), ok("b")]).await;
+    // Listed, so that their capabilities are the ones the mock reports.
+    h.router.provider_registry.list_all_models().await.unwrap();
+    let auto = |input| lr_providers::EmbeddingRequest {
+        model: AUTO.into(),
+        ..embedding(input)
+    };
+    let tokens = || auto(lr_providers::EmbeddingInput::Tokens(vec![vec![1, 2]]));
+    h.router.embed(&h.client_id, tokens()).await.unwrap();
+    assert_eq!(h.order(), ["a", "b"]);
+
+    h.script("b").set(Behavior::Fail(Fail::InvalidParams));
+    let refused = h.router.embed(&h.client_id, tokens()).await;
+    assert!(matches!(refused, Err(AppError::InvalidParams(_))));
+
+    // Text that one model refuses is refused.
+    let text = auto(lr_providers::EmbeddingInput::Single("text".into()));
+    let refused = h.router.embed(&h.client_id, text).await;
+    assert!(matches!(refused, Err(AppError::InvalidParams(_))));
+    assert_eq!(h.order(), ["a", "b", "a", "b", "a"]);
 }

@@ -18,7 +18,7 @@ Detected secrets are grouped into seven categories: **Cloud Provider** (AWS secr
 
 Secret scanning supports four actions: **Redact**, **Ask**, **Notify**, and **Off**. **Redact** automatically replaces detected values with restorable, OS-stored secret references on supported text gateway and active native proxy requests. **Ask** presents a popup for a decision. Only an explicit Deny blocks the request; timeout, dismissal or unavailable approval proceeds with best-effort redaction. **Notify** allows the request to proceed but shows an alert about the detected secret. **Off** disables scanning entirely. The action is configured as a global default and can be overridden on a per-client basis, so trusted clients can bypass scanning while others prompt for decisions with a nonblocking fallback.
 
-Image, speech, transcription and video requests are covered too: their text fields (prompts, speech input, instructions) are scanned and masked, while the audio, image and video files themselves are forwarded without inspection. With **Redact**, the realtime and batch endpoints are refused, because their contents cannot be masked.
+Image, speech, transcription and video requests are covered too: their text fields (prompts, speech input, instructions) are scanned and masked, while the audio, image and video files themselves are forwarded without inspection. Embedding input sent as token ids instead of text cannot be read and is forwarded as it is. With **Redact**, the realtime and batch endpoints are refused, because their contents cannot be masked.
 
 <!-- @entry secret-scan-approval-flow -->
 
