@@ -93,9 +93,9 @@ impl StdioBridge {
         url: Option<String>,
     ) -> AppResult<Self> {
         let config_manager = if let Some(path) = config_path {
-            ConfigManager::load_from_path(path).await?
+            ConfigManager::open_path(path).await?
         } else {
-            ConfigManager::load().await?
+            ConfigManager::open().await?
         };
         let config = config_manager.get();
 

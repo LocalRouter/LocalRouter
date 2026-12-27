@@ -617,3 +617,62 @@ async fn an_applied_outside_edit_emits_changed_then_reloaded() {
         serde_json::json!({ "applied": true })
     );
 }
+
+/// Every file in `dir` with its content.
+fn files(dir: &Path) -> std::collections::BTreeMap<std::ffi::OsString, Vec<u8>> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (entry.file_name(), std::fs::read(entry.path()).unwrap())
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn opening_never_repairs_a_file_that_is_being_edited() {
+    let (dir, manager, _) = manager().await;
+    manager.update(|c| c.server.port = 4001).unwrap();
+    manager.save().await.unwrap();
+    assert!(backups(dir.path()) > 0, "there is a backup to restore");
+
+    for broken in ["server: [not, a, server", "", "server:\n  port: many\n"] {
+        write_like_an_editor(manager.config_path(), broken.as_bytes());
+        let before = files(dir.path());
+        assert!(ConfigManager::open_path(manager.config_path().clone())
+            .await
+            .is_err());
+        assert_eq!(files(dir.path()), before);
+    }
+}
+
+#[tokio::test]
+async fn an_opened_configuration_can_be_changed_and_saved() {
+    let (_dir, manager, _) = manager().await;
+    let opened = ConfigManager::open_path(manager.config_path().clone())
+        .await
+        .unwrap();
+    opened.update(|c| c.update.check_interval_days = 3).unwrap();
+    // Somebody else's edit in between is kept.
+    edit_port(manager.config_path(), 4300);
+    opened.save().await.unwrap();
+
+    let on_disk = ConfigManager::open_path(manager.config_path().clone())
+        .await
+        .unwrap()
+        .get();
+    assert_eq!(on_disk.update.check_interval_days, 3);
+    assert_eq!(on_disk.server.port, 4300);
+}
+
+#[tokio::test]
+async fn opening_a_missing_file_gives_the_defaults_and_writes_nothing() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("settings.yaml");
+    let opened = ConfigManager::open_path(path.clone()).await.unwrap();
+    assert_eq!(opened.get().server.port, AppConfig::default().server.port);
+    assert!(files(dir.path()).is_empty());
+
+    opened.save().await.unwrap();
+    assert!(path.exists());
+}
