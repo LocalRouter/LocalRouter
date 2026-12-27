@@ -1013,6 +1013,19 @@ fn emit_compaction_event(
     ))
 }
 
+/// The start of a summary for the monitor, cut between characters.
+fn summary_preview(summary: &str) -> String {
+    const MAX_BYTES: usize = 10_000;
+    if summary.len() <= MAX_BYTES {
+        return summary.to_string();
+    }
+    let mut end = MAX_BYTES;
+    while !summary.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &summary[..end])
+}
+
 /// Update a MemoryCompaction monitor event to Complete with full response metadata.
 fn complete_compaction_event(
     monitor_store: &RwLock<Option<Arc<MonitorEventStore>>>,
@@ -1031,11 +1044,7 @@ fn complete_compaction_event(
     } else {
         0.0
     };
-    let content_preview = if result.summary.len() > 10_000 {
-        Some(format!("{}...", &result.summary[..10_000]))
-    } else {
-        Some(result.summary.clone())
-    };
+    let content_preview = Some(summary_preview(&result.summary));
     store.update(event_id, |event| {
         event.status = lr_monitor::EventStatus::Complete;
         event.duration_ms = Some(duration_ms);
