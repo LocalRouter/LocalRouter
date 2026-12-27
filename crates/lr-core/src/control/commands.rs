@@ -98,10 +98,21 @@ pub async fn get_server_config(
 ) -> Result<ServerConfigInfo, String> {
     let config = config_manager.get();
     let actual_port = server_manager.get_actual_port();
+    let tls_expires_at = match config.server.tls.clone() {
+        GatewayTlsConfig::Off => None,
+        GatewayTlsConfig::Pem {
+            certificate_path, ..
+        } => tokio::task::spawn_blocking(move || {
+            lr_server::certificate_expiry(&certificate_path).ok()
+        })
+        .await
+        .map_err(|error| error.to_string())?,
+    };
     Ok(ServerConfigInfo {
         host: config.server.host.clone(),
         listen_hosts: config.server.listen_hosts().map(str::to_owned).collect(),
         tls: config.server.tls.clone(),
+        tls_expires_at,
         port: config.server.port,
         actual_port,
         start_error: server_manager.get_start_error(),
@@ -241,6 +252,8 @@ pub struct ServerConfigInfo {
     pub host: String,
     pub listen_hosts: Vec<String>,
     pub tls: GatewayTlsConfig,
+    /// When the certificate in `tls` expires, if its file can be read.
+    pub tls_expires_at: Option<chrono::DateTime<chrono::Utc>>,
     pub port: u16,
     pub actual_port: Option<u16>,
     /// Why the server failed to start on `host:port` (for example, the port

@@ -2237,6 +2237,8 @@ export interface ServerConfigInfo {
   host: string
   listen_hosts: string[]
   tls: GatewayTlsConfig
+  /** When the certificate in `tls` expires (RFC 3339), if its file can be read. */
+  tls_expires_at: string | null
   port: number
   actual_port?: number | null
   /** Why the server failed to start on host:port (for example, the port is in use). */

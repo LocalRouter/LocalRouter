@@ -25,6 +25,7 @@ test('connection details use the bound port, support wildcard IPv4/IPv6, and exp
     host: '127.0.0.1',
     listen_hosts: ['127.0.0.1'],
     tls: { mode: 'off' },
+    tls_expires_at: null,
     port: 0,
     actual_port: 3627,
     start_error: null,

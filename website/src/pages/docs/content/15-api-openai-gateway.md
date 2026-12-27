@@ -33,8 +33,11 @@ port** to serve HTTPS on the same TCP port as local HTTP. The default port is
 - **Local certificate.** Select the gateway addresses, enter the DNS name or IP
   clients will use, and click **Generate local certificate**. Copy the displayed
   CA certificate to each client and trust it in the client or its trust store.
-  The private key stays on the LocalRouter host. Regeneration creates a fresh
-  CA, which clients must trust again.
+  The private key stays on the LocalRouter host. The certificate and its CA are
+  valid for one year. Regeneration creates a fresh CA, which clients must trust
+  again.
+
+**Network Settings** shows when the selected certificate expires.
 
 Click **Save & Restart**. Local integrations can keep using
 `http://127.0.0.1:3625`. The native HTTPS listener uses the actual socket peer
