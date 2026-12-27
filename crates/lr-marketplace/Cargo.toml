@@ -28,6 +28,7 @@ urlencoding = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3.8"
+wiremock = "0.6"
 
 [lints]
 workspace = true

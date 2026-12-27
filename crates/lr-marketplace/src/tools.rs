@@ -233,10 +233,18 @@ async fn handle_search(
 
     // Search skills
     if (search_type == "all" || search_type == "skill") && service.is_skills_enabled() {
-        let skills = service.search_skills(Some(query), source).await?;
-        info!("Found {} skills matching '{}'", skills.len(), query);
-        result["skills"] = json!(skills);
-        result["skill_count"] = json!(skills.len());
+        match service.search_skills(Some(query), source).await {
+            Ok(skills) => {
+                info!("Found {} skills matching '{}'", skills.len(), query);
+                result["skills"] = json!(skills);
+                result["skill_count"] = json!(skills.len());
+            }
+            // The servers found are still worth returning.
+            Err(e) if result.get("servers").is_some() => {
+                result["skills_error"] = json!(e.to_string());
+            }
+            Err(e) => return Err(e),
+        }
     }
 
     result["hint"] = json!(search_hint(

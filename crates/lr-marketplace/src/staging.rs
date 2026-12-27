@@ -297,11 +297,24 @@ mod tests {
     const MANIFEST_V1: &str = "---\nname: example\ndescription: one\n---\nBody one";
     const MANIFEST_V2: &str = "---\nname: example\ndescription: two\n---\nBody two";
 
-    /// Serve fixed responses by request path on a loopback socket.
+    const TREE_PATH: &str = "/repos/owner/repo/git/trees/main?recursive=1";
+
+    /// Serve fixed responses by request path on a loopback socket, and the
+    /// repository tree that lists those paths as the files of the skill.
     async fn serve(routes: &[(&str, u16, &str)]) -> String {
+        let entries: Vec<_> = routes
+            .iter()
+            .map(|(path, _, _)| {
+                serde_json::json!({
+                    "path": format!("skills/example{path}"), "type": "blob", "mode": "100644"
+                })
+            })
+            .collect();
+        let tree = serde_json::json!({"tree": entries, "truncated": false}).to_string();
+        let mut all = vec![(TREE_PATH, 200, tree.as_str())];
+        all.extend(routes);
         let routes: Arc<HashMap<String, (u16, String)>> = Arc::new(
-            routes
-                .iter()
+            all.iter()
                 .map(|(path, status, body)| (path.to_string(), (*status, body.to_string())))
                 .collect(),
         );
@@ -336,21 +349,19 @@ mod tests {
         base
     }
 
-    fn listing(base: &str, files: &[&str]) -> SkillListing {
+    fn listing(base: &str) -> SkillListing {
         serde_json::from_value(serde_json::json!({
             "name": "example", "source_id": "test", "source_label": "Source",
-            "source_repo": "", "source_path": "", "source_branch": "main",
-            "skill_md_url": format!("{base}/SKILL.md"), "is_multi_file": !files.is_empty(),
-            "files": files.iter().map(|path| serde_json::json!({
-                "path": path, "url": format!("{base}/{path}")
-            })).collect::<Vec<_>>()
+            "source_repo": "https://github.com/owner/repo", "source_path": "skills/example",
+            "source_branch": "main", "skill_md_url": format!("{base}/SKILL.md"),
+            "is_multi_file": false
         }))
         .unwrap()
     }
 
-    fn service(data_dir: &Path) -> MarketplaceService {
+    fn service(data_dir: &Path, base: &str) -> MarketplaceService {
         let mut service = MarketplaceService::new(Default::default(), data_dir.to_path_buf());
-        service.skill_sources_client = SkillSourcesClient::for_tests();
+        service.skill_sources_client = SkillSourcesClient::for_tests(base);
         service
     }
 
@@ -394,11 +405,8 @@ mod tests {
             ("/scripts/run.sh", 200, "run"),
         ])
         .await;
-        let service = service(data.path());
-        let target = service
-            .download_skill(&listing(&base, &["scripts/run.sh"]))
-            .await
-            .unwrap();
+        let service = service(data.path(), &base);
+        let target = service.download_skill(&listing(&base)).await.unwrap();
         let skills = service.skills_data_dir();
         assert_eq!(target, skills.join("Source/example"));
         assert_eq!(
@@ -424,11 +432,8 @@ mod tests {
             ("/scripts/b.sh", 500, "boom"),
         ])
         .await;
-        let service = service(data.path());
-        let error = service
-            .download_skill(&listing(&base, &["scripts/a.sh", "scripts/b.sh"]))
-            .await
-            .unwrap_err();
+        let service = service(data.path(), &base);
+        let error = service.download_skill(&listing(&base)).await.unwrap_err();
         assert!(
             matches!(error, MarketplaceError::NetworkError(_)),
             "{error}"
@@ -439,20 +444,16 @@ mod tests {
     #[tokio::test]
     async fn failed_update_preserves_the_installed_version() {
         let data = tempfile::tempdir().unwrap();
-        let service = service(data.path());
-        let skills = service.skills_data_dir();
-        let target = install_v1(&skills);
-        let before = tree(&skills);
-
         let base = serve(&[
             ("/SKILL.md", 200, MANIFEST_V2),
             ("/scripts/new.sh", 500, "boom"),
         ])
         .await;
-        assert!(service
-            .download_skill(&listing(&base, &["scripts/new.sh"]))
-            .await
-            .is_err());
+        let service = service(data.path(), &base);
+        let skills = service.skills_data_dir();
+        let target = install_v1(&skills);
+        let before = tree(&skills);
+        assert!(service.download_skill(&listing(&base)).await.is_err());
         assert_eq!(
             std::fs::read_to_string(target.join("SKILL.md")).unwrap(),
             MANIFEST_V1
@@ -470,15 +471,12 @@ mod tests {
     #[tokio::test]
     async fn invalid_manifest_never_replaces_the_installed_version() {
         let data = tempfile::tempdir().unwrap();
-        let service = service(data.path());
+        let base = serve(&[("/SKILL.md", 200, "<html>rate limited</html>")]).await;
+        let service = service(data.path(), &base);
         let skills = service.skills_data_dir();
         let target = install_v1(&skills);
 
-        let base = serve(&[("/SKILL.md", 200, "<html>rate limited</html>")]).await;
-        let error = service
-            .download_skill(&listing(&base, &[]))
-            .await
-            .unwrap_err();
+        let error = service.download_skill(&listing(&base)).await.unwrap_err();
         assert!(
             error
                 .to_string()
@@ -495,19 +493,16 @@ mod tests {
     #[tokio::test]
     async fn update_replaces_the_whole_tree() {
         let data = tempfile::tempdir().unwrap();
-        let service = service(data.path());
-        let skills = service.skills_data_dir();
-        install_v1(&skills);
-
         let base = serve(&[
             ("/SKILL.md", 200, MANIFEST_V2),
             ("/scripts/new.sh", 200, "new"),
         ])
         .await;
-        let target = service
-            .download_skill(&listing(&base, &["scripts/new.sh"]))
-            .await
-            .unwrap();
+        let service = service(data.path(), &base);
+        let skills = service.skills_data_dir();
+        install_v1(&skills);
+
+        let target = service.download_skill(&listing(&base)).await.unwrap();
         assert_eq!(
             std::fs::read_to_string(target.join("SKILL.md")).unwrap(),
             MANIFEST_V2
@@ -529,13 +524,13 @@ mod tests {
     #[tokio::test]
     async fn concurrent_installs_of_one_skill_are_serialized() {
         let data = tempfile::tempdir().unwrap();
-        let service = Arc::new(service(data.path()));
         let base = serve(&[
             ("/SKILL.md", 200, MANIFEST_V1),
             ("/scripts/run.sh", 200, "run"),
         ])
         .await;
-        let listing = listing(&base, &["scripts/run.sh"]);
+        let service = Arc::new(service(data.path(), &base));
+        let listing = listing(&base);
         let installs: Vec<_> = (0..6)
             .map(|_| {
                 let service = service.clone();
@@ -575,7 +570,7 @@ mod tests {
     #[tokio::test]
     async fn delete_waits_for_an_install_of_the_same_skill() {
         let data = tempfile::tempdir().unwrap();
-        let service = Arc::new(service(data.path()));
+        let service = Arc::new(service(data.path(), ""));
         let skills = service.skills_data_dir();
         let target = install_v1(&skills).canonicalize().unwrap();
 
