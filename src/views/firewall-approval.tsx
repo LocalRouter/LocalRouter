@@ -9,11 +9,29 @@ import { Button } from "@/components/ui/Button"
 import {
   FirewallApprovalCard,
   FirewallApprovalHeader,
-  getRequestType,
   type ApprovalAction,
   type MarketplaceListingInfo,
 } from "@/components/shared/FirewallApprovalCard"
-import type { DecodedSecretJwt, DecodeSecretScanJwtParams, ModelInfo, ClientInfo, ModelPermissions, SafetyVerdict, CategoryActionRequired, McpServerListing, SkillListing, SecretFindingSummary, RedactSecretPermanentlyParams, PushEventApprovalDetails, RequestPreview, PendingPushApproval, ListPendingPushApprovalsParams, SubmitPushApprovalParams } from "@/types/tauri-commands"
+import {
+  CODING_AGENTS_SERVER,
+  MARKETPLACE_SERVER,
+  argumentsHeight,
+  getRequestType,
+  isToolRequest,
+} from "@/utils/approval-request"
+import {
+  argumentFields,
+  editedRequest,
+  fieldsToArguments,
+  isJsonObject,
+  messageFields,
+  normalizeJson,
+  requestEdits,
+  requestParams,
+  type ArgumentField,
+  type MessageField,
+} from "@/utils/firewall-edit"
+import type { HealthCacheState, DecodedSecretJwt, DecodeSecretScanJwtParams, ModelInfo, ClientInfo, ModelPermissions, SafetyVerdict, CategoryActionRequired, McpServerListing, SkillListing, SecretFindingSummary, RedactSecretPermanentlyParams, PushEventApprovalDetails, RequestPreview, PendingPushApproval, ListPendingPushApprovalsParams, SubmitPushApprovalParams } from "@/types/tauri-commands"
 
 interface ApprovalDetails {
   request_id: string
@@ -21,7 +39,9 @@ interface ApprovalDetails {
   client_name: string
   tool_name: string
   server_name: string
+  /** May be cut. `full_arguments` are complete. */
   arguments_preview: string
+  full_arguments?: string | null
   timeout_seconds: number
   created_at_secs_ago: number
   is_model_request?: boolean
@@ -60,15 +80,33 @@ function pushPopupSize(details: PushEventApprovalDetails): LogicalSize {
   return new LogicalSize(460, Math.min(600, 330 + queued + Math.min(lines, 14) * 16))
 }
 
-/** JSON text normalised for comparison; the text itself when it is not JSON. */
-function normalizeJson(text: string | null): string | null {
-  if (text === null) return null
-  try {
-    return JSON.stringify(JSON.parse(text))
-  } catch {
-    return text
-  }
+/** Everything a tool is called with, if the server sent it. */
+function shownArguments(details: ApprovalDetails): string {
+  return isToolRequest(getRequestType(details))
+    ? details.full_arguments ?? details.arguments_preview
+    : details.arguments_preview
 }
+
+/** Window size for what the approval shows; null for the size it opens with. */
+function popupSize(details: ApprovalDetails): LogicalSize | null {
+  const type = getRequestType(details)
+  if (type === "push_event" && details.push_event_details) return pushPopupSize(details.push_event_details)
+  if (type === "marketplace") return new LogicalSize(440, 380)
+  if (type === "free_tier_fallback") return new LogicalSize(400, 280)
+  if (type === "guardrail") {
+    const verdictCount = details.guardrail_details?.verdicts?.length || 0
+    const hasFlaggedText = !!details.guardrail_details?.flagged_text
+    return new LogicalSize(440, Math.min(580, 320 + verdictCount * 60 + (hasFlaggedText ? 80 : 0)))
+  }
+  if (type === "secret_scan") return new LogicalSize(440, 560)
+  if (isToolRequest(type)) {
+    const height = 200 + argumentsHeight(shownArguments(details))
+    if (height > DEFAULT_POPUP_SIZE.height) return new LogicalSize(460, Math.min(600, height))
+  }
+  return null
+}
+
+const DEFAULT_POPUP_SIZE = new LogicalSize(400, 320)
 
 // Model param field definitions
 interface ModelParamField {
@@ -123,19 +161,21 @@ export function FirewallApproval() {
   const [jsonValid, setJsonValid] = useState(true)
   const [editorTab, setEditorTab] = useState<EditorTab>("params")
   // Key-value pairs for kv editor mode (tool/skill)
-  const [kvPairs, setKvPairs] = useState<{ key: string; value: string }[]>([])
+  const [kvPairs, setKvPairs] = useState<ArgumentField[]>([])
+  // The request that the params and messages of the model/auto-router editor belong to
+  const [requestBase, setRequestBase] = useState<Record<string, unknown>>({})
   // Model params for model/auto-router editor
   const [modelParams, setModelParams] = useState<Record<string, string>>({})
-  // MCP via LLM tools (preserved through edit mode, read-only)
-  const [mcpTools, setMcpTools] = useState<unknown[] | null>(null)
   // Available models for dropdown (filtered by client permissions)
   const [allowedModels, setAllowedModels] = useState<ModelInfo[]>([])
   // Candidate models for auto-router
   const [candidateModels, setCandidateModels] = useState<string[]>([])
   // Messages editor
-  const [editedMessages, setEditedMessages] = useState<{ role: string; content: string }[]>([])
+  const [editedMessages, setEditedMessages] = useState<MessageField[]>([])
   // Marketplace listing details
   const [marketplaceListing, setMarketplaceListing] = useState<MarketplaceListingInfo | null>(null)
+  // Name of the MCP server; the details have its id
+  const [mcpServerName, setMcpServerName] = useState<string | null>(null)
   // When a held push event arrived (from the relay's queue)
   const [pushReceivedAt, setPushReceivedAt] = useState<string | null>(null)
 
@@ -174,23 +214,17 @@ export function FirewallApproval() {
           return
         }
 
-        // Fetch marketplace listing details for install tools
-        // Detect marketplace install by checking tool_name for "marketplace" + "install" (case-insensitive)
-        // to support both old (marketplace__install_*) and new (MarketplaceInstall) naming
-        const toolLower = result.tool_name.toLowerCase()
-        if (toolLower.includes("marketplace") && toolLower.includes("install")) {
+        // What the marketplace says about the package to install
+        if (result.server_name === MARKETPLACE_SERVER) {
           try {
-            const args = JSON.parse(result.arguments_preview || "{}")
+            const args = JSON.parse(shownArguments(result) || "{}")
             const name = args.name as string | undefined
-            // Determine install type: check `type` argument first (new unified tool),
-            // then fall back to checking tool_name substrings (old separate tools)
-            const installType = (args.type as string | undefined)
-              ?? (result.tool_name.includes("install_mcp_server") ? "mcp"
-                : result.tool_name.includes("install_skill") ? "skill"
-                : undefined)
+            const installType = args.type as string | undefined
+            // Sources can have packages of the same name.
+            const isPackage = (l: { name: string; source_id: string }) => l.name === name && l.source_id === args.source
             if (name && installType === "mcp") {
               const listings = await invoke<McpServerListing[]>("marketplace_search_mcp_servers", { query: name })
-              const listing = listings.find((l) => l.name === name)
+              const listing = listings.find(isPackage)
               if (listing) {
                 setMarketplaceListing({
                   name: listing.name,
@@ -202,7 +236,7 @@ export function FirewallApproval() {
               }
             } else if (name && installType === "skill") {
               const listings = await invoke<SkillListing[]>("marketplace_search_skills", { query: name })
-              const listing = listings.find((l) => l.name === name)
+              const listing = listings.find(isPackage)
               if (listing) {
                 setMarketplaceListing({
                   name: listing.name,
@@ -219,6 +253,11 @@ export function FirewallApproval() {
           }
         }
 
+        if (getRequestType(result) === "tool" && !result.server_name.startsWith("_")) {
+          const health = await invoke<HealthCacheState | null>("get_health_cache").catch(() => null)
+          setMcpServerName(health?.mcp_servers?.[result.server_name]?.name ?? null)
+        }
+
         // Push Relay: when the held event arrived
         const push = result.is_push_event_request ? result.push_event_details : null
         if (push && push.kind === "event") {
@@ -233,24 +272,9 @@ export function FirewallApproval() {
         }
 
         // Resize window based on content type, then show
-        if (push) {
-          await approvalWindow.setSize(pushPopupSize(push))
-          await approvalWindow.center()
-        } else if (toolLower.includes("marketplace") && toolLower.includes("install")) {
-          await approvalWindow.setSize(new LogicalSize(440, 380))
-          await approvalWindow.center()
-        } else if (result.is_free_tier_fallback) {
-          await approvalWindow.setSize(new LogicalSize(400, 280))
-          await approvalWindow.center()
-        } else if (result.is_guardrail_request) {
-          const verdictCount = result.guardrail_details?.verdicts?.length || 0
-          const hasFlaggedText = !!result.guardrail_details?.flagged_text
-          const height = Math.min(580, 320 + verdictCount * 60 + (hasFlaggedText ? 80 : 0))
-          await approvalWindow.setSize(new LogicalSize(440, height))
-          await approvalWindow.center()
-        } else if (result.is_secret_scan_request) {
-          const height = 560
-          await approvalWindow.setSize(new LogicalSize(440, height))
+        const size = popupSize(result)
+        if (size) {
+          await approvalWindow.setSize(size)
           await approvalWindow.center()
         }
         await approvalWindow.present()
@@ -357,35 +381,10 @@ export function FirewallApproval() {
 
       try {
         const obj = JSON.parse(jsonStr)
-
         if (isModelLike) {
           // For model/auto-router: extract request object and initialize params + messages
           const reqObj = getRequestFromArgs(obj, !!details.is_auto_router_request)
-
-          // Initialize model params
-          const params: Record<string, string> = {}
-          if (reqObj.model != null) params.model = String(reqObj.model)
-          for (const field of MODEL_PARAM_FIELDS) {
-            const val = reqObj[field.key]
-            params[field.key] = val != null ? String(val) : ""
-          }
-          setModelParams(params)
-
-          // Initialize messages
-          const msgs = Array.isArray(reqObj.messages) ? reqObj.messages : []
-          setEditedMessages(
-            msgs.map((m: Record<string, unknown>) => ({
-              role: typeof m.role === "string" ? m.role : "user",
-              content: typeof m.content === "string"
-                ? m.content
-                : JSON.stringify(m.content),
-            }))
-          )
-
-          // Capture MCP via LLM tools (preserved through edit, not editable via params)
-          if (Array.isArray(reqObj.tools)) {
-            setMcpTools(reqObj.tools as unknown[])
-          }
+          loadRequest(reqObj)
 
           // For auto-router: extract candidate models
           if (details.is_auto_router_request && Array.isArray(obj.candidate_models)) {
@@ -395,15 +394,7 @@ export function FirewallApproval() {
           // Set raw JSON to the request portion only
           setEditedJson(JSON.stringify(reqObj, null, 2))
         } else {
-          // For tools/skills: use kv pairs
-          if (typeof obj === "object" && obj !== null) {
-            setKvPairs(
-              Object.entries(obj).map(([key, value]) => ({
-                key,
-                value: typeof value === "string" ? value : JSON.stringify(value),
-              }))
-            )
-          }
+          setKvPairs(argumentFields(obj) ?? [])
           setEditedJson(jsonStr)
         }
       } catch {
@@ -431,13 +422,12 @@ export function FirewallApproval() {
         }
       }
 
-      // Reset tab to params and resize. Push payloads that are not objects
-      // have no fields to edit, so they open as JSON.
+      // Reset tab to params and resize. Arguments that are not an object have
+      // no fields to edit, so they open as JSON.
       let startTab: EditorTab = "params"
-      if (details.is_push_event_request) {
+      if (!isModelLike) {
         try {
-          const parsed = JSON.parse(jsonStr)
-          if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) startTab = "raw"
+          if (!isJsonObject(JSON.parse(jsonStr))) startTab = "raw"
         } catch {
           startTab = "raw"
         }
@@ -454,88 +444,56 @@ export function FirewallApproval() {
     setFullArguments(null)
     setEditedJson("")
     setKvPairs([])
+    setRequestBase({})
     setModelParams({})
-    setMcpTools(null)
     setAllowedModels([])
     setCandidateModels([])
     setEditedMessages([])
     setEditorTab("params")
-    const push = details?.is_push_event_request ? details.push_event_details : null
-    await approvalWindow.setSize(push ? pushPopupSize(push) : new LogicalSize(400, 320))
+    await approvalWindow.setSize((details && popupSize(details)) ?? DEFAULT_POPUP_SIZE)
     await approvalWindow.center()
   }
 
+  /** Take over the request into the params and messages editors */
+  const loadRequest = (request: Record<string, unknown>) => {
+    setRequestBase(request)
+    setModelParams(requestParams(request))
+    setEditedMessages(messageFields(request))
+  }
+
   // Sync kv pairs to JSON string
-  const syncKvToJson = (pairs: { key: string; value: string }[]) => {
+  const syncKvToJson = (pairs: ArgumentField[]) => {
+    setEditedJson(JSON.stringify(fieldsToArguments(pairs), null, 2))
+    setJsonValid(true)
+  }
+
+  // Sync JSON string to kv pairs. False if there are no fields for it.
+  const syncJsonToKv = (json: string): boolean => {
     try {
-      const obj: Record<string, unknown> = {}
-      for (const { key, value } of pairs) {
-        try {
-          obj[key] = JSON.parse(value)
-        } catch {
-          obj[key] = value
-        }
-      }
-      const json = JSON.stringify(obj, null, 2)
-      setEditedJson(json)
-      setJsonValid(true)
+      const fields = argumentFields(JSON.parse(json))
+      if (fields) setKvPairs(fields)
+      return fields !== null
     } catch {
       setJsonValid(false)
+      return false
     }
   }
 
-  // Sync JSON string to kv pairs
-  const syncJsonToKv = (json: string) => {
-    try {
-      const obj = JSON.parse(json)
-      if (typeof obj === "object" && obj !== null) {
-        setKvPairs(
-          Object.entries(obj).map(([key, value]) => ({
-            key,
-            value: typeof value === "string" ? value : JSON.stringify(value),
-          }))
-        )
-      }
-      setJsonValid(true)
-    } catch {
-      setJsonValid(false)
+  /** What to send for the edits; undefined if there are none */
+  const editedArguments = (): string | undefined => {
+    if (!details) return undefined
+    if (!details.is_model_request && !details.is_auto_router_request) {
+      return normalizeJson(editedJson) === normalizeJson(fullArguments) ? undefined : editedJson
     }
-  }
-
-  /** Build the full edited request JSON for model/auto-router */
-  const buildEditedRequestJson = (): Record<string, unknown> => {
-    const obj: Record<string, unknown> = {}
-    // Model
-    if (modelParams.model) obj.model = modelParams.model
-    // Params
-    for (const field of MODEL_PARAM_FIELDS) {
-      const val = modelParams[field.key]
-      if (val === "" || val === undefined) {
-        obj[field.key] = null
-      } else if (field.type === "number") {
-        const num = Number(val)
-        obj[field.key] = isNaN(num) ? null : num
-      } else {
-        obj[field.key] = val
-      }
-    }
-    // Messages
-    obj.messages = editedMessages.map((m) => {
-      // Try to parse content as JSON (for multipart content)
-      let content: unknown = m.content
-      try {
-        const parsed = JSON.parse(m.content)
-        if (Array.isArray(parsed)) content = parsed
-      } catch {
-        // keep as string
-      }
-      return { role: m.role, content }
-    })
-    // MCP via LLM tools (read-only, preserved from original request)
-    if (mcpTools && mcpTools.length > 0) {
-      obj.tools = mcpTools
-    }
-    return obj
+    const isAutoRouter = !!details.is_auto_router_request
+    const original = getRequestFromArgs(JSON.parse(fullArguments ?? "{}"), isAutoRouter)
+    const edited: unknown = editorTab === "raw"
+      ? JSON.parse(editedJson)
+      : editedRequest(requestBase, modelParams, editedMessages)
+    if (!isJsonObject(edited)) throw "The request must be a JSON object"
+    const edits = requestEdits(original, edited)
+    if (!edits) return undefined
+    return JSON.stringify(isAutoRouter ? { request: edits } : edits)
   }
 
   const handleDismiss = async () => {
@@ -612,34 +570,8 @@ export function FirewallApproval() {
 
       // In edit mode, send edited data
       if (editMode && action.startsWith("allow")) {
-        const isModelLike = details.is_model_request || details.is_auto_router_request
-        let editedData: string
-
-        if (isModelLike) {
-          if (editorTab === "raw") {
-            // Raw JSON mode — use editedJson directly, wrapping for auto-router
-            if (details.is_auto_router_request) {
-              editedData = JSON.stringify({ request: JSON.parse(editedJson) })
-            } else {
-              editedData = editedJson
-            }
-          } else {
-            // Params/Messages mode — build from state
-            const reqObj = buildEditedRequestJson()
-            if (details.is_auto_router_request) {
-              editedData = JSON.stringify({ request: reqObj })
-            } else {
-              editedData = JSON.stringify(reqObj)
-            }
-          }
-        } else {
-          editedData = editedJson
-        }
-
-        // Only send if actually different from original
-        if (normalizeJson(editedData) !== normalizeJson(fullArguments)) {
-          params.editedArguments = editedData
-        }
+        const edits = editedArguments()
+        if (edits !== undefined) params.editedArguments = edits
       }
 
       await invoke("submit_firewall_approval", params)
@@ -726,16 +658,7 @@ export function FirewallApproval() {
     )
   }
 
-  const requestType = getRequestType({
-    server_name: details.server_name,
-    tool_name: details.tool_name,
-    is_model_request: details.is_model_request,
-    is_guardrail_request: details.is_guardrail_request,
-    is_free_tier_fallback: details.is_free_tier_fallback,
-    is_auto_router_request: details.is_auto_router_request,
-    is_secret_scan_request: details.is_secret_scan_request,
-    is_push_event_request: details.is_push_event_request,
-  })
+  const requestType = getRequestType(details)
   const isModelLike = requestType === "model" || requestType === "auto_router"
 
   // Tab style helper
@@ -820,7 +743,7 @@ export function FirewallApproval() {
         </span>
         <button
           className="text-xs px-2 py-1 rounded bg-muted text-muted-foreground hover:bg-muted/80"
-          onClick={() => setEditedMessages((prev) => [...prev, { role: "user", content: "" }])}
+          onClick={() => setEditedMessages((prev) => [...prev, { role: "user", content: "", original: null }])}
         >
           + Add
         </button>
@@ -897,7 +820,7 @@ export function FirewallApproval() {
         <button
           className={`text-xs px-2 py-1 rounded ${editorTab === "params" ? "bg-primary text-primary-foreground" : "bg-muted text-muted-foreground"}`}
           onClick={() => {
-            if (editorTab === "raw") syncJsonToKv(editedJson)
+            if (editorTab === "raw" && !syncJsonToKv(editedJson)) return
             setEditorTab("params")
           }}
         >
@@ -916,7 +839,7 @@ export function FirewallApproval() {
 
       {editorTab === "params" ? (
         <div className="flex flex-col gap-1.5 overflow-auto flex-1">
-          <PagedItems items={kvPairs} label="Arguments">{({ key, value }, idx) => (
+          <PagedItems items={kvPairs} label="Arguments">{({ key, value, original }, idx) => (
             <div key={key} className="grid grid-cols-[100px_1fr] gap-2 items-start">
               <label className="text-xs text-muted-foreground pt-1 truncate" title={key}>
                 {key}:
@@ -926,7 +849,7 @@ export function FirewallApproval() {
                 text={value}
                 onChange={(nextValue) => {
                   const newPairs = [...kvPairs]
-                  newPairs[idx] = { key, value: nextValue }
+                  newPairs[idx] = { key, value: nextValue, original }
                   setKvPairs(newPairs)
                   syncKvToJson(newPairs)
                 }}
@@ -945,42 +868,23 @@ export function FirewallApproval() {
 
   /** Sync model params + messages into the raw JSON editor when switching to raw tab */
   const syncModelStateToJson = () => {
-    const obj = buildEditedRequestJson()
-    const json = JSON.stringify(obj, null, 2)
-    setEditedJson(json)
+    const obj = editedRequest(requestBase, modelParams, editedMessages)
+    setEditedJson(JSON.stringify(obj, null, 2))
     setJsonValid(true)
   }
 
-  /** Sync raw JSON back to model params + messages when switching away from raw tab */
-  const syncJsonToModelState = () => {
+  /** Sync raw JSON back to model params + messages when switching away from raw
+   *  tab. False if it is not a request. */
+  const syncJsonToModelState = (): boolean => {
     try {
-      const obj = JSON.parse(editedJson)
-      if (typeof obj !== "object" || obj === null) return
-      // Params
-      const params: Record<string, string> = {}
-      if (obj.model != null) params.model = String(obj.model)
-      for (const field of MODEL_PARAM_FIELDS) {
-        const val = obj[field.key]
-        params[field.key] = val != null ? String(val) : ""
+      const obj: unknown = JSON.parse(editedJson)
+      if (isJsonObject(obj)) {
+        loadRequest(obj)
+        return true
       }
-      setModelParams(params)
-      // Messages
-      if (Array.isArray(obj.messages)) {
-        setEditedMessages(
-          obj.messages.map((m: Record<string, unknown>) => ({
-            role: typeof m.role === "string" ? m.role : "user",
-            content: typeof m.content === "string" ? m.content : JSON.stringify(m.content),
-          }))
-        )
-      }
-      // Preserve tools from raw JSON edits
-      if (Array.isArray(obj.tools)) {
-        setMcpTools(obj.tools as unknown[])
-      }
-      setJsonValid(true)
-    } catch {
-      setJsonValid(false)
-    }
+    } catch { /* not JSON */ }
+    setJsonValid(false)
+    return false
   }
 
   // Render the three-tab editor for model/auto-router
@@ -996,7 +900,7 @@ export function FirewallApproval() {
         <button
           className={tabClass("params")}
           onClick={async () => {
-            if (editorTab === "raw") syncJsonToModelState()
+            if (editorTab === "raw" && !syncJsonToModelState()) return
             setEditorTab("params")
             await resizeForTab("params")
           }}
@@ -1006,7 +910,7 @@ export function FirewallApproval() {
         <button
           className={tabClass("messages")}
           onClick={async () => {
-            if (editorTab === "raw") syncJsonToModelState()
+            if (editorTab === "raw" && !syncJsonToModelState()) return
             setEditorTab("messages")
             await resizeForTab("messages")
           }}
@@ -1036,6 +940,9 @@ export function FirewallApproval() {
     <p role="alert" className="text-xs text-destructive px-4 pt-3 flex-shrink-0">{error}</p>
   )
   const localrouterApproval = details.server_name === LOCALROUTER_MCP_ID
+  const serverLabel = localrouterApproval ? LOCALROUTER_MCP_NAME
+    : details.server_name === CODING_AGENTS_SERVER ? "Coding Agents"
+    : mcpServerName
 
   if (!editMode) {
     return (
@@ -1045,9 +952,10 @@ export function FirewallApproval() {
           className="flex flex-col flex-1 p-4 overflow-hidden"
           clientName={details.client_name}
           toolName={details.tool_name}
-          serverName={localrouterApproval ? LOCALROUTER_MCP_NAME : details.server_name}
+          serverName={details.server_name}
+          serverLabel={serverLabel}
           oneShotOnly={localrouterApproval}
-          argumentsPreview={details.arguments_preview}
+          argumentsPreview={shownArguments(details)}
           isModelRequest={details.is_model_request}
           isGuardrailRequest={details.is_guardrail_request}
           isFreeTierFallback={details.is_free_tier_fallback}

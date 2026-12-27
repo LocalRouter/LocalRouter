@@ -1353,6 +1353,7 @@ impl AppFirewall {
                             // If the user edited the request in the popup, send the
                             // rewritten body upstream instead of the original.
                             if let Some(mut edited) = r.edited_arguments {
+                                drop_cleared_fields(&body, &mut edited);
                                 if let Some(redaction) = &redacted {
                                     if lr_server::documents::redact_text_files(
                                         &mut edited,
@@ -1399,6 +1400,16 @@ impl AppFirewall {
         } else {
             RequestAction::Forward
         }
+    }
+}
+
+/// The popup sends null for a parameter that was cleared. Providers need not
+/// accept that, so the field is left out of the body.
+fn drop_cleared_fields(original: &serde_json::Value, edited: &mut serde_json::Value) {
+    if let Some(fields) = edited.as_object_mut() {
+        fields.retain(|key, value| {
+            !value.is_null() || original.get(key).is_some_and(serde_json::Value::is_null)
+        });
     }
 }
 
@@ -1718,6 +1729,18 @@ pub fn proxy_url(host: &str, port: u16, client_id: &str, secret: &str) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleared_fields_are_left_out_of_the_edited_body() {
+        let original = serde_json::json!({"model": "m", "max_tokens": 5, "seed": null});
+        let mut edited =
+            serde_json::json!({"model": "m", "max_tokens": null, "seed": null, "top_p": null});
+        drop_cleared_fields(&original, &mut edited);
+        assert_eq!(edited["model"], "m");
+        assert!(edited.get("max_tokens").is_none());
+        assert!(edited.get("top_p").is_none());
+        assert!(edited.get("seed").is_some());
+    }
 
     #[test]
     fn builds_proxy_url_with_basic_auth() {
