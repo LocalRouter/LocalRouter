@@ -655,8 +655,8 @@ impl PushRelay {
         }
     }
 
-    /// Base URL of LocalRouter's HTTP server (`http://127.0.0.1:<port>`),
-    /// used in the `EventWait` commands.
+    /// Where programs on this machine reach LocalRouter's HTTP server
+    /// (usually `http://127.0.0.1:<port>`), used in the `EventWait` commands.
     pub fn set_local_base_url(&self, url: impl Into<String>) {
         *self.local_base_url.write() = Some(url.into());
     }

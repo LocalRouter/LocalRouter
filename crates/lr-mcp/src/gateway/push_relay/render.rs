@@ -199,13 +199,13 @@ pub fn wait_commands(url: &str, scope: &str, max_lifetime_secs: u64, cursor: &st
          harnesses: Claude Code (`Monitor`, or `run_in_background`), OpenAI Codex \
          (`exec_command`), Cursor, Cline:\n\
          ```bash\n\
-         curl -sN \"{url}\" | grep --line-buffered '^data:'\n\
+         curl -sSN \"{url}\" | grep --line-buffered '^data:'\n\
          ```\n\n\
          ▶ ONE-SHOT — blocks until the next event, prints it, exits. Re-run to wait \
          again (lossless — {EVENT_POLL_TOOL} returns the cursor to continue from). For \
          blocking harnesses: GitHub Copilot, Gemini CLI, Goose, opencode, Amp:\n\
          ```bash\n\
-         curl -sN \"{url}\" | grep -m 1 --line-buffered '^data:'\n\
+         curl -sSN \"{url}\" | grep -m 1 --line-buffered '^data:'\n\
          ```",
         hours = max_lifetime_secs.div_ceil(3600).max(1),
     )
@@ -331,6 +331,6 @@ mod tests {
         let one = text.find("ONE-SHOT").unwrap();
         assert!(multi < one);
         assert!(text.contains("grep -m 1 --line-buffered"));
-        assert!(text.contains("curl -sN \"http://127.0.0.1:3625/events/watch?token=t\""));
+        assert!(text.contains("curl -sSN \"http://127.0.0.1:3625/events/watch?token=t\""));
     }
 }
