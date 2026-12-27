@@ -1405,6 +1405,14 @@ fn reject_event(status: u16, body: &[u8]) -> String {
 // Relay
 // ---------------------------------------------------------------------------
 
+/// Write `bytes` and see them off. A TLS stream reports bytes as written that
+/// it still holds because the socket was full, and sends them only with the
+/// next write: the end of a large message would wait there for good.
+async fn send_all(wr: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> std::io::Result<()> {
+    wr.write_all(bytes).await?;
+    wr.flush().await
+}
+
 /// One direction's write half. Nothing is written after a close frame
 /// (RFC 6455 §5.5.1), so a later write fails instead.
 struct Peer<W> {
@@ -1421,7 +1429,7 @@ impl<W: AsyncWrite + Unpin> Peer<W> {
         if self.closed {
             return Err(std::io::ErrorKind::BrokenPipe.into());
         }
-        self.wr.write_all(bytes).await
+        send_all(&mut self.wr, bytes).await
     }
 
     /// Send a close frame; nothing is written after it.
@@ -2531,7 +2539,7 @@ async fn blind<CR, CW, UR, UW>(
             match read {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if upstream_wr.write_all(&buf[..n]).await.is_err() {
+                    if send_all(&mut upstream_wr, &buf[..n]).await.is_err() {
                         break;
                     }
                 }
@@ -2545,7 +2553,10 @@ async fn blind<CR, CW, UR, UW>(
             match upstream_rd.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if client_wr.lock().await.write_all(&buf[..n]).await.is_err() {
+                    if send_all(&mut *client_wr.lock().await, &buf[..n])
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -2567,6 +2578,44 @@ mod tests {
     use async_trait::async_trait;
     use lr_monitor::{EventStatus, MonitorEventData, MonitorEventStore};
     use serde_json::json;
+
+    /// A TLS stream may hold what was written until it is flushed, like the
+    /// `BufWriter` here.
+    #[tokio::test]
+    async fn everything_written_is_sent_without_another_write() {
+        let (client, client_far) = tokio::io::duplex(1024);
+        let (upstream, upstream_far) = tokio::io::duplex(1024);
+        let (client_rd, client_wr) = tokio::io::split(client);
+        let (upstream_rd, upstream_wr) = tokio::io::split(upstream);
+        let relay = tokio::spawn(blind(
+            client_rd,
+            tokio::io::BufWriter::new(client_wr),
+            upstream_rd,
+            tokio::io::BufWriter::new(upstream_wr),
+        ));
+        let (mut client, mut upstream) = (client_far, upstream_far);
+        let mut buf = [0u8; 4];
+        let soon = std::time::Duration::from_secs(20);
+        client.write_all(b"ping").await.unwrap();
+        tokio::time::timeout(soon, upstream.read_exact(&mut buf))
+            .await
+            .expect("the upstream gets it")
+            .unwrap();
+        upstream.write_all(b"pong").await.unwrap();
+        tokio::time::timeout(soon, client.read_exact(&mut buf))
+            .await
+            .expect("the client gets it")
+            .unwrap();
+        relay.abort();
+
+        let (near, mut far) = tokio::io::duplex(1024);
+        let mut peer = Peer::new(tokio::io::BufWriter::new(near));
+        peer.send(b"ping").await.unwrap();
+        tokio::time::timeout(soon, far.read_exact(&mut buf))
+            .await
+            .expect("the peer gets it")
+            .unwrap();
+    }
 
     // --- codec ---
 
