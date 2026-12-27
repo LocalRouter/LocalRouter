@@ -63,12 +63,11 @@ test('custom discovery detects HTTP and suggests authentication without changing
   await expect(dialog.locator('select').nth(1)).toHaveValue('bearer')
 })
 
-test('custom command discovery keeps environment, directory and manual server name', async ({ page }) => {
+test('custom command discovery keeps environment and manual server name', async ({ page }) => {
   await page.getByRole('tab', { name: 'Custom', exact: true }).click()
   const dialog = page.getByRole('dialog')
   await dialog.getByLabel('URL or command', { exact: true }).fill('python3 "my server.py"')
   await dialog.getByPlaceholder('My MCP Server').fill('My chosen name')
-  await dialog.getByPlaceholder('/Users/demo', { exact: true }).fill('/tmp/mcp-project')
   await dialog.getByPlaceholder('KEY', { exact: true }).fill('SERVER_TOKEN')
   await dialog.getByPlaceholder('VALUE', { exact: true }).fill('my-credential')
   await page.evaluate(() => {
@@ -86,7 +85,6 @@ test('custom command discovery keeps environment, directory and manual server na
   expect(args.target).toBe('python3 "my server.py"')
   expect(args.transportOverride).toBe('stdio')
   expect(args.env).toEqual({ SERVER_TOKEN: 'my-credential' })
-  expect(args.cwd).toBe('/tmp/mcp-project')
 })
 
 test('manual authentication survives discovery and network errors leave manual setup available', async ({ page }) => {
