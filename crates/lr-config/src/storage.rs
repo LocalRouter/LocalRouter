@@ -118,6 +118,8 @@ pub(crate) struct Loaded {
 /// backup took its place.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ConfigRecovery {
+    /// When the server started with the backup.
+    pub at: chrono::DateTime<Utc>,
     /// Why the file could not be used.
     pub error: String,
     /// Where the unusable file is now. `None` if it was empty or could not be
@@ -133,8 +135,8 @@ pub struct ConfigRecovery {
 /// - A file that is not valid is kept under another name and replaced with the
 ///   newest usable backup.
 /// - Without a usable backup, or when the file cannot be read, nothing is
-///   changed and the error is returned. Only an empty file is then replaced
-///   with the default configuration.
+///   changed and the error is returned. Only an empty file that has no backup
+///   with content is then replaced with the default configuration.
 ///
 /// Every other process uses [`read_config`] or [`read_usable_config`].
 pub async fn load_config(path: &Path) -> AppResult<AppConfig> {
@@ -185,13 +187,14 @@ pub(crate) async fn load(path: &Path) -> AppResult<Loaded> {
         warn!("Recovered configuration from backup: {:?}", backup);
         let kept = keep_unreadable(path, &contents).await;
         let recovery = ConfigRecovery {
+            at: Utc::now(),
             error: main_error.to_string(),
             kept_as: kept.map(|path| path.display().to_string()),
             restored_from: backup.display().to_string(),
         };
         return Ok(save(config, Some(recovery)).await);
     }
-    if is_blank(&contents) {
+    if never_configured(path, &contents).await {
         warn!("Configuration file {path:?} is empty, using the default configuration");
         return Ok(save(AppConfig::default(), None).await);
     }
@@ -211,7 +214,7 @@ pub(crate) async fn read(path: &Path) -> AppResult<Loaded> {
     let contents = read_file(path).await?;
     let never_configured = match &contents {
         None => true,
-        Some(contents) => is_blank(contents) && list_backups(directory(path)).await.is_empty(),
+        Some(contents) => never_configured(path, contents).await,
     };
     Ok(Loaded {
         config: match &contents {
@@ -244,6 +247,20 @@ fn directory(path: &Path) -> &Path {
 
 fn is_blank(contents: &[u8]) -> bool {
     contents.iter().all(u8::is_ascii_whitespace)
+}
+
+/// Whether an empty file stands for the default configuration: nothing next
+/// to it says that there were settings.
+async fn never_configured(path: &Path, contents: &[u8]) -> bool {
+    if !is_blank(contents) {
+        return false;
+    }
+    for backup in list_backups(directory(path)).await {
+        if !matches!(read_file(&backup).await, Ok(Some(earlier)) if is_blank(&earlier)) {
+            return false;
+        }
+    }
+    true
 }
 
 /// The content of a configuration file, `None` if there is none.
@@ -309,15 +326,21 @@ pub(crate) async fn keep_unreadable(path: &Path, contents: &[u8]) -> Option<Path
 }
 
 /// Before the file of an older version is replaced: keep it as
-/// `settings.yaml.v<version>`, so the older version can be used again.
+/// `settings.yaml.v<version>`, so the older version can be used again. When it
+/// was, and changed something, its file is kept under a name with the time too.
 async fn keep_older_version(path: &Path, contents: &[u8]) {
     let Some(version) = written_version(contents).filter(|v| *v < super::CONFIG_VERSION) else {
         return;
     };
-    let kept = directory(path).join(format!("settings.yaml.v{version}"));
+    let dir = directory(path);
+    let mut kept = dir.join(format!("settings.yaml.v{version}"));
+    match fs::read(&kept).await {
+        Ok(earlier) if earlier == contents => return,
+        Ok(_) => kept = unused_path(dir, &format!("settings.yaml.v{version}-")),
+        Err(_) => {}
+    }
     match write_new(&kept, contents).await {
         Ok(()) => info!("The settings from before the update are kept as {kept:?}"),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => warn!("Failed to keep the settings from before the update: {e}"),
     }
 }
@@ -600,12 +623,14 @@ fn referenced_secret_keys(config: &super::AppConfig) -> std::collections::HashSe
     // Key format in secrets.json is "service:account".
     let mut referenced_keys: HashSet<String> = HashSet::new();
 
-    // Providers: "LocalRouter-Providers:{provider_name}" and their custom headers
+    // Providers: "LocalRouter-Providers:{provider_name}", their custom headers
+    // and a key they refer to by another name
     for provider in &config.providers {
-        for account in [
+        let own = [
             provider.name.clone(),
             crate::provider_headers_account(&provider.name),
-        ] {
+        ];
+        for account in own.into_iter().chain(provider.api_key_ref.clone()) {
             referenced_keys.insert(format!("{}:{}", PROVIDER_KEYRING_SERVICE, account));
         }
     }
@@ -1250,6 +1275,20 @@ routellm_settings:
             assert_eq!(read_config(&path).await.unwrap(), AppConfig::default());
             assert_eq!(load_config(&path).await.unwrap(), AppConfig::default());
             assert!(!std::fs::read(&path).unwrap().is_empty());
+
+            // The backup of an empty file does not say otherwise, one that is
+            // of a newer version does.
+            let backup = dir.path().join("settings.yaml.backup.20260101-000000");
+            for (earlier, is_configured) in [(&b"\n"[..], false), (BROKEN, true)] {
+                for name in names(dir.path()) {
+                    std::fs::remove_file(dir.path().join(name)).unwrap();
+                }
+                std::fs::write(&path, contents).unwrap();
+                std::fs::write(&backup, earlier).unwrap();
+                assert_eq!(read_config(&path).await.is_err(), is_configured);
+                assert_eq!(load_config(&path).await.is_err(), is_configured);
+                assert_eq!(std::fs::read(&backup).unwrap(), earlier);
+            }
         }
     }
 
@@ -1264,9 +1303,23 @@ routellm_settings:
         }
         let kept = std::fs::read_to_string(dir.path().join("settings.yaml.v28")).unwrap();
         assert_eq!(kept, ROUTELLM_0_0_153_YAML);
-        let versions = names(dir.path());
-        let versions = versions.iter().filter(|n| n.starts_with("settings.yaml.v"));
-        assert_eq!(versions.count(), 1);
+        let versions = || {
+            let names = names(dir.path()).into_iter();
+            names.filter(|n| n.starts_with("settings.yaml.v")).count()
+        };
+        assert_eq!(versions(), 1);
+
+        // Back to the older version and here again: once without a change in
+        // between, once with one.
+        for (contents, expected) in [
+            (ROUTELLM_0_0_153_YAML.to_string(), 1),
+            (format!("{ROUTELLM_0_0_153_YAML}# changed\n"), 2),
+        ] {
+            std::fs::write(&path, contents).unwrap();
+            let config = load_config(&path).await.unwrap();
+            save_config(&config, &path).await.unwrap();
+            assert_eq!(versions(), expected);
+        }
     }
 
     #[tokio::test]
@@ -1315,9 +1368,11 @@ routellm_settings:
             }
         }
 
-        let config: AppConfig = serde_yaml::from_str(ROUTELLM_0_0_153_YAML).unwrap();
+        let mut config: AppConfig = serde_yaml::from_str(ROUTELLM_0_0_153_YAML).unwrap();
+        config.providers[1].api_key_ref = Some("shared-key".into());
         let in_use = [
             ("LocalRouter-Providers", "OpenAI"),
+            ("LocalRouter-Providers", "shared-key"),
             ("LocalRouter-Providers", "OpenAI:custom_headers"),
             ("LocalRouter-Clients", "client-1"),
             ("LocalRouter-ProviderTokens", "anthropic-claude"),

@@ -251,8 +251,9 @@ impl ConfigManager {
 
     /// [`Self::start_watching`] with explicit debounce timings.
     pub fn start_watching_with(&self, debounce: Debounce) -> AppResult<ConfigWatcher> {
-        // A manager that was not loaded from the file has nothing recorded yet. If a save holds the mutex right
-        // now, that save records its own hash.
+        // A manager that was not loaded from the file has nothing recorded
+        // yet. If a save holds the mutex right now, that save records its own
+        // hash.
         if let Ok(_guard) = self.save_mutex.try_lock() {
             let mut gate = self.reload_gate.lock();
             if !gate.is_seeded() {

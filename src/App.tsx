@@ -1,6 +1,6 @@
 import { useState, useEffect, lazy, Suspense } from 'react'
 import { listenSafe } from '@/hooks/useTauriListener'
-import { uiState } from '@/hooks/usePersistentUiState'
+import { readUiState, uiState, writeUiState } from '@/hooks/usePersistentUiState'
 import { invoke } from '@tauri-apps/api/core'
 import { check } from '@tauri-apps/plugin-updater'
 import { relaunch } from '@tauri-apps/plugin-process'
@@ -63,6 +63,7 @@ interface Location {
 const CONFIG_RELOAD_TOAST_ID = 'config-file-reload'
 const CONFIG_MERGE_TOAST_ID = 'config-file-merge'
 const CONFIG_RECOVERY_TOAST_ID = 'config-file-recovery'
+const CONFIG_RECOVERY_SEEN_KEY = 'config-recovery-seen'
 
 function App() {
   const [activeView, setActiveView] = useState<View>('dashboard')
@@ -104,22 +105,28 @@ function App() {
 
   // The server started from a backup because settings.yaml was damaged.
   useEffect(() => {
-    invoke<ConfigRecovery | null>('get_config_recovery')
-      .then((recovery) => {
-        if (!recovery) {
-          toast.dismiss(CONFIG_RECOVERY_TOAST_ID)
-          return
-        }
+    let current = true
+    Promise.all([invoke<ConfigRecovery | null>('get_config_recovery'), uiState.init()])
+      .then(([recovery]) => {
+        // A server may run for weeks: say it until it has been closed once.
+        if (!current || !recovery || readUiState(CONFIG_RECOVERY_SEEN_KEY, '') === recovery.at) return
         const kept = recovery.kept_as ? ` The damaged file is kept as ${recovery.kept_as}.` : ''
         toast.warning('Settings were restored from a backup', {
           id: CONFIG_RECOVERY_TOAST_ID,
           description: `settings.yaml could not be used, so the last changes may be missing.${kept} ${recovery.error}`,
           duration: Infinity,
           closeButton: true,
+          onDismiss: () => {
+            if (current) writeUiState(CONFIG_RECOVERY_SEEN_KEY, recovery.at)
+          },
         })
       })
       // Servers of earlier versions do not know the question.
       .catch(() => {})
+    return () => {
+      current = false
+      toast.dismiss(CONFIG_RECOVERY_TOAST_ID)
+    }
   }, [epoch])
 
   const handleWizardComplete = async (clientId: string) => {

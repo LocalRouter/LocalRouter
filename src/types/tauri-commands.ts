@@ -38,9 +38,11 @@ export type ShowApprovalPopupResult = null
 
 /** Rust: crates/lr-config/src/storage.rs - ConfigRecovery struct; get_config_recovery returns Option of it. */
 export interface ConfigRecovery {
+  /** When the server started with the backup (RFC 3339) */
+  at: string
   /** Why settings.yaml could not be used */
   error: string
-  /** Where the unusable file is now; null if it was empty */
+  /** Where the unusable file is now; null if it was empty or could not be copied */
   kept_as: string | null
   /** The backup whose settings are used */
   restored_from: string
