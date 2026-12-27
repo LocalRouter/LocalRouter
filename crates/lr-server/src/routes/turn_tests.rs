@@ -332,6 +332,42 @@ async fn without_parallel_scanning_nothing_is_sent_before_the_verdict() {
     }
 }
 
+/// With parallel scanning off, the prompt does not reach the decision model
+/// of a routing policy before the verdict either.
+#[tokio::test]
+async fn without_parallel_scanning_the_routing_classifier_waits_for_the_verdict() {
+    for path in [CHAT, COMPLETIONS] {
+        for parallel in [false, true] {
+            let case = format!("{path} parallel={parallel}");
+            let h = harness(false, vec![text("Secret answer")], |strategy| {
+                let mut policy: lr_config::RoutingPolicy = serde_json::from_value(
+                    json!({"enabled": true, "weak_models": [["mock", "test-model"]]}),
+                )
+                .unwrap();
+                policy.decision_model = Some(("mock".into(), "decider".into()));
+                strategy.auto_config = Some(lr_config::AutoModelConfig {
+                    permission: PermissionState::Allow,
+                    routing_policy: Some(policy),
+                    ..ask_auto_config()
+                });
+            })
+            .await;
+            h.flag_everything(&[(SafetyCategory::Hate, "block")]);
+            h.state
+                .config_manager
+                .update(|config| config.guardrails.parallel_guardrails = parallel)
+                .unwrap();
+            let mut body = turn_body(path, false);
+            body["model"] = json!("localrouter/auto");
+            let turn = send(h.state.clone(), h.client_id.clone(), path, body);
+            let (status, body) = read(turn.await).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{case}: {body}");
+            let asked = h.provider.decisions.lock().len();
+            assert_eq!(asked, usize::from(parallel), "{case}");
+        }
+    }
+}
+
 // ── Paid fallback ──────────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -437,14 +473,51 @@ async fn a_stream_that_breaks_off_is_recorded_as_failed() {
     }
 }
 
+/// Clients hang up as soon as they read the error; the stream is recorded as
+/// failed all the same.
+#[tokio::test]
+async fn a_client_that_leaves_on_the_error_does_not_hide_it() {
+    for path in [CHAT, COMPLETIONS, RESPONSES, MESSAGES] {
+        let h = harness(false, vec![text("Half an answer")], |_| {}).await;
+        *h.provider.ending.lock() = Ending::BreaksOff;
+        let body = turn_body(path, true);
+        let response = send(h.state.clone(), h.client_id.clone(), path, body).await;
+        let mut events = response.into_body().into_data_stream();
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(10), events.next()).await;
+            let event = event.unwrap().expect("the error event").unwrap();
+            if String::from_utf8_lossy(&event).contains("connection reset") {
+                break;
+            }
+        }
+        drop(events);
+        let (recorded, error) = h.recorded().await;
+        assert_eq!(recorded, lr_monitor::EventStatus::Error, "{path}");
+        assert!(
+            error.is_some_and(|e| e.contains("connection reset")),
+            "{path}"
+        );
+        wait_for(|| h.counted().1 == 1).await;
+        assert_eq!(h.counted().0, 0, "{path}");
+    }
+}
+
 /// A client that goes away while the provider is still working leaves no
 /// request pending in the monitor.
 #[tokio::test]
 async fn an_abandoned_turn_does_not_stay_pending() {
-    for path in [CHAT, COMPLETIONS, RESPONSES, MESSAGES] {
+    for (mcp_via_llm, path) in [
+        (false, CHAT),
+        (false, COMPLETIONS),
+        (false, RESPONSES),
+        (false, MESSAGES),
+        (true, CHAT),
+        (true, RESPONSES),
+        (true, MESSAGES),
+    ] {
         // Before the provider has answered
         for stream in [false, true] {
-            let h = harness(false, vec![text("Never")], |_| {}).await;
+            let h = harness(mcp_via_llm, vec![], |_| {}).await;
             h.provider
                 .stalls_calls
                 .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -453,22 +526,76 @@ async fn an_abandoned_turn_does_not_stay_pending() {
             assert_eq!(
                 h.state.monitor_store.pending_requests(),
                 1,
-                "{path} {stream}"
+                "{path} {stream} mcp={mcp_via_llm}"
             );
             turn.abort();
             h.recorded().await;
         }
         // Mid-stream
-        let h = harness(false, vec![text("Half an answer")], |_| {}).await;
+        let h = harness(mcp_via_llm, vec![text("Half an answer")], |_| {}).await;
         *h.provider.ending.lock() = Ending::Stalls;
         let body = turn_body(path, true);
         let response = send(h.state.clone(), h.client_id.clone(), path, body).await;
         let mut events = response.into_body().into_data_stream();
         let first = tokio::time::timeout(Duration::from_secs(10), events.next()).await;
-        assert!(first.is_ok_and(|e| e.is_some()), "{path}");
-        assert_eq!(h.state.monitor_store.pending_requests(), 1, "{path}");
+        assert!(first.is_ok_and(|e| e.is_some()), "{path} mcp={mcp_via_llm}");
+        assert_eq!(
+            h.state.monitor_store.pending_requests(),
+            1,
+            "{path} mcp={mcp_via_llm}"
+        );
         drop(events);
         h.recorded().await;
+    }
+}
+
+/// The same between the LLM calls of a tool loop: each call has an event of
+/// its own.
+#[tokio::test]
+async fn an_abandoned_tool_loop_does_not_stay_pending() {
+    for path in [CHAT, RESPONSES, MESSAGES] {
+        for stream in [false, true] {
+            let read_file = calls(&[("call_1", MCP_TOOL, "{}")]);
+            let h = harness(true, vec![read_file], |_| {}).await;
+            h.provider
+                .stalls_calls
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            let turn = h.spawn_turn(path, stream);
+            wait_for(|| h.requests().len() == 2).await;
+            assert_eq!(h.llm_call_events().len(), 2, "{path} {stream}");
+            turn.abort();
+            wait_for(|| h.state.monitor_store.pending_requests() == 0).await;
+            assert!(
+                h.llm_call_events()
+                    .iter()
+                    .any(|event| event.status == lr_monitor::EventStatus::Error),
+                "{path} {stream}"
+            );
+        }
+    }
+}
+
+/// An MCP-via-LLM stream that runs no tool loop is recorded like any other.
+#[tokio::test]
+async fn a_passed_through_stream_does_not_stay_pending() {
+    for (path, choice) in [
+        (CHAT, json!("none")),
+        (RESPONSES, json!("none")),
+        (MESSAGES, json!({"type": "none"})),
+    ] {
+        let h = harness(true, vec![text("An answer")], |_| {}).await;
+        let mut body = turn_body(path, true);
+        body["tool_choice"] = choice;
+        let response = send(h.state.clone(), h.client_id.clone(), path, body).await;
+        let (status, body) = read(response).await;
+        assert_eq!(status, StatusCode::OK, "{path} {body}");
+        assert!(h.requests()[0].tools.is_none(), "{path}");
+        let (status, error) = h.recorded().await;
+        assert_eq!(
+            (status, error),
+            (lr_monitor::EventStatus::Complete, None),
+            "{path}"
+        );
     }
 }
 

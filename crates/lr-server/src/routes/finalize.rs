@@ -239,13 +239,13 @@ pub(crate) struct FinalizeInputs<'a> {
     /// True for streaming endpoints — recorded in
     /// `complete_llm_call` and `GenerationDetails`.
     pub streamed: bool,
-    /// Skip `complete_llm_call` + `update_llm_call_response_body` in
-    /// the shared finalize helpers. Used by the MCP-via-LLM path
-    /// where the orchestrator emits richer per-iteration monitor
-    /// events with tool-call metadata that the generic finalize
-    /// view would overwrite. All other telemetry (cost / metrics /
-    /// tray / access log / `metrics-updated` / generation tracker)
-    /// still fires.
+    /// The MCP-via-LLM orchestrator completes the turn's monitor event call
+    /// by call, with tool-call metadata that the generic view would
+    /// overwrite. The finalize helpers then complete the event only if the
+    /// orchestrator did not (a stream passed through without a tool loop, a
+    /// first call that broke off or was abandoned). All other telemetry
+    /// (cost / metrics / tray / access log / `metrics-updated` / generation
+    /// tracker) fires either way.
     pub skip_monitor_completion: bool,
     /// Set when the turn failed although the provider answered (at least in
     /// part). Tokens and cost are recorded all the same, since the provider
@@ -287,6 +287,8 @@ pub(crate) struct FinalizeMetrics {
     pub cost_known: bool,
     pub pricing: lr_providers::PricingInfo,
     pub completed_at: Instant,
+    /// The monitor event was completed here, not by the orchestrator.
+    completed_event: bool,
 }
 
 /// Record cost / metrics / tray graph / access log / monitor
@@ -484,12 +486,17 @@ pub(crate) async fn finalize_metrics_and_monitor(
     {
         super::monitor_helpers::update_llm_call_routing(state, llm_event_id, meta);
     }
-    if inputs.skip_monitor_completion {
+    if inputs.skip_monitor_completion && !state.monitor_store.is_pending(llm_event_id) {
+        // The calls recorded on the event finished; the turn did not.
+        if let Some(failure) = failure {
+            super::monitor_helpers::mark_llm_call_failed(state, llm_event_id, &failure.message);
+        }
         return FinalizeMetrics {
             cost,
             cost_known,
             pricing,
             completed_at,
+            completed_event: false,
         };
     }
     super::monitor_helpers::complete_llm_call(
@@ -516,6 +523,7 @@ pub(crate) async fn finalize_metrics_and_monitor(
         cost_known,
         pricing,
         completed_at,
+        completed_event: true,
     }
 }
 
@@ -638,11 +646,9 @@ pub(crate) fn update_response_body_and_record_generation(
         ..
     } = *inputs;
 
-    // MCP-via-LLM callers set `skip_monitor_completion = true` — the
-    // orchestrator already populated `response_body` per-iteration
-    // with full tool-call metadata, and overwriting it here with the
-    // adapter's text-only view would lose fidelity.
-    if !inputs.skip_monitor_completion {
+    // An event the orchestrator completed has the response body of its call,
+    // with full tool-call metadata.
+    if metrics.completed_event {
         super::monitor_helpers::update_llm_call_response_body(state, llm_event_id, wire_body);
     }
 

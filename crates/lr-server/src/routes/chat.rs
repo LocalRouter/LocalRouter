@@ -329,8 +329,6 @@ async fn handle_mcp_via_llm(
             .map_err(|e| llm_guard.capture_err(ApiErrorResponse::from(e)))?;
         // From here the orchestrator completes the event, call by call.
         let llm_event_id = llm_guard.into_event_id();
-        let state_for_errors = state.clone();
-        let event_for_errors = llm_event_id.clone();
 
         // Track what the stream produced; finalize once it ends (or the
         // client disconnects and the sender is dropped with the stream)
@@ -383,11 +381,6 @@ async fn handle_mcp_via_llm(
                 }
                 Err(e) => {
                     let (failure, body) = super::monitor_helpers::classified_stream_failure(e);
-                    super::monitor_helpers::mark_llm_call_failed(
-                        &state_for_errors,
-                        &event_for_errors,
-                        &failure.message,
-                    );
                     tracker_map.lock().fail(failure);
                     chunks
                         .release()
@@ -403,15 +396,9 @@ async fn handle_mcp_via_llm(
 
         // Record generation details after stream completes.
         //
-        // Note: `skip_monitor_completion: true` on `FinalizeInputs`
-        // tells the shared helper to skip `complete_llm_call` +
-        // `update_llm_call_response_body` — the MCP-via-LLM
-        // orchestrator (orchestrator_stream.rs) completes those
-        // per-iteration with full tool-call metadata, and
-        // overwriting them here with a text-only view would lose
-        // fidelity. All other telemetry (cost / metrics / tray /
-        // access log / `metrics-updated` event / generation
-        // tracker) still fires.
+        // `skip_monitor_completion`: the orchestrator
+        // (orchestrator_stream.rs) completes the monitor event call by
+        // call, with full tool-call metadata.
         // The request's admission handoff lives until the metrics row is in.
         lr_types::spawn_traced(lr_router::AdmissionHandoff::hold_current(async move {
             let _ = completion_rx.await;

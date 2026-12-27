@@ -629,6 +629,17 @@ impl MonitorEventStore {
             .map(|s| s.event.clone())
     }
 
+    /// Whether the event is still waiting for its result.
+    pub fn is_pending(&self, id: &str) -> bool {
+        let events = self.events.read();
+        events
+            .queue
+            .iter()
+            .rev()
+            .find(|s| s.event.id == id)
+            .is_some_and(|s| s.event.status == EventStatus::Pending)
+    }
+
     /// Clear all events.
     pub fn clear(&self) {
         let mut events = self.events.write();

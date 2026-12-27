@@ -1476,6 +1476,9 @@ fn build_stream_response(
                     if error_body["error"]["code"].is_null() {
                         error_body["error"]["code"]=error_body["error"]["type"].clone();
                     }
+                    // Before the frames: a client may hang up on them, and
+                    // `abandoned` then records what the tracker holds.
+                    tracker.lock().fail(failure);
                     for mut frame in emitter.fail(error_body["error"].clone()) {
                         if frame.event == "response.failed" {
                             frame.data["response"]["extensions"] = error_body["extensions"].clone();
@@ -1483,12 +1486,7 @@ fn build_stream_response(
                         yield sse_event(frame);
                     }
                     abandoned.disarm();
-                    if mcp_via_llm {
-                        // Keep the orchestrator's record of the calls that ran.
-                        super::monitor_helpers::mark_llm_call_failed(&state, &llm_event_id, &failure.message);
-                    }
-                    let mut tracked = std::mem::take(&mut *tracker.lock());
-                    tracked.fail(failure);
+                    let tracked = std::mem::take(&mut *tracker.lock());
                     finalize_stream(
                         FinalizeInputs {
                             state: &state,

@@ -85,7 +85,7 @@ pub(crate) struct TurnMonitor {
 }
 
 impl TurnMonitor {
-    /// Event id for LLM call `iteration`: the request's own event for the
+    /// The event of LLM call `iteration`: the request's own event for the
     /// first call, a new `LlmCall` event for every later one.
     pub(crate) fn iteration_event(
         &self,
@@ -94,14 +94,18 @@ impl TurnMonitor {
         request: &CompletionRequest,
         stream: bool,
         tool_count: usize,
-    ) -> String {
+    ) -> IterationEvent {
+        let event = |id: String, later: bool| IterationEvent {
+            fail: self.update.clone().filter(|_| later && !id.is_empty()),
+            id,
+        };
         if iteration == 0 {
-            return self.llm_call_event_id.clone().unwrap_or_default();
+            return event(self.llm_call_event_id.clone().unwrap_or_default(), false);
         }
         let Some(emit_fn) = self.emit.as_ref() else {
-            return String::new();
+            return event(String::new(), true);
         };
-        emit_fn(
+        let id = emit_fn(
             lr_monitor::MonitorEventType::LlmCall,
             Some(client.0.to_string()),
             Some(client.1.to_string()),
@@ -143,22 +147,39 @@ impl TurnMonitor {
             },
             lr_monitor::EventStatus::Pending,
             None,
-        )
+        );
+        event(id, true)
+    }
+}
+
+/// The monitor event of one LLM call. A call that ends without an answer
+/// (failed, or dropped with an abandoned turn) completes it as Error, except
+/// the request's own event (first call): the endpoint reports the failure of
+/// the whole turn on it.
+pub(crate) struct IterationEvent {
+    /// Empty when nothing is recorded
+    pub id: String,
+    /// Set while the event is this value's to fail
+    fail: Option<crate::manager::MonitorUpdateFn>,
+}
+
+impl IterationEvent {
+    /// The call was answered and the event completed.
+    pub fn completed(mut self) {
+        self.fail = None;
     }
 
-    /// Complete the event of a failed LLM call as Error. The request's own
-    /// event (first call) is left to the endpoint, which reports the failure
-    /// of the whole turn on it.
-    pub(crate) fn fail_iteration(&self, iteration: u32, event_id: &str, error: &str) {
-        if iteration == 0 || event_id.is_empty() {
-            return;
-        }
-        let Some(update_fn) = self.update.as_ref() else {
+    pub fn failed(mut self, error: &str) {
+        self.fail_with(error);
+    }
+
+    fn fail_with(&mut self, error: &str) {
+        let Some(update_fn) = self.fail.take() else {
             return;
         };
         let error = error.to_string();
         update_fn(
-            event_id,
+            &self.id,
             Box::new(move |event| {
                 event.status = lr_monitor::EventStatus::Error;
                 if let lr_monitor::MonitorEventData::LlmCall {
@@ -169,6 +190,12 @@ impl TurnMonitor {
                 }
             }),
         );
+    }
+}
+
+impl Drop for IterationEvent {
+    fn drop(&mut self) {
+        self.fail_with("The request ended before the model answered");
     }
 }
 
@@ -465,7 +492,7 @@ async fn run_agentic_loop_inner(
         }
 
         // Per-iteration LlmCall event (iteration 0 reuses the endpoint's event)
-        let iter_event_id = monitor.iteration_event(
+        let iter_event = monitor.iteration_event(
             iteration,
             (&client.id, &client.name),
             &completion_request,
@@ -478,7 +505,7 @@ async fn run_agentic_loop_inner(
         let (response, _) = match router.complete(&client.id, completion_request).await {
             Ok(routed) => routed,
             Err(error) => {
-                monitor.fail_iteration(iteration, &iter_event_id, &error.to_string());
+                iter_event.failed(&error.to_string());
                 return Err(McpViaLlmError::from(error));
             }
         };
@@ -489,7 +516,7 @@ async fn run_agentic_loop_inner(
         }
 
         // Complete the per-iteration LlmCall event with response data
-        if !iter_event_id.is_empty() {
+        if !iter_event.id.is_empty() {
             if let Some(ref update_fn) = monitor.update {
                 let latency = iter_start.elapsed().as_millis() as u64;
                 let content = response
@@ -520,7 +547,7 @@ async fn run_agentic_loop_inner(
                 let provider = response.provider.clone();
                 let upstream = router.upstream_api(&provider);
                 update_fn(
-                    &iter_event_id,
+                    &iter_event.id,
                     Box::new(move |event| {
                         event.status = lr_monitor::EventStatus::Complete;
                         event.duration_ms = Some(latency);
@@ -555,6 +582,7 @@ async fn run_agentic_loop_inner(
                 );
             }
         }
+        iter_event.completed();
 
         // Await guardrail gate before processing the response (first iteration only).
         // This allows guardrails to run in parallel with the LLM call.

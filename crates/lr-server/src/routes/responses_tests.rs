@@ -58,7 +58,7 @@ enum Ending {
 
 struct ScriptedProvider {
     ending: Mutex<Ending>,
-    /// Never answers a request.
+    /// Never answers a request once the scripted responses are used up.
     stalls_calls: std::sync::atomic::AtomicBool,
     /// Answers every request with this error.
     refuses: Mutex<Option<fn() -> AppError>>,
@@ -66,6 +66,8 @@ struct ScriptedProvider {
     requests: Mutex<Vec<CompletionRequest>>,
     /// The model and text of each image, embedding and audio call.
     native_calls: Mutex<Vec<(String, String)>>,
+    /// The typed decisions asked of the model `decider`.
+    decisions: Mutex<Vec<lr_providers::SystemOneRequest>>,
     /// Streams end with a usage-only chunk carrying the response's usage
     /// (as OpenAI does with `include_usage`), under the same chunk id as
     /// every other chunk of every stream.
@@ -203,7 +205,9 @@ impl ModelProvider for ScriptedProvider {
         if let Some(error) = *self.refuses.lock() {
             return Err(error());
         }
-        if self.stalls_calls.load(std::sync::atomic::Ordering::Relaxed) {
+        if self.stalls_calls.load(std::sync::atomic::Ordering::Relaxed)
+            && self.responses.lock().is_empty()
+        {
             std::future::pending::<()>().await;
         }
         self.responses
@@ -251,6 +255,18 @@ impl ModelProvider for ScriptedProvider {
             chunks.push(usage);
         }
         Ok(Box::pin(futures::stream::iter(chunks.into_iter().map(Ok))))
+    }
+
+    async fn supports_systemone_model(&self, model: &str) -> bool {
+        model == "decider"
+    }
+
+    async fn systemone(
+        &self,
+        request: lr_providers::SystemOneRequest,
+    ) -> AppResult<lr_providers::SystemOneResponse> {
+        self.decisions.lock().push(request);
+        Err(AppError::Provider("undecided".into()))
     }
 
     async fn embed(
@@ -569,6 +585,7 @@ async fn harness(
         responses: Mutex::new(script.into()),
         requests: Mutex::new(Vec::new()),
         native_calls: Default::default(),
+        decisions: Default::default(),
         stream_usage: Default::default(),
         usage_in_extensions: Default::default(),
     });
