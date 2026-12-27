@@ -337,6 +337,24 @@ async fn handle_list(
     Ok(Some(serde_json::to_value(result).unwrap_or_default()))
 }
 
+/// Whether a call of the say tool gives its session more freedom than it has
+/// now (see [`CodingAgentManager::raises_permission_mode`]).
+pub fn say_raises_permission_mode(
+    manager: &CodingAgentManager,
+    client_id: &str,
+    args: &Value,
+) -> bool {
+    let requested = args["permissionMode"]
+        .as_str()
+        .and_then(parse_permission_mode);
+    match (args["sessionId"].as_str(), requested) {
+        (Some(session_id), Some(mode)) => {
+            manager.raises_permission_mode(session_id, client_id, mode)
+        }
+        _ => false,
+    }
+}
+
 fn parse_permission_mode(s: &str) -> Option<CodingPermissionMode> {
     match s {
         "auto" => Some(CodingPermissionMode::Auto),

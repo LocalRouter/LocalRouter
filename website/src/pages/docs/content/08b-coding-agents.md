@@ -127,5 +127,5 @@ Coding agent access is controlled per-client:
 
 Permission behavior:
 - **Allow** — Client can start sessions freely, no gateway prompt
-- **Ask** — Gateway prompts the user on session creation (start tool), then free interaction
+- **Ask** — Gateway prompts the user on session creation (start tool), then free interaction. A message that raises the session's permission mode (`plan`, then `supervised`, then `auto`) prompts again
 - **Off** — Client has no access to coding agents
