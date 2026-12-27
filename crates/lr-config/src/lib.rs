@@ -21,6 +21,7 @@ mod routing_profiles;
 pub use routing_profiles::*;
 mod named_routes;
 pub use named_routes::*;
+mod provider_rename;
 mod push_relay;
 pub use push_relay::*;
 mod client_security;

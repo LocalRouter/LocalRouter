@@ -111,6 +111,11 @@ interface ProvidersPanelProps {
 /** Config key of the "Discover models" switch (shown on the Models tab). */
 const MODEL_DISCOVERY_KEY = "model_discovery"
 
+/** Local and Local Embedded providers use the one engine on this machine, so
+ * they are added once. */
+const isSingleInstance = (type?: ProviderType) =>
+  type?.category === 'local' || type?.category === 'embedded'
+
 export function ProvidersPanel({
   selectedId,
   onSelect,
@@ -1182,15 +1187,17 @@ export function ProvidersPanel({
                         <p className="text-xs text-muted-foreground">{provider.provider_type}</p>
                       </div>
                       <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          className="h-7 w-7"
-                          title="Clone provider"
-                          onClick={(e) => handleCloneProvider(e, provider)}
-                        >
-                          <Copy className="h-3.5 w-3.5" />
-                        </Button>
+                        {!isSingleInstance(providerTypes.find(t => t.provider_type === provider.provider_type)) && (
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="h-7 w-7"
+                            title="Clone provider"
+                            onClick={(e) => handleCloneProvider(e, provider)}
+                          >
+                            <Copy className="h-3.5 w-3.5" />
+                          </Button>
+                        )}
                         <Button
                           variant="ghost"
                           size="icon"
@@ -1288,9 +1295,7 @@ export function ProvidersPanel({
 
                   const ProviderButton = ({ type }: { type: ProviderType }) => {
                     const added = providers.filter(p => p.provider_type === type.provider_type).length
-                    // Local and Local Embedded providers use the one engine on
-                    // this machine, so they are added once.
-                    const singleInstance = type.category === 'local' || type.category === 'embedded'
+                    const singleInstance = isSingleInstance(type)
                     const blocked = singleInstance && added > 0
                     return (
                     <button
