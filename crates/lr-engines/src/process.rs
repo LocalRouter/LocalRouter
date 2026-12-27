@@ -21,11 +21,8 @@ pub fn host_command(
     let mut all_env: Vec<(String, String)> = lr_utils::binary::shell_env().into_iter().collect();
     all_env.extend(env);
     let invocation = lr_utils::sandbox::host_invocation(&program.to_string_lossy(), all_env, None);
-    let mut cmd = tokio::process::Command::new(&invocation.program);
-    cmd.args(&invocation.leading_args).args(args);
-    for (k, v) in &invocation.envs {
-        cmd.env(k, v);
-    }
+    let mut cmd = tokio::process::Command::from(invocation.into_command());
+    cmd.args(args);
     #[cfg(windows)]
     {
         // Don't flash a console window for background engines.

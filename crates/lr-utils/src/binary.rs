@@ -184,15 +184,16 @@ fn existing_fallback_dirs() -> Vec<PathBuf> {
 
 /// Ask the user's login shell for its `PATH`.
 ///
-/// Runs `$SHELL -lic 'echo $PATH'`: `-l` sources the login profile, `-i` the
+/// Runs `$SHELL -lic 'echo "$PATH"'`: `-l` sources the login profile, `-i` the
 /// interactive rc file. Both are needed because tool installers write their
-/// PATH export to either one depending on the shell.
+/// PATH export to either one depending on the shell. The quotes are for fish,
+/// where PATH is a list: quoted it is joined with colons, else with spaces.
 ///
 /// Returns `None` on Windows, where GUI processes already inherit the user's
 /// full environment from the registry.
 #[cfg(unix)]
 fn login_shell_path() -> Option<String> {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
 
@@ -204,9 +205,9 @@ fn login_shell_path() -> Option<String> {
     // Discard stdin so an interactive profile that tries to read from the
     // terminal gets EOF instead of blocking, and drop stderr so shell noise
     // ("you have mail", instrumentation banners) never reaches the parser.
-    let mut child = Command::new(&invocation.program)
-        .args(&invocation.leading_args)
-        .args(["-lic", "echo $PATH"])
+    let mut child = invocation
+        .into_command()
+        .args(["-lic", "echo \"$PATH\""])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -229,24 +230,31 @@ fn login_shell_path() -> Option<String> {
         return None;
     }
 
-    // An interactive shell may print banners before our echo, so take the
-    // last non-empty line rather than the whole of stdout.
-    let path = String::from_utf8_lossy(&output.stdout)
+    // The directories of a host PATH cannot be checked from inside a sandbox.
+    let on_this_filesystem = !crate::sandbox::current().needs_host_proxy();
+    let path = parse_login_path(&String::from_utf8_lossy(&output.stdout), on_this_filesystem);
+    match &path {
+        Some(_) => tracing::info!("Resolved login-shell PATH from {shell}"),
+        None => tracing::warn!("Login shell {shell} did not print a usable PATH"),
+    }
+    path
+}
+
+/// The PATH in the output of the login shell: its last non-empty line, as an
+/// interactive shell may print banners first.
+///
+/// `None` if the line is no colon-separated list of directories: with
+/// `check_dirs`, at least one of them has to exist.
+#[cfg(unix)]
+fn parse_login_path(stdout: &str, check_dirs: bool) -> Option<String> {
+    let path = stdout
         .lines()
         .rev()
         .map(str::trim)
-        .find(|line| !line.is_empty())?
-        .to_string();
-
-    // A PATH with no separator and no root-anchored entry is almost certainly
-    // profile output we mistook for the answer.
-    if !path.contains('/') {
-        tracing::debug!("Ignoring implausible PATH from {shell}: {path}");
-        return None;
-    }
-
-    tracing::info!("Resolved login-shell PATH from {shell}");
-    Some(path)
+        .find(|line| !line.is_empty())?;
+    std::env::split_paths(path)
+        .any(|dir| dir.is_absolute() && (!check_dirs || dir.is_dir()))
+        .then(|| path.to_string())
 }
 
 #[cfg(not(unix))]
@@ -331,26 +339,67 @@ fn expand_windows_env(value: &str) -> String {
     out
 }
 
+/// How long to wait for the end of a shell's output after it exited. What it
+/// wrote itself is in the pipe by then; only programs it left running can
+/// keep the pipe open.
+#[cfg(unix)]
+const OUTPUT_GRACE: Duration = Duration::from_millis(500);
+
 /// Wait for `child`, giving up after `timeout` and returning its output.
 ///
 /// `std::process::Child` has no timed wait, so poll `try_wait`. The polling
 /// interval is short enough to stay responsive and long enough not to spin.
+///
+/// The output is read on a thread of its own, so a child that writes more
+/// than a pipe holds can finish, and a program it leaves running in the
+/// background delays the answer by no more than [`OUTPUT_GRACE`]. The thread
+/// ends when that program does.
 #[cfg(unix)]
 fn wait_with_timeout(
     child: &mut std::process::Child,
-    timeout: std::time::Duration,
+    timeout: Duration,
 ) -> Option<std::process::Output> {
     use std::io::Read;
+    use std::sync::{mpsc, Arc};
 
-    let deadline = std::time::Instant::now() + timeout;
+    /// Only the end of the output matters to the callers.
+    const MAX_OUTPUT: usize = 1024 * 1024;
+
+    let deadline = Instant::now() + timeout;
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let (finished_tx, finished) = mpsc::channel();
+
+    if let Some(mut pipe) = child.stdout.take() {
+        let output = Arc::clone(&output);
+        std::thread::Builder::new()
+            .name("shell-output".to_string())
+            .spawn(move || {
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let mut output = output.lock().unwrap_or_else(|e| e.into_inner());
+                            output.extend_from_slice(&chunk[..n]);
+                            if output.len() > 2 * MAX_OUTPUT {
+                                let excess = output.len() - MAX_OUTPUT;
+                                output.drain(..excess);
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
+                let _ = finished_tx.send(());
+            })
+            .ok()?;
+    }
 
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let mut stdout = Vec::new();
-                if let Some(mut pipe) = child.stdout.take() {
-                    let _ = pipe.read_to_end(&mut stdout);
-                }
+                let _ = finished.recv_timeout(OUTPUT_GRACE);
+                let stdout = std::mem::take(&mut *output.lock().unwrap_or_else(|e| e.into_inner()));
                 return Some(std::process::Output {
                     status,
                     stdout,
@@ -358,10 +407,10 @@ fn wait_with_timeout(
                 });
             }
             Ok(None) => {
-                if std::time::Instant::now() >= deadline {
+                if Instant::now() >= deadline {
                     return None;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(25));
+                std::thread::sleep(Duration::from_millis(25));
             }
             Err(_) => return None,
         }
@@ -485,7 +534,17 @@ pub fn find_binary(name: &str) -> Option<PathBuf> {
     None
 }
 
-/// Resolve an executable using the *host's* login shell, for Flatpak.
+/// Looks up its first argument on the PATH.
+///
+/// The name can come from user-authored MCP config, so it is a positional
+/// argument rather than part of the script: `$1` is never re-parsed as shell
+/// syntax. `--` stops `command` from reading a leading dash as a flag.
+#[cfg(unix)]
+const FIND_ON_PATH: &str = "command -v -- \"$1\"";
+
+/// Resolve an executable on the *host*, for Flatpak: with the PATH of the
+/// user's login shell, but in `sh`, whose syntax does not depend on which
+/// shell that is.
 ///
 /// Returns the host-side absolute path. It is deliberately not validated
 /// against our own filesystem — the whole point is that the path exists out
@@ -493,18 +552,11 @@ pub fn find_binary(name: &str) -> Option<PathBuf> {
 /// [`crate::sandbox::host_invocation`] rather than executing it directly.
 #[cfg(unix)]
 fn find_binary_on_host(name: &str) -> Option<PathBuf> {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-    let invocation = crate::sandbox::host_invocation(&shell, [], None);
-
-    // `name` can come from user-authored MCP config, so it is passed as a
-    // positional argument rather than interpolated into the script — `$1` is
-    // never re-parsed as shell syntax. `--` stops `command` from reading a
-    // leading dash as a flag.
-    let mut child = Command::new(&invocation.program)
-        .args(&invocation.leading_args)
-        .args(["-lic", "command -v -- \"$1\"", "lr-probe", name])
+    let mut child = crate::sandbox::host_invocation("/bin/sh", shell_env(), None)
+        .into_command()
+        .args(["-c", FIND_ON_PATH, "lr-probe", name])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -527,17 +579,10 @@ fn find_binary_on_host(name: &str) -> Option<PathBuf> {
         return None;
     }
 
-    // As with the PATH probe, an interactive shell may print banners first, so
-    // take the last non-empty line.
-    let resolved = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|line| !line.is_empty())?
-        .to_string();
+    let resolved = String::from_utf8_lossy(&output.stdout).trim().to_string();
 
-    // `command -v` also succeeds for shell builtins and aliases, which print
-    // something that is not a path. Only an absolute path is executable by us.
+    // `command -v` also succeeds for shell builtins, which print something
+    // that is not a path. Only an absolute path is executable by us.
     if !resolved.starts_with('/') {
         tracing::debug!("Host resolved {name} to a non-path ({resolved}); ignoring");
         return None;
@@ -666,6 +711,84 @@ mod tests {
             path.split(':').any(|entry| Path::new(entry).is_dir()),
             "no entry in resolved PATH exists: {path}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn login_path_must_be_a_list_of_existing_directories() {
+        // What fish prints for an unquoted $PATH.
+        assert_eq!(
+            parse_login_path("/usr/local/bin /usr/bin /bin\n", true),
+            None
+        );
+        assert_eq!(
+            parse_login_path("Welcome!\nYou have mail.\n/nope:/usr/bin:/bin\n\n", true),
+            Some("/nope:/usr/bin:/bin".to_string())
+        );
+        assert_eq!(parse_login_path("/nope/a:/nope/b\n", true), None);
+        assert_eq!(
+            parse_login_path("/nope/a:/nope/b\n", false),
+            Some("/nope/a:/nope/b".to_string())
+        );
+        assert_eq!(parse_login_path("see bin/setup\n", false), None);
+        assert_eq!(parse_login_path("\n", false), None);
+    }
+
+    #[cfg(unix)]
+    fn run_shell(script: &str, timeout: Duration) -> Option<std::process::Output> {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", script])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = wait_with_timeout(&mut child, timeout);
+        let _ = child.kill();
+        let _ = child.wait();
+        output
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_left_in_the_background_does_not_hold_up_the_output() {
+        let start = Instant::now();
+        let output = run_shell("sleep 8 & echo /usr/bin:/bin", Duration::from_secs(20)).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert_eq!(output.stdout, b"/usr/bin:/bin\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_larger_than_a_pipe_is_read_whole() {
+        let output = run_shell(
+            "head -c 200000 /dev/zero | tr '\\0' x; echo; echo /usr/bin:/bin",
+            Duration::from_secs(20),
+        )
+        .unwrap();
+        assert_eq!(output.stdout.len(), 200_000 + 1 + 14);
+        assert!(output.stdout.ends_with(b"\n/usr/bin:/bin\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_that_does_not_finish_is_given_up() {
+        assert!(run_shell("echo /bin; sleep 8", Duration::from_millis(300)).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_lookup_script_finds_programs() {
+        let find = |name: &str| {
+            let output = std::process::Command::new("/bin/sh")
+                .args(["-c", FIND_ON_PATH, "lr-probe", name])
+                .env("PATH", "/usr/bin:/bin")
+                .output()
+                .unwrap();
+            String::from_utf8(output.stdout).unwrap().trim().to_string()
+        };
+        assert!(find("env").starts_with('/'));
+        assert_eq!(find("$(echo env)"), "");
+        assert_eq!(find("-v"), "");
     }
 
     #[test]

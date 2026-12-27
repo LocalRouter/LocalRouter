@@ -1321,7 +1321,7 @@ async fn spawn_direct(
         })?;
 
     // Collect every environment variable before building the command. Inside
-    // a Flatpak sandbox these are folded into `flatpak-spawn --env=` flags, so
+    // a Flatpak sandbox `flatpak-spawn` hands them to the host process, so
     // they must all be known up front rather than applied to the Command.
     let mut spawn_env: Vec<(String, String)> = Vec::new();
     // These CLIs shell out to their own toolchain (aider is a Python entry
@@ -1331,8 +1331,7 @@ async fn spawn_direct(
     //
     // ExecutionEnv wins if it sets its own PATH, matching the previous
     // ordering where apply_to_command ran after this. Skipping the push
-    // rather than emitting both and relying on last-wins matters under
-    // Flatpak: duplicates would become two conflicting `--env=PATH=` flags.
+    // rather than emitting both keeps the variable from being passed twice.
     if !env.contains_key("PATH") {
         if let Some(path) = lr_utils::binary::shell_path() {
             spawn_env.push(("PATH".to_string(), path));
@@ -1343,17 +1342,13 @@ async fn spawn_direct(
     let invocation =
         lr_utils::sandbox::host_invocation(&binary.to_string_lossy(), spawn_env, Some(work_dir));
 
-    let mut command = tokio::process::Command::new(&invocation.program);
+    let mut command = tokio::process::Command::from(invocation.into_command());
     command
         .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .args(&invocation.leading_args)
         .args(args);
-    for (key, value) in &invocation.envs {
-        command.env(key, value);
-    }
     // When proxying, the working directory travels as `--directory=`; the host
     // path means nothing to the `flatpak-spawn` process itself.
     if !lr_utils::sandbox::current().needs_host_proxy() {

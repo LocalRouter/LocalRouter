@@ -145,8 +145,8 @@ impl StdioTransport {
         }
 
         // Assemble the final environment before handing it to the sandbox
-        // helper: under Flatpak these become `--env=` flags on
-        // `flatpak-spawn`, so they have to be complete by then.
+        // helper: under Flatpak `flatpak-spawn` hands it to the host process,
+        // so it has to be complete by then.
         let mut env = env;
         if let Some(dir) = &cwd {
             // The child inherits our environment, so a stale inherited `PWD`
@@ -167,10 +167,8 @@ impl StdioTransport {
         let invocation = sandbox::host_invocation(&command, env, cwd.as_deref());
 
         // Spawn the child process
-        let mut cmd = Command::new(&invocation.program);
-        cmd.args(&invocation.leading_args)
-            .args(&args)
-            .envs(invocation.envs.clone())
+        let mut cmd = Command::from(invocation.into_command());
+        cmd.args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null()) // Discard stderr to prevent pipe buffer deadlock
