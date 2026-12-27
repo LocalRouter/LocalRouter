@@ -375,12 +375,9 @@ pub(crate) async fn bring_up(app: &AppHandle) -> anyhow::Result<()> {
     let metrics_db_path = lr_utils::paths::config_dir()
         .unwrap_or_else(|_| std::path::PathBuf::from("."))
         .join("metrics.db");
-    let metrics_db = Arc::new(
-        monitoring::storage::MetricsDatabase::new(metrics_db_path).unwrap_or_else(|e| {
-            tracing::error!("Failed to initialize metrics database: {}", e);
-            panic!("Metrics database initialization failed");
-        }),
-    );
+    let metrics_db = Arc::new(monitoring::storage::MetricsDatabase::open_or_replace(
+        metrics_db_path,
+    )?);
     let metrics_collector = Arc::new(monitoring::metrics::MetricsCollector::new(metrics_db));
 
     // Initialize free tier manager
