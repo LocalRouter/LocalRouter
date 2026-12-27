@@ -31,9 +31,19 @@ pub(crate) fn find_binary(name: &str) -> Option<PathBuf> {
     lr_utils::binary::find_binary(name)
 }
 
+/// `value` as one word of a shell command.
+fn shell_word(value: &str) -> std::borrow::Cow<'_, str> {
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || "_./:@%+,=-".contains(c);
+    if !value.is_empty() && value.chars().all(is_plain) {
+        value.into()
+    } else {
+        format!("'{}'", value.replace('\'', r"'\''")).into()
+    }
+}
+
 /// Whether the one OpenAI key an app has was issued by LocalRouter. Any other
 /// is the user's own, and is not removed with a client.
-fn is_client_key(key: &str) -> bool {
+pub(super) fn is_client_key(key: &str) -> bool {
     key.starts_with("lr-")
 }
 
@@ -81,6 +91,15 @@ mod tests {
                 id
             );
         }
+    }
+
+    #[test]
+    fn shell_words_are_quoted_when_needed() {
+        let url = "http://cid:lr-secret@127.0.0.1:3626";
+        assert_eq!(shell_word(url), url);
+        assert_eq!(shell_word("/home/a b/ca.pem"), "'/home/a b/ca.pem'");
+        assert_eq!(shell_word("it's"), r"'it'\''s'");
+        assert_eq!(shell_word(""), "''");
     }
 
     #[test]

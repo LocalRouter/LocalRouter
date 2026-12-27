@@ -3936,11 +3936,10 @@ pub async fn configure_client_proxy(
     client_manager: State<'_, Arc<lr_clients::ClientManager>>,
     config_manager: State<'_, ConfigManager>,
 ) -> Result<LaunchResult, String> {
-    use crate::launcher::proxy_setup;
+    use crate::launcher::{proxy_setup, proxy_sync};
 
-    let template_id = config_manager
-        .get()
-        .clients
+    let clients = config_manager.get().clients;
+    let template_id = clients
         .iter()
         .find(|c| c.id == client_id)
         .and_then(|c| c.template_id.clone());
@@ -3965,27 +3964,15 @@ pub async fn configure_client_proxy(
     if plan.ca_bundle.is_some() {
         crate::launcher::ca_bundle::ensure_combined_bundle(std::path::Path::new(&ca_cert_path))?;
     }
-    let result = {
-        let _guard = crate::launcher::EXTERNAL_CONFIG_LOCK.lock();
-        proxy_setup::apply(&plan)?
-    };
-    // Recorded after the config lock is released (the sync takes its state
-    // lock first): later passes know this file is configured for this client.
-    if let (Some(file), Some(template_id), Some(state_path)) = (
-        plan.file.clone(),
-        template_id.as_deref(),
-        crate::launcher::proxy_sync::default_state_path(),
-    ) {
-        crate::launcher::proxy_sync::record_configured(
-            &state_path,
-            file,
-            &client_id,
-            template_id,
-            &proxy_url,
-            plan.ca_bundle.as_deref(),
-        );
-    }
-    Ok(result)
+    proxy_sync::configure(
+        &proxy_sync::Places::default(),
+        &plan,
+        &clients,
+        &ca_cert_path,
+        &client_id,
+        template_id.as_deref().unwrap_or_default(),
+        &proxy_url,
+    )
 }
 
 /// Remove the proxy configuration LocalRouter wrote for a client's tool.
@@ -3995,34 +3982,31 @@ pub async fn unconfigure_client_proxy(
     app: AppHandle,
     config_manager: State<'_, ConfigManager>,
 ) -> Result<LaunchResult, String> {
-    use crate::launcher::proxy_setup;
+    use crate::launcher::{proxy_setup, proxy_sync};
 
-    let template_id = config_manager
-        .get()
-        .clients
+    let clients = config_manager.get().clients;
+    let template_id = clients
         .iter()
         .find(|c| c.id == client_id)
         .and_then(|c| c.template_id.clone());
 
-    let ca_cert_path = app
-        .try_state::<Arc<crate::launcher::proxy::ProxyService>>()
-        .map(|p| p.ca_cert_path().display().to_string())
-        .unwrap_or_default();
+    // Without the proxy its CA is still at the usual place, and has to be
+    // known to tell our setting from the user's.
+    let ca_cert_path = match app.try_state::<Arc<crate::launcher::proxy::ProxyService>>() {
+        Some(proxy) => proxy.ca_cert_path(),
+        None => crate::launcher::proxy::default_ca_cert_path().map_err(|e| e.to_string())?,
+    };
+    let ca_cert_path = ca_cert_path.display().to_string();
 
     // Undo does not need a running proxy — the config may well be why the
     // user's tool is broken.
     let plan = proxy_setup::plan_for(template_id.as_deref(), None, &ca_cert_path);
-    let result = {
-        let _guard = crate::launcher::EXTERNAL_CONFIG_LOCK.lock();
-        proxy_setup::unapply(&plan)?
-    };
-    if let (Some(file), Some(state_path)) = (
-        plan.file.as_deref(),
-        crate::launcher::proxy_sync::default_state_path(),
-    ) {
-        crate::launcher::proxy_sync::record_unconfigured(&state_path, file);
-    }
-    Ok(result)
+    proxy_sync::unconfigure(
+        &proxy_sync::Places::default(),
+        &plan,
+        &clients,
+        &ca_cert_path,
+    )
 }
 
 /// Current trust state of the proxy's root CA in the OS trust store.

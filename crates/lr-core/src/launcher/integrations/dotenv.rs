@@ -9,91 +9,200 @@
 //! these files are hand-edited and routinely hold API keys and comments, so we
 //! only touch the lines we own.
 
-/// Merge `updates` (key/value pairs) into an existing `.env` body, preserving
-/// every other line and comment verbatim.
-///
-/// - An existing assignment for a key is replaced **in place**, keeping its
-///   position in the file.
-/// - `export KEY=…` and leading-whitespace forms are recognized and replaced
-///   (normalized to a plain `KEY=value`).
-/// - Later duplicate assignments of the same key are dropped: dotenv gives the
-///   **last** occurrence precedence, so a stale duplicate below the line we
-///   rewrote would silently win.
-/// - Keys not present are appended in `updates` order.
+use crate::launcher::proxy_values::Settings;
+use serde_json::Value;
+
+/// `value` as it has to stand after `KEY=` for every dotenv parser to read
+/// exactly this value. Unquoted, the one Codex uses rejects a space and most
+/// backslashes, and skips such a line; it, Python's and Node's take what is in
+/// single quotes literally.
+pub fn env_value(value: &str) -> String {
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || "_./:@%+,=~-".contains(c);
+    if value.chars().all(is_plain) {
+        value.to_string()
+    } else if !value.contains('\'') {
+        format!("'{value}'")
+    } else {
+        let mut quoted = String::from("\"");
+        for c in value.chars() {
+            if matches!(c, '\\' | '"' | '$') {
+                quoted.push('\\');
+            }
+            quoted.push(c);
+        }
+        quoted.push('"');
+        quoted
+    }
+}
+
+/// The value of what stands after `KEY=`, for text of [`env_value`] and for
+/// values written without quotes.
+fn unquote(text: &str) -> String {
+    let text = text.trim();
+    let inner = |quote| text.strip_prefix(quote)?.strip_suffix(quote);
+    if let Some(literal) = inner('\'') {
+        return literal.to_string();
+    }
+    let Some(escaped) = inner('"') else {
+        return text.to_string();
+    };
+    let mut value = String::new();
+    let mut chars = escaped.chars();
+    while let Some(c) = chars.next() {
+        value.push(if c == '\\' {
+            chars.next().unwrap_or(c)
+        } else {
+            c
+        });
+    }
+    value
+}
+
+/// Whether `value` stands in `content` without the quotes it needs.
+pub fn lacks_quotes(content: &str, value: &str) -> bool {
+    env_value(value) != value
+        && content
+            .lines()
+            .any(|line| line.split_once('=').is_some_and(|(_, text)| text == value))
+}
+
+/// What follows `KEY=` in a line that assigns `key`, with optional leading
+/// whitespace and `export `.
+fn assigned<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let line = line.trim_start();
+    let line = line.strip_prefix("export ").unwrap_or(line);
+    line.strip_prefix(key)?.strip_prefix('=')
+}
+
+/// The body of an `.env` file, in which every line and comment that is not
+/// changed stays verbatim.
 ///
 /// The file's existing line ending style is preserved: a CRLF file stays CRLF,
 /// so a version-controlled `~/.env` shows a two-line diff rather than a
 /// whole-file rewrite.
-///
-/// The result always ends with a trailing newline.
-pub fn merge_env(existing: &str, updates: &[(&str, &str)]) -> String {
-    let newline = detect_newline(existing);
-    let mut lines: Vec<String> = existing.lines().map(|l| l.to_string()).collect();
+pub struct EnvFile {
+    lines: Vec<String>,
+    newline: &'static str,
+}
 
-    for (key, value) in updates {
-        let assignment = format!("{key}={value}");
-        let prefix = format!("{key}=");
-        // Match `KEY=`, with optional leading whitespace and `export `.
-        let is_key_line = |line: &str| {
-            let trimmed = line.trim_start();
-            trimmed
-                .strip_prefix("export ")
-                .unwrap_or(trimmed)
-                .starts_with(&prefix)
-        };
-
-        let mut found = false;
-        lines.retain_mut(|line| {
-            if is_key_line(line) {
-                if found {
-                    // Drop stale duplicates below the one we rewrote.
-                    return false;
-                }
-                *line = assignment.clone();
-                found = true;
-            }
-            true
-        });
-        if !found {
-            lines.push(assignment);
+impl EnvFile {
+    pub fn parse(body: &str) -> Self {
+        Self {
+            lines: body.lines().map(str::to_string).collect(),
+            // CRLF only if it actually appears, otherwise LF (which is also
+            // the right default for a new file).
+            newline: if body.contains("\r\n") { "\r\n" } else { "\n" },
         }
     }
 
-    join_lines(&lines, newline)
-}
+    /// The body, always with a trailing newline.
+    pub fn into_body(self) -> String {
+        let mut body = self.lines.join(self.newline);
+        body.push_str(self.newline);
+        body
+    }
 
-/// The line ending the file already uses: CRLF only if it actually appears,
-/// otherwise LF (which is also the right default for a new file).
-fn detect_newline(existing: &str) -> &'static str {
-    if existing.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
+    /// The assignment that counts: dotenv gives the last one precedence.
+    fn line(&self, key: &str) -> Option<&str> {
+        let mut lines = self.lines.iter().rev();
+        lines
+            .find(|line| assigned(line, key).is_some())
+            .map(String::as_str)
+    }
+
+    /// Make `line` the only assignment of `key`: in place of the first one,
+    /// or at the end.
+    fn set_line(&mut self, key: &str, line: String) {
+        let mut line = Some(line);
+        self.lines.retain_mut(|existing| {
+            if assigned(existing, key).is_none() {
+                return true;
+            }
+            match line.take() {
+                Some(line) => {
+                    *existing = line;
+                    true
+                }
+                // A later one would win over the line just written.
+                None => false,
+            }
+        });
+        self.lines.extend(line);
     }
 }
 
-fn join_lines(lines: &[String], newline: &str) -> String {
-    let mut out = lines.join(newline);
-    out.push_str(newline);
-    out
+impl Settings for EnvFile {
+    fn text(&self, key: &str) -> Option<String> {
+        assigned(self.line(key)?, key).map(unquote)
+    }
+
+    /// The whole line: its quotes and its `export ` matter to other programs
+    /// that read the file.
+    fn keep(&self, key: &str) -> Option<Value> {
+        self.line(key).map(Value::from)
+    }
+
+    fn set(&mut self, key: &str, value: &Value) {
+        let value = value.as_str().unwrap_or_default();
+        self.set_line(key, format!("{key}={}", env_value(value)));
+    }
+
+    fn put_back(&mut self, key: &str, kept: &Value) {
+        self.set_line(key, kept.as_str().unwrap_or_default().to_string());
+    }
+
+    fn remove(&mut self, key: &str) {
+        self.lines.retain(|line| assigned(line, key).is_none());
+    }
 }
 
-/// Remove assignments for `keys` from a `.env` body, leaving everything else
-/// untouched. Used to undo proxy configuration.
-pub fn remove_env_keys(existing: &str, keys: &[&str]) -> String {
-    let newline = detect_newline(existing);
-    let mut lines: Vec<String> = existing.lines().map(|l| l.to_string()).collect();
-    lines.retain(|line| {
-        let trimmed = line.trim_start();
-        let bare = trimmed.strip_prefix("export ").unwrap_or(trimmed);
-        !keys.iter().any(|k| bare.starts_with(&format!("{k}=")))
-    });
-    join_lines(&lines, newline)
+/// The lines that assign `values`, for the manual instructions.
+pub fn env_fragment(values: &[(&str, &str)]) -> String {
+    let line = |(key, value): &(&str, &str)| format!("{key}={}\n", env_value(value));
+    values.iter().map(line).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn merge_env(existing: &str, updates: &[(&str, &str)]) -> String {
+        let mut file = EnvFile::parse(existing);
+        for (key, value) in updates {
+            file.set(key, &Value::from(*value));
+        }
+        file.into_body()
+    }
+
+    fn remove_env_keys(existing: &str, keys: &[&str]) -> String {
+        let mut file = EnvFile::parse(existing);
+        for key in keys {
+            file.remove(key);
+        }
+        file.into_body()
+    }
+
+    #[test]
+    fn written_values_are_read_back_exactly() {
+        for value in [
+            r"C:\Users\bob\.localrouter\proxy\combined-ca.pem",
+            "/Users/Bob Smith/.localrouter/proxy/combined-ca.pem",
+            "/home/bob/.localrouter/proxy/combined-ca.pem",
+            r#"/home/o'neil "x" $HOME\/ca.pem"#,
+            "http://cid:lr-secret@127.0.0.1:3626",
+        ] {
+            let body = merge_env("OTHER=1\nCA=old\n", &[("CA", value)]);
+            let read: Vec<_> = dotenvy::from_read_iter(body.as_bytes())
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(read[1], ("CA".to_string(), value.to_string()), "{body}");
+            assert_eq!(EnvFile::parse(&body).text("CA").as_deref(), Some(value));
+            assert_eq!(merge_env(&body, &[("CA", value)]), body);
+            assert!(!lacks_quotes(&body, value));
+        }
+        assert_eq!(env_value("/a/b.pem"), "/a/b.pem");
+        assert!(lacks_quotes("CA=/a b/c.pem\n", "/a b/c.pem"));
+    }
 
     #[test]
     fn merges_into_empty() {

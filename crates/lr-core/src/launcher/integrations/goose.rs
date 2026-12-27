@@ -6,6 +6,7 @@
 
 use crate::control::commands_clients::{AppCapabilities, LaunchResult};
 use crate::launcher::backup;
+use crate::launcher::proxy_values::{self, Kind, Ours, Replaced};
 use crate::launcher::{AppIntegration, ConfigSyncContext};
 use serde_json::json;
 use serde_yaml::{Mapping, Value};
@@ -15,6 +16,23 @@ pub struct GooseIntegration;
 
 const PROVIDER_ID: &str = "localrouter";
 
+/// Where Goose keeps its configuration: `%APPDATA%\Block\goose\config` on
+/// Windows and `~/.config/goose` elsewhere, macOS included.
+fn config_dir() -> PathBuf {
+    if cfg!(windows) {
+        let roaming = dirs::config_dir().unwrap_or_default();
+        roaming.join("Block").join("goose").join("config")
+    } else {
+        let home = dirs::home_dir().unwrap_or_default();
+        home.join(".config").join("goose")
+    }
+}
+
+/// Goose's main configuration file.
+pub fn config_path() -> PathBuf {
+    config_dir().join("config.yaml")
+}
+
 struct GoosePaths {
     config: PathBuf,
     provider: PathBuf,
@@ -23,13 +41,11 @@ struct GoosePaths {
 
 impl GoosePaths {
     fn user() -> Self {
-        let dir = dirs::home_dir()
-            .unwrap_or_default()
-            .join(".config")
-            .join("goose");
         Self {
-            config: dir.join("config.yaml"),
-            provider: dir.join("custom_providers").join("localrouter.json"),
+            config: config_path(),
+            provider: config_dir()
+                .join("custom_providers")
+                .join("localrouter.json"),
             backups: backup::default_backup_dir(),
         }
     }
@@ -88,9 +104,9 @@ impl AppIntegration for GooseIntegration {
             backup_files: vec![],
             terminal_command: Some(format!(
                 "OPENAI_HOST={} OPENAI_BASE_PATH=chat/completions OPENAI_API_KEY={} goose session --provider openai --model {}",
-                shell_quote(host),
-                shell_quote(&ctx.client_secret),
-                shell_quote(model),
+                super::shell_word(host),
+                super::shell_word(&ctx.client_secret),
+                super::shell_word(model),
             )),
         })
     }
@@ -118,10 +134,6 @@ fn no_models_error() -> String {
 fn gateway_root(base_url: &str) -> &str {
     let trimmed = base_url.trim_end_matches('/');
     trimmed.strip_suffix("/v1").unwrap_or(trimmed)
-}
-
-fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 fn yaml_key(key: &str) -> Value {
@@ -770,7 +782,11 @@ pub const CA_CONFIG_KEY: &str = "GOOSE_CA_CERT_PATH";
 /// honored for free — but there is **no** config-file or dotenv hook for it,
 /// so the proxy env var can only be supplied at launch time.
 pub fn proxy_oneoff_command(proxy_url: &str, ca_cert_path: &str) -> String {
-    format!("HTTPS_PROXY={proxy_url} {CA_CONFIG_KEY}={ca_cert_path} goose")
+    let (url, ca) = (
+        super::shell_word(proxy_url),
+        super::shell_word(ca_cert_path),
+    );
+    format!("HTTPS_PROXY={url} {CA_CONFIG_KEY}={ca} goose")
 }
 
 /// Set `GOOSE_CA_CERT_PATH` in an existing `config.yaml` body, preserving
@@ -781,7 +797,12 @@ pub fn proxy_oneoff_command(proxy_url: &str, ca_cert_path: &str) -> String {
 /// reqwest client that ignores the TLS config entirely — for that traffic the
 /// root CA has to be trusted in the OS store, which is why proxy setup for
 /// Goose reports `requires_system_ca`.
-pub fn merge_proxy_config(existing: &str, ca_cert_path: &str) -> Result<String, String> {
+pub fn merge_proxy_config(
+    existing: &str,
+    ca_cert_path: &str,
+    ours: &Ours,
+    replaced: &mut Replaced,
+) -> Result<String, String> {
     let mut config: serde_yaml::Value = if existing.trim().is_empty() {
         serde_yaml::Value::Mapping(serde_yaml::Mapping::new())
     } else {
@@ -791,28 +812,64 @@ pub fn merge_proxy_config(existing: &str, ca_cert_path: &str) -> Result<String, 
         config = serde_yaml::Value::Mapping(serde_yaml::Mapping::new());
     }
     if let serde_yaml::Value::Mapping(ref mut map) = config {
-        map.insert(
-            serde_yaml::Value::String(CA_CONFIG_KEY.to_string()),
-            serde_yaml::Value::String(ca_cert_path.to_string()),
-        );
+        let values = [(CA_CONFIG_KEY, Kind::Ca, ca_cert_path.into())];
+        proxy_values::put(map, "", &values, ours, replaced);
     }
     serde_yaml::to_string(&config).map_err(|e| format!("Failed to serialize config.yaml: {e}"))
+}
+
+/// Remove `GOOSE_CA_CERT_PATH` from config.yaml if it is ours (undo). Returns the new body
+/// and how many keys were actually removed — zero means nothing was
+/// configured, so the caller can skip rewriting the file.
+pub fn remove_proxy_config(
+    existing: &str,
+    ours: &Ours,
+    replaced: &Replaced,
+) -> Result<(String, usize), String> {
+    if existing.trim().is_empty() {
+        return Ok((existing.to_string(), 0));
+    }
+    let mut config: serde_yaml::Value =
+        serde_yaml::from_str(existing).map_err(|e| format!("Failed to parse config.yaml: {e}"))?;
+    let mut removed = 0usize;
+    if let Some(map) = config.as_mapping_mut() {
+        let keys = [(CA_CONFIG_KEY, Kind::Ca)];
+        removed = proxy_values::take(map, "", &keys, ours, replaced).into();
+    }
+    let out = serde_yaml::to_string(&config)
+        .map_err(|e| format!("Failed to serialize config.yaml: {e}"))?;
+    Ok((out, removed))
 }
 
 #[cfg(test)]
 mod proxy_tests {
     use super::*;
 
+    fn merge(cfg: &str, ca: &str) -> Result<String, String> {
+        merge_proxy_config(cfg, ca, &Ours::default(), &mut Replaced::new())
+    }
+
+    #[test]
+    fn the_config_is_where_goose_reads_it() {
+        let expected = if cfg!(windows) {
+            "Block/goose/config/config.yaml"
+        } else {
+            ".config/goose/config.yaml"
+        };
+        assert!(config_path().ends_with(expected));
+        assert_eq!(GoosePaths::user().config, config_path());
+    }
+
     #[test]
     fn sets_ca_key_on_empty_config() {
-        let out = merge_proxy_config("", "/ca.pem").unwrap();
+        let out = merge("", "/ca.pem").unwrap();
         assert!(out.contains("GOOSE_CA_CERT_PATH: /ca.pem"));
     }
 
     #[test]
     fn preserves_existing_keys() {
         let existing = "GOOSE_PROVIDER: openai\nextensions:\n  localrouter:\n    enabled: true\n";
-        let out = merge_proxy_config(existing, "/ca.pem").unwrap();
+        let out = merge(existing, "/ca.pem").unwrap();
         assert!(out.contains("GOOSE_PROVIDER: openai"));
         assert!(out.contains("localrouter"));
         assert!(out.contains("GOOSE_CA_CERT_PATH: /ca.pem"));
@@ -820,8 +877,8 @@ mod proxy_tests {
 
     #[test]
     fn replaces_previous_ca_path_without_duplicating() {
-        let first = merge_proxy_config("", "/one.pem").unwrap();
-        let second = merge_proxy_config(&first, "/two.pem").unwrap();
+        let first = merge("", "/one.pem").unwrap();
+        let second = merge(&first, "/two.pem").unwrap();
         assert_eq!(second.matches("GOOSE_CA_CERT_PATH").count(), 1);
         assert!(second.contains("/two.pem"));
         assert!(!second.contains("/one.pem"));
@@ -831,7 +888,7 @@ mod proxy_tests {
     fn malformed_yaml_is_an_error_not_a_silent_overwrite() {
         // Clobbering a config we failed to parse would lose the user's
         // providers and extensions.
-        let err = merge_proxy_config("::: not yaml :::", "/ca.pem");
+        let err = merge("::: not yaml :::", "/ca.pem");
         assert!(err.is_err());
     }
 
@@ -842,37 +899,19 @@ mod proxy_tests {
     }
 }
 
-/// Remove `GOOSE_CA_CERT_PATH` from config.yaml (undo). Returns the new body
-/// and how many keys were actually removed — zero means nothing was
-/// configured, so the caller can skip rewriting the file.
-pub fn remove_proxy_config(existing: &str) -> Result<(String, usize), String> {
-    if existing.trim().is_empty() {
-        return Ok((existing.to_string(), 0));
-    }
-    let mut config: serde_yaml::Value =
-        serde_yaml::from_str(existing).map_err(|e| format!("Failed to parse config.yaml: {e}"))?;
-    let mut removed = 0usize;
-    if let Some(map) = config.as_mapping_mut() {
-        if map
-            .remove(serde_yaml::Value::String(CA_CONFIG_KEY.to_string()))
-            .is_some()
-        {
-            removed = 1;
-        }
-    }
-    let out = serde_yaml::to_string(&config)
-        .map_err(|e| format!("Failed to serialize config.yaml: {e}"))?;
-    Ok((out, removed))
-}
-
 #[cfg(test)]
 mod undo_tests {
     use super::*;
 
+    fn merge(cfg: &str, ca: &str) -> Result<String, String> {
+        merge_proxy_config(cfg, ca, &Ours::default(), &mut Replaced::new())
+    }
+
     #[test]
     fn removes_only_the_ca_key() {
-        let applied = merge_proxy_config("GOOSE_PROVIDER: openai\n", "/ca.pem").unwrap();
-        let (undone, removed) = remove_proxy_config(&applied).unwrap();
+        let applied = merge("GOOSE_PROVIDER: openai\n", "/ca.pem").unwrap();
+        let (undone, removed) =
+            remove_proxy_config(&applied, &Ours::new([], "/ca.pem"), &Replaced::new()).unwrap();
         assert_eq!(removed, 1);
         assert!(!undone.contains("GOOSE_CA_CERT_PATH"));
         assert!(undone.contains("GOOSE_PROVIDER: openai"));
@@ -882,7 +921,12 @@ mod undo_tests {
     fn reports_nothing_removed_when_never_configured() {
         // Drives the caller's "don't rewrite the file" path — rewriting a
         // YAML config we never touched would strip the user's comments.
-        let (_, removed) = remove_proxy_config("GOOSE_PROVIDER: openai\n").unwrap();
+        let (_, removed) = remove_proxy_config(
+            "GOOSE_PROVIDER: openai\n",
+            &Ours::default(),
+            &Replaced::new(),
+        )
+        .unwrap();
         assert_eq!(removed, 0);
     }
 }

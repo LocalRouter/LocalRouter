@@ -65,19 +65,18 @@ pub fn env_file_path() -> PathBuf {
         .join(".env")
 }
 
-/// Keys we own in that file.
-pub fn proxy_env_keys() -> [&'static str; 2] {
-    ["HTTPS_PROXY", PROXY_CA_ENV_VAR]
-}
-
 /// One-off terminal command to launch OpenClaw through the inspection proxy.
 pub fn proxy_oneoff_command(proxy_url: &str, ca_cert_path: &str) -> String {
-    format!("HTTPS_PROXY={proxy_url} {PROXY_CA_ENV_VAR}={ca_cert_path} openclaw")
+    let (url, ca) = (
+        super::shell_word(proxy_url),
+        super::shell_word(ca_cert_path),
+    );
+    format!("HTTPS_PROXY={url} {PROXY_CA_ENV_VAR}={ca} openclaw")
 }
 
 /// The `.env` fragment that configures the proxy permanently.
 pub fn proxy_env_fragment(proxy_url: &str, ca_cert_path: &str) -> String {
-    format!("HTTPS_PROXY={proxy_url}\n{PROXY_CA_ENV_VAR}={ca_cert_path}\n")
+    super::dotenv::env_fragment(&[("HTTPS_PROXY", proxy_url), (PROXY_CA_ENV_VAR, ca_cert_path)])
 }
 
 fn mcporter_config_path() -> PathBuf {
@@ -287,19 +286,6 @@ mod tests {
     fn proxy_env_fragment_uses_additive_node_ca_var() {
         let frag = proxy_env_fragment("http://p", "/ca.pem");
         assert_eq!(frag, "HTTPS_PROXY=http://p\nNODE_EXTRA_CA_CERTS=/ca.pem\n");
-    }
-
-    #[test]
-    fn merge_preserves_existing_env_entries() {
-        let existing = "# openclaw\nOPENCLAW_TOKEN=abc\n";
-        let merged = super::super::dotenv::merge_env(
-            existing,
-            &[("HTTPS_PROXY", "http://p"), (PROXY_CA_ENV_VAR, "/ca.pem")],
-        );
-        assert_eq!(
-            merged,
-            "# openclaw\nOPENCLAW_TOKEN=abc\nHTTPS_PROXY=http://p\nNODE_EXTRA_CA_CERTS=/ca.pem\n"
-        );
     }
 
     #[test]

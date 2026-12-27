@@ -1710,6 +1710,12 @@ impl ProxyService {
     }
 }
 
+/// Where the root CA is kept, also while there is no proxy.
+pub fn default_ca_cert_path() -> AppResult<PathBuf> {
+    let dir = lr_utils::paths::config_dir()?.join("proxy");
+    Ok(dir.join(lr_proxy::cert::ROOT_CA_CERT_FILE))
+}
+
 /// Build the `http://<client_id>:<secret>@host:port` proxy URL.
 pub fn proxy_url(host: &str, port: u16, client_id: &str, secret: &str) -> String {
     format!("http://{client_id}:{secret}@{host}:{port}")

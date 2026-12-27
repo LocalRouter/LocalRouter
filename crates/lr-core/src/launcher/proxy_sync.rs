@@ -2,8 +2,7 @@
 //! with LocalRouter.
 //!
 //! Putting the proxy into a tool's config is an explicit user action
-//! ([`proxy_setup::apply`] behind "Configure"). Once it is there it can go
-//! stale without the user touching anything: the proxy moves to another port,
+//! ([`configure`]). Once it is there it can go stale without the user touching anything: the proxy moves to another port,
 //! the client's secret is rotated, the client leaves proxy mode, or the client
 //! is deleted. A stale entry is not cosmetic — the tool keeps sending its
 //! traffic to a listener that is gone or that now rejects it.
@@ -17,15 +16,20 @@
 //! URL marker (`://<client_id>:`, the start of the URL's userinfo); files
 //! configured before the state file existed are recognized by that marker
 //! alone. It never configures a tool that was not already configured for
-//! that client.
+//! that client. The record also holds the user's own proxy settings that ours
+//! replaced, to put them back when ours are removed. Their proxy may need a
+//! password, so only the user can read the state file.
 //!
 //! Only the proxy URL and the path of the public root CA certificate are ever
 //! written to a tool's config.
 
+use super::integrations::dotenv::lacks_quotes;
 use super::proxy::ProxyService;
 use super::proxy_setup::{self, ProxyPlan};
+use super::proxy_values::{url_marker, Ours, Replaced};
+use crate::control::commands_clients::LaunchResult;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -57,12 +61,6 @@ pub enum Verdict {
     Orphaned,
 }
 
-/// The substring a proxy URL for `client_id` always contains (the start of
-/// its userinfo). Client ids are UUIDs, so this does not match by accident.
-fn url_marker(client_id: &str) -> String {
-    format!("://{client_id}:")
-}
-
 /// Classify a tool config file.
 ///
 /// `candidates` are the known (client, template) pairs whose plan writes this
@@ -72,7 +70,7 @@ fn url_marker(client_id: &str) -> String {
 /// leftover.
 pub fn classify(
     content: &str,
-    ca_cert_path: &str,
+    ours: &Ours,
     candidates: &[Candidate],
     existing_client_ids: &[String],
 ) -> Verdict {
@@ -90,19 +88,11 @@ pub fn classify(
     {
         return Verdict::Stale(i);
     }
-    // The combined bundle counts as ours too (Codex and Aider configs name
-    // it instead of the root CA).
-    let bundle = super::ca_bundle::combined_bundle_path()
-        .map(|p| p.display().to_string())
-        .unwrap_or_default();
-    let names_our_ca = [ca_cert_path, bundle.as_str()]
-        .iter()
-        .any(|path| !path.is_empty() && content.contains(path));
     let tool_still_proxied = candidates.iter().any(|c| c.wants_proxy);
     let names_an_existing_client = existing_client_ids
         .iter()
         .any(|id| content.contains(&url_marker(id)));
-    if names_our_ca && !tool_still_proxied && !names_an_existing_client {
+    if ours.is_ca_named_in(content) && !tool_still_proxied && !names_an_existing_client {
         return Verdict::Orphaned;
     }
     Verdict::Untouched
@@ -139,6 +129,9 @@ pub struct FileRecord {
     /// moved to the bundle) makes the next pass rewrite the file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca_bundle: Option<String>,
+    /// The user's own settings that ours replaced, put back on removal.
+    #[serde(default, skip_serializing_if = "Replaced::is_empty")]
+    pub replaced: Replaced,
 }
 
 /// Reconcile state, persisted so it survives a restart: a client deleted
@@ -173,7 +166,7 @@ pub fn default_state_path() -> Option<PathBuf> {
 impl SyncState {
     /// Load `path`; a missing or unreadable file is an empty state (the
     /// substring fallback still finds configs written before it existed).
-    pub fn load(path: &std::path::Path) -> Self {
+    pub fn load(path: &Path) -> Self {
         match std::fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
                 tracing::warn!("Ignoring unreadable proxy sync state {:?}: {e}", path);
@@ -183,15 +176,23 @@ impl SyncState {
         }
     }
 
-    /// Write `path` atomically.
-    pub fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let bytes = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
-        let part = path.with_extension("json.part");
-        std::fs::write(&part, bytes)?;
-        std::fs::rename(&part, path)
+    /// Write `path` atomically, readable by the user only.
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        let parent = path.parent().unwrap_or(Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer_pretty(&mut file, self)?;
+        file.as_file().sync_all()?;
+        file.persist(path)?;
+        Ok(())
+    }
+
+    /// What tells our values in tool configs from the user's.
+    fn ours(&self, clients: &[lr_config::Client], ca_cert_path: &str) -> Ours {
+        let configured = clients.iter().map(|client| client.id.clone());
+        let seen = self.seen.iter().map(|(client_id, _)| client_id.clone());
+        let recorded = self.files.values().map(|record| record.client_id.clone());
+        Ours::new(configured.chain(seen).chain(recorded), ca_cert_path)
     }
 }
 
@@ -199,44 +200,97 @@ fn url_hash(url: &str) -> String {
     lr_utils::crypto::sha256_hex(url.as_bytes())
 }
 
-/// Record that "Configure" wrote `url` into `file` for this client, so
-/// later passes recognize the file by that record.
-pub fn record_configured(
-    state_path: &std::path::Path,
-    file: PathBuf,
+/// Which files a change by the user works on.
+pub struct Places {
+    pub backup_dir: PathBuf,
+    /// `None` keeps no record.
+    pub state_path: Option<PathBuf>,
+}
+
+impl Default for Places {
+    fn default() -> Self {
+        Self {
+            backup_dir: super::backup::default_backup_dir(),
+            state_path: default_state_path(),
+        }
+    }
+}
+
+impl Places {
+    fn load(&self) -> SyncState {
+        let path = self.state_path.as_deref();
+        path.map(SyncState::load).unwrap_or_default()
+    }
+
+    fn save(&self, state: &SyncState) {
+        if let Some(Err(e)) = self.state_path.as_deref().map(|path| state.save(path)) {
+            tracing::warn!("Could not save the proxy sync state: {e}");
+        }
+    }
+}
+
+/// Write `plan`, made for `url`, into the config of the client's tool, and
+/// record it so later passes recognize the file by that record.
+pub fn configure(
+    places: &Places,
+    plan: &ProxyPlan,
+    clients: &[lr_config::Client],
+    ca_cert_path: &str,
     client_id: &str,
     template_id: &str,
     url: &str,
-    ca_bundle: Option<&str>,
-) {
+) -> Result<LaunchResult, String> {
     let _state_lock = STATE_LOCK.lock();
-    let mut state = SyncState::load(state_path);
+    let mut state = places.load();
     state
         .seen
         .insert((client_id.to_string(), template_id.to_string()));
+    let ours = state.ours(clients, ca_cert_path);
+    let file = plan.file.clone().unwrap_or_default();
+    let mut replaced = state
+        .files
+        .get(&file)
+        .map(|record| record.replaced.clone())
+        .unwrap_or_default();
+    let result = {
+        let _guard = super::EXTERNAL_CONFIG_LOCK.lock();
+        proxy_setup::apply_in(plan, &ours, &mut replaced, &places.backup_dir)?
+    };
     state.files.insert(
         file,
         FileRecord {
             client_id: client_id.to_string(),
             template_id: template_id.to_string(),
             url_sha256: url_hash(url),
-            ca_bundle: ca_bundle.map(str::to_string),
+            ca_bundle: plan.ca_bundle.clone(),
+            replaced,
         },
     );
-    if let Err(e) = state.save(state_path) {
-        tracing::warn!("Could not save the proxy sync state: {e}");
-    }
+    places.save(&state);
+    Ok(result)
 }
 
-/// Record that the proxy configuration was removed from `file`.
-pub fn record_unconfigured(state_path: &std::path::Path, file: &std::path::Path) {
+/// Remove the proxy configuration `plan` describes, and its record.
+pub fn unconfigure(
+    places: &Places,
+    plan: &ProxyPlan,
+    clients: &[lr_config::Client],
+    ca_cert_path: &str,
+) -> Result<LaunchResult, String> {
     let _state_lock = STATE_LOCK.lock();
-    let mut state = SyncState::load(state_path);
-    if state.files.remove(file).is_some() {
-        if let Err(e) = state.save(state_path) {
-            tracing::warn!("Could not save the proxy sync state: {e}");
-        }
+    let mut state = places.load();
+    let ours = state.ours(clients, ca_cert_path);
+    let record = plan.file.as_ref().and_then(|file| state.files.remove(file));
+    let had_record = record.is_some();
+    let replaced = record.map(|record| record.replaced).unwrap_or_default();
+    let result = {
+        let _guard = super::EXTERNAL_CONFIG_LOCK.lock();
+        proxy_setup::unapply_in(plan, &ours, &replaced, &places.backup_dir)?
+    };
+    if had_record {
+        places.save(&state);
     }
+    Ok(result)
 }
 
 /// Reconciles tool configs, with its state on disk.
@@ -310,6 +364,7 @@ impl Reconciler {
             }
         }
         let existing_ids: Vec<String> = clients.iter().map(|c| c.id.clone()).collect();
+        let ours = state.ours(clients, ca_cert_path);
         let wants_proxy = |client_id: &str, template_id: &str| {
             clients.iter().any(|c| {
                 c.id == client_id
@@ -365,13 +420,19 @@ impl Reconciler {
                         .iter()
                         .position(|c| c.client_id == r.client_id && c.template_id == r.template_id)
                 });
-            if recorded.is_none() {
+            // While our CA is in it, what the CA replaced is still needed.
+            if recorded.is_none() && !ours.is_ca_named_in(&content) {
                 state.files.remove(file);
             }
+            let mut replaced = state
+                .files
+                .get(file)
+                .map(|record| record.replaced.clone())
+                .unwrap_or_default();
             let verdict = match recorded {
                 Some(i) if candidates[i].wants_proxy => Verdict::Owned(i),
                 Some(i) => Verdict::Stale(i),
-                None => classify(&content, ca_cert_path, candidates, &existing_ids),
+                None => classify(&content, &ours, candidates, &existing_ids),
             };
 
             match verdict {
@@ -383,28 +444,32 @@ impl Reconciler {
                     };
                     let hash = url_hash(&url);
                     let plan = plan_for(&owner.template_id, Some(&url));
-                    let up_to_date = match state.files.get(file) {
+                    let bundle = plan.ca_bundle.as_deref();
+                    // A bundle path that Codex cannot read is no setup.
+                    let is_readable = !bundle.is_some_and(|b| lacks_quotes(&content, b));
+                    let is_current = match recorded.and_then(|_| state.files.get(file)) {
                         Some(record) => {
                             record.url_sha256 == hash && record.ca_bundle == plan.ca_bundle
                         }
                         None => {
                             !needs_refresh(&content, Some(&url))
-                                && plan.ca_bundle.as_ref().is_none_or(|b| content.contains(b))
+                                && bundle.is_none_or(|bundle| content.contains(bundle))
                         }
                     };
-                    let record = FileRecord {
+                    let record = |replaced| FileRecord {
                         client_id: owner.client_id.clone(),
                         template_id: owner.template_id.clone(),
                         url_sha256: hash,
                         ca_bundle: plan.ca_bundle.clone(),
+                        replaced,
                     };
-                    if up_to_date {
-                        state.files.insert(file.clone(), record);
+                    if is_current && is_readable {
+                        state.files.insert(file.clone(), record(replaced));
                         continue;
                     }
-                    match proxy_setup::apply_in(&plan, &self.backup_dir) {
+                    match proxy_setup::apply_in(&plan, &ours, &mut replaced, &self.backup_dir) {
                         Ok(_) => {
-                            state.files.insert(file.clone(), record);
+                            state.files.insert(file.clone(), record(replaced));
                             outcomes.push(SyncOutcome::Refreshed {
                                 file: file.clone(),
                                 client_id: owner.client_id.clone(),
@@ -426,7 +491,7 @@ impl Reconciler {
                         _ => &candidates[0].template_id,
                     };
                     let plan = plan_for(template, None);
-                    match proxy_setup::unapply_in(&plan, &self.backup_dir) {
+                    match proxy_setup::unapply_in(&plan, &ours, &replaced, &self.backup_dir) {
                         Ok(result) => {
                             state.files.remove(file);
                             if !result.modified_files.is_empty() {
@@ -612,8 +677,7 @@ pub fn production_plan(
 ) -> ProxyPlan {
     let mut plan = proxy_setup::plan_for(Some(template_id), proxy_url, ca_cert_path);
     if plan.ca_bundle.is_some() && proxy_url.is_some() {
-        if let Err(e) = super::ca_bundle::ensure_combined_bundle(std::path::Path::new(ca_cert_path))
-        {
+        if let Err(e) = super::ca_bundle::ensure_combined_bundle(Path::new(ca_cert_path)) {
             tracing::warn!("Could not prepare the combined CA bundle for {template_id}: {e}");
             plan.disable_auto();
         }
@@ -625,9 +689,12 @@ pub fn production_plan(
 mod tests {
     use super::*;
     use lr_config::LlmMode;
-    use std::path::Path;
 
     const CA: &str = "/ca/root-ca.pem";
+
+    fn ours() -> Ours {
+        Ours::new([], CA)
+    }
 
     fn cand(id: &str, wants_proxy: bool) -> Candidate {
         Candidate {
@@ -651,7 +718,7 @@ mod tests {
         assert_eq!(
             classify(
                 content,
-                CA,
+                &ours(),
                 &[cand("a", true), cand("b", false)],
                 &ids(&["a", "b"])
             ),
@@ -665,7 +732,7 @@ mod tests {
         assert_eq!(
             classify(
                 &content,
-                CA,
+                &ours(),
                 &[cand("b", true), cand("a", true)],
                 &ids(&["a", "b"])
             ),
@@ -678,12 +745,12 @@ mod tests {
         let content = format!("HTTPS_PROXY={}\nSSL_CERT_FILE={CA}\n", url("a", 3626));
         // Still exists, no longer proxying.
         assert_eq!(
-            classify(&content, CA, &[cand("a", false)], &ids(&["a"])),
+            classify(&content, &ours(), &[cand("a", false)], &ids(&["a"])),
             Verdict::Stale(0)
         );
         // Deleted: remembered as a candidate, absent from the existing ids.
         assert_eq!(
-            classify(&content, CA, &[cand("a", false)], &[]),
+            classify(&content, &ours(), &[cand("a", false)], &[]),
             Verdict::Stale(0)
         );
     }
@@ -697,7 +764,7 @@ mod tests {
         assert_eq!(
             classify(
                 &content,
-                CA,
+                &ours(),
                 &[cand("a", false), cand("b", true)],
                 &ids(&["a", "b"])
             ),
@@ -711,7 +778,7 @@ mod tests {
         assert_eq!(
             classify(
                 &content,
-                CA,
+                &ours(),
                 &[cand("a", false), cand("b", true)],
                 &ids(&["a", "b"])
             ),
@@ -724,12 +791,12 @@ mod tests {
         let content = format!("GOOSE_CA_CERT_PATH: {CA}\n");
         // A proxy-mode client still uses the tool: keep.
         assert_eq!(
-            classify(&content, CA, &[cand("a", true)], &ids(&["a"])),
+            classify(&content, &ours(), &[cand("a", true)], &ids(&["a"])),
             Verdict::Untouched
         );
         // Nobody does any more: remove.
         assert_eq!(
-            classify(&content, CA, &[cand("a", false)], &ids(&["a"])),
+            classify(&content, &ours(), &[cand("a", false)], &ids(&["a"])),
             Verdict::Orphaned
         );
     }
@@ -740,12 +807,17 @@ mod tests {
         // names our CA and no candidate proxies, but it is somebody's config.
         let content = format!("HTTPS_PROXY={}\nSSL_CERT_FILE={CA}\n", url("custom", 3626));
         assert_eq!(
-            classify(&content, CA, &[cand("a", false)], &ids(&["a", "custom"])),
+            classify(
+                &content,
+                &ours(),
+                &[cand("a", false)],
+                &ids(&["a", "custom"])
+            ),
             Verdict::Untouched
         );
         // The same file once that client is gone is a leftover.
         assert_eq!(
-            classify(&content, CA, &[cand("a", false)], &ids(&["a"])),
+            classify(&content, &ours(), &[cand("a", false)], &ids(&["a"])),
             Verdict::Orphaned
         );
     }
@@ -753,7 +825,12 @@ mod tests {
     #[test]
     fn an_unknown_ca_path_never_makes_a_file_orphaned() {
         assert_eq!(
-            classify("SSL_CERT_FILE=\n", "", &[cand("a", false)], &ids(&["a"])),
+            classify(
+                "SSL_CERT_FILE=\n",
+                &Ours::default(),
+                &[cand("a", false)],
+                &ids(&["a"])
+            ),
             Verdict::Untouched
         );
     }
@@ -804,26 +881,22 @@ mod tests {
         Reconciler::new(backups(dir), Some(state_path(dir)))
     }
 
-    /// "Configure" as the command does it: apply, then record.
-    fn configure_for_test(dir: &Path, template: &str, client_id: &str, url: &str) {
-        let plan = plan_in(dir)(template, Some(url));
-        apply_for_test(dir, &plan).unwrap();
-        record_configured(
-            &state_path(dir),
-            plan.file.unwrap(),
-            client_id,
-            template,
-            url,
-            plan.ca_bundle.as_deref(),
-        );
+    fn places(dir: &Path) -> Places {
+        Places {
+            backup_dir: backups(dir),
+            state_path: Some(state_path(dir)),
+        }
     }
 
-    /// What clicking "Configure" does, with the backup redirected.
-    fn apply_for_test(
-        dir: &Path,
-        plan: &ProxyPlan,
-    ) -> Result<crate::control::commands_clients::LaunchResult, String> {
-        proxy_setup::apply_in(plan, &backups(dir))
+    /// "Configure", as the command does it.
+    fn configure_for_test(dir: &Path, template: &str, client_id: &str, url: &str) {
+        let plan = plan_in(dir)(template, Some(url));
+        configure(&places(dir), &plan, &[], CA, client_id, template, url).unwrap();
+    }
+
+    /// A tool configured without a record, as before there were any.
+    fn apply_for_test(dir: &Path, plan: &ProxyPlan) -> Result<LaunchResult, String> {
+        proxy_setup::apply_in(plan, &ours(), &mut Replaced::new(), &backups(dir))
     }
 
     fn read(dir: &Path, template: &str) -> String {
@@ -1029,14 +1102,18 @@ mod tests {
             .unwrap();
             if recorded {
                 // A record from that version: no bundle in it.
-                record_configured(
-                    &state_path(dir.path()),
+                let mut state = SyncState::default();
+                state.files.insert(
                     file.clone(),
-                    "a",
-                    "codex",
-                    &url("a", 3626),
-                    None,
+                    FileRecord {
+                        client_id: "a".into(),
+                        template_id: "codex".into(),
+                        url_sha256: url_hash(&url("a", 3626)),
+                        ca_bundle: None,
+                        replaced: Replaced::new(),
+                    },
                 );
+                state.save(&state_path(dir.path())).unwrap();
             }
 
             let mut reconciler = reconciler_in(dir.path());
@@ -1223,7 +1300,91 @@ mod tests {
         assert!(SyncState::load(&state_path(dir.path()))
             .files
             .contains_key(&file));
-        record_unconfigured(&state_path(dir.path()), &file);
+        let plan = plan_in(dir.path())("codex", None);
+        unconfigure(&places(dir.path()), &plan, &[], CA).unwrap();
         assert!(SyncState::load(&state_path(dir.path())).files.is_empty());
+    }
+
+    /// The user's own proxy survives a move of ours and an app restart, and
+    /// is back once the client leaves proxy mode. Goose's config only ever
+    /// names our CA, never the client.
+    #[test]
+    fn the_users_own_settings_come_back_when_a_client_leaves_proxy_mode() {
+        for (template, own) in [
+            (
+                "codex",
+                "export HTTPS_PROXY=http://me:pw@corp:8080\nSSL_CERT_FILE=/corp.pem\n",
+            ),
+            ("goose", "GOOSE_CA_CERT_PATH: /corp.pem\n"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let plan_for = plan_in(dir.path());
+            std::fs::write(dir.path().join(format!("{template}.conf")), own).unwrap();
+            configure_for_test(dir.path(), template, "a", &url("a", 3626));
+            assert!(!read(dir.path(), template).contains("corp"));
+
+            let proxied = [client("a", template, LlmMode::Proxy)];
+            reconciler_in(dir.path()).reconcile(&proxied, CA, &|id| Some(url(id, 4000)), &plan_for);
+            assert!(!read(dir.path(), template).contains("corp"));
+
+            let left = [client("a", template, LlmMode::Gateway)];
+            reconciler_in(dir.path()).reconcile(&left, CA, &|_| None, &plan_for);
+            assert_eq!(read(dir.path(), template), own);
+            assert!(SyncState::load(&state_path(dir.path())).files.is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_user_can_read_the_state_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        configure_for_test(dir.path(), "codex", "a", &url("a", 3626));
+        let mode = std::fs::metadata(state_path(dir.path()))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    /// A path Codex cannot read without quotes is written again with them,
+    /// although the record says that it is in place.
+    #[test]
+    fn a_bundle_path_without_its_quotes_is_repaired() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = r"C:\Users\bob\combined-ca.pem";
+        let plan_for = |template: &str, url: Option<&str>| {
+            let mut plan =
+                proxy_setup::plan_with_bundle(Some(template), url, CA, Some(bundle.to_string()));
+            plan.file = Some(dir.path().join("codex.conf"));
+            plan
+        };
+        let plan = plan_for("codex", Some(&url("a", 3626)));
+        configure(
+            &places(dir.path()),
+            &plan,
+            &[],
+            CA,
+            "a",
+            "codex",
+            &url("a", 3626),
+        )
+        .unwrap();
+        let written = read(dir.path(), "codex");
+        assert!(written.contains(&format!("SSL_CERT_FILE='{bundle}'")));
+
+        std::fs::write(dir.path().join("codex.conf"), written.replace('\'', "")).unwrap();
+        let clients = [client("a", "codex", LlmMode::Proxy)];
+        for passes in [1, 0] {
+            let outcomes = reconciler_in(dir.path()).reconcile(
+                &clients,
+                CA,
+                &|id| Some(url(id, 3626)),
+                &plan_for,
+            );
+            assert_eq!(outcomes.len(), passes, "{outcomes:?}");
+            assert_eq!(read(dir.path(), "codex"), written);
+        }
     }
 }

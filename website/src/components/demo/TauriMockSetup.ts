@@ -2029,7 +2029,7 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
       message: 'Run the command below in your terminal:',
       modified_files: [],
       backup_files: [],
-      terminal_command: 'ANTHROPIC_BASE_URL=http://127.0.0.1:3625 ANTHROPIC_API_KEY=lr_demo_secret claude --mcp-config \'{"mcpServers":{"localrouter":{"type":"stdio","command":"/Applications/LocalRouter.app/Contents/MacOS/LocalRouter","args":["--mcp-bridge","--client-id","claude-code"],"env":{"LOCALROUTER_CLIENT_SECRET":"lr_demo_secret"}}}}\' --dangerously-load-development-channels server:localrouter',
+      terminal_command: 'ANTHROPIC_BASE_URL=http://127.0.0.1:3625 ANTHROPIC_API_KEY=lr_demo_secret LOCALROUTER_CLIENT_SECRET=lr_demo_secret claude --mcp-config \'{"mcpServers":{"localrouter":{"type":"stdio","command":"/Applications/LocalRouter.app/Contents/MacOS/LocalRouter","args":["--mcp-bridge","--client-id","claude-code"],"env":{"LOCALROUTER_CLIENT_SECRET":"${LOCALROUTER_CLIENT_SECRET}"}}}}\' --dangerously-load-development-channels server:localrouter',
     }
   },
   'toggle_client_sync_config': (args) => {

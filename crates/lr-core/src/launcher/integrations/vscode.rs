@@ -18,6 +18,7 @@
 //! blind-tunnels every host outside its MITM allowlist, but it is not a
 //! narrowly-scoped change and must never be applied silently.
 
+use crate::launcher::proxy_values::{self, Kind, Ours, Replaced};
 use std::path::PathBuf;
 
 /// Per-fork user-settings location. VS Code forks keep separate settings
@@ -72,31 +73,43 @@ pub fn proxy_settings_json(proxy_url: &str) -> serde_json::Value {
 /// explicitly rather than relied on: a user who previously turned any of them
 /// off would otherwise get a proxy setting that silently does nothing for
 /// extension `fetch` calls or rejects our CA.
-pub fn merge_proxy_settings(mut existing: serde_json::Value, proxy_url: &str) -> serde_json::Value {
+pub fn merge_proxy_settings(
+    mut existing: serde_json::Value,
+    proxy_url: &str,
+    ours: &Ours,
+    replaced: &mut Replaced,
+) -> serde_json::Value {
     if !existing.is_object() {
         existing = serde_json::json!({});
     }
     if let Some(obj) = existing.as_object_mut() {
-        obj.insert("http.proxy".to_string(), proxy_url.into());
-        obj.insert("http.proxySupport".to_string(), "override".into());
-        obj.insert("http.systemCertificates".to_string(), true.into());
-        obj.insert("http.fetchAdditionalSupport".to_string(), true.into());
+        let values = [
+            ("http.proxy", Kind::Proxy, proxy_url.into()),
+            ("http.proxySupport", Kind::WithProxy, "override".into()),
+            ("http.systemCertificates", Kind::WithProxy, true.into()),
+            ("http.fetchAdditionalSupport", Kind::WithProxy, true.into()),
+        ];
+        proxy_values::put(obj, "", &values, ours, replaced);
     }
     existing
 }
 
 /// Remove the proxy keys we set (undo). Leaves the certificate/fetch toggles
-/// at VS Code's defaults by deleting them rather than forcing `false`.
-pub fn remove_proxy_settings(mut existing: serde_json::Value) -> serde_json::Value {
+/// as the user had them or at VS Code's defaults by deleting them, rather than
+/// forcing `false`.
+pub fn remove_proxy_settings(
+    mut existing: serde_json::Value,
+    ours: &Ours,
+    replaced: &Replaced,
+) -> serde_json::Value {
     if let Some(obj) = existing.as_object_mut() {
-        for key in [
-            "http.proxy",
-            "http.proxySupport",
-            "http.systemCertificates",
-            "http.fetchAdditionalSupport",
-        ] {
-            obj.remove(key);
-        }
+        let keys = [
+            ("http.proxy", Kind::Proxy),
+            ("http.proxySupport", Kind::WithProxy),
+            ("http.systemCertificates", Kind::WithProxy),
+            ("http.fetchAdditionalSupport", Kind::WithProxy),
+        ];
+        proxy_values::take(obj, "", &keys, ours, replaced);
     }
     existing
 }
@@ -105,9 +118,13 @@ pub fn remove_proxy_settings(mut existing: serde_json::Value) -> serde_json::Val
 mod tests {
     use super::*;
 
+    fn merge(existing: serde_json::Value, url: &str) -> serde_json::Value {
+        merge_proxy_settings(existing, url, &Ours::default(), &mut Replaced::new())
+    }
+
     #[test]
     fn sets_proxy_and_supporting_toggles() {
-        let merged = merge_proxy_settings(serde_json::json!({}), "http://u:p@127.0.0.1:3626");
+        let merged = merge(serde_json::json!({}), "http://u:p@127.0.0.1:3626");
         assert_eq!(merged["http.proxy"], "http://u:p@127.0.0.1:3626");
         assert_eq!(merged["http.proxySupport"], "override");
         assert_eq!(merged["http.systemCertificates"], true);
@@ -120,7 +137,7 @@ mod tests {
             "editor.fontSize": 13,
             "workbench.colorTheme": "Default Dark+"
         });
-        let merged = merge_proxy_settings(existing, "http://p");
+        let merged = merge(existing, "http://u:lr-p@127.0.0.1:3626");
         assert_eq!(merged["editor.fontSize"], 13);
         assert_eq!(merged["workbench.colorTheme"], "Default Dark+");
     }
@@ -134,7 +151,7 @@ mod tests {
             "http.systemCertificates": false,
             "http.fetchAdditionalSupport": false
         });
-        let merged = merge_proxy_settings(existing, "http://p");
+        let merged = merge(existing, "http://u:lr-p@127.0.0.1:3626");
         assert_eq!(merged["http.proxySupport"], "override");
         assert_eq!(merged["http.systemCertificates"], true);
         assert_eq!(merged["http.fetchAdditionalSupport"], true);
@@ -142,8 +159,11 @@ mod tests {
 
     #[test]
     fn remove_restores_defaults_by_deleting_keys() {
-        let merged = merge_proxy_settings(serde_json::json!({"editor.fontSize": 13}), "http://p");
-        let cleaned = remove_proxy_settings(merged);
+        let merged = merge(
+            serde_json::json!({"editor.fontSize": 13}),
+            "http://u:lr-p@127.0.0.1:3626",
+        );
+        let cleaned = remove_proxy_settings(merged, &Ours::default(), &Replaced::new());
         assert_eq!(cleaned["editor.fontSize"], 13);
         assert!(cleaned.get("http.proxy").is_none());
         assert!(cleaned.get("http.proxySupport").is_none());

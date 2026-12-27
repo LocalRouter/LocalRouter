@@ -12,24 +12,38 @@
 use crate::control::commands_clients::LaunchResult;
 use crate::launcher::backup;
 use crate::launcher::integrations::{
-    aider, claude_code, codex, continue_dev, goose, jsonc, openclaw, opencode, vscode, zed,
+    aider, claude_code, codex, continue_dev, dotenv, goose, jsonc, openclaw, opencode, vscode, zed,
 };
+use crate::launcher::proxy_values::{self, Kind, Ours, Replaced};
 use std::path::{Path, PathBuf};
+
+/// Merges the proxy settings into a JSON document, keeping what they replace.
+type MergeJson =
+    Box<dyn Fn(serde_json::Value, &Ours, &mut Replaced) -> serde_json::Value + Send + Sync>;
+/// Removes ours from a JSON document, putting back what they replaced.
+type RemoveJson =
+    Box<dyn Fn(serde_json::Value, &Ours, &Replaced) -> serde_json::Value + Send + Sync>;
+/// As [`MergeJson`] for a YAML document, returning the new body and a count of
+/// entries touched (0 means "nothing applicable was found").
+type MergeYaml =
+    Box<dyn Fn(&str, &Ours, &mut Replaced) -> Result<(String, usize), String> + Send + Sync>;
+/// As [`RemoveJson`] for a YAML document, returning the new body and how many
+/// entries were actually removed (0 = nothing was configured).
+type RemoveYaml =
+    Box<dyn Fn(&str, &Ours, &Replaced) -> Result<(String, usize), String> + Send + Sync>;
 
 /// How the permanent config for a template is produced.
 enum AutoWrite {
     /// Merge key/values into a dotenv file.
-    Dotenv(Vec<(String, String)>),
+    Dotenv(Vec<(&'static str, Kind, String)>),
     /// Replace a file we fully own with generated content.
     OwnedFile(String),
     /// Merge into a JSON document.
-    Json(Box<dyn Fn(serde_json::Value) -> serde_json::Value + Send + Sync>),
+    Json(MergeJson),
     /// Merge into a JSONC document (comments are lost — warned about).
-    Jsonc(Box<dyn Fn(serde_json::Value) -> serde_json::Value + Send + Sync>),
-    /// Merge into a YAML document, returning the new body and a count of
-    /// entries touched (0 means "nothing applicable was found").
-    #[allow(clippy::type_complexity)]
-    Yaml(Box<dyn Fn(&str) -> Result<(String, usize), String> + Send + Sync>),
+    Jsonc(MergeJson),
+    /// Merge into a YAML document.
+    Yaml(MergeYaml),
 }
 
 /// Everything the UI and the apply path need for one template.
@@ -69,17 +83,15 @@ pub struct ProxyPlan {
 /// How to reverse an applied configuration.
 enum Undo {
     /// Drop these keys from a dotenv file.
-    DotenvKeys(Vec<String>),
+    Dotenv(Vec<(&'static str, Kind)>),
     /// Delete a file we fully own.
     DeleteFile,
     /// Remove keys from a JSON document.
-    Json(Box<dyn Fn(serde_json::Value) -> serde_json::Value + Send + Sync>),
+    Json(RemoveJson),
     /// Remove keys from a JSONC document.
-    Jsonc(Box<dyn Fn(serde_json::Value) -> serde_json::Value + Send + Sync>),
-    /// Rewrite a YAML document, returning the new body and how many entries
-    /// were actually removed (0 = nothing was configured).
-    #[allow(clippy::type_complexity)]
-    Yaml(Box<dyn Fn(&str) -> Result<(String, usize), String> + Send + Sync>),
+    Jsonc(RemoveJson),
+    /// Rewrite a YAML document.
+    Yaml(RemoveYaml),
 }
 
 impl ProxyPlan {
@@ -132,12 +144,6 @@ fn bundle_path() -> Option<String> {
         .map(|p| p.display().to_string())
 }
 
-fn dotenv_undo(keys: &[&str]) -> Option<Undo> {
-    Some(Undo::DotenvKeys(
-        keys.iter().map(|k| k.to_string()).collect(),
-    ))
-}
-
 /// Build the plan for `template_id`. `ca_cert_path` is the proxy's root CA.
 ///
 /// `proxy_url` is `None` when the proxy listener isn't running; the plan is
@@ -147,6 +153,16 @@ pub fn plan_for(
     template_id: Option<&str>,
     proxy_url: Option<&str>,
     ca_cert_path: &str,
+) -> ProxyPlan {
+    plan_with_bundle(template_id, proxy_url, ca_cert_path, bundle_path())
+}
+
+/// [`plan_for`] with the path of the combined CA bundle.
+pub(super) fn plan_with_bundle(
+    template_id: Option<&str>,
+    proxy_url: Option<&str>,
+    ca_cert_path: &str,
+    bundle: Option<String>,
 ) -> ProxyPlan {
     match template_id {
         Some("claude-code") => {
@@ -162,9 +178,11 @@ pub fn plan_for(
                 Some("Restart Claude Code (this also covers background agents).".into());
             if let Some(u) = proxy_url {
                 let (u, ca) = (u.to_string(), ca_cert_path.to_string());
-                p.auto = Some(AutoWrite::Json(Box::new(move |existing| {
-                    claude_code::merge_proxy_settings(existing, &u, &ca)
-                })));
+                p.auto = Some(AutoWrite::Json(Box::new(
+                    move |existing, ours, replaced| {
+                        claude_code::merge_proxy_settings(existing, &u, &ca, ours, replaced)
+                    },
+                )));
             }
             p.undo = Some(Undo::Json(Box::new(claude_code::remove_proxy_settings)));
             p
@@ -175,7 +193,7 @@ pub fn plan_for(
             // The one-off command uses CODEX_CA_CERTIFICATE, which only Codex
             // reads. Permanent setup has to use SSL_CERT_FILE, which Codex
             // exports to every command it runs, so it gets the combined bundle.
-            p.ca_bundle = bundle_path();
+            p.ca_bundle = bundle;
             p.oneoff_command = proxy_url.map(|u| codex::proxy_oneoff_command(u, ca_cert_path));
             p.file = Some(codex::env_file_path());
             p.notes.push(
@@ -190,11 +208,14 @@ pub fn plan_for(
             if let (Some(u), Some(bundle)) = (proxy_url, p.ca_bundle.clone()) {
                 p.fragment = Some(codex::proxy_env_fragment(u, &bundle));
                 p.auto = Some(AutoWrite::Dotenv(vec![
-                    ("HTTPS_PROXY".into(), u.to_string()),
-                    ("SSL_CERT_FILE".into(), bundle),
+                    ("HTTPS_PROXY", Kind::Proxy, u.to_string()),
+                    ("SSL_CERT_FILE", Kind::Ca, bundle),
                 ]));
             }
-            p.undo = dotenv_undo(&["HTTPS_PROXY", "SSL_CERT_FILE"]);
+            p.undo = Some(Undo::Dotenv(vec![
+                ("HTTPS_PROXY", Kind::Proxy),
+                ("SSL_CERT_FILE", Kind::Ca),
+            ]));
             p
         }
 
@@ -217,11 +238,14 @@ pub fn plan_for(
             if let Some(u) = proxy_url {
                 let (u, ca) = (u.to_string(), ca_cert_path.to_string());
                 p.auto = Some(AutoWrite::Dotenv(vec![
-                    ("HTTPS_PROXY".into(), u),
-                    (openclaw::PROXY_CA_ENV_VAR.into(), ca),
+                    ("HTTPS_PROXY", Kind::Proxy, u),
+                    (openclaw::PROXY_CA_ENV_VAR, Kind::Ca, ca),
                 ]));
             }
-            p.undo = dotenv_undo(&openclaw::proxy_env_keys());
+            p.undo = Some(Undo::Dotenv(vec![
+                ("HTTPS_PROXY", Kind::Proxy),
+                (openclaw::PROXY_CA_ENV_VAR, Kind::Ca),
+            ]));
             p
         }
 
@@ -263,7 +287,7 @@ pub fn plan_for(
             let mut p = plan(Some(aider::PROXY_CA_ENV_VAR));
             // Aider's CA vars replace the trust store, so everything here
             // points at a combined bundle rather than the bare root CA.
-            p.ca_bundle = bundle_path();
+            p.ca_bundle = bundle;
             p.ca_env_value = p.ca_bundle.clone();
             p.file = Some(aider::env_file_path());
             p.notes.push(
@@ -288,13 +312,18 @@ pub fn plan_for(
                 p.oneoff_command = Some(aider::proxy_oneoff_command(u, &bundle));
                 p.fragment = Some(aider::proxy_env_fragment(u, &bundle));
                 p.auto = Some(AutoWrite::Dotenv(vec![
-                    ("HTTPS_PROXY".into(), u.to_string()),
-                    ("SSL_CERT_FILE".into(), bundle.clone()),
-                    ("REQUESTS_CA_BUNDLE".into(), bundle),
-                    ("AIOHTTP_TRUST_ENV".into(), "1".into()),
+                    ("HTTPS_PROXY", Kind::Proxy, u.to_string()),
+                    ("SSL_CERT_FILE", Kind::Ca, bundle.clone()),
+                    ("REQUESTS_CA_BUNDLE", Kind::Ca, bundle),
+                    ("AIOHTTP_TRUST_ENV", Kind::WithProxy, "1".into()),
                 ]));
             }
-            p.undo = dotenv_undo(&aider::proxy_env_keys());
+            p.undo = Some(Undo::Dotenv(vec![
+                ("HTTPS_PROXY", Kind::Proxy),
+                ("SSL_CERT_FILE", Kind::Ca),
+                ("REQUESTS_CA_BUNDLE", Kind::Ca),
+                ("AIOHTTP_TRUST_ENV", Kind::WithProxy),
+            ]));
             p
         }
 
@@ -316,9 +345,11 @@ pub fn plan_for(
             p.restart_hint = Some("Reload the Continue extension.".into());
             if let Some(u) = proxy_url {
                 let (u, ca) = (u.to_string(), ca_cert_path.to_string());
-                p.auto = Some(AutoWrite::Yaml(Box::new(move |existing| {
-                    continue_dev::merge_proxy_config(existing, &u, &ca)
-                })));
+                p.auto = Some(AutoWrite::Yaml(Box::new(
+                    move |existing, ours, replaced| {
+                        continue_dev::merge_proxy_config(existing, &u, &ca, ours, replaced)
+                    },
+                )));
             }
             p.undo = Some(Undo::Yaml(Box::new(continue_dev::remove_proxy_config)));
             p
@@ -328,7 +359,7 @@ pub fn plan_for(
             let mut p = plan(Some(goose::CA_CONFIG_KEY));
             p.oneoff_command = proxy_url.map(|u| goose::proxy_oneoff_command(u, ca_cert_path));
             p.fragment = Some(format!("{}: {}\n", goose::CA_CONFIG_KEY, ca_cert_path));
-            p.file = Some(goose_config_path());
+            p.file = Some(goose::config_path());
             p.requires_system_ca = true;
             p.notes.push(
                 "Goose has no config-file setting for the proxy itself, so HTTPS_PROXY has to be \
@@ -351,9 +382,11 @@ pub fn plan_for(
             p.restart_hint = Some("Start a new Goose session with the command above.".into());
             if proxy_url.is_some() {
                 let ca = ca_cert_path.to_string();
-                p.auto = Some(AutoWrite::Yaml(Box::new(move |existing| {
-                    goose::merge_proxy_config(existing, &ca).map(|s| (s, 1))
-                })));
+                p.auto = Some(AutoWrite::Yaml(Box::new(
+                    move |existing, ours, replaced| {
+                        goose::merge_proxy_config(existing, &ca, ours, replaced).map(|s| (s, 1))
+                    },
+                )));
             }
             p.undo = Some(Undo::Yaml(Box::new(goose::remove_proxy_config)));
             p
@@ -385,9 +418,11 @@ pub fn plan_for(
             p.restart_hint = Some("Restart Zed.".into());
             if let Some(u) = proxy_url {
                 let u = u.to_string();
-                p.auto = Some(AutoWrite::Jsonc(Box::new(move |existing| {
-                    zed::merge_proxy_settings(existing, &u)
-                })));
+                p.auto = Some(AutoWrite::Jsonc(Box::new(
+                    move |existing, ours, replaced| {
+                        zed::merge_proxy_settings(existing, &u, ours, replaced)
+                    },
+                )));
             }
             p.undo = Some(Undo::Jsonc(Box::new(zed::remove_proxy_settings)));
             p
@@ -425,9 +460,11 @@ pub fn plan_for(
             p.restart_hint = Some("Reload the VS Code window.".into());
             if let Some(u) = proxy_url {
                 let u = u.to_string();
-                p.auto = Some(AutoWrite::Jsonc(Box::new(move |existing| {
-                    vscode::merge_proxy_settings(existing, &u)
-                })));
+                p.auto = Some(AutoWrite::Jsonc(Box::new(
+                    move |existing, ours, replaced| {
+                        vscode::merge_proxy_settings(existing, &u, ours, replaced)
+                    },
+                )));
             }
             p.undo = Some(Undo::Jsonc(Box::new(vscode::remove_proxy_settings)));
             p
@@ -438,29 +475,23 @@ pub fn plan_for(
         // trust store, so it gets the combined bundle, not the bare root CA.
         _ => {
             let mut p = plan(Some("SSL_CERT_FILE"));
-            p.ca_bundle = bundle_path();
+            p.ca_bundle = bundle;
             p.ca_env_value = p.ca_bundle.clone();
             p
         }
     }
 }
 
-fn goose_config_path() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_default()
-        .join(".config")
-        .join("goose")
-        .join("config.yaml")
-}
-
 /// Apply a plan's automatic configuration, writing with a backup.
-pub fn apply(plan: &ProxyPlan) -> Result<LaunchResult, String> {
-    apply_in(plan, &backup::default_backup_dir())
-}
-
-/// [`apply`] with an explicit backup directory, so tests keep their backups
-/// (and the pruning of old ones) out of the user's real directory.
-pub fn apply_in(plan: &ProxyPlan, backup_dir: &Path) -> Result<LaunchResult, String> {
+///
+/// The user's own settings that ours take the place of are added to
+/// `replaced`, for [`unapply_in`] to put back.
+pub fn apply_in(
+    plan: &ProxyPlan,
+    ours: &Ours,
+    replaced: &mut Replaced,
+    backup_dir: &Path,
+) -> Result<LaunchResult, String> {
     let (Some(auto), Some(path)) = (plan.auto.as_ref(), plan.file.as_ref()) else {
         return Err(
             "Automatic setup isn't available for this tool. Use the manual instructions."
@@ -479,11 +510,13 @@ pub fn apply_in(plan: &ProxyPlan, backup_dir: &Path) -> Result<LaunchResult, Str
 
     let data = match auto {
         AutoWrite::Dotenv(updates) => {
-            let pairs: Vec<(&str, &str)> = updates
+            let values: Vec<_> = updates
                 .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .map(|(key, kind, value)| (*key, *kind, value.as_str().into()))
                 .collect();
-            crate::launcher::integrations::dotenv::merge_env(&existing_raw, &pairs)
+            let mut file = dotenv::EnvFile::parse(&existing_raw);
+            proxy_values::put(&mut file, "", &values, ours, replaced);
+            file.into_body()
         }
         AutoWrite::OwnedFile(content) => content.clone(),
         AutoWrite::Json(merge) => {
@@ -495,7 +528,7 @@ pub fn apply_in(plan: &ProxyPlan, backup_dir: &Path) -> Result<LaunchResult, Str
                 serde_json::from_str(&existing_raw)
                     .map_err(|e| format!("Failed to parse {}: {e}", path.display()))?
             };
-            serde_json::to_string_pretty(&merge(existing))
+            serde_json::to_string_pretty(&merge(existing, ours, replaced))
                 .map_err(|e| format!("Failed to serialize settings: {e}"))?
         }
         AutoWrite::Jsonc(merge) => {
@@ -505,11 +538,11 @@ pub fn apply_in(plan: &ProxyPlan, backup_dir: &Path) -> Result<LaunchResult, Str
                 extra_message
                     .push_str(" Comments in the original file were removed (a backup was saved).");
             }
-            serde_json::to_string_pretty(&merge(existing))
+            serde_json::to_string_pretty(&merge(existing, ours, replaced))
                 .map_err(|e| format!("Failed to serialize settings: {e}"))?
         }
         AutoWrite::Yaml(merge) => {
-            let (out, updated) = merge(&existing_raw)?;
+            let (out, updated) = merge(&existing_raw, ours, replaced)?;
             if updated == 0 {
                 return Err(format!(
                     "Nothing to configure in {}: no models on a provider the proxy inspects \
@@ -525,6 +558,11 @@ pub fn apply_in(plan: &ProxyPlan, backup_dir: &Path) -> Result<LaunchResult, Str
 
     let mut message = format!("Configured the proxy in {}", path.display());
     message.push_str(&extra_message);
+    if !replaced.is_empty() {
+        message.push_str(
+            " Your own proxy settings there were saved and come back when this is removed.",
+        );
+    }
     if let Some(hint) = &plan.restart_hint {
         message.push(' ');
         message.push_str(hint);
@@ -542,16 +580,17 @@ pub fn apply_in(plan: &ProxyPlan, backup_dir: &Path) -> Result<LaunchResult, Str
     })
 }
 
-/// Reverse a previously applied configuration.
+/// Reverse a previously applied configuration: settings with a value of ours
+/// are removed, or set to what they `replaced`. All others are the user's.
 ///
 /// A missing target file means there is nothing to undo — reported as success
 /// rather than an error, so the button is idempotent.
-pub fn unapply(plan: &ProxyPlan) -> Result<LaunchResult, String> {
-    unapply_in(plan, &backup::default_backup_dir())
-}
-
-/// [`unapply`] with an explicit backup directory (see [`apply_in`]).
-pub fn unapply_in(plan: &ProxyPlan, backup_dir: &Path) -> Result<LaunchResult, String> {
+pub fn unapply_in(
+    plan: &ProxyPlan,
+    ours: &Ours,
+    replaced: &Replaced,
+    backup_dir: &Path,
+) -> Result<LaunchResult, String> {
     let (Some(undo), Some(path)) = (plan.undo.as_ref(), plan.file.as_ref()) else {
         return Err("There is nothing for LocalRouter to undo for this tool.".to_string());
     };
@@ -589,10 +628,9 @@ pub fn unapply_in(plan: &ProxyPlan, backup_dir: &Path) -> Result<LaunchResult, S
     // Configure was ever clicked.
     let data: Option<String> = match undo {
         Undo::DeleteFile => unreachable!("handled above"),
-        Undo::DotenvKeys(keys) => {
-            let refs: Vec<&str> = keys.iter().map(|k| k.as_str()).collect();
-            let out = crate::launcher::integrations::dotenv::remove_env_keys(&existing_raw, &refs);
-            (out != existing_raw).then_some(out)
+        Undo::Dotenv(keys) => {
+            let mut file = dotenv::EnvFile::parse(&existing_raw);
+            proxy_values::take(&mut file, "", keys, ours, replaced).then(|| file.into_body())
         }
         Undo::Json(remove) => {
             let existing: serde_json::Value = if existing_raw.trim().is_empty() {
@@ -601,7 +639,7 @@ pub fn unapply_in(plan: &ProxyPlan, backup_dir: &Path) -> Result<LaunchResult, S
                 serde_json::from_str(&existing_raw)
                     .map_err(|e| format!("Failed to parse {}: {e}", path.display()))?
             };
-            let cleaned = remove(existing.clone());
+            let cleaned = remove(existing.clone(), ours, replaced);
             if cleaned == existing {
                 None
             } else {
@@ -614,7 +652,7 @@ pub fn unapply_in(plan: &ProxyPlan, backup_dir: &Path) -> Result<LaunchResult, S
         Undo::Jsonc(remove) => {
             let existing = jsonc::parse(&existing_raw)
                 .map_err(|e| format!("Failed to parse {}: {e}", path.display()))?;
-            let cleaned = remove(existing.clone());
+            let cleaned = remove(existing.clone(), ours, replaced);
             if cleaned == existing {
                 None
             } else {
@@ -630,7 +668,7 @@ pub fn unapply_in(plan: &ProxyPlan, backup_dir: &Path) -> Result<LaunchResult, S
             }
         }
         Undo::Yaml(remove) => {
-            let (out, removed) = remove(&existing_raw)?;
+            let (out, removed) = remove(&existing_raw, ours, replaced)?;
             (removed > 0).then_some(out)
         }
     };
@@ -671,6 +709,127 @@ mod tests {
 
     const URL: &str = "http://cid:sec@127.0.0.1:3626";
     const CA: &str = "/ca/root-ca.pem";
+
+    fn ours() -> Ours {
+        Ours::new(["cid".to_string()], CA)
+    }
+
+    /// Undo with nothing kept, and backups in a directory of its own.
+    fn unapply(plan: &ProxyPlan) -> Result<LaunchResult, String> {
+        let backups = tempfile::tempdir().unwrap();
+        unapply_in(plan, &ours(), &Replaced::new(), backups.path())
+    }
+
+    /// Every template with a config of its user's in it that sets another
+    /// proxy and CA.
+    fn with_the_users_own_proxy() -> Vec<(&'static str, &'static str)> {
+        let env = "# mine\nHTTPS_PROXY=http://corp:8080\nKEEP=1\n";
+        vec![
+            (
+                "claude-code",
+                r#"{"env": {"HTTPS_PROXY": "http://corp:8080", "NODE_EXTRA_CA_CERTS": "/corp.pem"}}"#,
+            ),
+            (
+                "codex",
+                "# mine\nexport HTTPS_PROXY='http://corp:8080'\nSSL_CERT_FILE=\"/corp ca.pem\"\n",
+            ),
+            (
+                "openclaw",
+                "HTTPS_PROXY=http://corp:8080\nNODE_EXTRA_CA_CERTS=/corp.pem\n",
+            ),
+            ("aider", env),
+            (
+                "vscode-continue",
+                "models:\n- name: C\n  provider: anthropic\n  requestOptions:\n    proxy: http://corp:8080\n",
+            ),
+            ("goose", "GOOSE_CA_CERT_PATH: /corp.pem\n"),
+            ("zed", r#"{"proxy": "http://corp:8080"}"#),
+            (
+                "cline",
+                r#"{"http.proxy": "http://corp:8080", "http.proxySupport": "off"}"#,
+            ),
+        ]
+    }
+
+    /// The settings of a config, whatever its layout.
+    fn settings(template: &str, text: &str) -> serde_yaml::Value {
+        match template {
+            // One line for each setting.
+            "codex" | "openclaw" | "aider" => text.into(),
+            // JSON is YAML.
+            _ => serde_yaml::from_str(text).unwrap(),
+        }
+    }
+
+    #[test]
+    fn the_users_own_proxy_is_never_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        for (template, original) in with_the_users_own_proxy() {
+            let file = dir.path().join(template);
+            std::fs::write(&file, original).unwrap();
+            let mut p = plan_for(Some(template), None, CA);
+            p.file = Some(file.clone());
+            let result = unapply(&p).unwrap();
+            assert!(result.modified_files.is_empty(), "{template}");
+            assert_eq!(
+                std::fs::read_to_string(&file).unwrap(),
+                original,
+                "{template}"
+            );
+        }
+    }
+
+    #[test]
+    fn removing_our_proxy_brings_the_users_own_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = dir.path().join("backups");
+        for (template, original) in with_the_users_own_proxy() {
+            let file = dir.path().join(template);
+            std::fs::write(&file, original).unwrap();
+            let mut replaced = Replaced::new();
+            // Configured, and written again after the proxy moved.
+            for url in [URL, "http://cid:sec@127.0.0.1:4000"] {
+                let mut p = plan_for(Some(template), Some(url), CA);
+                p.file = Some(file.clone());
+                let result = apply_in(&p, &ours(), &mut replaced, &backups).unwrap();
+                assert!(result.message.contains("Your own proxy"), "{template}");
+                let written = std::fs::read_to_string(&file).unwrap();
+                assert!(!written.contains("corp"), "{template}: {written}");
+            }
+            let mut p = plan_for(Some(template), None, CA);
+            p.file = Some(file.clone());
+            unapply_in(&p, &ours(), &replaced, &backups).unwrap();
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert_eq!(
+                settings(template, &text),
+                settings(template, original),
+                "{template}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_proxy_the_user_set_since_stays_when_our_ca_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        std::fs::write(
+            &file,
+            serde_json::json!({
+                "env": { "HTTPS_PROXY": "http://corp:8080", "NODE_EXTRA_CA_CERTS": CA }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut p = plan_for(Some("claude-code"), None, CA);
+        p.file = Some(file.clone());
+        unapply(&p).unwrap();
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(
+            after,
+            serde_json::json!({ "env": { "HTTPS_PROXY": "http://corp:8080" } })
+        );
+    }
 
     /// Every template we advertise proxy support for must produce a usable
     /// plan — something to run, something to copy, or something to write.
@@ -784,7 +943,7 @@ mod tests {
             );
             let bundle = p.ca_bundle.expect("plan names its bundle");
             assert!(
-                fragment.contains(&format!("SSL_CERT_FILE={bundle}")),
+                fragment.contains(&format!("SSL_CERT_FILE={}", dotenv::env_value(&bundle))),
                 "'{id}'"
             );
         }
@@ -917,7 +1076,7 @@ mod tests {
         // This one *is* configured, so undo really does rewrite it.
         std::fs::write(
             &path,
-            "{\n  // theme\n  \"theme\": \"One Dark\",\n  \"proxy\": \"http://old\"\n}\n",
+            "{\n  // theme\n  \"theme\": \"One Dark\",\n  \"proxy\": \"http://cid:old@127.0.0.1:1\"\n}\n",
         )
         .unwrap();
         let mut p = plan_for(Some("zed"), Some(URL), CA);

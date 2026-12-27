@@ -5612,6 +5612,7 @@ dependencies = [
  "chrono",
  "dashmap",
  "dirs 5.0.1",
+ "dotenvy",
  "futures",
  "futures-util",
  "gethostname",
