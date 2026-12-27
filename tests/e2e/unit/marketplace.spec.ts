@@ -35,7 +35,9 @@ test('going back does not open an add dialog again', () => {
   expect(history).toEqual([marketplace])
   // From the page itself, as the command palette does.
   expect(nextHistory(nextHistory([marketplace], page, adding), adding, page)).toEqual([marketplace])
-  expect(nextHistory([], { view: 'resources', subTab: 'providers/add/openai' }, marketplace)).toEqual([])
+  // A page that stays at its add dialog is left like any other.
+  expect(nextHistory([], { view: 'resources', subTab: 'providers/add/openai' }, marketplace))
+    .toEqual([{ view: 'resources', subTab: 'providers' }])
 })
 
 test('a skill lists its files, and a preview says what it does not show', async () => {
