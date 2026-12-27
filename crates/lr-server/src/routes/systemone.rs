@@ -486,7 +486,7 @@ async fn apply_access_checks(
                 state,
                 client_auth.map(|e| &e.0),
                 model,
-                move || snapshot,
+                move || std::future::ready(snapshot),
                 false,
                 strategy_permission,
                 session_id,

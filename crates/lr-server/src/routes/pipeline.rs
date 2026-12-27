@@ -375,7 +375,6 @@ pub(crate) async fn apply_model_access_checks(
                 state,
                 client_auth.map(|e| &e.0),
                 request,
-                None,
                 strategy_permission,
                 session_id,
             )
@@ -529,7 +528,7 @@ pub(crate) async fn approve_native_request(
             state,
             client_auth.map(|e| &e.0),
             model,
-            || request.clone(),
+            || std::future::ready(request.clone()),
             false,
             strategy
                 .auto_config
@@ -577,32 +576,28 @@ pub(crate) async fn check_model_firewall_permission(
     state: &AppState,
     client_context: Option<&ClientAuthContext>,
     request: &ChatCompletionRequest,
-    mcp_via_llm_tools: Option<serde_json::Value>,
     strategy_permission: Option<lr_config::PermissionState>,
     session_id: &str,
 ) -> ApiResult<Option<serde_json::Value>> {
-    let is_mcp_via_llm = mcp_via_llm_tools.is_some();
     check_model_firewall_for(
         state,
         client_context,
         &request.model,
-        || {
-            let mut full_request =
-                serde_json::to_value(request).unwrap_or_else(|_| serde_json::json!({}));
-            if let Some(obj) = full_request.as_object_mut() {
-                obj.remove("stream"); // not user-editable
-                                      // Merge MCP via LLM tools into the request so the popup shows the augmented request
-                if let Some(tools) = mcp_via_llm_tools {
-                    obj.insert("tools".to_string(), tools);
-                }
-            }
-            full_request
-        },
-        is_mcp_via_llm,
+        || std::future::ready(popup_request(request)),
+        false,
         strategy_permission,
         session_id,
     )
     .await
+}
+
+/// `request` as the approval popup shows it.
+fn popup_request(request: &ChatCompletionRequest) -> serde_json::Value {
+    let mut shown = serde_json::to_value(request).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(obj) = shown.as_object_mut() {
+        obj.remove("stream"); // not user-editable
+    }
+    shown
 }
 
 /// Model firewall pass for an MCP-via-LLM turn, shared by every endpoint that
@@ -629,35 +624,35 @@ pub(crate) async fn check_mcp_via_llm_model_firewall(
         return Ok(());
     }
 
-    // Always `Some`, so the popup is marked as MCP-via-LLM even when the
-    // tool pre-fetch fails.
-    let mcp_tools_json = Some(
-        match state
-            .mcp_via_llm_manager
-            .list_tools_for_preview(state.mcp_gateway.clone(), client, allowed_servers.to_vec())
-            .await
-        {
-            Ok(tools) => tools,
-            Err(e) => {
-                tracing::warn!(
-                    "MCP via LLM: failed to pre-fetch tools for firewall popup: {}",
-                    e
-                );
-                serde_json::json!([])
-            }
-        },
-    );
-
     let strategy_permission = strategy
         .auto_config
         .as_ref()
         .map(|ac| ac.permission.clone());
 
-    let edits = check_model_firewall_permission(
+    let edits = check_model_firewall_for(
         state,
         client_context,
-        request,
-        mcp_tools_json,
+        &request.model,
+        // Listing the tools starts the client's MCP servers.
+        || async {
+            let tools = state
+                .mcp_via_llm_manager
+                .list_tools_for_preview(state.mcp_gateway.clone(), client, allowed_servers.to_vec())
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!(
+                        "MCP via LLM: failed to pre-fetch tools for firewall popup: {}",
+                        e
+                    );
+                    serde_json::json!([])
+                });
+            let mut shown = popup_request(request);
+            if let Some(obj) = shown.as_object_mut() {
+                obj.insert("tools".to_string(), tools);
+            }
+            shown
+        },
+        true,
         strategy_permission,
         session_id,
     )
@@ -695,11 +690,11 @@ fn client_model_permissions(
 /// `build_request` produces the body shown (and editable) in the approval
 /// popup, and is only called when a popup is needed. Returns the user's
 /// edits, if any.
-pub(crate) async fn check_model_firewall_for(
+pub(crate) async fn check_model_firewall_for<F: std::future::Future<Output = serde_json::Value>>(
     state: &AppState,
     client_context: Option<&ClientAuthContext>,
     model: &str,
-    build_request: impl FnOnce() -> serde_json::Value,
+    build_request: impl FnOnce() -> F,
     is_mcp_via_llm: bool,
     strategy_permission: Option<lr_config::PermissionState>,
     session_id: &str,
@@ -838,7 +833,7 @@ pub(crate) async fn check_model_firewall_for(
             );
 
             // Capture the full request for the edit mode popup
-            let full_request = build_request();
+            let full_request = build_request().await;
 
             // Request approval from the firewall manager
             let response = state
