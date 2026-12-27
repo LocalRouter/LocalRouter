@@ -416,6 +416,11 @@ pub async fn rename_provider_instance(
                     *excluded = new_name.clone();
                 }
             }
+            for model in &mut cfg.guardrails.safety_models {
+                if model.provider_id.as_ref() == Some(&instance_name) {
+                    model.provider_id = Some(new_name.clone());
+                }
+            }
         })
         .map_err(|e| e.to_string())?;
 

@@ -3,7 +3,7 @@
 
 mod compaction_llm;
 mod marketplace_install;
-mod safety_engine;
+pub(crate) mod safety_engine;
 
 use std::sync::Arc;
 
@@ -950,6 +950,23 @@ pub(crate) async fn bring_up(app: &AppHandle) -> anyhow::Result<()> {
                     gateway
                         .check_and_notify_permission_changes(&config.clients, &enabled_servers)
                         .await;
+                });
+            });
+        }
+
+        // The engine has a copy of its providers' addresses and keys.
+        {
+            let handle = app.clone();
+            let config_manager = config_manager.clone();
+            let state = app_state.clone();
+            app.listen("providers-changed", move |_event| {
+                if config_manager.get().guardrails.safety_models.is_empty() {
+                    return;
+                }
+                let (handle, config_manager, state) =
+                    (handle.clone(), config_manager.clone(), state.clone());
+                tokio::task::spawn_blocking(move || {
+                    safety_engine::rebuild(&handle, &config_manager, &state);
                 });
             });
         }
