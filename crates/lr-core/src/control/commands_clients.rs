@@ -4400,12 +4400,14 @@ async fn build_integration_model_list(
 }
 
 /// Coding assistants need a chat model, including when access is granted to a
-/// whole provider with no individually prioritized models.
+/// whole provider with no individually prioritized models. Sorted, because the
+/// registry lists providers in no fixed order and the same models must give
+/// the same file.
 fn integration_chat_models(
     all_models: &[lr_providers::ModelInfo],
     strategy: Option<&lr_config::Strategy>,
 ) -> Vec<String> {
-    all_models
+    let mut models: Vec<String> = all_models
         .iter()
         .filter(|m| {
             lr_providers::EndpointType::Chat.is_compatible_with(&m.capabilities)
@@ -4414,7 +4416,9 @@ fn integration_chat_models(
                     .unwrap_or(true)
         })
         .map(|m| format!("{}/{}", m.provider, m.id))
-        .collect()
+        .collect();
+    models.sort();
+    models
 }
 
 /// Inner helper to sync a single client's external config.
@@ -4956,13 +4960,19 @@ mod tests {
             capabilities,
             detailed_capabilities: None,
         };
-        let models = vec![
+        let mut models = vec![
             model("Ollama", "llama3.2:1b", vec![Capability::Chat]),
             model("ChatGPT Plus", "gpt-5.6-sol", vec![Capability::Chat]),
             model("ChatGPT Plus", "embedding", vec![Capability::Embedding]),
             model("ChatGPT Plus", "decision", vec![Capability::Decision]),
             model("ChatGPT Plus", "unknown", vec![]),
         ];
+        assert_eq!(
+            integration_chat_models(&models, Some(&strategy)),
+            vec!["ChatGPT Plus/gpt-5.6-sol", "ChatGPT Plus/unknown"]
+        );
+        // Whatever order the registry lists them in.
+        models.reverse();
         assert_eq!(
             integration_chat_models(&models, Some(&strategy)),
             vec!["ChatGPT Plus/gpt-5.6-sol", "ChatGPT Plus/unknown"]

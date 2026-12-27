@@ -342,24 +342,10 @@ fn remove_provider_with_backup(
     data: &[u8],
     result: &mut LaunchResult,
 ) -> Result<(), String> {
-    use std::io::Write;
-
-    std::fs::create_dir_all(&paths.backups)
-        .map_err(|error| format!("Failed to create Goose backup directory: {error}"))?;
-    let mut saved = tempfile::Builder::new()
-        .prefix("localrouter.json.removed.")
-        .suffix(".bak")
-        .tempfile_in(&paths.backups)
-        .map_err(|error| format!("Failed to create private Goose provider backup: {error}"))?;
-    saved
-        .write_all(data)
-        .and_then(|()| saved.as_file().sync_all())
-        .map_err(|error| format!("Failed to back up Goose provider: {error}"))?;
-    let (_, saved_path) = saved
-        .keep()
-        .map_err(|error| format!("Failed to preserve Goose provider backup: {error}"))?;
+    let saved_path = backup::save_backup(&paths.provider, data, &paths.backups)?;
     std::fs::remove_file(&paths.provider)
         .map_err(|error| format!("Failed to remove {}: {error}", paths.provider.display()))?;
+    backup::prune_backups(&paths.provider, &paths.backups);
     result
         .modified_files
         .push(paths.provider.to_string_lossy().to_string());
