@@ -1656,7 +1656,11 @@ impl McpGateway {
         let full_text_for_index = full_text.clone();
         let indexed = tokio::task::spawn_blocking(move || {
             let index = store
-                .index(&source_idx, &full_text_for_index)
+                .index_bounded(
+                    &source_idx,
+                    &full_text_for_index,
+                    super::context_mode::RESPONSE_INDEX_MAX_BYTES,
+                )
                 .map_err(|e| e.to_string())?;
             let text = super::context_mode::compressed_response_text(
                 &full_text_for_index,
