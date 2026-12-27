@@ -1405,6 +1405,10 @@ impl Vault {
             })
             .map(|(account, _)| account.clone())
             .collect();
+        // Clients of versions without the registry are added to it.
+        if expired.is_empty() && vault.is_registered()? {
+            return Ok(());
+        }
         for account in &expired {
             index["revoked_scopes"][account] = Value::Bool(true);
             // Revoke references before attempting native deletion. Failed deletion
@@ -1605,6 +1609,9 @@ impl Vault {
         Ok(removed.len())
     }
 
+    fn is_registered(&self) -> AppResult<bool> {
+        Ok(Self::registered_owners(self.storage.as_ref())?.contains(&self.owner))
+    }
     pub fn forget_client(storage: Arc<dyn KeychainStorage>, owner: &str) -> AppResult<()> {
         let vault = Self::new(storage, owner, "", false);
         let _lock = STORE_LOCK.lock().map_err(|_| storage_error())?;
@@ -1616,6 +1623,13 @@ impl Vault {
             return Ok(());
         };
         let mut index = parse_index(&raw)?;
+        let empty = |name: &str| index[name].as_object().is_some_and(|map| map.is_empty());
+        if index["revoked"] == true
+            && ["scopes", "responses", "opaque"].into_iter().all(empty)
+            && vault.is_registered()?
+        {
+            return Ok(());
+        }
         let accounts: Vec<String> = index["scopes"]
             .as_object()
             .map(|m| m.keys().cloned().collect())
@@ -4029,6 +4043,30 @@ mod load_tests {
 
         vault.register("original-two").unwrap();
         assert_eq!(writes(), 2);
+    }
+
+    #[test]
+    fn a_cleanup_without_anything_to_remove_writes_nothing() {
+        let storage = Arc::new(Counting::default());
+        for owner in ["live", "removed"] {
+            let vault = Vault::for_client(storage.clone(), owner);
+            vault.register("original").unwrap();
+        }
+        // As if the registry did not exist yet.
+        storage.delete(SERVICE, OWNERS).unwrap();
+        let live = ["live".to_string()];
+        let cleanup = || {
+            storage.writes.store(0, Ordering::Relaxed);
+            Vault::cleanup_registered(storage.clone(), &live, RETENTION_SECS).unwrap();
+            Vault::forget_client(storage.clone(), "removed").unwrap();
+            storage.writes.load(Ordering::Relaxed)
+        };
+        assert!(cleanup() > 0);
+        let owners = Vault::stored_owners(storage.as_ref()).unwrap();
+        assert_eq!(owners.len(), 2);
+        assert_eq!(cleanup(), 0);
+        let left = |owner| Vault::list_client(storage.clone(), owner).unwrap().len();
+        assert_eq!((left("live"), left("removed")), (1, 0));
     }
 
     #[test]

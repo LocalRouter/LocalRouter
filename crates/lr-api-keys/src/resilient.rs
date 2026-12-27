@@ -357,6 +357,15 @@ impl KeychainStorage for ResilientSecretStorage {
     fn retry_persistence(&self) {
         self.recover(true)
     }
+    fn forget_clean(&self) {
+        let mut state = self.state.lock();
+        // A recovery needs what it started with, and reads everything anyway.
+        if !state.volatile && !state.recovering {
+            state
+                .entries
+                .retain(|_, entry| entry.dirty || entry.quarantined || entry.probe);
+        }
+    }
     fn observe_persistence(&self, observer: Arc<PersistenceObserver>) {
         self.state.lock().observer = Some(observer);
     }
@@ -395,7 +404,8 @@ impl KeychainStorage for ResilientSecretStorage {
                 .as_ref()
                 .map(|v| v.to_string()));
         }
-        // Nothing else writes these entries while this process runs.
+        // Nothing else writes these entries while the server runs, and its
+        // start calls `forget_clean`.
         let known = state.entries.get(&key);
         if let Some(entry) = known.filter(|e| e.baseline.is_some() && !e.quarantined && !e.probe) {
             return Ok(entry.value.as_ref().map(|v| v.to_string()));
@@ -681,6 +691,29 @@ mod tests {
         backend.data.delete("s", "bad").unwrap();
         storage.retry_persistence();
         assert!(!storage.persistence_warning());
+    }
+    #[test]
+    fn entries_written_by_another_process_are_read_after_forgetting() {
+        let backend = Backend::new();
+        let storage = ResilientSecretStorage::new(backend.clone());
+        storage.store("s", "a", "ours").unwrap();
+        backend.data.store("s", "a", "theirs").unwrap();
+        assert_eq!(storage.get("s", "a").unwrap().as_deref(), Some("ours"));
+        storage.forget_clean();
+        assert_eq!(storage.get("s", "a").unwrap().as_deref(), Some("theirs"));
+
+        // During an outage memory has the only usable copy.
+        backend.fail.store(true, Ordering::SeqCst);
+        storage.store("s", "a", "newer").unwrap();
+        storage.forget_clean();
+        assert_eq!(storage.get("s", "a").unwrap().as_deref(), Some("newer"));
+        backend.fail.store(false, Ordering::SeqCst);
+        storage.retry_persistence();
+        assert!(!storage.persistence_warning());
+        assert_eq!(
+            backend.data.get("s", "a").unwrap().as_deref(),
+            Some("newer")
+        );
     }
     #[test]
     fn retry_backoff_is_bounded_and_new_requests_do_not_retry_the_backend() {

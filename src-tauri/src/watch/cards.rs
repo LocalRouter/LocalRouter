@@ -245,6 +245,13 @@ impl State {
             self.verdicts
                 .retain(|key, _| seen.iter().any(|(seen, ..)| seen == key));
         }
+        // Only what is seen to be different is waited for.
+        for (key, verdict) in &mut self.verdicts {
+            let known = |(seen, down, _): &(String, Option<bool>, _)| seen == key && down.is_some();
+            if !seen.iter().any(known) {
+                verdict.differs = None;
+            }
+        }
         for (key, down, item) in seen {
             let verdict = self.verdicts.entry(key).or_default();
             let Some(down) = down else {

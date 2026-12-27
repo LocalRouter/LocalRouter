@@ -109,6 +109,8 @@ type Key = (String, ApprovalKind, String);
 
 struct Shown {
     card: ApprovalCard,
+    /// Without details it cannot be answered.
+    complete: bool,
     /// It only informs of something that already happened.
     notice: bool,
     until: Option<Instant>,
@@ -389,16 +391,21 @@ impl Watcher {
     ) {
         let id = server.entry.id.clone();
         let key = (id, request.kind, request.request_id.clone());
-        if self.approvals.lock().contains_key(&key) {
+        let shown = self.approvals.lock().get(&key).map(|shown| shown.complete);
+        if shown == Some(true) {
             return;
         }
         let details = match details(client, request.kind, &request.request_id).await {
             Ok(Some(details)) => details,
             // It was answered meanwhile.
-            Ok(None) => return,
+            Ok(None) => return self.forget(&key),
             Err(e) => {
-                // Better to say little than nothing.
                 warn!("No details of a request on {}: {e}", server.entry.name);
+                if shown.is_some() {
+                    return;
+                }
+                // Better to say little than nothing. They are asked for again
+                // with the next connection.
                 Value::Null
             }
         };
@@ -409,6 +416,7 @@ impl Watcher {
             key,
             Shown {
                 card: card.clone(),
+                complete: !details.is_null(),
                 notice: request.notify_only,
                 until: seconds.map(|left| Instant::now() + left),
             },

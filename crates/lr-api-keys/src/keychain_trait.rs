@@ -31,6 +31,8 @@ pub trait KeychainStorage: Send + Sync {
         Vec::new()
     }
     fn retry_persistence(&self) {}
+    /// Another process may have written the entries: read them again.
+    fn forget_clean(&self) {}
     fn observe_persistence(&self, _observer: Arc<PersistenceObserver>) {}
     fn quarantine_unreadable_with_reason(
         &self,

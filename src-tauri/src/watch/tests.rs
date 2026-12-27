@@ -312,6 +312,31 @@ async fn a_server_that_is_down_is_tried_again() {
 }
 
 #[tokio::test]
+async fn details_that_could_not_be_loaded_follow() {
+    let (fake, url) = Fake::start().await;
+    fake.set("list_pending_approvals", Ok(json!([asks("1")])));
+    fake.set("get_firewall_approval_details", Err(json!("broken")));
+    let mut phone = Phone::new();
+    phone.add("Home", &url);
+    let bare = phone.approval().await;
+    assert_eq!((bare.actions.len(), bare.seconds_left), (0, None));
+    // Failing again changes nothing.
+    fake.emit(RESYNC_EVENT, Value::Null);
+    while fake.asked("get_firewall_approval_details").len() < 2 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    fake.set("get_firewall_approval_details", Ok(tool_request("1")));
+    fake.emit(RESYNC_EVENT, Value::Null);
+    let card = phone.approval().await;
+    assert_eq!((card.actions.len(), card.seconds_left), (2, Some(100)));
+    fake.emit(RESYNC_EVENT, Value::Null);
+    fake.set("get_health_cache", Ok(health(None)));
+    fake.emit(RESYNC_EVENT, Value::Null);
+    phone.state(&format!("1 approval waiting · {FINE}")).await;
+    assert_eq!(fake.asked("get_firewall_approval_details").len(), 3);
+}
+
+#[tokio::test]
 async fn approvals_are_asked_for_and_answered() {
     let (fake, url) = Fake::start().await;
     fake.set("get_health_cache", Ok(health(None)));
@@ -695,10 +720,22 @@ fn only_what_lasts_is_a_problem() {
         keys(460, health(None)),
         (nothing.clone(), nothing.clone(), None)
     );
+    // Nothing is waited for while nothing can be known.
+    assert_eq!(keys(470, gone()).2, left(60));
+    let mut silent = gone();
+    silent["server_running"] = json!(false);
+    assert_eq!(keys(471, silent.clone()).2, left(60));
+    let both = known(&["mcp/gh", "provider/OpenAI"]);
+    assert_eq!(keys(540, silent), (known(&["gateway"]), both, None));
+    assert_eq!(keys(600, stopped()).2, None);
+    assert_eq!(keys(610, health(None)).2, left(60));
+    assert_eq!(keys(670, health(None)).2, None);
+    assert_eq!(keys(680, gone()).2, left(60));
+    assert_eq!(keys(690, health(None)).2, None);
     // A server that was removed is no problem.
-    assert_eq!(keys(500, gone()).2, left(60));
+    assert_eq!(keys(700, gone()).2, left(60));
     let without = json!({ "server_running": true });
-    assert_eq!(keys(501, without), (nothing.clone(), nothing, None));
+    assert_eq!(keys(701, without), (nothing.clone(), nothing, None));
 }
 
 #[tokio::test]

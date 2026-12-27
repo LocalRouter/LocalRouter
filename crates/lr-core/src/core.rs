@@ -53,6 +53,8 @@ impl Core {
         );
         let lock = DirLock::acquire(&dir, lock::CORE, LOCK_PATIENCE)
             .map_err(|_| StartError::AlreadyRunning(dir.display().to_string()))?;
+        // The background service may have run since this process last read them.
+        lr_api_keys::keychain_trait::redacted_secret_storage().forget_clean();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .thread_name("core")
