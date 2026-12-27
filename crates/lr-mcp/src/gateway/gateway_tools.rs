@@ -15,7 +15,7 @@ use super::session::GatewaySession;
 use super::types::*;
 
 use super::access_control::{self, FirewallCheckContext, FirewallCheckResult};
-use super::firewall::{self, FirewallApprovalAction};
+use super::firewall::{self, FirewallApprovalAction, McpItem};
 use super::gateway::McpGateway;
 
 /// Which indexing settings govern a tool response.
@@ -898,7 +898,49 @@ impl McpGateway {
             tool_name,
             server_id,
             request,
-            firewall::InterceptCategory::Mcp,
+            Some(firewall::InterceptCategory::Mcp),
+            None,
+        )
+        .await
+    }
+
+    /// Check access to a resource or prompt, asking the user where the
+    /// client's permission says so. `name` is what the popup shows.
+    pub(crate) async fn check_firewall_mcp_item(
+        &self,
+        session: &Arc<RwLock<GatewaySession>>,
+        server_id: &str,
+        name: &str,
+        item: McpItem,
+        request: &JsonRpcRequest,
+    ) -> AppResult<FirewallDecisionResult> {
+        let (result, client_id) = {
+            let session_read = session.read().await;
+            if session_read.client_id == "internal-test" {
+                return Ok(FirewallDecisionResult::Proceed);
+            }
+            let key = item.session_key(server_id);
+            let ctx = FirewallCheckContext::McpItem {
+                permissions: &session_read.mcp_permissions,
+                server_id,
+                item: &item,
+                session_approved: session_read.firewall_session_approvals.contains(&key),
+                session_denied: session_read.firewall_session_denials.contains(&key),
+            };
+            (
+                access_control::check_needs_approval(&ctx),
+                session_read.client_id.clone(),
+            )
+        };
+        self.apply_firewall_result(
+            session,
+            result,
+            &client_id,
+            name,
+            server_id,
+            request,
+            None,
+            Some(item),
         )
         .await
     }
@@ -914,13 +956,23 @@ impl McpGateway {
         tool_name: &str,
         server_or_skill_name: &str,
         request: &JsonRpcRequest,
-        intercept_category: firewall::InterceptCategory,
+        intercept_category: Option<firewall::InterceptCategory>,
+        item: Option<McpItem>,
     ) -> AppResult<FirewallDecisionResult> {
+        let what = match &item {
+            None => "Tool call",
+            Some(McpItem::Resource { .. }) => "Resource",
+            Some(McpItem::Prompt { .. }) => "Prompt",
+        };
+        // Answers for the session are kept under this
+        let approval_key = match &item {
+            None => tool_name.to_string(),
+            Some(item) => item.session_key(server_or_skill_name),
+        };
         // Monitor intercept: override Allow → Ask if intercept rule matches
         let result = if result == FirewallCheckResult::Allow
-            && self
-                .firewall_manager
-                .should_intercept(client_id, intercept_category)
+            && intercept_category
+                .is_some_and(|category| self.firewall_manager.should_intercept(client_id, category))
         {
             tracing::info!(
                 "Monitor intercept: overriding Allow → Ask for tool {} (client={})",
@@ -944,7 +996,7 @@ impl McpGateway {
                     request.id.clone().unwrap_or(Value::Null),
                     JsonRpcError::custom(
                         -32600,
-                        format!("Tool call '{}' denied by firewall policy", tool_name),
+                        format!("{what} '{tool_name}' denied by firewall policy"),
                         None,
                     ),
                 )))
@@ -986,18 +1038,34 @@ impl McpGateway {
                 );
 
                 // Request approval (blocks until user responds or timeout)
-                let response = self
-                    .firewall_manager
-                    .request_approval(
-                        client_id.to_string(),
-                        client_name,
-                        tool_name.to_string(),
-                        server_or_skill_name.to_string(),
-                        arguments_preview,
-                        None,
-                        full_arguments,
-                    )
-                    .await?;
+                let response = match item {
+                    None => {
+                        self.firewall_manager
+                            .request_approval(
+                                client_id.to_string(),
+                                client_name,
+                                tool_name.to_string(),
+                                server_or_skill_name.to_string(),
+                                arguments_preview,
+                                None,
+                                full_arguments,
+                            )
+                            .await?
+                    }
+                    Some(item) => {
+                        self.firewall_manager
+                            .request_mcp_item_approval(
+                                client_id.to_string(),
+                                client_name,
+                                tool_name.to_string(),
+                                server_or_skill_name.to_string(),
+                                item,
+                                arguments_preview,
+                                full_arguments,
+                            )
+                            .await?
+                    }
+                };
 
                 let edited_arguments = response.edited_arguments;
 
@@ -1023,7 +1091,7 @@ impl McpGateway {
                         let mut session_write = session.write().await;
                         session_write
                             .firewall_session_approvals
-                            .insert(tool_name.to_string());
+                            .insert(approval_key);
                         if edited_arguments.is_some() {
                             Ok(FirewallDecisionResult::ProceedWithEdits { edited_arguments })
                         } else {
@@ -1056,7 +1124,7 @@ impl McpGateway {
                             request.id.clone().unwrap_or(Value::Null),
                             JsonRpcError::custom(
                                 -32600,
-                                format!("Tool call '{}' denied by user", tool_name),
+                                format!("{what} '{tool_name}' denied by user"),
                                 None,
                             ),
                         )))
@@ -1068,14 +1136,12 @@ impl McpGateway {
                             client_id
                         );
                         let mut session_write = session.write().await;
-                        session_write
-                            .firewall_session_denials
-                            .insert(tool_name.to_string());
+                        session_write.firewall_session_denials.insert(approval_key);
                         Ok(FirewallDecisionResult::Blocked(JsonRpcResponse::error(
                             request.id.clone().unwrap_or(Value::Null),
                             JsonRpcError::custom(
                                 -32600,
-                                format!("Tool call '{}' denied by user", tool_name),
+                                format!("{what} '{tool_name}' denied by user"),
                                 None,
                             ),
                         )))
@@ -1096,7 +1162,7 @@ impl McpGateway {
                             request.id.clone().unwrap_or(Value::Null),
                             JsonRpcError::custom(
                                 -32600,
-                                format!("Tool call '{}' denied by user", tool_name),
+                                format!("{what} '{tool_name}' denied by user"),
                                 None,
                             ),
                         )))
@@ -1255,7 +1321,8 @@ impl McpGateway {
                         tool_name,
                         vs.id(),
                         &request,
-                        vs_intercept_category,
+                        Some(vs_intercept_category),
+                        None,
                     ),
                 )
                 .await;

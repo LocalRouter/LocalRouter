@@ -13,6 +13,7 @@ use localrouter::config::{
     AppConfig, ConfigManager, McpServerConfig, McpTransportConfig, McpTransportType,
 };
 use localrouter::mcp::gateway::context_mode::ContextModeVirtualServer;
+use localrouter::mcp::gateway::firewall::{FirewallApprovalAction, McpItem};
 use localrouter::mcp::gateway::{GatewayConfig, McpGateway};
 use localrouter::mcp::protocol::{JsonRpcRequest, JsonRpcResponse};
 use localrouter::mcp::McpServerManager;
@@ -3744,11 +3745,7 @@ async fn a_request_in_progress_keeps_its_session_alive() {
         .clone();
     gateway
         .firewall_manager
-        .submit_response(
-            &popup,
-            localrouter::mcp::gateway::firewall::FirewallApprovalAction::AllowOnce,
-            None,
-        )
+        .submit_response(&popup, FirewallApprovalAction::AllowOnce, None)
         .unwrap();
     let answer = call.await.unwrap().unwrap();
     assert!(answer.error.is_none(), "{:?}", answer.error);
@@ -4250,4 +4247,143 @@ async fn listen_streams_subscribe_their_resources_at_the_server() {
         .subscribe_for_listen("hidden", vec!["db://doc".to_string()], None)
         .await;
     assert!(hidden.uris().is_empty(), "the client may not read it");
+}
+
+/// A server set to Ask is asked about when its resources are read and its
+/// prompts used, as when its tools are called.
+#[tokio::test]
+async fn resources_and_prompts_ask_where_the_server_is_set_to_ask() {
+    let server = MockServer::start().await;
+    mock(
+        &server,
+        "initialize",
+        Some(json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {"resources": {}, "prompts": {}},
+            "serverInfo": {"name": "docs", "version": "1"}
+        })),
+    )
+    .await;
+    mock(
+        &server,
+        "resources/list",
+        Some(json!({"resources": [{"name": "doc", "uri": "db://doc"}]})),
+    )
+    .await;
+    mock(
+        &server,
+        "resources/templates/list",
+        Some(json!({"resourceTemplates": []})),
+    )
+    .await;
+    mock(
+        &server,
+        "resources/read",
+        Some(json!({"contents": [{"uri": "db://doc", "text": "secret plan"}]})),
+    )
+    .await;
+    mock(
+        &server,
+        "prompts/list",
+        Some(json!({"prompts": [{"name": "review", "arguments": [{"name": "topic"}]}]})),
+    )
+    .await;
+    mock(&server, "prompts/get", Some(json!({"messages": []}))).await;
+    let manager = Arc::new(McpServerManager::new_for_test());
+    manager.add_config(http_server("docs", "Docs", server.uri(), true));
+    let gateway = Arc::new(McpGateway::new(
+        manager,
+        GatewayConfig::default(),
+        test_router(),
+    ));
+    let ask = McpPermissions {
+        global: PermissionState::Ask,
+        ..Default::default()
+    };
+    initialize(&gateway, "asks", &["docs"], &ask, None).await;
+
+    let start = |method: &'static str, params: Value| {
+        let (gateway, ask) = (gateway.clone(), ask.clone());
+        tokio::spawn(async move {
+            send(
+                &gateway,
+                "asks",
+                &["docs"],
+                &ask,
+                None,
+                method,
+                Some(params),
+            )
+            .await
+        })
+    };
+    let answer = |action, edited| {
+        let gateway = gateway.clone();
+        async move {
+            wait_until("the approval popup", || {
+                !gateway.firewall_manager.list_pending().is_empty()
+            })
+            .await;
+            let asked = gateway.firewall_manager.list_pending().remove(0);
+            gateway
+                .firewall_manager
+                .submit_response(&asked.request_id, action, edited)
+                .unwrap();
+            asked
+        }
+    };
+    let read = || start("resources/read", json!({"uri": "db://doc"}));
+
+    let denied = read();
+    let asked = answer(FirewallApprovalAction::Deny, None).await;
+    assert_eq!(asked.tool_name, "db://doc");
+    assert_eq!(asked.server_name, "docs");
+    assert_eq!(
+        asked.mcp_item,
+        Some(McpItem::Resource {
+            uri: "db://doc".to_string()
+        })
+    );
+    assert!(denied.await.unwrap().error.is_some());
+    assert_eq!(method_count(&server, "resources/read").await, 0);
+
+    let allowed = read();
+    answer(FirewallApprovalAction::AllowSession, None).await;
+    assert!(allowed.await.unwrap().error.is_none());
+    // The answer holds for the session
+    assert!(read().await.unwrap().error.is_none());
+    assert_eq!(method_count(&server, "resources/read").await, 2);
+
+    let prompt = start(
+        "prompts/get",
+        json!({"name": "docs__review", "arguments": {"topic": "a"}}),
+    );
+    let asked = answer(
+        FirewallApprovalAction::AllowOnce,
+        Some(json!({"topic": "b"})),
+    )
+    .await;
+    assert_eq!(
+        asked.mcp_item,
+        Some(McpItem::Prompt {
+            name: "review".to_string()
+        })
+    );
+    assert!(prompt.await.unwrap().error.is_none());
+    let sent = requests_for(&server, "prompts/get").await;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["params"]["arguments"]["topic"], "b");
+
+    let allow = allow_all();
+    let free = send(
+        &gateway,
+        "asks",
+        &["docs"],
+        &allow,
+        None,
+        "prompts/get",
+        Some(json!({"name": "docs__review"})),
+    )
+    .await;
+    assert!(free.error.is_none());
 }

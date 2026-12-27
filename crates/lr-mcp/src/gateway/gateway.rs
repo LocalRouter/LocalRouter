@@ -4685,6 +4685,13 @@ impl McpGateway {
         for id in removed {
             self.forwarded_requests
                 .cancel_server(&state.session_key, &id);
+            let of_server = |name: &String| {
+                [format!("resource:{id}:"), format!("prompt:{id}:")]
+                    .iter()
+                    .any(|start| name.starts_with(start))
+            };
+            state.firewall_session_approvals.retain(|n| !of_server(n));
+            state.firewall_session_denials.retain(|n| !of_server(n));
             if let Some(config) = self.server_manager.get_config(&id) {
                 let slug = slugify(&config.name);
                 let named = format!("{slug}__");

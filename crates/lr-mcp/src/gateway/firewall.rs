@@ -16,6 +16,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::protocol::JsonRpcNotification;
+use lr_config::{McpPermissions, PermissionState};
 use lr_types::{AppError, AppResult};
 
 /// User's response to a firewall approval request
@@ -195,6 +196,49 @@ pub struct PushEventApprovalDetails {
     pub pending_of_type: usize,
 }
 
+/// The resource or prompt an approval is about, where it is not a tool.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum McpItem {
+    Resource {
+        uri: String,
+    },
+    Prompt {
+        /// The server's own name for it.
+        name: String,
+    },
+}
+
+impl McpItem {
+    pub fn permission(&self, permissions: &McpPermissions, server_id: &str) -> PermissionState {
+        match self {
+            Self::Resource { uri } => permissions.resolve_resource(server_id, uri),
+            Self::Prompt { name } => permissions.resolve_prompt(server_id, name),
+        }
+    }
+
+    pub fn set_permission(
+        &self,
+        permissions: &mut McpPermissions,
+        server_id: &str,
+        state: PermissionState,
+    ) {
+        let (overrides, name) = match self {
+            Self::Resource { uri } => (&mut permissions.resources, uri),
+            Self::Prompt { name } => (&mut permissions.prompts, name),
+        };
+        overrides.insert(format!("{server_id}__{name}"), state);
+    }
+
+    /// What answers for the session are kept under, among those for tools.
+    pub(crate) fn session_key(&self, server_id: &str) -> String {
+        match self {
+            Self::Resource { uri } => format!("resource:{server_id}:{uri}"),
+            Self::Prompt { name } => format!("prompt:{server_id}:{name}"),
+        }
+    }
+}
+
 /// Pending firewall approval session
 #[derive(Debug)]
 pub struct FirewallApprovalSession {
@@ -265,6 +309,9 @@ pub struct FirewallApprovalSession {
     /// Read-only preview of a request too large to edit (model approvals of
     /// streamed proxy requests).
     pub request_preview: Option<RequestPreview>,
+
+    /// Set if this is about a resource or prompt instead of a tool
+    pub mcp_item: Option<McpItem>,
 }
 
 impl FirewallApprovalSession {
@@ -325,6 +372,9 @@ pub struct PendingApprovalInfo {
     /// Read-only preview of a request too large to edit
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_preview: Option<RequestPreview>,
+    /// Set if this is about a resource or prompt instead of a tool
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_item: Option<McpItem>,
 }
 
 /// Category of requests to intercept from the monitor page
@@ -522,6 +572,39 @@ impl FirewallManager {
         .await
     }
 
+    /// Request user approval for reading a resource or getting a prompt.
+    pub async fn request_mcp_item_approval(
+        &self,
+        client_id: String,
+        client_name: String,
+        name: String,
+        server_id: String,
+        item: McpItem,
+        arguments_preview: String,
+        full_arguments: Option<serde_json::Value>,
+    ) -> AppResult<FirewallApprovalResponse> {
+        self.request_approval_session(
+            client_id,
+            client_name,
+            name,
+            server_id,
+            arguments_preview,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            full_arguments,
+            None,
+            None,
+            None,
+            Some(item),
+        )
+        .await
+    }
+
     /// Ask the user about one Push Relay item: a held event (edit mode edits
     /// its `data`) or a new webhook callback URL. Waits for the answer, or
     /// denies after `timeout_secs`. Dropping the future withdraws the popup.
@@ -566,6 +649,7 @@ impl FirewallManager {
             is_push_event_request: true,
             push_event_details: Some(details.clone()),
             request_preview: None,
+            mcp_item: None,
         };
         self.pending.insert(request_id.clone(), session);
         let _pending_guard = PendingRequestGuard {
@@ -828,6 +912,7 @@ impl FirewallManager {
             is_push_event_request: false,
             push_event_details: None,
             request_preview: None,
+            mcp_item: None,
         };
         self.pending.insert(request_id.clone(), session);
 
@@ -893,6 +978,7 @@ impl FirewallManager {
                 None,
                 None,
                 Some(preview),
+                None,
             )
             .await?;
         response.edited_arguments = None;
@@ -936,6 +1022,7 @@ impl FirewallManager {
             guardrail_details,
             secret_scan_details,
             None,
+            None,
         )
         .await
     }
@@ -959,6 +1046,7 @@ impl FirewallManager {
         guardrail_details: Option<GuardrailApprovalDetails>,
         secret_scan_details: Option<SecretScanApprovalDetails>,
         request_preview: Option<RequestPreview>,
+        mcp_item: Option<McpItem>,
     ) -> AppResult<FirewallApprovalResponse> {
         let request_id = Uuid::new_v4().to_string();
         // Use the manager's default timeout (typically 24h) as fallback
@@ -1001,6 +1089,7 @@ impl FirewallManager {
             is_push_event_request: false,
             push_event_details: None,
             request_preview,
+            mcp_item,
         };
 
         // Store session
@@ -1176,6 +1265,7 @@ impl FirewallManager {
                     is_push_event_request: session.is_push_event_request,
                     push_event_details: session.push_event_details.clone(),
                     request_preview: session.request_preview.clone(),
+                    mcp_item: session.mcp_item.clone(),
                 }
             })
             .collect()
@@ -1713,6 +1803,7 @@ mod tests {
             is_push_event_request: false,
             push_event_details: None,
             request_preview: None,
+            mcp_item: None,
         };
         assert!(session.is_expired());
     }
@@ -1742,6 +1833,7 @@ mod tests {
             is_push_event_request: false,
             push_event_details: None,
             request_preview: None,
+            mcp_item: None,
         };
         assert!(!session.is_expired());
     }

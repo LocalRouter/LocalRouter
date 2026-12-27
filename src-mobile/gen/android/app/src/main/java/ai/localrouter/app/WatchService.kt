@@ -566,7 +566,9 @@ private class Look(val icon: Int, val color: Long)
 /** As the dialogs of the app look: `FirewallApprovalCard.tsx` and the views of the last two. */
 private fun lookOf(topic: String?): Look =
   when (topic) {
-    "tool" -> Look(R.drawable.ic_mcp, 0xFF3B82F6)
+    "tool",
+    "resource",
+    "prompt" -> Look(R.drawable.ic_mcp, 0xFF3B82F6)
     "marketplace" -> Look(R.drawable.ic_store, 0xFFEC4899)
     "skill" -> Look(R.drawable.ic_skills, 0xFFA855F7)
     "model" -> Look(R.drawable.ic_providers, 0xFFF59E0B)

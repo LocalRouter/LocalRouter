@@ -1097,12 +1097,12 @@ pub async fn mcp_gateway_handler(
         let join_handle = tokio::spawn(async move {
             // Overall timeout: must complete before the MCP SDK's client-side timeout (60s).
             // initialize gets room for its 15s server start budget plus the
-            // handshake broadcast. tools/call is bounded by per-server
-            // timeouts and may legitimately wait on a firewall approval
-            // popup, so it is not cut off here.
+            // handshake broadcast. Calls, reads and prompts are bounded by
+            // per-server timeouts and may legitimately wait on a firewall
+            // approval popup, so they are not cut off here.
             let gateway_timeout = tokio::time::Duration::from_secs(match request_method.as_str() {
                 "initialize" => 45,
-                "tools/call" | "events/stream" => 24 * 60 * 60,
+                "tools/call" | "resources/read" | "prompts/get" | "events/stream" => 24 * 60 * 60,
                 _ => 15,
             });
             let result = tokio::time::timeout(

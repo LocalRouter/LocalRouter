@@ -3072,6 +3072,7 @@ pub async fn debug_trigger_firewall_popup(
             is_push_event_request: debug_session.push_event_details.is_some(),
             push_event_details: debug_session.push_event_details,
             request_preview: None,
+            mcp_item: None,
         };
 
         firewall_manager.insert_pending(request_id.clone(), session);

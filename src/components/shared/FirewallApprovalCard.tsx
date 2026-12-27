@@ -23,11 +23,11 @@ import { APPROVAL_TYPES } from "@/constants/approval-types"
 import { FEATURES } from "@/constants/features"
 import { isValidHttpUrl } from "@/utils/url"
 import { categoryActionLabel } from "@/components/permissions/CategoryActionButton"
-import type { DecodedSecretJwt, SafetyVerdict, CategoryActionRequired, SecretFindingSummary, PushEventApprovalDetails, RequestPreview } from "@/types/tauri-commands"
+import type { DecodedSecretJwt, SafetyVerdict, CategoryActionRequired, SecretFindingSummary, PushEventApprovalDetails, RequestPreview, McpItem } from "@/types/tauri-commands"
 
 export type ApprovalAction = "deny" | "deny_session" | "deny_always" | "block_categories" | "allow_once" | "redact_once" | "replace_secrets" | "allow_session" | "allow_1_minute" | "allow_1_hour" | "allow_permanent" | "allow_categories" | "deny_1_hour" | "disable_client"
 
-export type RequestType = "marketplace" | "skill" | "model" | "tool" | "guardrail" | "free_tier_fallback" | "auto_router" | "secret_scan" | "push_event"
+export type RequestType = "marketplace" | "skill" | "model" | "tool" | McpItem["kind"] | "guardrail" | "free_tier_fallback" | "auto_router" | "secret_scan" | "push_event"
 
 /** Determine request type from server/tool names */
 export function getRequestType(details: {
@@ -39,6 +39,7 @@ export function getRequestType(details: {
   is_auto_router_request?: boolean
   is_secret_scan_request?: boolean
   is_push_event_request?: boolean
+  mcp_item?: McpItem | null
 }): RequestType {
   if (details.is_push_event_request) {
     return "push_event"
@@ -54,6 +55,9 @@ export function getRequestType(details: {
   }
   if (details.is_guardrail_request) {
     return "guardrail"
+  }
+  if (details.mcp_item) {
+    return details.mcp_item.kind
   }
   if (
     details.server_name.toLowerCase().includes("marketplace") ||
@@ -99,6 +103,8 @@ const TYPE_ICONS: Record<RequestType, ReactNode> = {
   secret_scan: <FEATURES.secretScanning.icon className={`h-5 w-5 ${FEATURES.secretScanning.color}`} />,
   push_event: <FEATURES.pushRelay.icon className={`h-5 w-5 ${FEATURES.pushRelay.color}`} />,
   tool: <McpIcon className="h-5 w-5 text-blue-500" />,
+  resource: <McpIcon className="h-5 w-5 text-blue-500" />,
+  prompt: <McpIcon className="h-5 w-5 text-blue-500" />,
 }
 
 /** Get header icon, title, and description for a request type */
@@ -142,6 +148,8 @@ export interface FirewallApprovalCardProps {
   argumentsPreview?: string
   /** Decisions apply to the current request only. */
   oneShotOnly?: boolean
+  /** The resource or prompt this is about, where it is not a tool. */
+  mcpItem?: McpItem | null
   isModelRequest?: boolean
   isGuardrailRequest?: boolean
   isFreeTierFallback?: boolean
@@ -219,6 +227,7 @@ export function FirewallApprovalCard({
   serverName,
   argumentsPreview,
   oneShotOnly,
+  mcpItem,
   isModelRequest,
   isGuardrailRequest,
   isFreeTierFallback,
@@ -271,6 +280,7 @@ export function FirewallApprovalCard({
       serverName={serverName}
       argumentsPreview={argumentsPreview}
       oneShotOnly={oneShotOnly}
+      mcpItem={mcpItem}
       isModelRequest={isModelRequest}
       isGuardrailRequest={isGuardrailRequest}
       isFreeTierFallback={isFreeTierFallback}
@@ -508,6 +518,7 @@ function StandardApprovalCard({
   serverName,
   argumentsPreview,
   oneShotOnly,
+  mcpItem,
   isModelRequest,
   isGuardrailRequest,
   isFreeTierFallback,
@@ -599,11 +610,12 @@ function StandardApprovalCard({
     is_free_tier_fallback: isFreeTierFallback,
     is_auto_router_request: isAutoRouterRequest,
     is_secret_scan_request: isSecretScanRequest,
+    mcp_item: mcpItem,
   })
   const parsedArgs = parseArguments(argumentsPreview || "")
   // One-shot approvals, and requests shown as a read-only preview (too large to edit here),
   // cannot be modified.
-  const canEdit = !oneShotOnly && !requestPreview && requestType !== "marketplace" && requestType !== "guardrail" && requestType !== "free_tier_fallback" && requestType !== "secret_scan"
+  const canEdit = !oneShotOnly && !requestPreview && requestType !== "marketplace" && requestType !== "resource" && requestType !== "guardrail" && requestType !== "free_tier_fallback" && requestType !== "secret_scan"
   const disabled = !onAction || submitting || savingPolicy
 
   return (
@@ -703,8 +715,8 @@ function StandardApprovalCard({
             </>
           ) : (
             <>
-              <span className="text-muted-foreground">Tool:</span>
-              <code className="font-mono bg-muted px-1 py-0.5 rounded truncate">
+              <span className="text-muted-foreground">{requestType === "resource" ? "Resource:" : requestType === "prompt" ? "Prompt:" : "Tool:"}</span>
+              <code className="font-mono bg-muted px-1 py-0.5 rounded truncate" title={toolName}>
                 {toolName}
               </code>
               <span className="text-muted-foreground">Server:</span>

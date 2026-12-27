@@ -13,7 +13,7 @@ import {
   type ApprovalAction,
   type MarketplaceListingInfo,
 } from "@/components/shared/FirewallApprovalCard"
-import type { DecodedSecretJwt, DecodeSecretScanJwtParams, ModelInfo, ClientInfo, ModelPermissions, SafetyVerdict, CategoryActionRequired, McpServerListing, SkillListing, SecretFindingSummary, RedactSecretPermanentlyParams, PushEventApprovalDetails, RequestPreview, PendingPushApproval, ListPendingPushApprovalsParams, SubmitPushApprovalParams } from "@/types/tauri-commands"
+import type { DecodedSecretJwt, DecodeSecretScanJwtParams, ModelInfo, ClientInfo, ModelPermissions, SafetyVerdict, CategoryActionRequired, McpServerListing, SkillListing, SecretFindingSummary, RedactSecretPermanentlyParams, PushEventApprovalDetails, RequestPreview, PendingPushApproval, ListPendingPushApprovalsParams, SubmitPushApprovalParams, McpItem } from "@/types/tauri-commands"
 
 interface ApprovalDetails {
   request_id: string
@@ -47,6 +47,7 @@ interface ApprovalDetails {
   is_push_event_request?: boolean
   push_event_details?: PushEventApprovalDetails | null
   request_preview?: RequestPreview | null
+  mcp_item?: McpItem | null
 }
 
 /** Window size for a Push Relay popup: room for the payload view. */
@@ -178,7 +179,8 @@ export function FirewallApproval() {
         // Detect marketplace install by checking tool_name for "marketplace" + "install" (case-insensitive)
         // to support both old (marketplace__install_*) and new (MarketplaceInstall) naming
         const toolLower = result.tool_name.toLowerCase()
-        if (toolLower.includes("marketplace") && toolLower.includes("install")) {
+        const isInstall = !result.mcp_item && toolLower.includes("marketplace") && toolLower.includes("install")
+        if (isInstall) {
           try {
             const args = JSON.parse(result.arguments_preview || "{}")
             const name = args.name as string | undefined
@@ -236,7 +238,7 @@ export function FirewallApproval() {
         if (push) {
           await approvalWindow.setSize(pushPopupSize(push))
           await approvalWindow.center()
-        } else if (toolLower.includes("marketplace") && toolLower.includes("install")) {
+        } else if (isInstall) {
           await approvalWindow.setSize(new LogicalSize(440, 380))
           await approvalWindow.center()
         } else if (result.is_free_tier_fallback) {
@@ -735,6 +737,7 @@ export function FirewallApproval() {
     is_auto_router_request: details.is_auto_router_request,
     is_secret_scan_request: details.is_secret_scan_request,
     is_push_event_request: details.is_push_event_request,
+    mcp_item: details.mcp_item,
   })
   const isModelLike = requestType === "model" || requestType === "auto_router"
 
@@ -1048,6 +1051,7 @@ export function FirewallApproval() {
           serverName={localrouterApproval ? LOCALROUTER_MCP_NAME : details.server_name}
           oneShotOnly={localrouterApproval}
           argumentsPreview={details.arguments_preview}
+          mcpItem={details.mcp_item}
           isModelRequest={details.is_model_request}
           isGuardrailRequest={details.is_guardrail_request}
           isFreeTierFallback={details.is_free_tier_fallback}
@@ -1117,7 +1121,7 @@ export function FirewallApproval() {
               </>
             ) : (
               <>
-                <span className="text-muted-foreground">{requestType === "skill" ? "Skill" : "Tool"}:</span>
+                <span className="text-muted-foreground">{requestType === "skill" ? "Skill" : requestType === "prompt" ? "Prompt" : "Tool"}:</span>
                 <code className="font-mono bg-muted px-1 py-0.5 rounded truncate">{details.tool_name}</code>
               </>
             )}

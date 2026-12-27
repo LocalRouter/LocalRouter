@@ -12,7 +12,11 @@ use super::router::{broadcast_request, separate_results};
 use super::session::GatewaySession;
 use super::types::*;
 
+use super::firewall::McpItem;
 use super::gateway::McpGateway;
+use super::gateway_tools::{
+    is_cancelled, request_cancelled, unless_cancelled, FirewallDecisionResult,
+};
 
 impl McpGateway {
     /// Handle resources/list request
@@ -271,6 +275,7 @@ impl McpGateway {
         session: Arc<RwLock<GatewaySession>>,
         request: JsonRpcRequest,
     ) -> AppResult<JsonRpcResponse> {
+        let cancellation = self.track_request(&session, request.id.as_ref()).await;
         // Missing-resource error code differs per revision:
         // -32002 (legacy) vs -32602 (2026-07-28, JSON-RPC Invalid Params)
         let not_found_code = session
@@ -378,6 +383,34 @@ impl McpGateway {
             }
         }
 
+        let item = McpItem::Resource {
+            uri: uri.clone().unwrap_or_else(|| original_name.clone()),
+        };
+        let shown = uri.as_deref().or(resource_name).unwrap_or_default();
+        let decision = unless_cancelled(
+            &cancellation,
+            self.check_firewall_mcp_item(&session, &server_id, shown, item, &request),
+        )
+        .await;
+        match decision {
+            None => return Ok(request_cancelled(request.id)),
+            Some(Err(e)) => return Err(e),
+            Some(Ok(FirewallDecisionResult::Blocked(response))) => return Ok(response),
+            // There is nothing to edit in it
+            Some(Ok(_)) => {}
+        }
+
+        // A client cancellation reaches the server from here on
+        let pending_guard = super::session::PendingCallGuard::track(
+            &session,
+            transformed_request.id.as_ref(),
+            &server_id,
+        )
+        .await;
+        if is_cancelled(&cancellation) {
+            return Ok(request_cancelled(transformed_request.id));
+        }
+
         // Emit pending monitor event for resource read
         let (mon_client_id, mon_client_name, mon_session_id) = {
             let s = session.read().await;
@@ -420,13 +453,6 @@ impl McpGateway {
 
         let start = std::time::Instant::now();
 
-        // Route to server; a client cancellation reaches it meanwhile
-        let pending_guard = super::session::PendingCallGuard::track(
-            &session,
-            transformed_request.id.as_ref(),
-            &server_id,
-        )
-        .await;
         let result = transports
             .send_request(&server_id, transformed_request)
             .await;

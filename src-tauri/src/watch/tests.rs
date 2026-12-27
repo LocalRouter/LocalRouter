@@ -584,6 +584,14 @@ fn every_kind_of_request_says_what_it_is_about() {
             json!({ "tool_name": "MarketplaceInstall" }),
             "Marketplace Installation: MarketplaceInstall",
         ),
+        (
+            json!({ "tool_name": "file:///skill", "mcp_item": { "kind": "resource" } }),
+            "Resource Approval: file:///skill",
+        ),
+        (
+            json!({ "tool_name": "gh__marketplace", "mcp_item": { "kind": "prompt" } }),
+            "Prompt Approval: gh__marketplace",
+        ),
     ] {
         let card = firewall(details);
         assert_eq!(card.title, title);

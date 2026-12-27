@@ -7,6 +7,8 @@ use lr_config::{
     FreeTierFallback, McpPermissions, ModelPermissions, PermissionState, SkillsPermissions,
 };
 
+use super::firewall::McpItem;
+
 /// Access decision resolved from PermissionState
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccessDecision {
@@ -105,6 +107,13 @@ pub enum FirewallCheckContext<'a> {
         session_approved: bool,
         session_denied: bool,
     },
+    McpItem {
+        permissions: &'a McpPermissions,
+        server_id: &'a str,
+        item: &'a McpItem,
+        session_approved: bool,
+        session_denied: bool,
+    },
     SkillTool {
         permissions: &'a SkillsPermissions,
         /// Configured source path the skill was loaded from
@@ -164,6 +173,19 @@ pub fn check_needs_approval(ctx: &FirewallCheckContext) -> FirewallCheckResult {
                 }
             }
         }
+        FirewallCheckContext::McpItem {
+            permissions,
+            server_id,
+            item,
+            session_approved,
+            session_denied,
+        } => match item.permission(permissions, server_id) {
+            PermissionState::Allow => FirewallCheckResult::Allow,
+            PermissionState::Off => FirewallCheckResult::Deny,
+            PermissionState::Ask if *session_denied => FirewallCheckResult::Deny,
+            PermissionState::Ask if *session_approved => FirewallCheckResult::Allow,
+            PermissionState::Ask => FirewallCheckResult::Ask,
+        },
         FirewallCheckContext::SkillTool {
             permissions,
             skill_source,

@@ -633,6 +633,10 @@ fn firewall(request: &ApprovalRequest, details: &Value, state: &State) -> About 
         "free_tier_fallback"
     } else if is("is_guardrail_request") {
         "guardrail"
+    } else if details["mcp_item"]["kind"] == "resource" {
+        "resource"
+    } else if details["mcp_item"]["kind"] == "prompt" {
+        "prompt"
     } else if has(server, "marketplace") || has(tool, "marketplace") {
         "marketplace"
     } else if tool.starts_with("skill_") || tool.starts_with("Skill") || has(server, "skill") {
