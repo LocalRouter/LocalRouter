@@ -1671,6 +1671,65 @@ async fn mixed_tool_calls_surface_only_the_client_owned_call() {
     }
 }
 
+/// A custom tool of an MCP-via-LLM client is called as a custom tool, and its
+/// free-form input goes back to the model unchanged when the turn resumes.
+#[tokio::test]
+async fn a_custom_tool_call_on_an_mcp_via_llm_client_round_trips() {
+    const PATCH: &str = "*** Begin Patch";
+    let custom = json!({"type": "custom", "name": "apply_patch"});
+    for stream in [false, true] {
+        let h = harness(
+            true,
+            vec![
+                calls(&[
+                    ("call-1", MCP_TOOL, r#"{"path":"/tmp/a"}"#),
+                    ("call-p", "apply_patch", PATCH),
+                ]),
+                text("Patched"),
+            ],
+            |_| {},
+        )
+        .await;
+        h.provider
+            .speaks_responses
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let first = h
+            .turn(
+                json!({"model": MODEL, "input": "Patch it", "tools": [custom]}),
+                stream,
+            )
+            .await;
+        let item = &first["output"][0];
+        assert_eq!(item["type"], "custom_tool_call", "stream={stream}: {first}");
+        assert_eq!(item["call_id"], "call-p", "stream={stream}");
+        assert_eq!(item["input"], PATCH, "stream={stream}");
+
+        h.turn(
+            json!({
+                "model": MODEL,
+                "previous_response_id": response_id_of(&first),
+                "input": [{"type": "custom_tool_call_output", "call_id": "call-p", "output": "Done"}],
+                "tools": [custom],
+            }),
+            stream,
+        )
+        .await;
+        let requests = h.requests();
+        let sent = lr_providers::openai_responses::translate_completion_request(
+            requests.last().unwrap(),
+            false,
+        );
+        let sent = serde_json::to_value(sent.input).unwrap();
+        let replayed = sent
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "custom_tool_call")
+            .unwrap_or_else(|| panic!("stream={stream}: {sent}"));
+        assert_eq!(replayed["input"], PATCH, "stream={stream}");
+    }
+}
+
 // ── Follow-ups: instructions, branching, message items, input items ───────
 
 fn response_id_of(response: &Value) -> String {

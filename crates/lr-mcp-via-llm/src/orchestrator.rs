@@ -17,7 +17,7 @@ use lr_config::{Client, McpViaLlmConfig};
 use lr_mcp::protocol::Root;
 use lr_mcp::McpGateway;
 use lr_providers::{
-    ChatMessage, ChatMessageContent, CompletionRequest, CompletionResponse, ToolCall,
+    ChatMessage, ChatMessageContent, CompletionRequest, CompletionResponse, Tool, ToolCall,
 };
 use lr_router::Router;
 
@@ -215,10 +215,19 @@ pub enum OrchestratorResult {
 
 /// Sanitize malformed tool call arguments to prevent provider errors on subsequent iterations.
 /// Replaces invalid JSON arguments with `"{}"` so the conversation remains valid when re-sent.
-pub(crate) fn sanitize_tool_call_arguments(message: &mut ChatMessage) {
+/// The input of a tool that `tools` declares as `custom` is free-form text and stays as it is.
+pub(crate) fn sanitize_tool_call_arguments(message: &mut ChatMessage, tools: Option<&[Tool]>) {
+    let is_custom = |name: &str| {
+        tools
+            .into_iter()
+            .flatten()
+            .any(|tool| tool.tool_type == "custom" && tool.function.name == name)
+    };
     if let Some(ref mut tool_calls) = message.tool_calls {
         for tc in tool_calls.iter_mut() {
-            if serde_json::from_str::<Value>(&tc.function.arguments).is_err() {
+            if !is_custom(&tc.function.name)
+                && serde_json::from_str::<Value>(&tc.function.arguments).is_err()
+            {
                 tc.function.arguments = "{}".to_string();
             }
         }
@@ -639,7 +648,7 @@ async fn run_agentic_loop_inner(
                     // the loop so the LLM can retry.
                     if mcp_calls.is_empty() && client_calls.is_empty() {
                         let mut assistant_msg = choice.message.clone();
-                        sanitize_tool_call_arguments(&mut assistant_msg);
+                        sanitize_tool_call_arguments(&mut assistant_msg, request.tools.as_deref());
                         record_preceding_message(&mut preceding_messages, &assistant_msg);
                         request.messages.push(assistant_msg);
 
@@ -688,7 +697,10 @@ async fn run_agentic_loop_inner(
                     // Capture the full assistant message and client tool call IDs
                     // before we move `response`
                     let mut full_assistant_message = choice.message.clone();
-                    sanitize_tool_call_arguments(&mut full_assistant_message);
+                    sanitize_tool_call_arguments(
+                        &mut full_assistant_message,
+                        request.tools.as_deref(),
+                    );
                     let client_tool_call_ids: Vec<String> =
                         client_calls.iter().map(|tc| tc.id.clone()).collect();
                     let client_tools_owned: Vec<ToolCall> =
@@ -852,7 +864,7 @@ async fn run_agentic_loop_inner(
                 // Add the assistant message with tool calls to the conversation
                 // (sanitize malformed arguments to prevent provider errors on next iteration)
                 let mut assistant_msg = choice.message.clone();
-                sanitize_tool_call_arguments(&mut assistant_msg);
+                sanitize_tool_call_arguments(&mut assistant_msg, request.tools.as_deref());
                 record_preceding_message(&mut preceding_messages, &assistant_msg);
                 request.messages.push(assistant_msg);
 

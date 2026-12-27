@@ -557,7 +557,12 @@ pub async fn create_response(
     // encrypted content carry-over, and built-in tool results reach
     // the client intact. Falls back to the translator for every other
     // provider.
-    let mut response_object = select_wire_body(&completion, &response_id, created_at);
+    let mut response_object = select_wire_body(
+        &completion,
+        &response_id,
+        created_at,
+        merged_tools.as_deref(),
+    );
     prepend_messages(&mut response_object, &response_id, &preceding_messages);
     let wire_body = serde_json::to_value(&response_object).unwrap_or(Value::Null);
     let finish_reason = completion
@@ -1447,7 +1452,8 @@ fn build_stream_response(
     } = ctx;
 
     // Produce SSE `Event`s as the chat-completions stream flows in.
-    let mut emitter = ResponsesEmitter::new(response_id.clone(), model.clone(), created_at);
+    let mut emitter = ResponsesEmitter::new(response_id.clone(), model.clone(), created_at)
+        .with_tools(merged_tools.as_deref());
     let mut finish_reason: Option<String> = None;
     let mut assistant_text = String::new();
     let mut assistant_reasoning = String::new();
@@ -1956,6 +1962,7 @@ fn select_wire_body(
     completion: &lr_providers::CompletionResponse,
     response_id: &str,
     created_at: i64,
+    tools: Option<&[Tool]>,
 ) -> Value {
     let native_raw = completion
         .extensions
@@ -1970,8 +1977,9 @@ fn select_wire_body(
             }
             v
         });
-    let mut body = native_raw
-        .unwrap_or_else(|| completion_to_response_object(completion, response_id, created_at));
+    let mut body = native_raw.unwrap_or_else(|| {
+        completion_to_response_object(completion, response_id, created_at, tools)
+    });
     if body.is_object() {
         for key in [
             lr_providers::gateway::EXTENSION,
@@ -2193,7 +2201,7 @@ mod tests {
         });
         let completion = make_completion(Some(native.clone()), "answer");
 
-        let wire = select_wire_body(&completion, "resp_lr_123", 42);
+        let wire = select_wire_body(&completion, "resp_lr_123", 42, None);
 
         assert_eq!(
             wire["id"].as_str(),
@@ -2216,7 +2224,7 @@ mod tests {
         // synthesizes a Responses-shaped body from the ChatCompletion.
         let completion = make_completion(None, "hello from fallback");
 
-        let wire = select_wire_body(&completion, "resp_lr_fb", 100);
+        let wire = select_wire_body(&completion, "resp_lr_fb", 100, None);
 
         assert_eq!(wire["id"].as_str(), Some("resp_lr_fb"));
         assert!(
@@ -2278,7 +2286,7 @@ mod tests {
         });
         let completion = make_completion(Some(native), "");
 
-        let wire = select_wire_body(&completion, "resp_lr_new", 0);
+        let wire = select_wire_body(&completion, "resp_lr_new", 0, None);
         assert_eq!(wire["id"].as_str(), Some("resp_lr_new"));
     }
 
@@ -2299,7 +2307,7 @@ mod tests {
         ] {
             let completion = make_completion(Some(corrupt.clone()), "x");
             // Must not panic.
-            let wire = select_wire_body(&completion, "resp_lr_x", 0);
+            let wire = select_wire_body(&completion, "resp_lr_x", 0, None);
             // For non-objects, the id rewrite is skipped; we just
             // pass through. The response is at least defined.
             assert_eq!(wire, corrupt, "corrupt extension passed through");

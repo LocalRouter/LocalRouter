@@ -3,7 +3,8 @@
 //! Flattens the Responses API's `output: Vec<OutputItem>` into a
 //! single chat-completions-style choice. Text content from all
 //! `message`-kind items is concatenated in order; `function_call`
-//! items populate `choices[0].message.tool_calls`.
+//! and `custom_tool_call` items populate `choices[0].message.tool_calls`,
+//! the input of a custom call as its arguments.
 
 use super::types::{ContentItem, OutputItem, ResponseObject};
 use crate::{
@@ -31,6 +32,12 @@ pub fn response_to_completion(r: ResponseObject, provider_name: &str) -> Complet
                 call_id,
                 name,
                 arguments,
+                ..
+            }
+            | OutputItem::CustomToolCall {
+                call_id,
+                name,
+                input: arguments,
                 ..
             } => tool_calls.push(ToolCall {
                 id: call_id,
@@ -160,6 +167,21 @@ mod tests {
         assert_eq!(tc[0].id, "call_1");
         assert_eq!(tc[0].function.name, "get_weather");
         assert_eq!(out.choices[0].finish_reason.as_deref(), Some("tool_calls"));
+    }
+
+    #[test]
+    fn custom_tool_call_output_becomes_tool_call() {
+        let r: ResponseObject = serde_json::from_value(serde_json::json!({
+            "id": "resp", "output": [{"type": "custom_tool_call", "id": "ct", "call_id": "call_1",
+                "name": "apply_patch", "input": "*** Begin Patch", "status": "completed"}],
+        }))
+        .unwrap();
+        let choice = &response_to_completion(r, "OpenAI").choices[0];
+        let call = &choice.message.tool_calls.as_ref().unwrap()[0];
+        assert_eq!(call.id, "call_1");
+        assert_eq!(call.function.name, "apply_patch");
+        assert_eq!(call.function.arguments, "*** Begin Patch");
+        assert_eq!(choice.finish_reason.as_deref(), Some("tool_calls"));
     }
 
     #[test]

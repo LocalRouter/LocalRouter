@@ -745,7 +745,10 @@ async fn streaming_loop(
                     if mcp_calls.is_empty() && client_calls.is_empty() {
                         // Only unknown calls — add error results and continue loop
                         let mut msg = accumulated_message;
-                        orchestrator::sanitize_tool_call_arguments(&mut msg);
+                        orchestrator::sanitize_tool_call_arguments(
+                            &mut msg,
+                            request.tools.as_deref(),
+                        );
                         request.messages.push(msg);
                         reply.end_message();
                         if options.separate_assistant_messages
@@ -793,7 +796,10 @@ async fn streaming_loop(
                     );
 
                     let mut full_assistant_message = accumulated_message;
-                    orchestrator::sanitize_tool_call_arguments(&mut full_assistant_message);
+                    orchestrator::sanitize_tool_call_arguments(
+                        &mut full_assistant_message,
+                        request.tools.as_deref(),
+                    );
                     let client_tool_call_ids: Vec<String> =
                         client_calls.iter().map(|tc| tc.id.clone()).collect();
 
@@ -946,7 +952,10 @@ async fn streaming_loop(
 
                 // Sanitize malformed arguments to prevent provider errors on next iteration
                 let mut accumulated_message = accumulated_message;
-                orchestrator::sanitize_tool_call_arguments(&mut accumulated_message);
+                orchestrator::sanitize_tool_call_arguments(
+                    &mut accumulated_message,
+                    request.tools.as_deref(),
+                );
                 request.messages.push(accumulated_message);
                 // The text so far was one assistant message; what the model
                 // writes after the tool results is another.
