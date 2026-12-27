@@ -111,6 +111,7 @@ use utoipa::OpenApi;
             crate::upstream_tools::PublicResponseTool,
             crate::upstream_tools::PublicFunctionTool,
             crate::upstream_tools::PublicResponseFunctionTool,
+            crate::upstream_tools::PublicResponseCustomTool,
             crate::upstream_tools::PublicToolChoice,
             crate::upstream_tools::PublicForcedServerTool,
             lr_providers::server_tools::ServerToolDefinition,

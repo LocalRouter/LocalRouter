@@ -199,8 +199,19 @@ fn chunk(content: &str, usage: Option<TokenUsage>) -> CompletionChunk {
 
 #[async_trait]
 impl ModelProvider for MockProvider {
+    /// The provider named "responses" speaks the Responses API.
+    fn upstream_api(&self) -> lr_types::LlmApi {
+        if self.0.name == "responses" {
+            lr_types::LlmApi::Responses
+        } else {
+            lr_types::LlmApi::ChatCompletions
+        }
+    }
     fn name(&self) -> &str {
         "mock"
+    }
+    fn supports_embeddings(&self) -> bool {
+        true
     }
     async fn health_check(&self) -> ProviderHealth {
         ProviderHealth {
@@ -281,10 +292,6 @@ impl ModelProvider for MockProvider {
         };
         Ok(Box::pin(futures::stream::iter(items)))
     }
-    fn supports_embeddings(&self) -> bool {
-        true
-    }
-
     async fn transcribe(
         &self,
         _request: AudioTranscriptionRequest,
@@ -2688,4 +2695,71 @@ async fn the_routing_preview_lists_a_full_strategy_limit() {
         assert_eq!(candidate.exclusions, ["strategy_rate_limit"]);
         assert!(candidate.retry_after_secs.is_some_and(|secs| secs >= 1));
     }
+}
+
+/// Custom tools exist only in the Responses API: auto routing passes over the
+/// models behind any other API, and one named explicitly is refused.
+#[tokio::test]
+async fn custom_tools_go_only_to_responses_upstreams() {
+    let h = harness(vec![ok("a"), ok("responses")]).await;
+    let with_tool = |model: &str| {
+        let mut request = request(model);
+        request.tools = Some(vec![lr_providers::Tool {
+            tool_type: "custom".into(),
+            function: lr_providers::FunctionDefinition {
+                name: "apply_patch".into(),
+                description: None,
+                parameters: serde_json::Value::Null,
+                strict: None,
+            },
+        }]);
+        request
+    };
+
+    let (response, metadata) = h
+        .router
+        .complete(&h.client_id, with_tool(AUTO))
+        .await
+        .unwrap();
+    assert_eq!(response.provider, "responses");
+    assert_eq!(
+        attempts(&metadata.unwrap()),
+        pairs(&[("a", "custom_tools_unsupported"), ("responses", "success")])
+    );
+    let (stream, _) = h
+        .router
+        .stream_complete(&h.client_id, with_tool(AUTO))
+        .await
+        .unwrap();
+    assert!(!collect(stream).await.is_empty());
+
+    let refused = h.router.complete(&h.client_id, with_tool("a/m")).await;
+    assert!(matches!(refused, Err(AppError::InvalidParams(_))));
+    assert_eq!(h.order(), ["responses", "responses"]);
+}
+
+/// Auto routing passes over the models that cannot embed token ids; when none
+/// can, their refusal is the answer.
+#[tokio::test]
+async fn token_ids_are_embedded_by_the_first_model_that_takes_them() {
+    let h = harness(vec![failing("a", Fail::InvalidParams), ok("b")]).await;
+    // Listed, so that their capabilities are the ones the mock reports.
+    h.router.provider_registry.list_all_models().await.unwrap();
+    let auto = |input| lr_providers::EmbeddingRequest {
+        model: AUTO.into(),
+        ..embedding(input)
+    };
+    let tokens = || auto(lr_providers::EmbeddingInput::Tokens(vec![vec![1, 2]]));
+    h.router.embed(&h.client_id, tokens()).await.unwrap();
+    assert_eq!(h.order(), ["a", "b"]);
+
+    h.script("b").set(Behavior::Fail(Fail::InvalidParams));
+    let refused = h.router.embed(&h.client_id, tokens()).await;
+    assert!(matches!(refused, Err(AppError::InvalidParams(_))));
+
+    // Text that one model refuses is refused.
+    let text = auto(lr_providers::EmbeddingInput::Single("text".into()));
+    let refused = h.router.embed(&h.client_id, text).await;
+    assert!(matches!(refused, Err(AppError::InvalidParams(_))));
+    assert_eq!(h.order(), ["a", "b", "a", "b", "a"]);
 }

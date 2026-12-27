@@ -459,6 +459,7 @@ struct OpenAIEmbeddingRequest {
 enum OpenAIEmbeddingInput {
     Single(String),
     Multiple(Vec<String>),
+    Tokens(Vec<Vec<u32>>),
 }
 
 #[derive(Debug, Deserialize)]
@@ -1241,11 +1242,7 @@ impl ModelProvider for OpenAICompatibleProvider {
         let input = match request.input {
             super::EmbeddingInput::Single(text) => OpenAIEmbeddingInput::Single(text),
             super::EmbeddingInput::Multiple(texts) => OpenAIEmbeddingInput::Multiple(texts),
-            super::EmbeddingInput::Tokens(_) => {
-                return Err(AppError::Provider(
-                    "OpenAI-compatible embeddings do not support pre-tokenized input".to_string(),
-                ));
-            }
+            super::EmbeddingInput::Tokens(tokens) => OpenAIEmbeddingInput::Tokens(tokens),
         };
 
         let openai_request = OpenAIEmbeddingRequest {
@@ -1890,5 +1887,40 @@ mod tests {
             None,
         );
         assert_eq!(provider.base_url, "http://localhost:4891/v1");
+    }
+
+    /// Token ids are sent on as they are, by both OpenAI-style providers.
+    #[tokio::test]
+    async fn token_ids_are_embedded() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .and(body_partial_json(
+                serde_json::json!({"input": [[9906, 1917], [1]]}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "object": "list", "model": "m",
+                "data": [{"object": "embedding", "index": 0, "embedding": [0.5]},
+                         {"object": "embedding", "index": 1, "embedding": [0.25]}],
+                "usage": {"prompt_tokens": 3, "total_tokens": 3}
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let openai =
+            crate::openai::OpenAIProvider::with_base_url("k".into(), server.uri()).unwrap();
+        let compatible = OpenAICompatibleProvider::new("custom".into(), server.uri(), None);
+        for provider in [&openai as &dyn ModelProvider, &compatible] {
+            let request = crate::EmbeddingRequest {
+                model: "m".into(),
+                input: crate::EmbeddingInput::Tokens(vec![vec![9906, 1917], vec![1]]),
+                encoding_format: None,
+                dimensions: None,
+                user: None,
+            };
+            assert_eq!(provider.embed(request).await.unwrap().data.len(), 2);
+        }
     }
 }

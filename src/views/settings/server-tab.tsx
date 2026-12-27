@@ -55,6 +55,7 @@ export function ServerTab({ hideResourceLimits }: ServerTabProps = {}) {
     host: "127.0.0.1",
     listen_hosts: ["127.0.0.1"],
     tls: { mode: "off" },
+    tls_expires_at: null,
     port: 3625,
     start_error: null,
     enable_cors: true,
@@ -383,6 +384,12 @@ export function ServerTab({ hideResourceLimits }: ServerTabProps = {}) {
 
               <GatewayTlsSettings
                 tls={editConfig.tls}
+                expiresAt={
+                  editConfig.tls.mode === "pem" && config.tls.mode === "pem" &&
+                  editConfig.tls.certificate_path === config.tls.certificate_path
+                    ? config.tls_expires_at
+                    : null
+                }
                 listenHosts={selectedHosts}
                 onChange={tls => setEditConfig(current => ({ ...current, tls }))}
               />

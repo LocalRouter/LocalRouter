@@ -351,13 +351,8 @@ impl lr_proxy::active::Firewall for AppFirewall {
             let has_time_bypass =
                 self.model_approvals
                     .has_valid_approval(&client.id, &req.provider, model);
-            let has_explicit_allow = matches!(
-                strategy
-                    .model_permissions
-                    .models
-                    .get(&format!("{}__{model}", req.provider)),
-                Some(PermissionState::Allow)
-            );
+            let has_explicit_allow = strategy.model_permissions.model_entry(&req.provider, model)
+                == Some(PermissionState::Allow);
             // The body is too large to edit in the popup: it shows the
             // beginning read-only. The client's upload is held meanwhile.
             if !has_time_bypass && !has_explicit_allow {
@@ -667,8 +662,8 @@ impl lr_proxy::active::Firewall for AppFirewall {
                 },
                 other => return other,
             };
-            let _ = lr_server::documents::protect_text_files(&mut body, context.as_ref());
-            let _ = lr_types::secret_context::protect(context.as_ref(), &mut body);
+            let _ = lr_server::documents::protect_text_files_async(&mut body, &context).await;
+            let _ = lr_types::secret_context::protect(&context, &mut body).await;
             // Hosted tools receive masked inputs. The contract checks local
             // function schemas and compatibility with declared text grammars.
             if let Err(error) = vault.set_request_contract(&body) {
@@ -1273,8 +1268,8 @@ impl AppFirewall {
         };
 
         if let Some(context) = lr_types::secret_context::current() {
-            let _ = lr_server::documents::protect_text_files(&mut body, context.as_ref());
-            let _ = lr_types::secret_context::protect(context.as_ref(), &mut body);
+            let _ = lr_server::documents::protect_text_files_async(&mut body, &context).await;
+            let _ = lr_types::secret_context::protect(&context, &mut body).await;
         }
 
         // GuardRails — same safety models, category actions, monitor events and
@@ -1312,13 +1307,7 @@ impl AppFirewall {
                 .has_valid_approval(&client.id, &req.provider, m)
         });
         let has_explicit_allow = req.model.as_deref().is_some_and(|m| {
-            matches!(
-                strategy
-                    .model_permissions
-                    .models
-                    .get(&format!("{}__{m}", req.provider)),
-                Some(PermissionState::Allow)
-            )
+            strategy.model_permissions.model_entry(&req.provider, m) == Some(PermissionState::Allow)
         });
         if permission == PermissionState::Ask
             && !has_time_bypass

@@ -778,3 +778,44 @@ async fn search_json_starts_delivery_before_the_provider_finishes_its_body() {
         "Search prefix tail"
     );
 }
+
+/// Counts writes to the store behind it.
+struct Counting(lr_api_keys::MockKeychain, Mutex<Vec<String>>);
+impl KeychainStorage for Counting {
+    fn store(&self, service: &str, account: &str, value: &str) -> AppResult<()> {
+        self.1.lock().unwrap().push(account.into());
+        self.0.store(service, account, value)
+    }
+    fn get(&self, service: &str, account: &str) -> AppResult<Option<String>> {
+        self.0.get(service, account)
+    }
+    fn delete(&self, service: &str, account: &str) -> AppResult<()> {
+        self.0.delete(service, account)
+    }
+}
+
+#[test]
+fn many_new_secrets_are_saved_once() {
+    let storage = Arc::new(Counting(
+        lr_api_keys::MockKeychain::new(),
+        Default::default(),
+    ));
+    let vault = Vault::for_client(storage.clone(), "many-new-secrets");
+    let secrets: Vec<_> = (0..20)
+        .map(|n| format!("synthetic-secret-{n:02}"))
+        .collect();
+    let all: Vec<_> = secrets.iter().map(String::as_str).collect();
+    vault.register_all(&all).unwrap();
+    // The list of clients, the client's index and its record
+    assert_eq!(storage.1.lock().unwrap().len(), 3);
+
+    let mut request = json!({"input": all.join(" ")});
+    vault.protect(&mut request).unwrap();
+    let masked = request["input"].as_str().unwrap();
+    assert_eq!(masked.matches("<localrouter-redacted").count(), 20);
+    assert!(!masked.contains("synthetic-secret"));
+
+    storage.1.lock().unwrap().clear();
+    vault.register_all(&all).unwrap();
+    assert!(storage.1.lock().unwrap().is_empty(), "nothing new to save");
+}

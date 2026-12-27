@@ -84,8 +84,6 @@ pub async fn image_generations(
         return Err(llm_guard.capture_err(e));
     }
 
-    let started_at = Instant::now();
-
     // Normalize auto model name for rejection
     if request.model != "localrouter/auto" {
         if let Ok((_, ref strategy)) = get_client_with_strategy(&state, &auth.api_key_id) {
@@ -170,6 +168,19 @@ pub async fn image_generations(
         user: request.user.clone(),
     };
 
+    super::pipeline::approve_native_request(
+        &state,
+        &auth,
+        client_auth.as_ref(),
+        &session_id,
+        &format!("{provider_name}/{}", provider_request.model),
+        request_json,
+        "/v1/images/generations",
+        &mut llm_guard,
+    )
+    .await?;
+
+    let started_at = Instant::now();
     // Client and strategy rate limits, reserved until the request is done.
     let admission = admit(&state, &auth, &provider_name, &provider_request.model)
         .await
@@ -247,7 +258,20 @@ pub async fn image_generations(
     Ok(Json(api_response).into_response())
 }
 
-/// Validate image generation request
+/// The longest prompt any image model takes, in characters; providers reject
+/// what is too long for their model.
+const MAX_PROMPT_CHARS: usize = 32_000;
+const PROMPT_TOO_LONG: &str = "prompt must be 32000 characters or less";
+
+fn prompt_too_long(prompt: &str) -> bool {
+    prompt.chars().count() > MAX_PROMPT_CHARS
+}
+
+/// The qualities of the GPT image models, then those of DALL-E 3.
+const QUALITIES: [&str; 6] = ["auto", "low", "medium", "high", "standard", "hd"];
+
+/// Validate image generation request. Limits of a single model are left to
+/// its provider.
 fn validate_request(request: &ImageGenerationRequest) -> ApiResult<()> {
     if request.model.is_empty() {
         return Err(ApiErrorResponse::bad_request("model is required").with_param("model"));
@@ -257,11 +281,8 @@ fn validate_request(request: &ImageGenerationRequest) -> ApiResult<()> {
         return Err(ApiErrorResponse::bad_request("prompt is required").with_param("prompt"));
     }
 
-    if request.prompt.len() > 4000 {
-        return Err(
-            ApiErrorResponse::bad_request("prompt must be 4000 characters or less")
-                .with_param("prompt"),
-        );
+    if prompt_too_long(&request.prompt) {
+        return Err(ApiErrorResponse::bad_request(PROMPT_TOO_LONG).with_param("prompt"));
     }
 
     // Validate n (number of images)
@@ -278,11 +299,12 @@ fn validate_request(request: &ImageGenerationRequest) -> ApiResult<()> {
 
     // Validate quality if provided
     if let Some(quality) = &request.quality {
-        if quality != "standard" && quality != "hd" {
-            return Err(
-                ApiErrorResponse::bad_request("quality must be 'standard' or 'hd'")
-                    .with_param("quality"),
-            );
+        if !QUALITIES.contains(&quality.as_str()) {
+            return Err(ApiErrorResponse::bad_request(format!(
+                "quality must be one of: {}",
+                QUALITIES.join(", ")
+            ))
+            .with_param("quality"));
         }
     }
 
@@ -521,12 +543,8 @@ pub async fn image_edits(
     let mut prompt = prompt
         .filter(|p| !p.trim().is_empty())
         .ok_or_else(|| bad(&state, Some("prompt"), "prompt is required".to_string()))?;
-    if prompt.len() > 32_000 {
-        return Err(bad(
-            &state,
-            Some("prompt"),
-            "prompt must be 32000 characters or less".to_string(),
-        ));
+    if prompt_too_long(&prompt) {
+        return Err(bad(&state, Some("prompt"), PROMPT_TOO_LONG.to_string()));
     }
     if images.is_empty() {
         return Err(bad(
@@ -630,6 +648,18 @@ pub async fn image_edits(
         ));
     }
 
+    super::pipeline::approve_native_request(
+        &state,
+        &auth,
+        client_auth.as_ref(),
+        &session_id,
+        &model,
+        request_json(Some(&prompt)),
+        ENDPOINT,
+        &mut llm_guard,
+    )
+    .await?;
+
     let admission = admit(&state, &auth, &provider_name, &model_name)
         .await
         .map_err(|e| llm_guard.capture_err(e))?;
@@ -702,7 +732,22 @@ pub async fn image_edits(
 
 #[cfg(test)]
 mod tests {
-    use super::validate_size;
+    use super::{validate_request, validate_size};
+
+    #[test]
+    fn prompts_and_qualities_of_every_image_model_are_accepted() {
+        let check = |prompt: &str, quality: &str| {
+            let request = serde_json::json!({"model": "p/m", "prompt": prompt, "quality": quality});
+            validate_request(&serde_json::from_value(request).unwrap())
+        };
+        for quality in ["auto", "low", "medium", "high", "standard", "hd"] {
+            assert!(check("a cat", quality).is_ok(), "{quality}");
+        }
+        assert!(check("a cat", "ultra").is_err());
+        assert!(check(&"x".repeat(5_000), "high").is_ok());
+        assert!(check(&"\u{732b}".repeat(32_000), "high").is_ok());
+        assert!(check(&"x".repeat(32_001), "high").is_err());
+    }
 
     #[test]
     fn sizes() {

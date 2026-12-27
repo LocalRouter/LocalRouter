@@ -147,7 +147,7 @@ pub(crate) async fn handle_decision(
             endpoint,
             &e.error.error.message,
             429,
-            None,
+            e.retry_after_secs,
         );
         return Err(llm_guard.capture_err(e));
     }

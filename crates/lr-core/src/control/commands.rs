@@ -107,10 +107,21 @@ pub async fn get_server_config(
 ) -> Result<ServerConfigInfo, String> {
     let config = config_manager.get();
     let actual_port = server_manager.get_actual_port();
+    let tls_expires_at = match config.server.tls.clone() {
+        GatewayTlsConfig::Off => None,
+        GatewayTlsConfig::Pem {
+            certificate_path, ..
+        } => tokio::task::spawn_blocking(move || {
+            lr_server::certificate_expiry(&certificate_path).ok()
+        })
+        .await
+        .map_err(|error| error.to_string())?,
+    };
     Ok(ServerConfigInfo {
         host: config.server.host.clone(),
         listen_hosts: config.server.listen_hosts().map(str::to_owned).collect(),
         tls: config.server.tls.clone(),
+        tls_expires_at,
         port: config.server.port,
         actual_port,
         start_error: server_manager.get_start_error(),
@@ -281,6 +292,8 @@ pub struct ServerConfigInfo {
     pub host: String,
     pub listen_hosts: Vec<String>,
     pub tls: GatewayTlsConfig,
+    /// When the certificate in `tls` expires, if its file can be read.
+    pub tls_expires_at: Option<chrono::DateTime<chrono::Utc>>,
     pub port: u16,
     pub actual_port: Option<u16>,
     /// Why the server failed to start on `host:port` (for example, the port
@@ -3851,29 +3864,12 @@ pub async fn install_compression(
     Ok("Model downloaded successfully".to_string())
 }
 
-/// Rebuild the compression service from current config
+/// Bring the compression service in line with the current config
 #[command]
 pub async fn rebuild_compression_engine(
     state: State<'_, Arc<lr_server::state::AppState>>,
-    config_manager: State<'_, ConfigManager>,
 ) -> Result<(), String> {
-    let config = config_manager.get();
-
-    if config.prompt_compression.enabled {
-        let svc = Arc::new(lr_compression::CompressionService::new(
-            config.prompt_compression.clone(),
-        )?);
-        *state.compression_service.write() = Some(svc);
-        tracing::info!("Compression service rebuilt");
-    } else {
-        let existing = state.compression_service.read().clone();
-        if let Some(svc) = existing.as_ref() {
-            svc.unload().await;
-        }
-        *state.compression_service.write() = None;
-        tracing::info!("Compression service disabled");
-    }
-
+    state.sync_compression_service().await;
     Ok(())
 }
 

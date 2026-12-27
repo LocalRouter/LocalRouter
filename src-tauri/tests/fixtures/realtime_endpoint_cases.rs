@@ -37,6 +37,7 @@ async fn native() -> NativeRealtime {
                 };
                 for output in outputs {if socket.send(Message::Text(output.to_string().into())).await.is_err(){return;}}
             }
+            e.lock().push(json!({"type":"fixture.closed"}));
         })
     }}));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -507,4 +508,49 @@ async fn realtime_request_quota_counts_active_connections_before_allowing_anothe
             .count(),
         1
     );
+}
+
+/// Stop ends the session at once, on both sides.
+#[tokio::test]
+async fn realtime_sessions_end_when_the_server_stops() {
+    let mock = native().await;
+    let (_, secret, state) =
+        start_replay_test_server(vec![upstream(&mock)], allow_replay_fixture, true).await;
+    let (_task, port, shutdown) = server::serve_state(
+        server::ServerConfig {
+            host: "127.0.0.1".to_string(),
+            additional_hosts: vec![],
+            tls: Default::default(),
+            port: 0,
+            enable_cors: true,
+        },
+        state,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    let mut socket = connect(&format!("http://127.0.0.1:{port}"), &secret).await;
+    event(&mut socket, "session.updated").await;
+    shutdown.cancel();
+    let closed = event_allow_error(&mut socket).await;
+    assert_eq!(closed["error"]["code"], "session_closed");
+    assert!(
+        closed["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("stopped"),
+        "{closed}"
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !mock
+            .events
+            .lock()
+            .iter()
+            .any(|e| e["type"] == "fixture.closed")
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the provider's connection is closed");
 }

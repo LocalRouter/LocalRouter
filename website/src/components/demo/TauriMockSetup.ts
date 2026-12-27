@@ -1617,6 +1617,9 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
   // ============================================================================
   'get_server_config': (): import('@app/types/tauri-commands').ServerConfigInfo => ({
     ...mockData.serverConfig,
+    tls_expires_at: mockData.serverConfig.tls.mode === 'pem'
+      ? new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString()
+      : null,
     actual_port: mockData.healthCache.server_running ? mockData.serverConfig.port : null,
     start_error: null,
     enable_cors: true,

@@ -586,11 +586,7 @@ impl ModelProvider for OpenRouterProvider {
         let input = match request.input {
             super::EmbeddingInput::Single(text) => serde_json::json!(text),
             super::EmbeddingInput::Multiple(texts) => serde_json::json!(texts),
-            super::EmbeddingInput::Tokens(_) => {
-                return Err(AppError::Provider(
-                    "OpenRouter embeddings do not support pre-tokenized input".to_string(),
-                ));
-            }
+            super::EmbeddingInput::Tokens(tokens) => serde_json::json!(tokens),
         };
 
         let mut embed_request = serde_json::json!({

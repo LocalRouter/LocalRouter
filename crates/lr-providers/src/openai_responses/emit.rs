@@ -6,8 +6,9 @@
 //! The reverse direction lives in `stream.rs`.
 
 use serde_json::{json, Value};
+use std::collections::HashSet;
 
-use crate::{CompletionChoice, CompletionChunk, CompletionResponse};
+use crate::{CompletionChoice, CompletionChunk, CompletionResponse, Tool};
 
 /// One SSE frame to send to the client: `(event_name, json_payload)`.
 #[derive(Debug, Clone)]
@@ -25,7 +26,8 @@ pub struct ResponsesSseFrame {
 /// events; `close_message` ends it, so a stream that holds several
 /// assistant messages (MCP via LLM text before and after gateway tool
 /// calls) yields one message item each. Tool calls become their own
-/// `function_call` output_item with argument deltas.
+/// `function_call` output_item with argument deltas, or a
+/// `custom_tool_call` one for a tool the request declares as `custom`.
 #[derive(Debug)]
 pub struct ResponsesEmitter {
     pub response_id: String,
@@ -56,10 +58,24 @@ pub struct ResponsesEmitter {
     /// Tool-call tracking: maps the chat-completions `tool_calls[i]`
     /// index to an `output_index` and accumulated args.
     tool_slots: Vec<ToolSlot>,
+    /// Names of the tools the request declares as `custom`.
+    custom_tools: HashSet<String>,
+}
+
+/// Names of the `custom` (free-form input) tools among `tools`. In a chat
+/// completion a call to one looks like any other, its input as arguments.
+fn custom_tool_names(tools: Option<&[Tool]>) -> HashSet<String> {
+    tools
+        .into_iter()
+        .flatten()
+        .filter(|tool| tool.tool_type == "custom")
+        .map(|tool| tool.function.name.clone())
+        .collect()
 }
 
 #[derive(Debug, Default, Clone)]
 struct ToolSlot {
+    custom: bool,
     /// The Responses-API `item.id` / `call_id` we fabricated or echoed.
     item_id: String,
     call_id: String,
@@ -67,6 +83,34 @@ struct ToolSlot {
     arguments: String,
     output_index: i64,
     added_emitted: bool,
+}
+
+impl ToolSlot {
+    /// The output item of the call.
+    fn item(&self, arguments: &str, status: &str) -> Value {
+        let (kind, field) = if self.custom {
+            ("custom_tool_call", "input")
+        } else {
+            ("function_call", "arguments")
+        };
+        json!({
+            "type": kind,
+            "id": self.item_id,
+            "call_id": self.call_id,
+            "name": self.name,
+            field: arguments,
+            "status": status,
+        })
+    }
+
+    /// `stage` is `delta` or `done`.
+    fn arguments_event(&self, stage: &str) -> String {
+        if self.custom {
+            format!("response.custom_tool_call_input.{stage}")
+        } else {
+            format!("response.function_call_arguments.{stage}")
+        }
+    }
 }
 
 impl ResponsesEmitter {
@@ -87,7 +131,15 @@ impl ResponsesEmitter {
             next_output_index: 0,
             message_output_index: None,
             tool_slots: Vec::new(),
+            custom_tools: HashSet::new(),
         }
+    }
+
+    /// The tools the request declares, which tell calls to `custom` tools
+    /// from function calls.
+    pub fn with_tools(mut self, tools: Option<&[Tool]>) -> Self {
+        self.custom_tools = custom_tool_names(tools);
+        self
     }
 
     /// Assistant text across the turn, every message included.
@@ -335,14 +387,7 @@ impl ResponsesEmitter {
                         data: json!({
                             "type": "response.output_item.added",
                             "output_index": slot.output_index,
-                            "item": {
-                                "type": "function_call",
-                                "id": slot.item_id,
-                                "call_id": slot.call_id,
-                                "name": slot.name,
-                                "arguments": "",
-                                "status": "in_progress",
-                            },
+                            "item": slot.item("", "in_progress"),
                         }),
                     });
                 }
@@ -355,10 +400,11 @@ impl ResponsesEmitter {
                     if let Some(args) = func.arguments {
                         if !args.is_empty() {
                             slot.arguments.push_str(&args);
+                            let event = slot.arguments_event("delta");
                             frames.push(ResponsesSseFrame {
-                                event: "response.function_call_arguments.delta".into(),
+                                event: event.clone(),
                                 data: json!({
-                                    "type": "response.function_call_arguments.delta",
+                                    "type": event,
                                     "output_index": slot.output_index,
                                     "item_id": slot.item_id,
                                     "delta": args,
@@ -384,6 +430,7 @@ impl ResponsesEmitter {
         while self.tool_slots.len() < needed {
             self.tool_slots.push(ToolSlot::default());
         }
+        let custom_tools = &self.custom_tools;
         let slot = &mut self.tool_slots[tc.index as usize];
         if slot.item_id.is_empty() {
             slot.item_id = format!("fc_{}_{}", self.response_id, tc.index);
@@ -401,6 +448,7 @@ impl ResponsesEmitter {
         if let Some(func) = &tc.function {
             if let Some(name) = &func.name {
                 if !name.is_empty() && slot.name.is_empty() {
+                    slot.custom = custom_tools.contains(name);
                     slot.name = name.clone();
                 }
             }
@@ -421,29 +469,25 @@ impl ResponsesEmitter {
             if !slot.added_emitted {
                 continue;
             }
-            frames.push(ResponsesSseFrame {
-                event: "response.function_call_arguments.done".into(),
-                data: json!({
-                    "type": "response.function_call_arguments.done",
-                    "item_id": slot.item_id,
-                    "output_index": slot.output_index,
-                    "name": slot.name,
-                    "arguments": slot.arguments,
-                }),
+            let event = slot.arguments_event("done");
+            let mut data = json!({
+                "type": event,
+                "item_id": slot.item_id,
+                "output_index": slot.output_index,
             });
+            if slot.custom {
+                data["input"] = json!(slot.arguments);
+            } else {
+                data["name"] = json!(slot.name);
+                data["arguments"] = json!(slot.arguments);
+            }
+            frames.push(ResponsesSseFrame { event, data });
             frames.push(ResponsesSseFrame {
                 event: "response.output_item.done".into(),
                 data: json!({
                     "type": "response.output_item.done",
                     "output_index": slot.output_index,
-                    "item": {
-                        "type": "function_call",
-                        "id": slot.item_id,
-                        "call_id": slot.call_id,
-                        "name": slot.name,
-                        "arguments": slot.arguments,
-                        "status": "completed",
-                    },
+                    "item": slot.item(&slot.arguments, "completed"),
                 }),
             });
         }
@@ -492,14 +536,7 @@ impl ResponsesEmitter {
             }
             output.push((
                 slot.output_index,
-                json!({
-                    "type": "function_call",
-                    "id": slot.item_id,
-                    "call_id": slot.call_id,
-                    "name": slot.name,
-                    "arguments": slot.arguments,
-                    "status": message_status,
-                }),
+                slot.item(&slot.arguments, message_status),
             ));
         }
         output.sort_by_key(|(idx, _)| *idx);
@@ -546,11 +583,13 @@ pub fn usage_object(usage: &crate::TokenUsage) -> Value {
 
 /// Translate a non-streaming `CompletionResponse` (chat-completions
 /// shape) into a `ResponseObject` JSON value suitable for serving on
-/// `POST /v1/responses` when `stream=false`.
+/// `POST /v1/responses` when `stream=false`. `tools` are the ones the
+/// request declares.
 pub fn completion_to_response_object(
     resp: &CompletionResponse,
     response_id: &str,
     created_at: i64,
+    tools: Option<&[Tool]>,
 ) -> Value {
     let choice = resp.choices.first();
     let message = choice.map(|c: &CompletionChoice| &c.message);
@@ -579,15 +618,16 @@ pub fn completion_to_response_object(
             }));
         }
         if let Some(calls) = &msg.tool_calls {
+            let custom_tools = custom_tool_names(tools);
             for (idx, tc) in calls.iter().enumerate() {
-                output.push(json!({
-                    "type": "function_call",
-                    "id": format!("fc_{}_{}", response_id, idx),
-                    "call_id": tc.id,
-                    "name": tc.function.name,
-                    "arguments": tc.function.arguments,
-                    "status": "completed",
-                }));
+                let slot = ToolSlot {
+                    custom: custom_tools.contains(&tc.function.name),
+                    item_id: format!("fc_{}_{}", response_id, idx),
+                    call_id: tc.id.clone(),
+                    name: tc.function.name.clone(),
+                    ..Default::default()
+                };
+                output.push(slot.item(&tc.function.arguments, "completed"));
             }
         }
     }
@@ -966,7 +1006,7 @@ mod tests {
             routellm_win_rate: None,
             request_usage_entries: None,
         };
-        let v = completion_to_response_object(&resp, "resp_1", 100);
+        let v = completion_to_response_object(&resp, "resp_1", 100, None);
         assert_eq!(v["id"], "resp_1");
         assert_eq!(v["status"], "completed");
         assert_eq!(v["output"][0]["content"][0]["text"], "Hi");
@@ -977,7 +1017,7 @@ mod tests {
         // incomplete, a function call complete.
         let mut cut = resp.clone();
         cut.choices[0].finish_reason = Some("length".into());
-        let v = completion_to_response_object(&cut, "resp_2", 100);
+        let v = completion_to_response_object(&cut, "resp_2", 100, None);
         assert_eq!(v["status"], "incomplete");
         assert_eq!(v["output"][0]["status"], "incomplete");
         let mut call = resp.clone();
@@ -989,8 +1029,81 @@ mod tests {
                 arguments: "{}".into(),
             },
         }]);
-        let v = completion_to_response_object(&call, "resp_3", 100);
+        let v = completion_to_response_object(&call, "resp_3", 100, None);
         assert_eq!(v["output"][1]["type"], "function_call");
         assert_eq!(v["output"][1]["status"], "completed");
+
+        // A call to a tool declared as custom carries its input.
+        let v = completion_to_response_object(&call, "resp_4", 100, Some(&[custom_tool("f")]));
+        assert_eq!(v["output"][1]["type"], "custom_tool_call");
+        assert_eq!(v["output"][1]["input"], "{}");
+        assert!(v["output"][1].get("arguments").is_none());
+    }
+
+    fn custom_tool(name: &str) -> Tool {
+        Tool {
+            tool_type: "custom".into(),
+            function: crate::FunctionDefinition {
+                name: name.into(),
+                description: None,
+                parameters: Value::Null,
+                strict: None,
+            },
+        }
+    }
+
+    #[test]
+    fn a_custom_tool_call_has_its_own_events_and_item() {
+        let mut e = ResponsesEmitter::new("resp_custom".into(), "model".into(), 100)
+            .with_tools(Some(&[custom_tool("apply_patch")]));
+        let mut chunk = text_chunk("");
+        let call = |index, name: &str, arguments: &str| crate::ToolCallDelta {
+            index,
+            id: Some(format!("call_{index}")),
+            tool_type: Some("function".into()),
+            function: Some(crate::FunctionCallDelta {
+                name: Some(name.into()),
+                arguments: Some(arguments.into()),
+            }),
+        };
+        chunk.choices[0].delta.tool_calls = Some(vec![
+            call(0, "apply_patch", "*** Begin Patch"),
+            call(1, "weather", "{}"),
+        ]);
+        let mut frames = e.on_chunk(chunk);
+        frames.extend(e.finish(Some("tool_calls")));
+        assert_sequences(&frames, 0);
+        let data = |event: &str| -> Vec<&Value> {
+            frames
+                .iter()
+                .filter(|f| f.event == event)
+                .map(|f| &f.data)
+                .collect()
+        };
+        assert_eq!(
+            data("response.custom_tool_call_input.delta")[0]["delta"],
+            "*** Begin Patch"
+        );
+        assert_eq!(
+            data("response.custom_tool_call_input.done")[0]["input"],
+            "*** Begin Patch"
+        );
+        assert_eq!(data("response.function_call_arguments.done").len(), 1);
+        for items in [
+            data("response.output_item.done")
+                .iter()
+                .map(|d| d["item"].clone())
+                .collect::<Vec<_>>(),
+            e.final_response_object("completed")["output"]
+                .as_array()
+                .unwrap()
+                .clone(),
+        ] {
+            assert_eq!(items[0]["type"], "custom_tool_call");
+            assert_eq!(items[0]["call_id"], "call_0");
+            assert_eq!(items[0]["input"], "*** Begin Patch");
+            assert!(items[0].get("arguments").is_none());
+            assert_eq!(items[1]["type"], "function_call");
+        }
     }
 }

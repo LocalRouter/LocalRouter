@@ -603,6 +603,141 @@ async fn native_batch_changed_credentials_and_current_deny_never_upload_prepared
     assert!(mock2.received_requests().await.unwrap().is_empty());
 }
 
+/// Submit a batch of the one row, let the provider end it as `ended`, and
+/// refresh it twice.
+async fn refreshed_batch(ended: Value) -> (MockServer, String, String, String) {
+    let mock = native_mock().await;
+    mount_upload(&mock).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/batches"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(native("in_progress")))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/batches/batch_native_owned"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(ended))
+        .expect(2)
+        .mount(&mock)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/v1/files/file_native_owned"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"id":"file_native_owned","object":"file","deleted":true})),
+        )
+        .mount(&mock)
+        .await;
+    let (base, secret, _) =
+        start_replay_test_server(vec![provider(&mock)], allow_replay_fixture, true).await;
+    let file = upload(&base, &secret).await;
+    let http = reqwest::Client::new();
+    let created: Value = http
+        .post(format!("{base}/v1/batches"))
+        .bearer_auth(&secret)
+        .json(&create_body(&file, false))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = created["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        idle(&base, &secret, &id).await["localrouter"]["phase"],
+        "submitted"
+    );
+    for _ in 0..2 {
+        let response = http
+            .post(format!("{base}/v1/batches/{id}/refresh"))
+            .bearer_auth(&secret)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+    }
+    (mock, base, secret, id)
+}
+#[tokio::test]
+async fn native_batch_that_failed_validation_or_was_cancelled_settles_and_can_be_cleaned_up() {
+    let mut failed = native("failed");
+    failed["request_counts"] = json!({"total":0,"completed":0,"failed":0});
+    failed["errors"] = json!({"object":"list","data":[{"code":"invalid_json_line","message":"private row text","line":1}]});
+    for (ended, code) in [
+        (failed, json!("native_validation_failed")),
+        (native("cancelled"), Value::Null),
+    ] {
+        let status = ended["status"].clone();
+        let (_mock, base, secret, id) = refreshed_batch(ended).await;
+        let job = get(&base, &secret, &id).await;
+        assert_eq!(job["status"], status, "{job}");
+        let local = &job["localrouter"];
+        assert_eq!(local["accounting_settled"], true, "{job}");
+        assert_eq!(local["reserved_usage"], Value::Null, "{job}");
+        assert_eq!(
+            local["accounting"]["billing"]["quota_usage"]["requests"], 0,
+            "{job}"
+        );
+        assert_eq!(local["last_error"]["code"], code, "{job}");
+        assert!(!job.to_string().contains("private row text"));
+        let response = reqwest::Client::new()
+            .post(format!("{base}/v1/batches/{id}/cleanup"))
+            .bearer_auth(&secret)
+            .json(&json!({"remote":true,"local_payloads":false}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+    }
+}
+#[tokio::test]
+async fn native_batch_saves_its_progress_in_steps() {
+    let mock = native_mock().await;
+    let (base, secret, state) =
+        start_replay_test_server(vec![provider(&mock)], allow_replay_fixture, true).await;
+    let rows = 230;
+    let lines: String = (0..rows)
+        .map(|row| json!({"custom_id":format!("row-{row}"),"method":"POST","url":"/v1/chat/completions","body":{"model":"nativebatch/gpt-sdk-native-batch-fixture-unique","max_tokens":16,"messages":[{"role":"user","content":"hello"}]}}).to_string() + "\n")
+        .collect();
+    let file = state
+        .batch_store
+        .upload(
+            "test-api-key",
+            "rows.jsonl",
+            "batch",
+            lines.as_bytes(),
+            3600,
+        )
+        .unwrap();
+    let created: Value = reqwest::Client::new()
+        .post(format!("{base}/v1/batches"))
+        .bearer_auth(&secret)
+        .json(&create_body(&file.id, true))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = created["id"].as_str().unwrap();
+    let mut job = idle(&base, &secret, id).await;
+    for _ in 0..20 {
+        if job["localrouter"]["worker_running"] == false {
+            break;
+        }
+        job = idle(&base, &secret, id).await;
+    }
+    assert_eq!(job["localrouter"]["phase"], "prepared", "{job}");
+    assert_eq!(job["localrouter"]["validated_rows"], rows);
+    // Every save of the job is a transaction of its own.
+    let saves = state
+        .batch_store
+        .get_job("test-api-key", id)
+        .unwrap()
+        .revision;
+    assert!(saves < 20, "{saves} saves for {rows} rows");
+}
+
 async fn pending_model(
     state: &server::state::AppState,
 ) -> localrouter::mcp::gateway::firewall::PendingApprovalInfo {
@@ -686,6 +821,7 @@ async fn native_batch_every_row_uses_real_approval_and_saved_edits_survive_a_lat
     assert_eq!(paused["localrouter"]["phase"], "draft", "{paused}");
     assert_eq!(paused["localrouter"]["validated_rows"], 1);
     let edits = state.batch_store.row_edits("test-api-key", id).unwrap();
+    assert_eq!(edits.len(), 1);
     assert_eq!(edits["one"]["messages"][0]["content"], "user-approved edit");
     assert!(mock
         .received_requests()

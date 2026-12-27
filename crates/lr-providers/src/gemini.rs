@@ -844,7 +844,7 @@ impl ModelProvider for GeminiProvider {
             super::EmbeddingInput::Single(text) => (vec![text], false),
             super::EmbeddingInput::Multiple(texts) => (texts, true),
             super::EmbeddingInput::Tokens(_) => {
-                return Err(AppError::Provider(
+                return Err(AppError::InvalidParams(
                     "Gemini embeddings do not support pre-tokenized input".to_string(),
                 ));
             }
@@ -2250,6 +2250,7 @@ mod tests {
     mod embeddings {
         use super::super::GeminiProvider;
         use crate::{EmbeddingInput, EmbeddingRequest, ModelProvider};
+        use lr_types::AppError;
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
@@ -2373,10 +2374,13 @@ mod tests {
                 .embed(request(EmbeddingInput::Multiple(vec![])))
                 .await
                 .is_err());
-            assert!(provider
-                .embed(request(EmbeddingInput::Tokens(vec![vec![1, 2]])))
-                .await
-                .is_err());
+            // The client's to change, not a failure of the provider.
+            assert!(matches!(
+                provider
+                    .embed(request(EmbeddingInput::Tokens(vec![vec![1, 2]])))
+                    .await,
+                Err(AppError::InvalidParams(_))
+            ));
         }
     }
 }

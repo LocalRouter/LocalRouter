@@ -11,7 +11,7 @@ Clients send normal `/v1/chat/completions` requests. LocalRouter augments them w
 - **Agentic loop** — multi-step tool use handled automatically with configurable iteration limits
 - **Mixed tool support** — MCP tools execute server-side while client-defined tools are returned normally
 
-> **Note:** This mode only works with the **Chat Completions API** (`/v1/chat/completions`). The legacy Completions API (`/v1/completions`) is not supported because it uses a single prompt string with no messages, tool calling, or system message support.
+> **Note:** This mode works with the Chat Completions, Responses and Messages APIs. The legacy Completions API (`/v1/completions`) uses a single prompt string with no messages, tool calling, or system message support, so no MCP tools are added there.
 
 This mode is configured per-client and marked as **Experimental** in the UI.
 
@@ -178,10 +178,12 @@ Sessions are identified by client ID and managed by the `McpViaLlmManager`. Key 
 | Endpoint | Supported | Notes |
 |----------|-----------|-------|
 | `POST /v1/chat/completions` | Yes | Full support including streaming |
-| `POST /v1/completions` | No | Legacy endpoint uses a prompt string with no messages or tool calling support |
+| `POST /v1/responses` | Yes | Full support including streaming |
+| `POST /v1/messages` | Yes | Full support including streaming |
+| `POST /v1/completions` | No | Plain LLM call: the legacy endpoint has no tool calling, so no MCP tools are added |
 | `POST /mcp/*` | N/A | Direct MCP access, not applicable |
 
-Clients using the MCP via LLM mode are blocked from the legacy Completions API and will receive a `403 Forbidden` response.
+Clients using the MCP via LLM mode can still call the legacy Completions API. Their requests are answered by the model alone, under the same model permissions and approvals as any other client's.
 
 <!-- @entry mcp-via-llm-config -->
 

@@ -15,7 +15,8 @@ fn secret() -> String {
 
 type Seen = Arc<std::sync::Mutex<Vec<String>>>;
 
-/// Every JSON content route behind the boundary. The endpoint records the
+/// Every JSON content route behind the ingress policy gate and the boundary,
+/// in the order the server runs them. The endpoint records the
 /// body it receives and echoes it back as JSON; `/v1/audio/speech` answers
 /// with audio bytes that contain the received text.
 fn app(
@@ -61,6 +62,8 @@ fn app(
     ] {
         router = router.route(path, post(echo.clone()));
     }
+    let gate_state = state.clone();
+    let gate_owner = owner.clone();
     router
         .route("/v1/audio/speech", post(speech))
         .layer(axum::middleware::from_fn_with_state(
@@ -75,11 +78,49 @@ fn app(
                 }
             },
         ))
+        .layer(axum::middleware::from_fn(
+            move |request: Request, next: Next| {
+                let gate =
+                    crate::privacy::check_ingress(&gate_state, &gate_owner, request.uri().path());
+                async move {
+                    match gate {
+                        Ok(()) => next.run(request).await,
+                        Err(error) => error.into_response(),
+                    }
+                }
+            },
+        ))
         .layer(Extension(AuthContext {
             api_key_id: owner,
             credential_scope: None,
             model_selection: None,
         }))
+}
+
+/// Redact refuses only the routes nothing masks.
+#[tokio::test]
+async fn redact_admits_every_masked_route_and_refuses_the_others() {
+    let root = tempfile::tempdir().unwrap();
+    let state = boundary_tests::state(root.path());
+    let owner = state.config_manager.get().clients[0].id.clone();
+    for path in [
+        "/v1/audio/speech",
+        "/v1/audio/transcriptions",
+        "/v1/audio/translations",
+        "/v1/images/generations",
+        "/v1/images/edits",
+        "/v1/videos",
+        "/videos/abc/content",
+    ] {
+        assert!(
+            crate::privacy::check_ingress(&state, &owner, path).is_ok(),
+            "{path}"
+        );
+    }
+    for path in ["/v1/realtime", "/realtime", "/v1/batches", "/batches/abc"] {
+        let error = crate::privacy::check_ingress(&state, &owner, path).unwrap_err();
+        assert_eq!(error.status, 403, "{path}");
+    }
 }
 
 /// One request per route, with the secret in the field that carries the
@@ -405,14 +446,15 @@ async fn a_secret_that_survived_masking_refuses_the_request() {
     // Redact: every new finding should have been masked.
     let (_root, state) = with_action(lr_config::SecretScanAction::Redact);
     let owner = state.config_manager.get().clients[0].id.clone();
-    let vault = Vault::new(
+    let vault = Arc::new(Vault::new(
         Arc::new(lr_api_keys::MockKeychain::new()),
         &owner,
         "s",
         true,
-    );
+    ));
     let refused =
         crate::content_scan::verify_masked(&state, &owner, &vault, &projection(&secret()))
+            .await
             .unwrap_err();
     assert_eq!(refused.status, axum::http::StatusCode::FORBIDDEN);
     assert_eq!(
@@ -422,20 +464,25 @@ async fn a_secret_that_survived_masking_refuses_the_request() {
     let mut masked = projection(&secret());
     vault.register(&secret()).unwrap();
     vault.protect(&mut masked).unwrap();
-    crate::content_scan::verify_masked(&state, &owner, &vault, &masked).unwrap();
+    crate::content_scan::verify_masked(&state, &owner, &vault, &masked)
+        .await
+        .unwrap();
     crate::content_scan::verify_masked(&state, &owner, &vault, &projection("nothing here"))
+        .await
         .unwrap();
 
     // Ask: a value the user allowed is not in the vault and passes; one the
     // vault holds but that is still present does not.
     let (_root, state) = with_action(lr_config::SecretScanAction::Ask);
-    let vault = Vault::new(
+    let vault = Arc::new(Vault::new(
         Arc::new(lr_api_keys::MockKeychain::new()),
         &owner,
         "s",
         true,
-    );
-    crate::content_scan::verify_masked(&state, &owner, &vault, &projection(&secret())).unwrap();
+    ));
+    crate::content_scan::verify_masked(&state, &owner, &vault, &projection(&secret()))
+        .await
+        .unwrap();
     let scanner = state.secret_scanner.read().clone().unwrap();
     for finding in scanner
         .scan(&[lr_secret_scanner::ExtractedText {
@@ -448,7 +495,9 @@ async fn a_secret_that_survived_masking_refuses_the_request() {
         vault.register(&finding.raw_text).unwrap();
     }
     assert!(
-        crate::content_scan::verify_masked(&state, &owner, &vault, &projection(&secret())).is_err()
+        crate::content_scan::verify_masked(&state, &owner, &vault, &projection(&secret()))
+            .await
+            .is_err()
     );
 }
 
@@ -742,4 +791,74 @@ async fn a_refused_image_edit_opens_no_secret_scan_popup() {
             );
         }
     }
+}
+
+/// The scan and the masking of a large request leave the async worker, so
+/// that they do not hold up its other requests.
+#[tokio::test]
+async fn a_large_request_is_scanned_and_masked_off_the_async_worker() {
+    use lr_types::secret_context;
+    let (_root, state) = with_action(lr_config::SecretScanAction::Redact);
+    let owner = state.config_manager.get().clients[0].id.clone();
+    let vault = Arc::new(Vault::for_client(
+        Arc::new(lr_api_keys::MockKeychain::new()),
+        &owner,
+    ));
+    let context: Arc<dyn SecretContext> = vault.clone();
+    secret_context::scope(Some(context.clone()), async {
+        for large in [false, true] {
+            let filler = if large {
+                "plain words. ".repeat(20_000)
+            } else {
+                String::new()
+            };
+            let mut body =
+                json!({"messages": [{"role": "user", "content": format!("{filler}{}", secret())}]});
+            assert_eq!(secret_context::is_large(&body), large);
+
+            let clean = json!({"messages": [{"role": "user", "content": filler}]});
+            let mut scan = Box::pin(crate::routes::pipeline::scan_request_for_secrets(
+                &state, &owner, "m", &clean,
+            ));
+            if large {
+                // An inline scan would be done after the first poll.
+                assert!(futures::poll!(&mut scan).is_pending());
+            }
+            scan.await;
+
+            crate::routes::pipeline::scan_request_for_secrets(&state, &owner, "m", &body).await;
+            let mut masking = Box::pin(secret_context::protect(&context, &mut body));
+            if large {
+                assert!(futures::poll!(&mut masking).is_pending());
+            }
+            masking.await.unwrap();
+            assert!(!body.to_string().contains(VALUE), "large={large}");
+
+            // The text of an attachment
+            use base64::Engine;
+            let engine = base64::engine::general_purpose::STANDARD;
+            let data = engine.encode(format!("{filler}{}", secret()));
+            let mut body = json!({"messages": [{"role": "user", "content": [
+                {"type": "file", "file": {
+                    "filename": "notes.txt",
+                    "file_data": format!("data:text/plain;base64,{data}")
+                }}
+            ]}]});
+            let mut masking = Box::pin(crate::documents::protect_text_files_async(
+                &mut body, &context,
+            ));
+            if large {
+                assert!(futures::poll!(&mut masking).is_pending());
+            }
+            masking.await.unwrap();
+            let file = body["messages"][0]["content"][0]["file"]["file_data"]
+                .as_str()
+                .unwrap();
+            let masked = engine.decode(file.rsplit_once(',').unwrap().1).unwrap();
+            let masked = String::from_utf8(masked).unwrap();
+            assert!(masked.contains("localrouter-redacted"), "large={large}");
+            assert!(!masked.contains(VALUE), "large={large}");
+        }
+    })
+    .await;
 }

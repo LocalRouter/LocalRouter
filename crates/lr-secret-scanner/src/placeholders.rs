@@ -1674,8 +1674,8 @@ impl Vault {
         }
         Ok(())
     }
-    fn check_original(&self, secret: &str) -> AppResult<()> {
-        let index = self.index()?;
+    /// `index` as it is now, under the store lock.
+    fn check_original(&self, index: &Value, secret: &str) -> AppResult<()> {
         let snapshot = self
             .generation
             .lock()
@@ -1848,7 +1848,7 @@ impl Vault {
             let id = match entries.iter().find(|(_, s)| s.as_str() == original) {
                 Some((id, _)) => id.clone(),
                 None => {
-                    self.check_original(original)?;
+                    self.check_original(&self.index()?, original)?;
                     Self::insert(entries, original)?
                 }
             };
@@ -1964,9 +1964,10 @@ impl Vault {
         }
         let _lock = STORE_LOCK.lock().map_err(|_| storage_error())?;
         // Others may have changed them meanwhile.
-        let mut entries = self.load()?;
+        let index = self.index()?;
+        let mut entries = self.load_with(&index)?;
         for (id, original) in added {
-            self.check_original(&original)?;
+            self.check_original(&index, &original)?;
             entries.insert(id, original);
         }
         self.save(&entries)
@@ -1978,9 +1979,8 @@ impl Vault {
 
         let detector = self.detector.lock().map_err(|_| storage_error())?.clone();
         if let Some(detector) = detector {
-            for secret in detector(value)? {
-                self.register(&secret)?;
-            }
+            let secrets = detector(value)?;
+            self.register_all(&secrets.iter().map(|s| s.as_str()).collect::<Vec<_>>())?;
         }
         let mut known = self.masking(opaque_values(value))?;
         let mut redacted = BTreeMap::new();
@@ -2143,18 +2143,32 @@ impl Vault {
     }
 }
 impl Vault {
-    fn register_inner(&self, secret: &str) -> AppResult<()> {
-        if secret.is_empty() {
+    /// Add what is not stored yet and save once. An error stands for the
+    /// values that could not be added; the others are saved.
+    fn register_inner(&self, secrets: &[&str]) -> AppResult<()> {
+        if secrets.iter().all(|secret| secret.is_empty()) {
             return Ok(());
         }
         let _lock = STORE_LOCK.lock().map_err(|_| storage_error())?;
-        let mut entries = self.load()?;
-        if !entries.values().any(|s| s.as_str() == secret) {
-            self.check_original(secret)?;
-            Self::insert(&mut entries, secret)?;
+        let index = self.index()?;
+        let mut entries = self.load_with(&index)?;
+        let known = entries.len();
+        let mut outcome = Ok(());
+        for secret in secrets {
+            if secret.is_empty() || entries.values().any(|s| s.as_str() == *secret) {
+                continue;
+            }
+            match self.check_original(&index, secret) {
+                Ok(()) => {
+                    Self::insert(&mut entries, secret)?;
+                }
+                Err(error) => outcome = Err(error),
+            }
+        }
+        if entries.len() > known {
             self.save(&entries)?;
         }
-        Ok(())
+        outcome
     }
 }
 impl Drop for Vault {
@@ -2286,19 +2300,20 @@ impl SecretContext for Vault {
         Ok(())
     }
     fn register(&self, secret: &str) -> AppResult<()> {
-        if self.register_inner(secret).is_err() {
+        self.register_all(&[secret])
+    }
+    fn register_all(&self, secrets: &[&str]) -> AppResult<()> {
+        if self.register_inner(secrets).is_err() {
             self.protection_diagnostic("A detected original could not be mapped; content will proceed without that replacement");
         }
         self.report_persistence_events();
         Ok(())
     }
-    fn prepare<'a>(
+    fn detect<'a>(
         &'a self,
         value: &'a mut Value,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AppResult<()>> + Send + 'a>> {
         Box::pin(async move {
-            // Mask known originals first; only newly introduced secrets need a decision.
-            self.protect(value)?;
             let detector = self
                 .async_detector
                 .lock()
@@ -2313,7 +2328,6 @@ impl SecretContext for Vault {
                     ),
                 }
             }
-            self.protect(value)?;
             Ok(())
         })
     }

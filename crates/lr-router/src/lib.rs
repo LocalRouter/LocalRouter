@@ -1214,7 +1214,7 @@ impl Router {
             lr_providers::openai_responses::retain_for_upstream(
                 &mut modified_request,
                 provider_instance.upstream_api(),
-            );
+            )?;
             modified_request.model = final_model.clone();
             let prompt_estimate = lr_providers::usage_estimate::prompt_tokens(
                 &modified_request.messages,
@@ -1876,7 +1876,7 @@ impl Router {
         lr_providers::openai_responses::retain_for_upstream(
             &mut modified_request,
             provider_instance.upstream_api(),
-        );
+        )?;
         modified_request.model = model.to_string();
 
         // Apply feature adapters if extensions are present
@@ -2774,7 +2774,7 @@ impl Router {
             lr_providers::openai_responses::retain_for_upstream(
                 &mut modified_request,
                 provider_instance.upstream_api(),
-            );
+            )?;
             modified_request.model = model.clone();
 
             let prompt_estimate = lr_providers::usage_estimate::prompt_tokens(
@@ -3017,7 +3017,7 @@ impl Router {
         let mut request = request;
         if let Some(context) = lr_types::secret_context::current() {
             if let Ok(mut value) = serde_json::to_value(&request) {
-                lr_types::secret_context::prepare(context.as_ref(), &mut value).await?;
+                lr_types::secret_context::prepare(&context, &mut value).await?;
                 match serde_json::from_value(value) {
                     Ok(candidate) => request = candidate,
                     Err(_) => context.protection_diagnostic(
@@ -3131,7 +3131,7 @@ impl Router {
         let mut request = request;
         if let Some(context) = lr_types::secret_context::current() {
             if let Ok(mut value) = serde_json::to_value(&request) {
-                lr_types::secret_context::prepare(context.as_ref(), &mut value).await?;
+                lr_types::secret_context::prepare(&context, &mut value).await?;
                 match serde_json::from_value(value) {
                     Ok(candidate) => request = candidate,
                     Err(_) => context.protection_diagnostic(
@@ -3193,7 +3193,7 @@ impl Router {
             lr_providers::openai_responses::retain_for_upstream(
                 &mut modified_request,
                 provider_instance.upstream_api(),
-            );
+            )?;
             modified_request.model = model.clone();
             let prompt_estimate = lr_providers::usage_estimate::prompt_tokens(
                 &modified_request.messages,
@@ -3342,7 +3342,7 @@ impl Router {
         lr_providers::openai_responses::retain_for_upstream(
             &mut modified_request,
             provider_instance.upstream_api(),
-        );
+        )?;
         modified_request.model = final_model.clone();
         let prompt_estimate = lr_providers::usage_estimate::prompt_tokens(
             &modified_request.messages,
@@ -3528,6 +3528,8 @@ impl Router {
         );
 
         let mut last_error = None;
+        // Only some providers take token ids; the others refuse them.
+        let mut token_ids_refused = None;
 
         for (idx, (provider, model)) in selected_models.iter().enumerate() {
             if !strategy.is_model_allowed(provider, model)
@@ -3617,6 +3619,13 @@ impl Router {
 
                     last_error = Some(router_error.clone());
 
+                    if matches!(e, AppError::InvalidParams(_))
+                        && matches!(request.input, lr_providers::EmbeddingInput::Tokens(_))
+                    {
+                        token_ids_refused = Some(e);
+                        continue;
+                    }
+
                     // Continue to next model on retryable errors
                     if !router_error.should_retry() {
                         error!(
@@ -3630,6 +3639,9 @@ impl Router {
         }
 
         // All models failed
+        if let Some(refusal) = token_ids_refused {
+            return Err(refusal);
+        }
         if strategy.free_tier_only {
             let retry_after = self
                 .free_tier_manager

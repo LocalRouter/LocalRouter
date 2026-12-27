@@ -259,8 +259,22 @@ impl MetricsCollector {
         self.record_success_at(metrics, Utc::now());
     }
 
+    /// Record a request that failed after it had used tokens: a stream that
+    /// broke off, or an answer the guardrails withheld. It counts as failed,
+    /// and its tokens and cost count against the limits like any other's.
+    pub fn record_failure_with_usage(&self, metrics: &RequestMetrics) {
+        if lr_types::is_duplicate_hop() {
+            return;
+        }
+        self.record_usage_at(metrics, false, Utc::now());
+    }
+
     /// Record a successful request at a specific timestamp (for testing)
     pub fn record_success_at(&self, metrics: &RequestMetrics, timestamp: DateTime<Utc>) {
+        self.record_usage_at(metrics, true, timestamp);
+    }
+
+    fn record_usage_at(&self, metrics: &RequestMetrics, success: bool, timestamp: DateTime<Utc>) {
         let minute_timestamp = timestamp
             .duration_trunc(chrono::Duration::minutes(1))
             .unwrap();
@@ -274,9 +288,10 @@ impl MetricsCollector {
             format!("llm_strategy:{}", metrics.strategy_id),
         ];
 
-        if let Err(e) = self.db.record_success_many(
+        if let Err(e) = self.db.record_usage_many(
             &metric_types,
             minute_timestamp,
+            success,
             metrics.latency_ms,
             metrics.input_tokens,
             metrics.output_tokens,
@@ -285,7 +300,7 @@ impl MetricsCollector {
             tracing::warn!("Failed to record a request in the metrics: {}", e);
         }
         self.live
-            .record_llm(timestamp.timestamp(), true, metrics.cost_usd);
+            .record_llm(timestamp.timestamp(), success, metrics.cost_usd);
 
         // Notify callback that metrics were recorded, passing the request's
         // dimensions and token count so real-time consumers (tray graph)
@@ -987,6 +1002,32 @@ mod tests {
         let now = Utc::now();
         let global = collector.get_global_range(now - Duration::hours(1), now + Duration::hours(1));
         assert_eq!(global.iter().map(|m| m.requests).sum::<u64>(), 2);
+    }
+
+    /// A request that failed after using tokens is a failed request whose
+    /// tokens and cost still count against the strategy's limits.
+    #[test]
+    fn failures_with_usage_count_as_failed_and_against_the_limits() {
+        let (collector, _dir) = create_test_collector();
+        collector.record_failure_with_usage(&RequestMetrics {
+            api_key_name: "key",
+            provider: "openai",
+            model: "gpt-4",
+            strategy_id: "limited",
+            input_tokens: 100,
+            output_tokens: 20,
+            cost_usd: 0.5,
+            latency_ms: 10,
+        });
+        assert_eq!(
+            collector.get_recent_usage_for_strategy("limited", 60),
+            (1, 120, 0.5)
+        );
+        let now = Utc::now();
+        let points = collector.get_global_range(now - chrono::Duration::minutes(2), now);
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].failed_requests, 1);
+        assert_eq!(points[0].successful_requests, 0);
     }
 
     /// A request LocalRouter refused itself (no provider call in its probe)

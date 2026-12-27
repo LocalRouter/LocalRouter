@@ -262,6 +262,13 @@ pub enum OutputItem {
         name: String,
         arguments: String,
     },
+    CustomToolCall {
+        #[serde(default)]
+        id: Option<String>,
+        call_id: String,
+        name: String,
+        input: String,
+    },
     #[serde(other)]
     Other,
 }

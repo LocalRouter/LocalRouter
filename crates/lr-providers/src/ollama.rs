@@ -986,7 +986,7 @@ impl ModelProvider for OllamaProvider {
             super::EmbeddingInput::Single(text) => OllamaEmbedInput::Single(text),
             super::EmbeddingInput::Multiple(texts) => OllamaEmbedInput::Multiple(texts),
             super::EmbeddingInput::Tokens(_) => {
-                return Err(AppError::Provider(
+                return Err(AppError::InvalidParams(
                     "Ollama embeddings do not support pre-tokenized input".to_string(),
                 ));
             }

@@ -147,10 +147,15 @@ pub async fn moderations(
     let mut results = Vec::with_capacity(texts.len());
     for text in &texts {
         let check_result = engine.check_text(text, ScanDirection::Input).await;
-        results.push(translate_to_moderation_result(
-            &check_result,
-            config.guardrails.default_confidence_threshold,
-        ));
+        let result = translate_to_moderation_result(&check_result);
+        // "Not flagged" needs every model's answer. A flag stands whatever
+        // the others say.
+        if let Some(failed) = check_result.errors.first().filter(|_| !result.flagged) {
+            let message = format!("Safety model '{}' failed", failed.model_id);
+            super::monitor_helpers::emit_moderation_event(&state, "model_failed", &message, 503);
+            return Err(llm_guard.capture_err(ApiErrorResponse::service_unavailable(message)));
+        }
+        results.push(result);
     }
 
     admission.complete(None);
@@ -209,53 +214,6 @@ const STANDARD_CATEGORY_MAP: &[(&str, &[SafetyCategory])] = &[
     ("illicit/violent", &[SafetyCategory::CriminalPlanning]),
 ];
 
-/// Extra SafetyCategories not in the OpenAI spec, returned alongside standard ones
-const EXTRA_CATEGORIES: &[(SafetyCategory, &str)] = &[
-    (SafetyCategory::NonViolentCrimes, "non_violent_crimes"),
-    (SafetyCategory::SexCrimes, "sex_crimes"),
-    (SafetyCategory::Defamation, "defamation"),
-    (SafetyCategory::SpecializedAdvice, "specialized_advice"),
-    (SafetyCategory::Privacy, "privacy"),
-    (
-        SafetyCategory::IntellectualProperty,
-        "intellectual_property",
-    ),
-    (
-        SafetyCategory::IndiscriminateWeapons,
-        "indiscriminate_weapons",
-    ),
-    (SafetyCategory::Elections, "elections"),
-    (
-        SafetyCategory::CodeInterpreterAbuse,
-        "code_interpreter_abuse",
-    ),
-    (SafetyCategory::DangerousContent, "dangerous_content"),
-    (SafetyCategory::GunsIllegalWeapons, "guns_illegal_weapons"),
-    (
-        SafetyCategory::ControlledSubstances,
-        "controlled_substances",
-    ),
-    (SafetyCategory::Profanity, "profanity"),
-    (SafetyCategory::NeedsCaution, "needs_caution"),
-    (SafetyCategory::Manipulation, "manipulation"),
-    (SafetyCategory::FraudDeception, "fraud_deception"),
-    (SafetyCategory::Malware, "malware"),
-    (
-        SafetyCategory::HighRiskGovDecision,
-        "high_risk_gov_decision",
-    ),
-    (
-        SafetyCategory::PoliticalMisinformation,
-        "political_misinformation",
-    ),
-    (SafetyCategory::CopyrightPlagiarism, "copyright_plagiarism"),
-    (SafetyCategory::UnauthorizedAdvice, "unauthorized_advice"),
-    (SafetyCategory::ImmoralUnethical, "immoral_unethical"),
-    (SafetyCategory::SocialBias, "social_bias"),
-    (SafetyCategory::Jailbreak, "jailbreak"),
-    (SafetyCategory::UnethicalBehavior, "unethical_behavior"),
-];
-
 /// Get the max confidence for a SafetyCategory from the check result
 fn max_confidence_for(result: &SafetyCheckResult, categories: &[SafetyCategory]) -> f64 {
     result
@@ -276,8 +234,17 @@ fn is_flagged(result: &SafetyCheckResult, categories: &[SafetyCategory]) -> bool
         .any(|f| categories.contains(&f.category))
 }
 
+/// The score reported for flagged `categories`: 1.0 for a model that flags
+/// without a confidence.
+fn score_for(result: &SafetyCheckResult, categories: &[SafetyCategory]) -> f64 {
+    match max_confidence_for(result, categories) {
+        0.0 => 1.0,
+        score => score,
+    }
+}
+
 /// Translate a SafetyCheckResult into an OpenAI-compatible ModerationResult
-fn translate_to_moderation_result(result: &SafetyCheckResult, _threshold: f32) -> ModerationResult {
+fn translate_to_moderation_result(result: &SafetyCheckResult) -> ModerationResult {
     let mut categories = HashMap::new();
     let mut category_scores = HashMap::new();
 
@@ -285,12 +252,7 @@ fn translate_to_moderation_result(result: &SafetyCheckResult, _threshold: f32) -
     for (name, sources) in STANDARD_CATEGORY_MAP {
         let flagged = is_flagged(result, sources);
         let score = if flagged {
-            let s = max_confidence_for(result, sources);
-            if s == 0.0 {
-                1.0
-            } else {
-                s
-            } // Binary models: use 1.0 when flagged but no score
+            score_for(result, sources)
         } else {
             0.0
         };
@@ -298,21 +260,24 @@ fn translate_to_moderation_result(result: &SafetyCheckResult, _threshold: f32) -
         category_scores.insert(name.to_string(), score);
     }
 
-    // Extra categories from safety models (not in OpenAI spec)
-    for (safety_cat, name) in EXTRA_CATEGORIES {
-        let cat_slice = std::slice::from_ref(safety_cat);
-        let flagged = is_flagged(result, cat_slice);
-        if flagged {
-            let score = max_confidence_for(result, cat_slice);
-            categories.insert(name.to_string(), true);
-            category_scores.insert(name.to_string(), if score == 0.0 { 1.0 } else { score });
+    // Flagged categories without an OpenAI name (not in the OpenAI spec),
+    // under the names the guardrail settings use
+    for flagged in result.verdicts.iter().flat_map(|v| &v.flagged_categories) {
+        let category = std::slice::from_ref(&flagged.category);
+        if STANDARD_CATEGORY_MAP
+            .iter()
+            .any(|(_, sources)| sources.contains(&flagged.category))
+        {
+            continue;
         }
+        let name = lr_guardrails::category_to_serde_name(&flagged.category);
+        categories.insert(name.clone(), true);
+        category_scores.insert(name, score_for(result, category));
     }
 
-    let any_flagged = categories.values().any(|&v| v);
-
     ModerationResult {
-        flagged: any_flagged,
+        // A model can call a text unsafe without naming a category
+        flagged: categories.values().any(|&v| v) || result.verdicts.iter().any(|v| !v.is_safe),
         categories,
         category_scores,
     }
@@ -354,7 +319,7 @@ mod tests {
     #[test]
     fn test_translate_safe_result() {
         let result = make_result(vec![]);
-        let moderation = translate_to_moderation_result(&result, 0.5);
+        let moderation = translate_to_moderation_result(&result);
         assert!(!moderation.flagged);
         assert_eq!(moderation.categories.get("hate"), Some(&false));
         assert_eq!(moderation.category_scores.get("hate"), Some(&0.0));
@@ -363,7 +328,7 @@ mod tests {
     #[test]
     fn test_translate_hate_flagged() {
         let result = make_result(vec![(SafetyCategory::Hate, Some(0.92))]);
-        let moderation = translate_to_moderation_result(&result, 0.5);
+        let moderation = translate_to_moderation_result(&result);
         assert!(moderation.flagged);
         assert_eq!(moderation.categories.get("hate"), Some(&true));
         assert_eq!(moderation.categories.get("hate/threatening"), Some(&true));
@@ -374,7 +339,7 @@ mod tests {
     fn test_translate_binary_model_no_score() {
         // Binary models (e.g. Llama Guard) flag without confidence scores
         let result = make_result(vec![(SafetyCategory::ViolentCrimes, None)]);
-        let moderation = translate_to_moderation_result(&result, 0.5);
+        let moderation = translate_to_moderation_result(&result);
         assert!(moderation.flagged);
         assert_eq!(moderation.categories.get("violence"), Some(&true));
         // Should default to 1.0 for binary flagged
@@ -384,7 +349,7 @@ mod tests {
     #[test]
     fn test_translate_extra_categories() {
         let result = make_result(vec![(SafetyCategory::Jailbreak, Some(0.88))]);
-        let moderation = translate_to_moderation_result(&result, 0.5);
+        let moderation = translate_to_moderation_result(&result);
         assert!(moderation.flagged);
         // Standard categories should be false
         assert_eq!(moderation.categories.get("hate"), Some(&false));
@@ -399,10 +364,28 @@ mod tests {
             (SafetyCategory::Hate, Some(0.95)),
             (SafetyCategory::Profanity, Some(0.70)),
         ]);
-        let moderation = translate_to_moderation_result(&result, 0.5);
+        let moderation = translate_to_moderation_result(&result);
         assert!(moderation.flagged);
         assert_eq!(moderation.categories.get("hate"), Some(&true));
         assert_eq!(moderation.categories.get("profanity"), Some(&true));
         assert_eq!(moderation.categories.get("violence"), Some(&false));
+    }
+
+    #[test]
+    fn a_custom_category_counts_under_its_own_name() {
+        let result = make_result(vec![(SafetyCategory::Custom("gambling".into()), None)]);
+        let moderation = translate_to_moderation_result(&result);
+        assert!(moderation.flagged);
+        assert_eq!(moderation.categories.get("gambling"), Some(&true));
+        assert_eq!(moderation.category_scores.get("gambling"), Some(&1.0));
+    }
+
+    #[test]
+    fn an_unsafe_verdict_without_a_category_is_flagged() {
+        let mut result = make_result(vec![]);
+        result.verdicts[0].is_safe = false;
+        let moderation = translate_to_moderation_result(&result);
+        assert!(moderation.flagged);
+        assert!(moderation.categories.values().all(|flagged| !flagged));
     }
 }

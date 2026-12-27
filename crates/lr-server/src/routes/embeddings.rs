@@ -101,10 +101,22 @@ pub async fn embeddings(
             "/v1/embeddings",
             &e.error.error.message,
             429,
-            None,
+            e.retry_after_secs,
         );
         return Err(llm_guard.capture_err(e));
     }
+
+    super::pipeline::approve_native_request(
+        &state,
+        &auth,
+        client_auth.as_ref(),
+        &session_id,
+        &request.model,
+        request_json,
+        "/v1/embeddings",
+        &mut llm_guard,
+    )
+    .await?;
 
     // Log request summary
     {
@@ -112,6 +124,8 @@ pub async fn embeddings(
         let input_count = match &request.input {
             EmbeddingInput::Single(_) => 1,
             EmbeddingInput::Multiple(v) => v.len(),
+            EmbeddingInput::Tokens(_) => 1,
+            EmbeddingInput::TokenBatches(v) => v.len(),
         };
         tracing::info!(
             "Embedding request: client={}, model={}, inputs={}",
@@ -131,6 +145,8 @@ pub async fn embeddings(
     let provider_input = match request.input.clone() {
         crate::types::EmbeddingInput::Single(s) => lr_providers::EmbeddingInput::Single(s),
         crate::types::EmbeddingInput::Multiple(v) => lr_providers::EmbeddingInput::Multiple(v),
+        crate::types::EmbeddingInput::Tokens(v) => lr_providers::EmbeddingInput::Tokens(vec![v]),
+        crate::types::EmbeddingInput::TokenBatches(v) => lr_providers::EmbeddingInput::Tokens(v),
     };
 
     // Convert to provider format
@@ -346,6 +362,16 @@ fn validate_request(request: &EmbeddingRequest) -> ApiResult<()> {
                     ApiErrorResponse::bad_request("input array contains empty strings")
                         .with_param("input"),
                 );
+            }
+        }
+        // An empty array is read as an empty array of strings.
+        EmbeddingInput::Tokens(_) => {}
+        EmbeddingInput::TokenBatches(v) => {
+            if v.iter().any(|tokens| tokens.is_empty()) {
+                return Err(ApiErrorResponse::bad_request(
+                    "input array contains empty token arrays",
+                )
+                .with_param("input"));
             }
         }
     }

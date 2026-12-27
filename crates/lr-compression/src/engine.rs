@@ -229,7 +229,7 @@ impl CompressionService {
             .enumerate()
             .filter(|(_, msg)| match msg.role.as_str() {
                 "tool" | "function" => false,
-                "system" => compress_system,
+                "system" | "developer" => compress_system,
                 _ => true,
             })
             .map(|(idx, msg)| (idx, msg.content.clone()))
@@ -351,8 +351,8 @@ mod tests {
 
     #[tokio::test]
     async fn system_and_tool_messages_are_left_alone() {
-        let roles = ["system", "tool", "function", "user", "assistant"];
-        assert!(compress(&roles, 2).await.is_ok());
-        assert!(compress(&roles, 1).await.is_err());
+        let roles = ["system", "developer", "tool", "function", "user"];
+        assert!(compress(&roles, 1).await.is_ok());
+        assert!(compress(&roles, 0).await.is_err());
     }
 }

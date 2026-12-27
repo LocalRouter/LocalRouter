@@ -89,11 +89,7 @@ pub async fn ocr(
         &mut guard,
         "/v1/ocr",
         session,
-        PipelineCaps {
-            allow_compression: false,
-            allow_decision_routing: false,
-            parallel_guardrails: false,
-        },
+        PipelineCaps::checks_only(),
     )
     .await?;
     if serde_json::to_value(&context.chat_req).ok().as_ref() != Some(&expected) {

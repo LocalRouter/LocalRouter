@@ -23,7 +23,8 @@ use crate::middleware::error::ApiErrorResponse;
 use crate::state::{AppState, SseConnectionManager, SseMessage};
 use lr_config::RootConfig;
 use lr_mcp::gateway::types::{
-    is_localrouter_session, localrouter_session_key, LOCALROUTER_MCP_PATH,
+    is_localrouter_session, is_valid_session_id, localrouter_session_key, streamable_session_key,
+    LOCALROUTER_MCP_PATH,
 };
 use lr_mcp::protocol::{JsonRpcRequest, JsonRpcResponse, Root};
 
@@ -43,14 +44,10 @@ fn mcp_session_scope(localrouter: bool, key: &str) -> String {
     }
 }
 
-fn legacy_session_key(localrouter: bool, client_id: &str, id: &str) -> String {
-    if localrouter {
-        localrouter_session_key(&lr_mcp::gateway::types::streamable_session_key(
-            client_id, id,
-        ))
-    } else {
-        id.into()
-    }
+/// Gateway session key for a client-presented or issued session id. Another
+/// client's id, or session id, names a session of this client's own.
+fn client_session_key(localrouter: bool, client_id: &str, id: &str) -> String {
+    mcp_session_scope(localrouter, &streamable_session_key(client_id, id))
 }
 
 fn use_localrouter_scope(
@@ -84,7 +81,7 @@ fn require_localrouter_grant(
 /// The MCP SDK's SSEClientTransport expects responses via the SSE stream.
 /// We send via SSE if a connection exists, and also include in HTTP body as fallback.
 ///
-/// `connection_key` is either a per-connection session UUID (for SSE) or client_id (for non-SSE).
+/// `connection_key` names the client's session (for SSE) or is its client_id (for non-SSE).
 fn send_response(
     sse_manager: &SseConnectionManager,
     connection_key: &str,
@@ -96,7 +93,7 @@ fn send_response(
     if sse_manager.send_response(connection_key, response.clone()) {
         tracing::debug!(
             "Response sent via SSE: connection={}, response_id={:?}",
-            &connection_key[..8.min(connection_key.len())],
+            connection_key,
             response_id
         );
         accepted_empty()
@@ -104,7 +101,7 @@ fn send_response(
         // No SSE connection - fall back to returning in HTTP body
         tracing::debug!(
             "No SSE connection, returning response in HTTP body: connection={}, response_id={:?}",
-            &connection_key[..8.min(connection_key.len())],
+            connection_key,
             response_id
         );
         Json(response).into_response()
@@ -277,21 +274,16 @@ pub async fn mcp_gateway_get_handler(
     // This allows multiple simultaneous connections from the same client,
     // each with its own gateway session and ContextMode process.
     let raw_session_id = Uuid::new_v4().to_string();
-    let session_id = legacy_session_key(localrouter, &client_id, &raw_session_id);
-    let client_session_key = mcp_session_scope(localrouter, &client_id);
+    let session_id = client_session_key(localrouter, &client_id, &raw_session_id);
+    let sessionless_key = mcp_session_scope(localrouter, &client_id);
 
     // A Streamable HTTP client opens this stream with the Mcp-Session-Id it
     // was issued; that gateway session's notifications come here.
     let streamable_key = headers
         .get(lr_mcp::gateway::types::MCP_SESSION_ID_HEADER)
         .and_then(|v| v.to_str().ok())
-        .filter(|id| lr_mcp::gateway::types::is_valid_session_id(id))
-        .map(|id| {
-            mcp_session_scope(
-                localrouter,
-                &lr_mcp::gateway::types::streamable_session_key(&client_id, id),
-            )
-        });
+        .filter(|id| is_valid_session_id(id))
+        .map(|id| client_session_key(localrouter, &client_id, id));
 
     if streamable_key
         .as_deref()
@@ -303,7 +295,7 @@ pub async fn mcp_gateway_get_handler(
     tracing::debug!(
         "Unified SSE connection established for client {} (session={}) with {} servers (skills support: {})",
         client_id,
-        &session_id[..8],
+        raw_session_id,
         allowed_servers.len(),
         state.mcp_gateway.has_skill_support()
     );
@@ -346,7 +338,7 @@ pub async fn mcp_gateway_get_handler(
         let _session_hold = session_hold;
         // Send endpoint event first (MCP SSE transport spec)
         // Include sessionId in the endpoint URL so POST requests are routed back to this connection
-        tracing::debug!("SSE stream started: client={}, session={}", &client_id[..8.min(client_id.len())], &session_id[..8]);
+        tracing::debug!("SSE stream started: client={}, session={}", &client_id[..8.min(client_id.len())], raw_session_id);
         if !localrouter || !is_streamable {
             let path = if dedicated_endpoint { LOCALROUTER_MCP_PATH } else { "/" };
             let endpoint = format!("{path}?sessionId={raw_session_id}");
@@ -436,7 +428,7 @@ pub async fn mcp_gateway_get_handler(
                             // tokens are exactly what this client listed or sent.
                             // Streamable-HTTP clients POST without a sessionId, so
                             // their gateway session is keyed by client id.
-                            let keys = [&session_id, streamable_key.as_ref().unwrap_or(&session_id), &client_session_key];
+                            let keys = [&session_id, streamable_key.as_ref().unwrap_or(&session_id), &sessionless_key];
                             if keys.into_iter().any(|scope| {
                                 notification_access.allows(&client_id, scope, &key, &allowed_servers)
                             }) {
@@ -500,15 +492,12 @@ pub async fn mcp_gateway_delete_handler(
     let Some(id) = headers
         .get(lr_mcp::gateway::types::MCP_SESSION_ID_HEADER)
         .and_then(|v| v.to_str().ok())
-        .filter(|id| lr_mcp::gateway::types::is_valid_session_id(id))
+        .filter(|id| is_valid_session_id(id))
     else {
         return ApiErrorResponse::bad_request("Missing or invalid Mcp-Session-Id header")
             .into_response();
     };
-    let session_key = mcp_session_scope(
-        localrouter,
-        &lr_mcp::gateway::types::streamable_session_key(&ctx.0.client_id, id),
-    );
+    let session_key = client_session_key(localrouter, &ctx.0.client_id, id);
     // The session's GET stream ends with it (dropping its registration ends
     // the stream), instead of lingering until its socket is found dead.
     state.sse_connection_manager.unregister(&session_key);
@@ -581,27 +570,24 @@ pub async fn mcp_gateway_handler(
 
     // Extract per-connection session ID from query params (set by SSE endpoint event)
     if query.0.session_id.as_deref().is_some_and(|id| {
-        is_localrouter_session(id) || (localrouter && Uuid::parse_str(id).is_err())
+        is_localrouter_session(id)
+            || !is_valid_session_id(id)
+            || (localrouter && Uuid::parse_str(id).is_err())
     }) {
         return ApiErrorResponse::bad_request("Invalid legacy MCP session ID").into_response();
     }
     let session_id = query
         .0
         .session_id
-        .map(|id| legacy_session_key(localrouter, &client_id, &id));
+        .map(|id| client_session_key(localrouter, &client_id, &id));
     let connection_key = session_id
         .clone()
         .unwrap_or_else(|| mcp_session_scope(localrouter, &client_id));
     let streamable_key = headers
         .get(lr_mcp::gateway::types::MCP_SESSION_ID_HEADER)
         .and_then(|v| v.to_str().ok())
-        .filter(|id| lr_mcp::gateway::types::is_valid_session_id(id))
-        .map(|id| {
-            mcp_session_scope(
-                localrouter,
-                &lr_mcp::gateway::types::streamable_session_key(&client_id, id),
-            )
-        });
+        .filter(|id| is_valid_session_id(id))
+        .map(|id| client_session_key(localrouter, &client_id, id));
 
     // Detect whether this is a JSON-RPC response (from client answering a server-initiated
     // request, e.g. passthrough sampling/elicitation) or a normal JSON-RPC request.
@@ -625,7 +611,7 @@ pub async fn mcp_gateway_handler(
 
         tracing::info!(
             "Received client JSON-RPC response: connection={}, id={}",
-            &connection_key[..8.min(connection_key.len())],
+            connection_key,
             response_id
         );
 
@@ -651,7 +637,7 @@ pub async fn mcp_gateway_handler(
             tracing::warn!(
                 "No pending server request matched for response id={} on connection={}",
                 response_id,
-                &connection_key[..8.min(connection_key.len())]
+                connection_key
             );
         }
         return accepted_empty();
@@ -765,7 +751,7 @@ pub async fn mcp_gateway_handler(
             .get(lr_mcp::gateway::types::MCP_SESSION_ID_HEADER)
             .and_then(|v| v.to_str().ok());
         match presented {
-            Some(id) if !lr_mcp::gateway::types::is_valid_session_id(id) => {
+            Some(id) if !is_valid_session_id(id) => {
                 return ApiErrorResponse::bad_request("Invalid Mcp-Session-Id header")
                     .into_response();
             }
@@ -784,10 +770,7 @@ pub async fn mcp_gateway_handler(
                 && !state.sse_connection_manager.has_connection(&connection_key) =>
             {
                 let id = Uuid::new_v4().to_string();
-                session_id = Some(mcp_session_scope(
-                    localrouter,
-                    &lr_mcp::gateway::types::streamable_session_key(&client_id, &id),
-                ));
+                session_id = Some(client_session_key(localrouter, &client_id, &id));
                 issued_session_id = Some(id);
             }
             None => {}
@@ -1319,6 +1302,8 @@ async fn run_stateless_with_mrtr(
         .and_then(|v| v.as_str())
         .map(str::to_string);
 
+    // Ids of the input requests the client was given for this call
+    let mut offered = Vec::new();
     let mut task = if let Some(state_id) = resume_state {
         // Retry of a parked call: submit the provided input responses, then
         // keep waiting on the original task.
@@ -1344,6 +1329,14 @@ async fn run_stateless_with_mrtr(
             let Some(id) = entry.get("id").and_then(|v| v.as_str()) else {
                 continue;
             };
+            // Parallel calls of one client are all given what its session is
+            // asked, and a corrected retry repeats the answers that were
+            // accepted: an offered request may be settled by now.
+            let was_offered = parked.offered.iter().any(|offered| offered == id);
+            let settled = || was_offered && elicitation_mgr.get_details(id).is_none();
+            if settled() {
+                continue;
+            }
             let response_value = entry
                 .get("response")
                 .cloned()
@@ -1356,7 +1349,11 @@ async fn run_stateless_with_mrtr(
                 .get("action")
                 .and_then(|v| v.as_str())
                 .unwrap_or("accept");
-            let outcome = if action == "accept" {
+            let outcome = if !was_offered {
+                Err(lr_types::AppError::InvalidParams(
+                    "this call did not ask for it".to_string(),
+                ))
+            } else if action == "accept" {
                 let data = response_value
                     .get("content")
                     .cloned()
@@ -1367,6 +1364,10 @@ async fn run_stateless_with_mrtr(
             };
 
             if let Err(e) = outcome {
+                // Another call may have settled it in between
+                if settled() {
+                    continue;
+                }
                 // Keep the call parked (same requestState) so the client can
                 // retry with corrected input.
                 state.mrtr_manager.park(state_id.clone(), parked);
@@ -1380,6 +1381,7 @@ async fn run_stateless_with_mrtr(
             }
         }
 
+        offered = parked.offered;
         parked.task
     } else {
         // Fresh request: run the gateway call as a task we can park
@@ -1423,7 +1425,8 @@ async fn run_stateless_with_mrtr(
     loop {
         // Catch up on elicitations that fired before (or while) we listened
         let pending = elicitation_mgr.pending_for_session(&session_key);
-        if !pending.is_empty() {
+        if !pending.is_empty() && !task.is_finished() {
+            offered.extend(pending.iter().map(|d| d.request_id.clone()));
             let state_id = Uuid::new_v4().to_string();
             let input_requests: Vec<serde_json::Value> = pending
                 .iter()
@@ -1450,6 +1453,7 @@ async fn run_stateless_with_mrtr(
                 crate::state::ParkedMrtrCall {
                     task,
                     client_id: client_id.clone(),
+                    offered,
                     parked_at: std::time::Instant::now(),
                 },
             );
@@ -1581,6 +1585,7 @@ fn accepted_opt_ins(
 }
 
 struct NotificationAccess {
+    config: std::sync::Arc<lr_config::ConfigManager>,
     clients: std::sync::Arc<lr_clients::ClientManager>,
     servers: std::sync::Arc<lr_mcp::McpServerManager>,
 }
@@ -1588,6 +1593,7 @@ struct NotificationAccess {
 impl NotificationAccess {
     fn new(state: &AppState) -> Self {
         Self {
+            config: state.config_manager.clone(),
             clients: state.client_manager.clone(),
             servers: state.mcp_server_manager.clone(),
         }
@@ -1601,7 +1607,10 @@ impl NotificationAccess {
         key: &str,
         initial_servers: &[String],
     ) -> bool {
-        use lr_mcp::gateway::types::{is_localrouter_session, notification_target};
+        use lr_mcp::gateway::types::notification_target;
+        if self.config.client_privacy(client_id).restricted() {
+            return false;
+        }
         if client_id == "internal-test" || is_localrouter_session(session_key) {
             return notification_target(key, session_key, initial_servers).is_some_and(|id| {
                 id.is_empty() || initial_servers.iter().any(|server| server == id)
