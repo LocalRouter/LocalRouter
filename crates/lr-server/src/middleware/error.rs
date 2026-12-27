@@ -396,6 +396,12 @@ mod tests {
         }
         .into();
         assert_eq!(resp403.status, StatusCode::FORBIDDEN);
+
+        // An image form no provider of the request takes is the client's to
+        // change.
+        let image: ApiErrorResponse =
+            AppError::UnsupportedInput("Ollama does not take images by URL".to_string()).into();
+        assert_eq!(image.status, StatusCode::BAD_REQUEST);
     }
 
     #[test]
