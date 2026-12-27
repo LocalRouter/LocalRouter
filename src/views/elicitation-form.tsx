@@ -10,15 +10,17 @@ import { APPROVAL_TYPES } from "@/constants/approval-types"
 import { Input } from "@/components/ui/Input"
 import { Switch } from "@/components/ui/Toggle"
 import { MessageSquare } from "lucide-react"
+import { formFields, givenAnswers, initialAnswers, requestEnded, requiredFields } from "@/utils/elicitation"
 
-function SchemaField({ name, schema, value, onChange }: {
+function SchemaField({ name, schema, required, value, onChange }: {
   name: string
+  required?: boolean
   schema: Record<string, unknown>
   value: unknown
   onChange: (val: unknown) => void
 }) {
   const [enumPage, setEnumPage] = useState(0)
-  const title = (schema.title as string) || name
+  const title = `${(schema.title as string) || name}${required ? " *" : ""}`
   const description = schema.description as string | undefined
 
   if (schema.enum) {
@@ -92,6 +94,7 @@ export function ElicitationForm() {
   const [loading, setLoading] = useState(true)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [submitError, setSubmitError] = useState<string | null>(null)
   const [formData, setFormData] = useState<Record<string, unknown>>({})
   const [buttonsReady, setButtonsReady] = useState(false)
 
@@ -104,19 +107,10 @@ export function ElicitationForm() {
         const result = await invoke<ElicitationDetails>("get_elicitation_details", { requestId } satisfies GetElicitationDetailsParams)
         setDetails(result)
 
-        // Initialize form data with defaults from schema
-        if (result.schema?.properties) {
-          const defaults: Record<string, unknown> = {}
-          for (const [key, prop] of Object.entries(result.schema.properties as Record<string, Record<string, unknown>>)) {
-            if (prop.default !== undefined) {
-              defaults[key] = prop.default
-            }
-          }
-          setFormData(defaults)
-        }
+        setFormData(initialAnswers(result.schema))
 
         // Calculate height based on number of fields
-        const fieldCount = Object.keys((result.schema?.properties || {}) as object).length
+        const fieldCount = formFields(result.schema).length
         const height = Math.min(500, 220 + fieldCount * 40)
 
         // Resize and show window
@@ -126,6 +120,7 @@ export function ElicitationForm() {
       } catch (err) {
         console.error("Failed to load elicitation details:", err)
         setError(typeof err === "string" ? err : "Failed to load elicitation details")
+        await approvalWindow.present().catch(() => {})
       } finally {
         setLoading(false)
       }
@@ -160,15 +155,16 @@ export function ElicitationForm() {
   const handleSubmit = async () => {
     if (!details) return
     setSubmitting(true)
+    setSubmitError(null)
     try {
       await invoke("submit_elicitation_response", {
         requestId: details.request_id,
-        data: formData,
+        data: givenAnswers(details.schema, formData),
       } satisfies SubmitElicitationResponseParams)
       await approvalWindow.close()
     } catch (err) {
       console.error("Failed to submit elicitation:", err)
-      setError(typeof err === "string" ? err : "Failed to submit response")
+      setSubmitError(typeof err === "string" ? err : "Failed to submit response")
       setSubmitting(false)
     }
   }
@@ -176,12 +172,13 @@ export function ElicitationForm() {
   const handleCancel = async () => {
     if (!details) return
     setSubmitting(true)
+    setSubmitError(null)
     try {
       await invoke("cancel_elicitation", { requestId: details.request_id } satisfies CancelElicitationParams)
       await approvalWindow.close()
     } catch (err) {
       console.error("Failed to cancel elicitation:", err)
-      setError(typeof err === "string" ? err : "Failed to cancel")
+      setSubmitError(typeof err === "string" ? err : "Failed to cancel")
       setSubmitting(false)
     }
   }
@@ -198,13 +195,15 @@ export function ElicitationForm() {
     return (
       <div className="flex flex-col h-full bg-background p-4">
         <p className="text-sm text-destructive text-center">{error || "Request not found"}</p>
+        <Button className="mt-4" onClick={() => void approvalWindow.close()}>Dismiss</Button>
       </div>
     )
   }
 
-  const properties = (details.schema?.properties || {}) as Record<string, Record<string, unknown>>
-  const propertyEntries = Object.entries(properties)
+  const propertyEntries = formFields(details.schema)
+  const required = requiredFields(details.schema)
   const disabled = !buttonsReady || submitting
+  const ended = submitError !== null && requestEnded(submitError)
 
   return (
     <div className="flex flex-col h-full bg-background overflow-hidden">
@@ -225,6 +224,12 @@ export function ElicitationForm() {
           <SectionedText text={details.message} label="Input request" className="mb-3 max-h-24" />
         )}
 
+        {submitError && (
+          <p role="alert" className="mb-2 max-h-24 flex-shrink-0 overflow-auto break-words text-xs text-destructive">
+            {ended ? "This request is no longer waiting for an answer." : submitError}
+          </p>
+        )}
+
         {/* Form Fields */}
         <div className="flex-1 overflow-auto">
           <div className="space-y-2">
@@ -232,6 +237,7 @@ export function ElicitationForm() {
               <SchemaField
                 key={key}
                 name={key}
+                required={required.has(key)}
                 schema={propSchema}
                 value={formData[key]}
                 onChange={(val) => setFormData(prev => ({ ...prev, [key]: val }))}
@@ -249,6 +255,9 @@ export function ElicitationForm() {
         </div>
 
         {/* Action Buttons - matching firewall pattern */}
+        {ended ? (
+          <Button className="mt-3 h-10 flex-shrink-0" onClick={() => void approvalWindow.close()}>Dismiss</Button>
+        ) : (
         <div className="flex gap-2 pt-3 mt-auto flex-shrink-0">
           <Button
             variant="destructive"
@@ -266,6 +275,7 @@ export function ElicitationForm() {
             {APPROVAL_TYPES.elicitation.actions.submit}
           </Button>
         </div>
+        )}
       </div>
     </div>
   )
