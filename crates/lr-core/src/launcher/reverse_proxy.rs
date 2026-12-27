@@ -453,6 +453,62 @@ mod tests {
         }
     }
 
+    /// A service with its files under `root`.
+    fn service_in(root: &std::path::Path) -> ReverseProxyService {
+        let (firewall, _) = crate::launcher::proxy::secret_policy_tests::fixture(
+            root,
+            lr_config::LlmMode::ReverseProxy,
+            Arc::new(lr_api_keys::MockKeychain::new()),
+        );
+        ReverseProxyService {
+            config_manager: firewall.config_manager.clone(),
+            recorder: Arc::new(lr_proxy::active::ActiveInterceptor::new(
+                PassiveInterceptor::new(firewall.state.monitor_store.clone()),
+                Arc::new(firewall),
+            )),
+            dedupe: RequestDedupeFlag::new(false),
+            running: Default::default(),
+            errors: Default::default(),
+            spill: None,
+            length_required: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_changed_listen_address_restarts_the_listener() {
+        let root = tempfile::tempdir().unwrap();
+        let service = service_in(root.path());
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        let listen_on = |host: &str| {
+            let config = serde_json::from_value(serde_json::json!({
+                "listen_host": host,
+                "listen_port": port,
+                "upstream_url": "http://127.0.0.1:9/v1",
+            }));
+            service
+                .config_manager
+                .update(|c| c.clients[0].reverse_proxy = Some(config.unwrap()))
+                .unwrap();
+        };
+        let id = service.config_manager.get().clients[0].id.clone();
+        let upstream = || service.running.lock()[&id].upstream.clone();
+
+        listen_on("localhost");
+        service.sync().await;
+        assert_eq!(upstream(), "http://127.0.0.1:9");
+        // A mark on this listener, gone once another takes its place.
+        service.running.lock().get_mut(&id).unwrap().upstream = "first".into();
+        service.sync().await;
+        assert_eq!(upstream(), "first");
+
+        listen_on("127.0.0.1");
+        service.sync().await;
+        assert_eq!(upstream(), "http://127.0.0.1:9");
+        service.stop_all();
+    }
+
     #[test]
     fn startup_relocation_is_restricted_to_supported_loopback_addresses() {
         assert_eq!(local_upstream_port("http://127.0.0.1:11435"), Some(11435));

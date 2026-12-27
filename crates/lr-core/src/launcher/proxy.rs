@@ -2208,7 +2208,7 @@ mod body_policy_tests {
 }
 
 #[cfg(test)]
-mod secret_policy_tests {
+pub(super) mod secret_policy_tests {
     use super::*;
     use lr_proxy::{
         active::{Firewall, FirewallRequest},
@@ -2216,7 +2216,7 @@ mod secret_policy_tests {
     };
     use serde_json::{json, Value};
     pub(super) const KEY: &str = "6nmCEa00cbNmH0B4zKPSYOPP5z1oYFR26doJldQr";
-    pub(super) fn fixture(
+    pub(in crate::launcher) fn fixture(
         root: &std::path::Path,
         mode: lr_config::LlmMode,
         storage: Arc<dyn lr_api_keys::KeychainStorage>,
