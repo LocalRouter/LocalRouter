@@ -18,8 +18,8 @@ use lr_engines::{EngineCommand, LaunchSpec, PortArg, RecipeId, Supervisor};
 use lr_types::{AppError, AppResult};
 
 use super::{
-    download_env, engine_error, engine_missing, not_downloaded, offline_env, parse_minutes,
-    resolve_engine, EmbeddedCatalogModel, EngineDownloads, SystemOneClientCache, Warmups,
+    download_env, engine_missing, not_downloaded, parse_minutes, resolve_engine, uv_engine_error,
+    uv_offline_env, EmbeddedCatalogModel, EngineDownloads, SystemOneClientCache, Warmups,
 };
 use crate::factory::{ParameterType, ProviderCategory, ProviderFactory, SetupParameter};
 use crate::systemone::SystemOneFlavor;
@@ -109,8 +109,12 @@ impl DeciderSettings {
         let mut env = if download {
             download_env()
         } else {
-            offline_env()
+            uv_offline_env()
         };
+        let mut args = command.leading_args.clone();
+        if download {
+            lr_engines::recipes::pin_decider(&mut args);
+        }
         env.push(("DECIDER_MODEL".to_string(), repo.to_string()));
         if let Some(device) = &self.device {
             env.push(("DECIDER_DEVICE".to_string(), device.clone()));
@@ -130,7 +134,7 @@ impl DeciderSettings {
             program: command.program.clone(),
             // `--host 127.0.0.1` is part of the leading args: Decider has no
             // authentication, so it must never listen beyond localhost.
-            args: command.leading_args.clone(),
+            args,
             env,
             port: PortArg::Flag("--port".to_string()),
             // Decider ignores it; the supervisor always sets one.
@@ -218,7 +222,7 @@ impl DeciderEmbeddedProvider {
             .supervisor
             .ensure(spec)
             .await
-            .map_err(|e| engine_error(PROVIDER_TYPE, e))?;
+            .map_err(|e| uv_engine_error(PROVIDER_TYPE, e))?;
         self.warmups.ensure(&handle, PROVIDER_TYPE).await?;
         Ok(handle)
     }
@@ -504,11 +508,16 @@ mod tests {
         assert!(has_env(&spec, "DECIDER_MODEL", "Mapika/decider-2b"));
         assert!(has_env(&spec, "DECIDER_DEVICE", "cpu"));
         assert!(has_env(&spec, "HF_HUB_OFFLINE", "1"));
+        assert!(has_env(&spec, "UV_OFFLINE", "1"));
         assert_eq!(spec.key, "decider:Decider:decider-2b");
         let dl = s
             .launch_spec("Decider", "decider-2b", &uv_command(), true)
             .unwrap();
         assert!(!has_env(&dl, "HF_HUB_OFFLINE", "1"));
+        assert!(!has_env(&dl, "UV_OFFLINE", "1"));
+        let pinned = format!("=={}", lr_engines::recipes::DECIDER_VERSION);
+        assert!(dl.args.iter().any(|a| a.ends_with(&pinned)));
+        assert!(!spec.args.iter().any(|a| a.contains("==")));
         assert_eq!(dl.key, "decider:Decider:download:decider-2b");
         assert!(s
             .launch_spec("Decider", "decider-35b", &uv_command(), false)

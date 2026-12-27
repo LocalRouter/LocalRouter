@@ -17,8 +17,8 @@ use lr_engines::{EngineCommand, LaunchSpec, PortArg, RecipeId, Supervisor};
 use lr_types::{AppError, AppResult};
 
 use super::{
-    download_env, engine_error, engine_missing, not_downloaded, offline_env, parse_minutes,
-    resolve_engine, EmbeddedCatalogModel, EngineDownloads, SystemOneClientCache, Warmups,
+    download_env, engine_missing, not_downloaded, parse_minutes, resolve_engine, uv_engine_error,
+    uv_offline_env, EmbeddedCatalogModel, EngineDownloads, SystemOneClientCache, Warmups,
 };
 use crate::factory::{ParameterType, ProviderCategory, ProviderFactory, SetupParameter};
 use crate::systemone::SystemOneFlavor;
@@ -108,7 +108,7 @@ impl KevSettings {
         let mut env = if download {
             download_env()
         } else {
-            offline_env()
+            uv_offline_env()
         };
         if let Some(dtype) = &self.dtype {
             env.push(("KEV_DTYPE".to_string(), dtype.clone()));
@@ -217,7 +217,7 @@ impl KevEmbeddedProvider {
             .supervisor
             .ensure(spec)
             .await
-            .map_err(|e| engine_error(PROVIDER_TYPE, e))?;
+            .map_err(|e| uv_engine_error(PROVIDER_TYPE, e))?;
         self.warmups.ensure(&handle, PROVIDER_TYPE).await?;
         Ok(handle)
     }
@@ -508,10 +508,12 @@ mod tests {
         assert_eq!(serve.ready_path, "/openapi.json");
         assert!(has_env(&serve, "KEV_DTYPE", "bf16"));
         assert!(has_env(&serve, "HF_HUB_OFFLINE", "1"));
+        assert!(has_env(&serve, "UV_OFFLINE", "1"));
         assert_eq!(serve.key, "kev:Kev:kev-4b");
 
         let dl = s.launch_spec("Kev", "kev-4b", &uv_command(), true).unwrap();
         assert!(!has_env(&dl, "HF_HUB_OFFLINE", "1"));
+        assert!(!has_env(&dl, "UV_OFFLINE", "1"));
         assert!(has_env(&dl, "HF_HUB_DISABLE_TELEMETRY", "1"));
         assert_eq!(dl.key, "kev:Kev:download:kev-4b");
         assert_eq!(dl.idle_timeout, None);

@@ -884,7 +884,7 @@ const mockEngineRecipes: Record<string, MockEngineRecipe> = {
     display_name: 'Kev',
     requires: ['uv'],
     install: [
-      { id: 'prepare', label: 'Prepare Kev', command: `uv tool run --python 3.13 --from "kev[serve] @ git+https://github.com/jaredpalmer/kev@${KEV_GIT_REV}" python -c "import kev.serve"`, program: 'uv', needs_sudo: false, notes: 'Downloads Kev and PyTorch (several GB) into uv\'s cache so the first start is quick. Optional: the first start does this anyway.' },
+      { id: 'prepare', label: 'Prepare Kev', command: `uv tool run --python 3.13 --from "kev[serve] @ git+https://github.com/jaredpalmer/kev@${KEV_GIT_REV}" python -c "import kev.serve"`, program: 'uv', needs_sudo: false, notes: 'Downloads Kev and PyTorch (several GB) into uv\'s cache so the first model download is quick. Optional: that download does this anyway.' },
     ],
     docs_url: 'https://github.com/jaredpalmer/kev',
     // Kev runs through uv, so finding uv is enough
@@ -911,7 +911,7 @@ const mockEngineRecipes: Record<string, MockEngineRecipe> = {
     display_name: 'Decider',
     requires: ['uv'],
     install: [
-      { id: 'prepare', label: 'Prepare Decider', command: 'uv tool run --python 3.12 --from "decider-ai[serve,metal]" python -c "import decider.serve"', program: 'uv', needs_sudo: false, notes: 'Downloads Decider and PyTorch into uv\'s cache so the first start is quick. Optional: the first start does this anyway.' },
+      { id: 'prepare', label: 'Prepare Decider', command: 'uv tool run --python 3.12 --from "decider-ai[serve,metal]==1.10.0" python -c "import decider.serve"', program: 'uv', needs_sudo: false, notes: 'Downloads Decider and PyTorch into uv\'s cache so the first model download is quick. Optional: that download does this anyway.' },
     ],
     docs_url: 'https://github.com/Mapika/decider',
     // Decider runs through uv, so finding uv is enough

@@ -225,6 +225,27 @@ pub(crate) fn offline_env() -> Vec<(String, String)> {
     .collect()
 }
 
+/// [`offline_env`] for an engine that runs through uv, which would otherwise
+/// look for newer packages whenever its copy of the index is a few minutes
+/// old. The download run has put everything needed in uv's cache.
+pub(crate) fn uv_offline_env() -> Vec<(String, String)> {
+    let mut env = offline_env();
+    env.push(("UV_OFFLINE".to_string(), "1".to_string()));
+    env
+}
+
+/// [`engine_error`] for a serving engine that runs through uv.
+pub(crate) fn uv_engine_error(provider: &str, e: EngineError) -> AppError {
+    let error = e.to_string();
+    // uv: "Packages were unavailable because the network was disabled".
+    if error.contains("network was disabled") || error.contains("onnectivity is disabled") {
+        return AppError::Provider(format!(
+            "Provider '{provider}' is unreachable: its Python packages are not in uv's cache. Run Prepare in the provider's Engine tab."
+        ));
+    }
+    engine_error(provider, e)
+}
+
 /// Environment for a download run: the user's token, no telemetry.
 pub(crate) fn download_env() -> Vec<(String, String)> {
     let mut env = hf_env();
