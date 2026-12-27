@@ -18,5 +18,9 @@ serde = { workspace = true }
 chrono = { workspace = true }
 once_cell = { workspace = true }
 
+[dev-dependencies]
+serde_json = { workspace = true }
+tempfile = "3.8"
+
 [lints]
 workspace = true

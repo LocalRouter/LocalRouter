@@ -3,13 +3,13 @@
 //! Commands for real-time traffic inspection via the in-memory MonitorEventStore.
 //! The store outlives server restarts, so these also work while it is stopped.
 
-use crate::host::State;
+use crate::host::{AppHandle, State};
 use chrono::{DateTime, Utc};
 use lr_core_macros::command;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-use lr_mcp::gateway::firewall::InterceptRule;
+use lr_mcp::gateway::firewall::{InterceptRule, MonitorIntercept};
 use lr_monitor::{MonitorEvent, MonitorEventFilter, MonitorEventListResponse, MonitorStats};
 use lr_server::ServerManager;
 
@@ -128,22 +128,43 @@ pub async fn set_monitor_max_capacity(
     Ok(())
 }
 
+/// Told to all UIs when an intercept rule starts or stops.
+pub const INTERCEPT_CHANGED: &str = "monitor-intercept-changed";
+
+/// The active monitor intercept rule, whoever set it.
+#[command]
+pub async fn get_monitor_intercept_rule(
+    server_manager: State<'_, Arc<ServerManager>>,
+) -> Result<Option<MonitorIntercept>, String> {
+    Ok(server_manager
+        .get_state()
+        .and_then(|state| state.mcp_gateway.firewall_manager.active_intercept()))
+}
+
 /// Set or clear the monitor intercept rule.
 ///
 /// When active, matching requests will force a firewall popup regardless of permissions.
-/// Pass `None` to clear (disable interception).
+/// Pass no `rule` to clear (disable interception): whatever rule is active, or
+/// only the one with `rule_id`. Returns the id of the rule it set.
 #[command]
 pub async fn set_monitor_intercept_rule(
     rule: Option<InterceptRule>,
+    rule_id: Option<String>,
     server_manager: State<'_, Arc<ServerManager>>,
-) -> Result<(), String> {
+    app: AppHandle,
+) -> Result<Option<String>, String> {
     let app_state = server_manager
         .get_state()
         .ok_or_else(|| "Server is not running".to_string())?;
 
-    app_state
-        .mcp_gateway
-        .firewall_manager
-        .set_intercept_rule(rule);
-    Ok(())
+    let firewall = &app_state.mcp_gateway.firewall_manager;
+    let id = match (rule, rule_id) {
+        (None, Some(id)) => {
+            firewall.clear_intercept_rule(&id);
+            None
+        }
+        (rule, _) => firewall.set_intercept_rule(rule),
+    };
+    let _ = app.emit(INTERCEPT_CHANGED, ());
+    Ok(id)
 }

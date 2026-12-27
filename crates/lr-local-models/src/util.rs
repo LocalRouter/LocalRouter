@@ -60,6 +60,31 @@ pub(crate) fn canonicalize_lenient(path: &Path) -> PathBuf {
     }
 }
 
+/// Delete `path` if it is a file inside `root`, and the directories that
+/// become empty by it. Returns whether it is gone.
+pub(crate) fn delete_stored_file(path: &Path, root: &Path) -> std::io::Result<bool> {
+    let root = canonicalize_lenient(root);
+    let path = canonicalize_lenient(path);
+    if !path.starts_with(&root) || path == root {
+        tracing::warn!(
+            "not deleting {} (outside the model storage directory)",
+            path.display()
+        );
+        return Ok(false);
+    }
+    match std::fs::remove_file(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    // Upwards from the file, stopping at the root.
+    for dir in path.ancestors().skip(1).take_while(|d| *d != root) {
+        if std::fs::remove_dir(dir).is_err() {
+            break; // not empty (or not removable)
+        }
+    }
+    Ok(true)
+}
+
 /// Human-readable size in GB (decimal, one decimal place).
 pub(crate) fn gb(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / 1e9)

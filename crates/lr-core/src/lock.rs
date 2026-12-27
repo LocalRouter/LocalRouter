@@ -22,10 +22,10 @@ pub struct InUse;
 
 impl DirLock {
     /// Take the lock `name` of `dir`, waiting up to `patience` for a process
-    /// that is shutting down.
+    /// that is shutting down. From then on `dir` is closed to other users.
     pub fn acquire(dir: &Path, name: &str, patience: Duration) -> Result<Self, InUse> {
         let path = dir.join(name);
-        let file = std::fs::create_dir_all(dir)
+        let file = lr_utils::paths::ensure_private_dir(dir)
             .and_then(|()| OpenOptions::new().create(true).append(true).open(&path));
         let file = match file {
             Ok(file) => file,
@@ -54,6 +54,19 @@ impl DirLock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn whoever_uses_the_directory_closes_it_to_other_users() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("config");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _lock = DirLock::acquire(&dir, CORE, Duration::ZERO).unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0);
+    }
 
     #[test]
     fn a_directory_is_locked_once_until_released() {

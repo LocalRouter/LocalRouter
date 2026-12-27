@@ -307,15 +307,10 @@ impl ModelProvider for PerplexityProvider {
             .json(&request)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Perplexity request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("Perplexity request failed", e))?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "Perplexity API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("Perplexity", response).await);
         }
 
         let perplexity_response: OpenAIChatResponse = response.json().await.map_err(|e| {
@@ -362,16 +357,11 @@ impl ModelProvider for PerplexityProvider {
             .send()
             .await
             .map_err(|e| {
-                AppError::Provider(format!("Perplexity streaming request failed: {}", e))
+                crate::http_client::transport_error("Perplexity streaming request failed", e)
             })?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "Perplexity streaming API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("Perplexity", response).await);
         }
 
         let stream = crate::sse_lines::line_batches(response.bytes_stream());
@@ -393,7 +383,7 @@ impl ModelProvider for PerplexityProvider {
                             break;
                         }
 
-                        match serde_json::from_str::<OpenAIStreamChunk>(data) {
+                        match crate::http_client::stream_payload::<OpenAIStreamChunk>(data) {
                             Ok(perplexity_chunk) => {
                                 let chunk = CompletionChunk {
                                     id: perplexity_chunk.id,
@@ -418,12 +408,7 @@ impl ModelProvider for PerplexityProvider {
                                 };
                                 chunks.push(Ok(chunk));
                             }
-                            Err(e) => {
-                                chunks.push(Err(AppError::Provider(format!(
-                                    "Failed to parse stream chunk: {}",
-                                    e
-                                ))));
-                            }
+                            Err(e) => chunks.push(Err(e)),
                         }
                     }
 

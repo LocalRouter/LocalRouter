@@ -20,6 +20,10 @@ const PREFIXES: [(ApprovalKind, &str); 3] = [
 /// Labels of the popups for requests of the built-in server.
 static OF_BUILTIN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
+/// Labels of the popups the user closed while their request was waiting. They
+/// are only hidden, so that the tray can bring them back.
+static HIDDEN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
 /// Which server the window `label` asks for.
 pub fn origin(label: &str) -> Origin {
     if OF_BUILTIN.lock().contains(label) {
@@ -40,6 +44,23 @@ fn remember(label: &str, origin: Origin) {
 /// The window `label` is gone.
 pub fn forget(label: &str) {
     remember(label, Origin::Connection);
+    HIDDEN.lock().remove(label);
+}
+
+/// The window `label` was hidden instead of closed.
+pub fn hidden(label: &str) {
+    if popup_activation::is_approval(label) {
+        HIDDEN.lock().insert(label.to_string());
+    }
+}
+
+/// The window `label` is shown.
+pub fn presented(label: &str) {
+    HIDDEN.lock().remove(label);
+}
+
+fn is_hidden(label: &str) -> bool {
+    HIDDEN.lock().contains(label)
 }
 
 fn label(kind: ApprovalKind, request_id: &str) -> String {
@@ -135,6 +156,20 @@ pub fn close(app: &AppHandle, closed: &ApprovalClosed) {
     close_window(app, &label(closed.kind, &closed.request_id));
 }
 
+/// A firewall request ended without an answer. Its popup stays, for
+/// information, until dismissed. One the user already closed goes away.
+pub fn ended(app: &AppHandle, request_id: &str) {
+    let label = label(ApprovalKind::Firewall, request_id);
+    if !is_hidden(&label) {
+        return;
+    }
+    if let Some(window) = app.get_webview_window(&label) {
+        if let Err(e) = window.destroy() {
+            debug!("Popup {label} was already closing: {e}");
+        }
+    }
+}
+
 /// Close every popup of a server the app has left, or that stops.
 pub fn close_all(app: &AppHandle, of: Origin) {
     for label in app.webview_windows().into_keys() {
@@ -198,5 +233,20 @@ mod tests {
         assert_eq!(origin("main"), Origin::Connection);
         forget(builtin);
         assert_eq!(origin(builtin), Origin::Connection);
+    }
+
+    #[test]
+    fn only_popups_the_user_closed_are_remembered_as_hidden() {
+        let label = "firewall-approval-h";
+        assert!(!is_hidden(label));
+        hidden(label);
+        assert!(is_hidden(label));
+        presented(label);
+        assert!(!is_hidden(label), "the tray brought it back");
+        hidden(label);
+        forget(label);
+        assert!(!is_hidden(label));
+        hidden("main");
+        assert!(!is_hidden("main"));
     }
 }

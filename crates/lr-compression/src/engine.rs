@@ -115,6 +115,21 @@ impl CompressionService {
         info!("Compression model unloaded");
     }
 
+    /// Run `work` with the model, loading it first if needed.
+    ///
+    /// Scoring a long text takes one model run per 512 tokens, so it is done
+    /// on a thread where blocking is fine.
+    async fn with_model<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&CompressorModel) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        self.load().await?;
+        let guard = self.model.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || work(guard.as_ref().ok_or("Model not loaded")?))
+            .await
+            .map_err(|e| format!("Task join error: {}", e))?
+    }
+
     /// Compress a single text string (for try-it-out)
     pub async fn compress_text(
         &self,
@@ -122,27 +137,12 @@ impl CompressionService {
         rate: f32,
         preserve_quoted: bool,
     ) -> Result<(String, usize, usize, Vec<usize>, Vec<usize>), String> {
-        // Lazy-load model if not loaded
-        {
-            let guard = self.model.lock().await;
-            if guard.is_none() {
-                drop(guard);
-                self.load().await?;
-            }
-        }
-
-        let text_owned = text.to_string();
-        let guard = self.model.lock().await;
-        let model = guard.as_ref().ok_or("Model not loaded")?;
-
-        let protected_mask = if preserve_quoted {
-            let words: Vec<&str> = text_owned.split_whitespace().collect();
-            Some(protection::detect_protected_words(&words))
-        } else {
-            None
-        };
-
-        model.compress_text(&text_owned, rate, protected_mask.as_deref())
+        let text = text.to_string();
+        self.with_model(move |model| {
+            let protected_mask = protected_words(&text, preserve_quoted);
+            model.compress_text(&text, rate, protected_mask.as_deref())
+        })
+        .await
     }
 
     /// Compress independent texts, holding the model once for the batch.
@@ -159,48 +159,60 @@ impl CompressionService {
         compression_notice: bool,
     ) -> Result<TextsCompression, String> {
         let start = Instant::now();
-        {
-            let guard = self.model.lock().await;
-            if guard.is_none() {
-                drop(guard);
-                self.load().await?;
-            }
-        }
-        let guard = self.model.lock().await;
-        let model = guard.as_ref().ok_or("Model not loaded")?;
+        let word_counts: Vec<usize> = texts
+            .iter()
+            .map(|text| text.split_whitespace().count())
+            .collect();
+        let selected: Vec<Option<String>> = texts
+            .iter()
+            .zip(&word_counts)
+            .map(|(text, &words)| (words >= min_words as usize).then(|| text.clone()))
+            .collect();
 
-        let mut outputs = Vec::with_capacity(texts.len());
-        let mut original_tokens = 0usize;
-        let mut compressed_tokens = 0usize;
-        for text in texts {
-            let words: Vec<&str> = text.split_whitespace().collect();
-            original_tokens += words.len();
-            if words.len() < min_words as usize {
-                compressed_tokens += words.len();
-                outputs.push(None);
-                continue;
-            }
-            let protected_mask =
-                preserve_quoted.then(|| protection::detect_protected_words(&words));
-            let (compressed_text, _orig, comp, _kept, _protected) =
-                model.compress_text(text, rate, protected_mask.as_deref())?;
-            if compression_notice {
-                compressed_tokens += comp + 1;
-                outputs.push(Some(format!("[abridged] {}", compressed_text)));
-            } else {
-                compressed_tokens += comp;
-                outputs.push(Some(compressed_text));
-            }
-        }
+        // Without anything to compress the model is not needed.
+        let compressed: Vec<Option<(String, usize)>> = if selected.iter().all(Option::is_none) {
+            vec![None; texts.len()]
+        } else {
+            self.with_model(move |model| {
+                selected
+                    .into_iter()
+                    .map(|text| {
+                        let Some(text) = text else { return Ok(None) };
+                        let protected_mask = protected_words(&text, preserve_quoted);
+                        let (compressed, _orig, words, _kept, _protected) =
+                            model.compress_text(&text, rate, protected_mask.as_deref())?;
+                        Ok(Some(if compression_notice {
+                            (format!("[abridged] {}", compressed), words + 1)
+                        } else {
+                            (compressed, words)
+                        }))
+                    })
+                    .collect()
+            })
+            .await?
+        };
+
+        let compressed_tokens = compressed
+            .iter()
+            .zip(&word_counts)
+            .map(|(text, &original)| text.as_ref().map_or(original, |(_, words)| *words))
+            .sum();
         Ok(TextsCompression {
-            outputs,
-            original_tokens,
+            outputs: compressed
+                .into_iter()
+                .map(|text| text.map(|(text, _)| text))
+                .collect(),
+            original_tokens: word_counts.iter().sum(),
             compressed_tokens,
             duration_ms: start.elapsed().as_millis() as u64,
         })
     }
 
-    /// Compress chat messages for the pipeline
+    /// Compress chat messages for the pipeline.
+    ///
+    /// The last `preserve_recent` messages, tool messages and, unless
+    /// `compress_system` is set, system messages are left unchanged.
+    #[allow(clippy::too_many_arguments)]
     pub async fn compress_messages(
         &self,
         messages: &[CompressedMessage],
@@ -211,90 +223,53 @@ impl CompressionService {
         preserve_quoted: bool,
         compression_notice: bool,
     ) -> Result<CompressionResult, String> {
-        let start = Instant::now();
-        let original_count = messages.len();
+        let recent_start = messages.len().saturating_sub(preserve_recent as usize);
+        let (compressible, texts): (Vec<usize>, Vec<String>) = messages[..recent_start]
+            .iter()
+            .enumerate()
+            .filter(|(_, msg)| match msg.role.as_str() {
+                "tool" | "function" => false,
+                "system" | "developer" => compress_system,
+                _ => true,
+            })
+            .map(|(idx, msg)| (idx, msg.content.clone()))
+            .unzip();
 
-        // Lazy-load model
-        {
-            let guard = self.model.lock().await;
-            if guard.is_none() {
-                drop(guard);
-                self.load().await?;
+        let result = self
+            .compress_texts(
+                &texts,
+                rate,
+                min_message_words,
+                preserve_quoted,
+                compression_notice,
+            )
+            .await?;
+
+        let mut compressed_messages = messages.to_vec();
+        for (idx, output) in compressible.into_iter().zip(result.outputs) {
+            if let Some(content) = output {
+                compressed_messages[idx].content = content;
             }
         }
 
-        let preserve_recent = preserve_recent as usize;
-
-        // Split messages into: system, compressible, preserved (recent + tool)
-        let mut compressed_messages: Vec<CompressedMessage> = Vec::new();
-        let mut total_original = 0usize;
-        let mut total_compressed = 0usize;
-
-        let recent_start = if messages.len() > preserve_recent {
-            messages.len() - preserve_recent
-        } else {
-            messages.len()
-        };
-
-        let guard = self.model.lock().await;
-        let model = guard.as_ref().ok_or("Model not loaded")?;
-
-        for (idx, msg) in messages.iter().enumerate() {
-            let is_recent = idx >= recent_start;
-            let is_system = msg.role == "system";
-            let is_tool = msg.role == "tool" || msg.role == "function";
-
-            // Preserve: recent messages, tool messages, system (unless compress_system)
-            if is_recent || is_tool || (is_system && !compress_system) {
-                let word_count = msg.content.split_whitespace().count();
-                total_original += word_count;
-                total_compressed += word_count;
-                compressed_messages.push(msg.clone());
-            } else {
-                // Compress this message
-                let word_count = msg.content.split_whitespace().count();
-                total_original += word_count;
-
-                if word_count < min_message_words as usize {
-                    // Too short to compress meaningfully
-                    total_compressed += word_count;
-                    compressed_messages.push(msg.clone());
-                } else {
-                    let protected_mask = if preserve_quoted {
-                        let words: Vec<&str> = msg.content.split_whitespace().collect();
-                        Some(protection::detect_protected_words(&words))
-                    } else {
-                        None
-                    };
-                    let (compressed_text, _orig, comp, _kept, _protected) =
-                        model.compress_text(&msg.content, rate, protected_mask.as_deref())?;
-                    let (content, notice_words) = if compression_notice {
-                        (format!("[abridged] {}", compressed_text), 1usize)
-                    } else {
-                        (compressed_text, 0)
-                    };
-                    total_compressed += comp + notice_words;
-                    compressed_messages.push(CompressedMessage {
-                        role: msg.role.clone(),
-                        content,
-                    });
-                }
-            }
-        }
-
-        let ratio = if total_compressed > 0 {
-            total_original as f32 / total_compressed as f32
+        let original_tokens: usize = messages
+            .iter()
+            .map(|msg| msg.content.split_whitespace().count())
+            .sum();
+        let compressed_tokens = original_tokens - result.original_tokens + result.compressed_tokens;
+        let ratio = if compressed_tokens > 0 {
+            original_tokens as f32 / compressed_tokens as f32
         } else {
             1.0
         };
 
         Ok(CompressionResult {
             compressed_messages,
-            original_count,
-            original_tokens: total_original,
-            compressed_tokens: total_compressed,
+            original_count: messages.len(),
+            original_tokens,
+            compressed_tokens,
             ratio,
-            duration_ms: start.elapsed().as_millis() as u64,
+            duration_ms: result.duration_ms,
         })
     }
 
@@ -304,7 +279,80 @@ impl CompressionService {
     }
 }
 
+/// Which words of `text` must be kept, if quoted text is to be preserved.
+fn protected_words(text: &str, preserve_quoted: bool) -> Option<Vec<bool>> {
+    preserve_quoted.then(|| {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        protection::detect_protected_words(&words)
+    })
+}
+
 // SAFETY: CompressionService's internal model Mutex serializes all GPU access.
 // The remaining fields (config, paths) are inherently Send+Sync.
 unsafe impl Send for CompressionService {}
 unsafe impl Sync for CompressionService {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A service whose model is not there: whatever needs it fails.
+    fn service_without_model() -> CompressionService {
+        let nowhere = std::env::temp_dir().join("localrouter-no-compression-model");
+        CompressionService {
+            config: PromptCompressionConfig::default(),
+            model: Arc::new(Mutex::new(None)),
+            model_path: nowhere.join("model"),
+            tokenizer_path: nowhere.join("tokenizer"),
+        }
+    }
+
+    fn messages(roles: &[&str]) -> Vec<CompressedMessage> {
+        roles
+            .iter()
+            .map(|role| CompressedMessage {
+                role: role.to_string(),
+                content: format!("{role} {}", "word ".repeat(50)),
+            })
+            .collect()
+    }
+
+    /// Fails if any message was selected for compression.
+    async fn compress(roles: &[&str], preserve_recent: u32) -> Result<CompressionResult, String> {
+        service_without_model()
+            .compress_messages(
+                &messages(roles),
+                0.5,
+                preserve_recent,
+                false,
+                10,
+                false,
+                true,
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn preserve_recent_covers_short_conversations() {
+        for (count, preserve_recent) in [(6, 10), (6, 6), (2, 4), (0, 4)] {
+            let roles = vec!["user"; count];
+            let result = compress(&roles, preserve_recent).await.unwrap();
+            assert_eq!(result.original_count, count);
+            for (before, after) in messages(&roles).iter().zip(&result.compressed_messages) {
+                assert_eq!(before.content, after.content);
+            }
+            assert_eq!(result.original_tokens, count * 51);
+            assert_eq!(result.compressed_tokens, count * 51);
+        }
+        // Older messages do need the model.
+        assert!(compress(&["user"; 6], 4).await.is_err());
+        assert!(compress(&["user"; 6], 0).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn system_and_tool_messages_are_left_alone() {
+        let roles = ["system", "developer", "tool", "function", "user"];
+        assert!(compress(&roles, 1).await.is_ok());
+        assert!(compress(&roles, 0).await.is_err());
+    }
+}

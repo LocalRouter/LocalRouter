@@ -152,6 +152,13 @@ fn is_retrieval(method: &str, path: &str) -> bool {
                     .is_some_and(|p| p.ends_with("/cancel"))))
 }
 
+/// Whether a request counts toward the strategy's and the client's limits. A
+/// token count generates nothing and costs nothing; every other policy
+/// applies to it, because it carries the whole conversation.
+fn is_rate_limited(path: &str) -> bool {
+    !lr_proxy::wire::detect(path).is_some_and(|format| format.is_token_count())
+}
+
 #[async_trait::async_trait]
 impl lr_proxy::active::Firewall for AppFirewall {
     /// The refusals [`evaluate`](Self::evaluate) reaches whatever the body
@@ -199,13 +206,15 @@ impl lr_proxy::active::Firewall for AppFirewall {
         if off {
             return BodyPolicy::Reject(403, "LLM access is disabled for this client".into());
         }
-        let in_flight = self.strategy_in_flight(&strategy.id, head.trace);
-        if let Some(denial) = rate_limit_exceeded(&self.metrics, strategy, &in_flight) {
-            return BodyPolicy::RateLimited {
-                message: strategy_limit_message(&denial),
-                code: Some(STRATEGY_LIMIT_CODE.into()),
-                retry_after: denial.retry_after_secs,
-            };
+        if is_rate_limited(head.path) {
+            let in_flight = self.strategy_in_flight(&strategy.id, head.trace);
+            if let Some(denial) = rate_limit_exceeded(&self.metrics, strategy, &in_flight) {
+                return BodyPolicy::RateLimited {
+                    message: strategy_limit_message(&denial),
+                    code: Some(STRATEGY_LIMIT_CODE.into()),
+                    retry_after: denial.retry_after_secs,
+                };
+            }
         }
         // A body above the stream lag is forwarded as it uploads when nothing
         // needs it whole; smaller bodies are still read whole and evaluated.
@@ -342,13 +351,8 @@ impl lr_proxy::active::Firewall for AppFirewall {
             let has_time_bypass =
                 self.model_approvals
                     .has_valid_approval(&client.id, &req.provider, model);
-            let has_explicit_allow = matches!(
-                strategy
-                    .model_permissions
-                    .models
-                    .get(&format!("{}__{model}", req.provider)),
-                Some(PermissionState::Allow)
-            );
+            let has_explicit_allow = strategy.model_permissions.model_entry(&req.provider, model)
+                == Some(PermissionState::Allow);
             // The body is too large to edit in the popup: it shows the
             // beginning read-only. The client's upload is held meanwhile.
             if !has_time_bypass && !has_explicit_allow {
@@ -658,8 +662,8 @@ impl lr_proxy::active::Firewall for AppFirewall {
                 },
                 other => return other,
             };
-            let _ = lr_server::documents::protect_text_files(&mut body, context.as_ref());
-            let _ = lr_types::secret_context::protect(context.as_ref(), &mut body);
+            let _ = lr_server::documents::protect_text_files_async(&mut body, &context).await;
+            let _ = lr_types::secret_context::protect(&context, &mut body).await;
             // Hosted tools receive masked inputs. The contract checks local
             // function schemas and compatibility with declared text grammars.
             if let Err(error) = vault.set_request_contract(&body) {
@@ -1029,7 +1033,7 @@ impl AppFirewall {
     ) -> lr_proxy::interceptor::RequestAction {
         use lr_proxy::interceptor::RequestAction;
         let action = self.judge_policy(req).await;
-        if matches!(action, RequestAction::Reject { .. }) {
+        if matches!(action, RequestAction::Reject { .. }) || !is_rate_limited(&req.path) {
             return action;
         }
         let config = self.config_manager.get();
@@ -1209,9 +1213,11 @@ impl AppFirewall {
 
         // Rate limits (shared with the gateway), before any popup; the share
         // is reserved once the request is admitted (`evaluate_policy`).
-        let in_flight = self.strategy_in_flight(&strategy.id, req.trace.as_ref());
-        if let Some(denial) = rate_limit_exceeded(&self.metrics, strategy, &in_flight) {
-            return strategy_limited(&denial);
+        if is_rate_limited(&req.path) {
+            let in_flight = self.strategy_in_flight(&strategy.id, req.trace.as_ref());
+            if let Some(denial) = rate_limit_exceeded(&self.metrics, strategy, &in_flight) {
+                return strategy_limited(&denial);
+            }
         }
 
         // Outbound secret scan — the same check, config, monitor events, and
@@ -1262,8 +1268,8 @@ impl AppFirewall {
         };
 
         if let Some(context) = lr_types::secret_context::current() {
-            let _ = lr_server::documents::protect_text_files(&mut body, context.as_ref());
-            let _ = lr_types::secret_context::protect(context.as_ref(), &mut body);
+            let _ = lr_server::documents::protect_text_files_async(&mut body, &context).await;
+            let _ = lr_types::secret_context::protect(&context, &mut body).await;
         }
 
         // GuardRails — same safety models, category actions, monitor events and
@@ -1301,13 +1307,7 @@ impl AppFirewall {
                 .has_valid_approval(&client.id, &req.provider, m)
         });
         let has_explicit_allow = req.model.as_deref().is_some_and(|m| {
-            matches!(
-                strategy
-                    .model_permissions
-                    .models
-                    .get(&format!("{}__{m}", req.provider)),
-                Some(PermissionState::Allow)
-            )
+            strategy.model_permissions.model_entry(&req.provider, m) == Some(PermissionState::Allow)
         });
         if permission == PermissionState::Ask
             && !has_time_bypass
@@ -1353,6 +1353,7 @@ impl AppFirewall {
                             // If the user edited the request in the popup, send the
                             // rewritten body upstream instead of the original.
                             if let Some(mut edited) = r.edited_arguments {
+                                drop_cleared_fields(&body, &mut edited);
                                 if let Some(redaction) = &redacted {
                                     if lr_server::documents::redact_text_files(
                                         &mut edited,
@@ -1399,6 +1400,16 @@ impl AppFirewall {
         } else {
             RequestAction::Forward
         }
+    }
+}
+
+/// The popup sends null for a parameter that was cleared. Providers need not
+/// accept that, so the field is left out of the body.
+fn drop_cleared_fields(original: &serde_json::Value, edited: &mut serde_json::Value) {
+    if let Some(fields) = edited.as_object_mut() {
+        fields.retain(|key, value| {
+            !value.is_null() || original.get(key).is_some_and(serde_json::Value::is_null)
+        });
     }
 }
 
@@ -1710,6 +1721,12 @@ impl ProxyService {
     }
 }
 
+/// Where the root CA is kept, also while there is no proxy.
+pub fn default_ca_cert_path() -> AppResult<PathBuf> {
+    let dir = lr_utils::paths::config_dir()?.join("proxy");
+    Ok(dir.join(lr_proxy::cert::ROOT_CA_CERT_FILE))
+}
+
 /// Build the `http://<client_id>:<secret>@host:port` proxy URL.
 pub fn proxy_url(host: &str, port: u16, client_id: &str, secret: &str) -> String {
     format!("http://{client_id}:{secret}@{host}:{port}")
@@ -1718,6 +1735,18 @@ pub fn proxy_url(host: &str, port: u16, client_id: &str, secret: &str) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleared_fields_are_left_out_of_the_edited_body() {
+        let original = serde_json::json!({"model": "m", "max_tokens": 5, "seed": null});
+        let mut edited =
+            serde_json::json!({"model": "m", "max_tokens": null, "seed": null, "top_p": null});
+        drop_cleared_fields(&original, &mut edited);
+        assert_eq!(edited["model"], "m");
+        assert!(edited.get("max_tokens").is_none());
+        assert!(edited.get("top_p").is_none());
+        assert!(edited.get("seed").is_some());
+    }
 
     #[test]
     fn builds_proxy_url_with_basic_auth() {
@@ -2153,6 +2182,19 @@ mod body_policy_tests {
             "{body}"
         );
 
+        // A token count is no request against the limit.
+        let messages = std::mem::replace(
+            &mut request.path,
+            "/v1/messages/count_tokens?beta=true".into(),
+        );
+        assert_eq!(policy(&firewall, &request, &headers), BodyPolicy::Buffered);
+        assert!(!matches!(
+            firewall.evaluate(&request).await,
+            RequestAction::Reject { .. }
+        ));
+        assert!(!request.admission.is_held());
+        request.path = messages;
+
         request.body = serde_json::Value::Null;
         request.method = "GET".into();
         request.path = "/backend-api/codex/responses/resp_stored".into();
@@ -2202,7 +2244,7 @@ mod body_policy_tests {
 }
 
 #[cfg(test)]
-mod secret_policy_tests {
+pub(super) mod secret_policy_tests {
     use super::*;
     use lr_proxy::{
         active::{Firewall, FirewallRequest},
@@ -2210,7 +2252,7 @@ mod secret_policy_tests {
     };
     use serde_json::{json, Value};
     pub(super) const KEY: &str = "6nmCEa00cbNmH0B4zKPSYOPP5z1oYFR26doJldQr";
-    pub(super) fn fixture(
+    pub(in crate::launcher) fn fixture(
         root: &std::path::Path,
         mode: lr_config::LlmMode,
         storage: Arc<dyn lr_api_keys::KeychainStorage>,
@@ -2428,6 +2470,44 @@ mod secret_policy_tests {
                 "MCP result structure and escaping must round-trip"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn token_counts_are_masked_like_the_messages_they_count() {
+        let root = tempfile::tempdir().unwrap();
+        let (firewall, mut request) = fixture(
+            root.path(),
+            lr_config::LlmMode::Proxy,
+            Arc::new(lr_api_keys::MockKeychain::new()),
+        );
+        request.path = "/v1/messages/count_tokens?beta=true".into();
+        request.host = "api.anthropic.com".into();
+        request.provider = "anthropic".into();
+        let content = format!("aws_secret_access_key={KEY}");
+        request.body = json!({"model":"local-test","messages":[
+            {"role":"user","content":content},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"t-1",
+                "content":[{"type":"text","text":content}]}]}
+        ]});
+        let RequestAction::Protect { body, .. } = firewall.evaluate(&request).await else {
+            panic!("a token count must proceed with protection")
+        };
+        assert!(!String::from_utf8_lossy(&body).contains(KEY));
+
+        // The model list applies too.
+        firewall
+            .config_manager
+            .update(|c| {
+                c.strategies[0].model_permissions.models.insert(
+                    "anthropic__local-test".into(),
+                    lr_config::PermissionState::Off,
+                );
+            })
+            .unwrap();
+        assert!(matches!(
+            firewall.evaluate(&request).await,
+            RequestAction::Reject { status: 403, .. }
+        ));
     }
 
     #[tokio::test]

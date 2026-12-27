@@ -134,11 +134,10 @@ pub async fn get_coding_agent_version(
         None => return Ok(None),
     };
 
-    let mut command = tokio::process::Command::new(&binary);
+    let path = lr_utils::binary::shell_path().map(|path| ("PATH".to_string(), path));
+    let invocation = lr_utils::sandbox::host_invocation(&binary.to_string_lossy(), path, None);
+    let mut command = tokio::process::Command::from(invocation.into_command());
     command.arg(flag);
-    if let Some(path) = lr_utils::binary::shell_path() {
-        command.env("PATH", path);
-    }
 
     let output = match command.output().await {
         Ok(o) => o,
@@ -327,36 +326,4 @@ pub async fn set_coding_agent_tool_prefix(
 
     config_manager.save().await.map_err(|e| e.to_string())?;
     Ok(())
-}
-
-/// Submit a response to a coding agent approval request
-#[command]
-pub async fn submit_coding_agent_approval(
-    request_id: String,
-    action: String,
-    answers: Option<Vec<String>>,
-    reason: Option<String>,
-    state: State<'_, Arc<lr_server::state::AppState>>,
-) -> Result<(), String> {
-    use lr_mcp::gateway::coding_agent_approval::{
-        CodingAgentApprovalAction, CodingAgentApprovalResponse,
-    };
-
-    let approval_action = match action.as_str() {
-        "allow" => CodingAgentApprovalAction::Allow,
-        "deny" => CodingAgentApprovalAction::Deny,
-        _ => return Err(format!("Invalid action: {}", action)),
-    };
-
-    let response = CodingAgentApprovalResponse {
-        action: approval_action,
-        answers: answers.unwrap_or_default(),
-        reason,
-    };
-
-    state
-        .mcp_gateway
-        .coding_agent_approval_manager
-        .submit_response(&request_id, response)
-        .map_err(|e| e.to_string())
 }

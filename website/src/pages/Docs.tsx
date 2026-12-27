@@ -791,6 +791,7 @@ export default function Docs() {
   const [mobileOpen, setMobileOpen] = useState(false)
   const [activeSubsection, setActiveSubsection] = useState('')
   const sidebarRef = useRef<HTMLElement>(null)
+  const mainRef = useRef<HTMLElement>(null)
 
   const currentSectionId = sectionId || 'introduction'
   const currentSection = sectionMap.get(currentSectionId)
@@ -812,7 +813,7 @@ export default function Docs() {
         if (el) el.scrollIntoView({ behavior: 'smooth' })
       }, 100)
     } else {
-      window.scrollTo(0, 0)
+      mainRef.current?.scrollTo(0, 0)
     }
   }, [currentSectionId])
 
@@ -873,7 +874,7 @@ export default function Docs() {
       </button>
 
       {/* Content */}
-      <main className="flex-1 min-w-0 overflow-y-auto px-6 py-10 lg:px-12 lg:py-12 [&>*]:max-w-4xl">
+      <main ref={mainRef} className="flex-1 min-w-0 overflow-y-auto px-6 py-10 lg:px-12 lg:py-12 [&>*]:max-w-4xl">
         <SectionContent section={currentSection} />
         <PrevNextNav sectionId={currentSectionId} />
       </main>

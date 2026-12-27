@@ -36,6 +36,18 @@ export type TakeTappedApprovalResult = ApprovalClosed | null
 /** Rust: src-tauri/src/ui/commands.rs - show_approval_popup returns (). */
 export type ShowApprovalPopupResult = null
 
+/** Rust: crates/lr-config/src/storage.rs - ConfigRecovery struct; get_config_recovery returns Option of it. */
+export interface ConfigRecovery {
+  /** When the server started with the backup (RFC 3339) */
+  at: string
+  /** Why settings.yaml could not be used */
+  error: string
+  /** Where the unusable file is now; null if it was empty or could not be copied */
+  kept_as: string | null
+  /** The backup whose settings are used */
+  restored_from: string
+}
+
 /** Rust: crates/lr-core/src/control/commands.rs - get_server_status returns this string. */
 export type ServerStatus = 'running' | 'stopped'
 
@@ -264,6 +276,8 @@ export interface ClientReverseProxy {
   upstream_url: string
   /** Provider instance this wraps, kept in sync on relocation. */
   provider_instance?: string | null
+  /** The user stopped the listener or undid the wrapping (left out when false). */
+  paused?: boolean
 }
 
 /**
@@ -873,11 +887,12 @@ export interface EngineStatus {
 export interface EngineProcessInfo {
   key: string
   label: string
-  state: 'running' | 'exited' | 'failed'
+  state: 'starting' | 'running' | 'exited' | 'failed'
   port: number | null
   pid: number | null
   uptime_secs: number | null
   idle_secs: number | null
+  /** Requests being answered or, while starting, waiting for the engine */
   in_flight: number
   restarts: number
   last_error: string | null
@@ -1106,7 +1121,7 @@ export interface LocalLibraryView {
  */
 export interface EmbeddedModelState {
   model: string
-  state: 'running' | 'exited' | 'failed'
+  state: 'starting' | 'running' | 'exited' | 'failed'
   port: number | null
   idle_secs: number | null
   last_error: string | null
@@ -2237,6 +2252,8 @@ export interface ServerConfigInfo {
   host: string
   listen_hosts: string[]
   tls: GatewayTlsConfig
+  /** When the certificate in `tls` expires (RFC 3339), if its file can be read. */
+  tls_expires_at: string | null
   port: number
   actual_port?: number | null
   /** Why the server failed to start on host:port (for example, the port is in use). */
@@ -2500,10 +2517,11 @@ export type OAuthBrowserFlowStatus =
  * Rust: crates/lr-config/src/types.rs - MarketplaceSkillSource struct
  */
 export interface MarketplaceSkillSource {
-  label: string
   repo_url: string
-  branch?: string | null
-  skills_path?: string | null
+  branch: string
+  /** Path within the repository that holds the skills */
+  path: string
+  label: string
 }
 
 /**
@@ -2521,23 +2539,28 @@ export interface MarketplaceConfig {
 
 /**
  * MCP server package info from marketplace.
- * Rust: crates/lr-marketplace/src/types.rs - McpPackage struct
+ * Rust: crates/lr-marketplace/src/types.rs - McpPackageInfo struct
  */
-export interface McpPackage {
+export interface McpPackageInfo {
   registry: string
   name: string
   version?: string | null
   runtime?: string | null
-  license?: string | null
+  /** Program that runs the package, when known */
+  command?: string | null
+  args: string[]
+  env: Record<string, string>
 }
 
 /**
  * MCP server remote endpoint.
- * Rust: crates/lr-marketplace/src/types.rs - McpRemote struct
+ * Rust: crates/lr-marketplace/src/types.rs - McpRemoteInfo struct
  */
-export interface McpRemote {
-  transport_type: string
+export interface McpRemoteInfo {
+  transport: string
   url: string
+  auth?: string | null
+  oauth?: { authorization_url: string; token_url: string; scopes: string[] } | null
 }
 
 /**
@@ -2546,19 +2569,19 @@ export interface McpRemote {
  */
 export interface McpServerListing {
   name: string
-  description?: string | null
+  description: string
   source_id: string
   homepage?: string | null
   vendor?: string | null
-  packages: McpPackage[]
-  remotes: McpRemote[]
+  packages: McpPackageInfo[]
+  remotes: McpRemoteInfo[]
   available_transports: string[]
   install_hint?: string | null
 }
 
 /**
  * Skill file info for marketplace listings.
- * Rust: crates/lr-marketplace/src/types.rs - SkillFileReference struct
+ * Rust: crates/lr-marketplace/src/types.rs - SkillFileInfo struct
  */
 export interface SkillFileReference {
   path: string
@@ -2575,24 +2598,35 @@ export interface SkillListing {
   source_id: string
   author?: string | null
   version?: string | null
-  tags?: string[] | null
-  source_label?: string | null
-  source_repo?: string | null
-  source_path?: string | null
-  source_branch?: string | null
-  skill_md_url?: string | null
+  tags: string[]
+  source_label: string
+  source_repo: string
+  source_path: string
+  source_branch: string
+  skill_md_url: string
   is_multi_file: boolean
   files: SkillFileReference[]
 }
 
 /**
+ * Start of a skill file, shown before the skill is installed.
+ * Rust: crates/lr-marketplace/src/types.rs - SkillFilePreview struct
+ */
+export interface SkillFilePreview {
+  content: string
+  /** Whether the file goes on after `content` */
+  truncated: boolean
+}
+
+/**
  * Marketplace cache status.
- * Rust: crates/lr-marketplace/src/service.rs - CacheStatus struct
+ * Rust: crates/lr-marketplace/src/types.rs - CacheStatus struct
  */
 export interface CacheStatus {
-  mcp_servers_cached: number
-  skills_cached: number
-  last_refresh?: string | null
+  mcp_last_refresh: string | null
+  skills_last_refresh: string | null
+  mcp_cached_queries: number
+  skills_cached_sources: number
 }
 
 /**
@@ -2601,13 +2635,17 @@ export interface CacheStatus {
  */
 export interface McpInstallConfig {
   name: string
-  transport_type: string
+  /** "stdio", "http_sse" or "websocket" */
+  transport: string
   command?: string | null
-  args?: string[] | null
+  args?: string[]
   url?: string | null
-  env?: Record<string, string> | null
+  env?: Record<string, string>
   /** For stdio: working directory. Defaults to the home directory when unset. */
   cwd?: string | null
+  /** "none" (the default) or "bearer" */
+  auth_type?: string
+  bearer_token?: string | null
 }
 
 /**
@@ -2624,8 +2662,8 @@ export interface InstalledServer {
  * Rust: crates/lr-marketplace/src/types.rs - InstalledSkill struct
  */
 export interface InstalledSkill {
-  skill_name: string
-  install_path: string
+  name: string
+  path: string
 }
 
 // =============================================================================
@@ -2709,24 +2747,6 @@ export interface McpOAuthDiscovery {
   scopes_supported: string[]
   grant_types_supported: string[]
   discovered_at: string
-}
-
-// =============================================================================
-// Pending Install Types (Marketplace)
-// Rust: crates/lr-marketplace/src/types.rs
-// =============================================================================
-
-/**
- * Pending install information for marketplace items.
- * Rust: crates/lr-marketplace/src/service.rs - PendingInstallInfo struct
- */
-export interface PendingInstallInfo {
-  request_id: string
-  install_type: 'mcp_server' | 'skill'
-  name: string
-  description?: string | null
-  source: string
-  created_at: string
 }
 
 // =============================================================================
@@ -3794,8 +3814,17 @@ export interface MarketplaceSearchMcpServersParams {
 
 /** Params for marketplace_search_skills */
 export interface MarketplaceSearchSkillsParams {
-  query?: string
-  source?: string
+  query?: string | null
+  source?: string | null
+}
+
+/** Params for marketplace_preview_skill_file */
+export interface MarketplacePreviewSkillFileParams {
+  /** `skill_md_url` of the listing */
+  sourceUrl: string
+  skillName: string
+  /** "SKILL.md" or the path of a listed file */
+  path: string
 }
 
 /** Params for marketplace_install_mcp_server_direct */
@@ -3818,18 +3847,6 @@ export interface MarketplaceDeleteSkillParams {
 /** Params for marketplace_is_skill_from_marketplace */
 export interface MarketplaceIsSkillFromMarketplaceParams {
   skillPath: string
-}
-
-/** Params for marketplace_get_pending_install */
-export interface MarketplaceGetPendingInstallParams {
-  requestId: string
-}
-
-/** Params for marketplace_install_respond */
-export interface MarketplaceInstallRespondParams {
-  requestId: string
-  action: string
-  config?: Record<string, unknown> | null
 }
 
 // =============================================================================
@@ -3950,6 +3967,11 @@ export interface ListDirParams {
 // Utility Commands
 // Rust: crates/lr-core/src/control/commands.rs
 // =============================================================================
+
+/** Params for open_link */
+export interface OpenLinkParams {
+  url: string
+}
 
 /** Params for open_path */
 export interface OpenPathParams {
@@ -4611,10 +4633,16 @@ export type InstallSource =
 /** Rust: src-tauri/src/ui/commands.rs - InstallSourceInfo struct */
 export interface InstallSourceInfo {
   source: InstallSource
-  /** Human-readable name of the owning package manager, e.g. "Homebrew". */
+  /** Human-readable name of how it was installed, e.g. "Homebrew". */
   label: string
-  /** False when a package manager owns updates for this install. */
+  /** False when the updater must not replace this install. */
   self_updatable: boolean
+  /** Whether the app looks for new versions, if only to tell the user. */
+  checks_for_updates: boolean
+  /** Whether an update installs without a question of the system. */
+  installs_unattended: boolean
+  /** Where to get a new version if no package manager has it. */
+  download_url: string | null
   /** Command the user should run to upgrade, when one is known. */
   upgrade_command: string | null
 }
@@ -4633,7 +4661,6 @@ export interface UpdateMarketplaceToolNamesParams {
 /** Params for update_skills_tool_names */
 export interface UpdateSkillsToolNamesParams {
   toolName?: string | null
-  readFileToolName?: string | null
 }
 
 /** Params for set_periodic_health_enabled */
@@ -5542,6 +5569,16 @@ export interface InterceptRule {
 /** Params for set_monitor_intercept_rule */
 export interface SetMonitorInterceptRuleParams {
   rule: InterceptRule | null
+  /** Without a rule: clear only the rule with this id. */
+  ruleId?: string | null
+}
+
+/** Rust: crates/lr-mcp/src/gateway/firewall.rs - MonitorIntercept struct */
+export interface MonitorIntercept {
+  id: string
+  rule: InterceptRule
+  /** Set for the temporary rule of an MCP client. */
+  expires_in_ms: number | null
 }
 
 /** Rust: crates/lr-replay/src/types.rs. Nested replay payloads use Rust's snake_case wire fields. */

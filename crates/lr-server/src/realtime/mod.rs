@@ -23,6 +23,7 @@ use lr_providers::realtime::RealtimeTransport;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tickets::Ticket;
+use tokio_util::sync::CancellationToken;
 use utoipa::ToSchema;
 const SESSION_SECONDS: u64 = 120;
 async fn connect_native(
@@ -225,6 +226,7 @@ pub async fn upgrade(
     Extension(auth): Extension<AuthContext>,
     client_auth: Option<Extension<ClientAuthContext>>,
     ticket: Option<Extension<Ticket>>,
+    shutdown: Option<Extension<crate::ServerShutdown>>,
     Query(query): Query<ConnectQuery>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
@@ -282,11 +284,7 @@ pub async fn upgrade(
         &mut monitor,
         "/v1/realtime",
         session,
-        crate::routes::pipeline::PipelineCaps {
-            allow_compression: false,
-            allow_decision_routing: false,
-            parallel_guardrails: false,
-        },
+        crate::routes::pipeline::PipelineCaps::checks_only(),
     )
     .await?;
     if serde_json::to_value(context.chat_req).ok().as_ref() != Some(&expected) {
@@ -309,11 +307,12 @@ pub async fn upgrade(
         strategy_id: strategy.id,
         trace_header: lr_types::current_outbound_trace().map(|trace| trace.signed_header_value()),
     };
+    let stopped = shutdown.map_or_else(CancellationToken::new, |stop| stop.0 .0);
     Ok(ws
         .protocols(["realtime"])
         .max_message_size(policy::MAX_FRAME)
         .max_frame_size(policy::MAX_FRAME)
-        .on_upgrade(move |socket| relay(socket, state, context, permit, monitor)))
+        .on_upgrade(move |socket| relay(socket, state, context, permit, monitor, stopped)))
 }
 struct RelayContext {
     owner: String,
@@ -348,6 +347,7 @@ async fn relay(
     context: RelayContext,
     _permit: tickets::SessionPermit,
     monitor: crate::routes::monitor_helpers::LlmCallGuard,
+    stopped: CancellationToken,
 ) {
     let started = std::time::Instant::now();
     let mut policy = policy::Policy::default();
@@ -497,9 +497,12 @@ async fn relay(
             tokio::time::timeout(std::time::Duration::from_millis(500), native.close(None)).await;
         outcome
     };
-    let outcome = tokio::time::timeout(std::time::Duration::from_secs(SESSION_SECONDS), work)
-        .await
-        .unwrap_or(Err("Local realtime session duration limit reached"));
+    let outcome = tokio::select! {
+        biased;
+        _ = stopped.cancelled() => Err("LocalRouter's server stopped"),
+        outcome = tokio::time::timeout(std::time::Duration::from_secs(SESSION_SECONDS), work) =>
+            outcome.unwrap_or(Err("Local realtime session duration limit reached")),
+    };
     let (input, output, reported) = policy.totals();
     let reason = match outcome {
         Ok(reason) => reason,

@@ -301,6 +301,40 @@ pub fn protect_text_files(
         Ok(content["content"].as_str().unwrap_or_default().to_owned())
     })
 }
+/// [`protect_text_files`] for an async worker: large attachments are masked on
+/// the blocking pool.
+pub async fn protect_text_files_async(
+    value: &mut Value,
+    context: &std::sync::Arc<dyn lr_types::secret_context::SecretContext>,
+) -> AppResult<()> {
+    if !has_large_files(value) {
+        return protect_text_files(value, context.as_ref());
+    }
+    let (mut candidate, context) = (value.clone(), context.clone());
+    *value = lr_types::spawn_blocking_traced(move || {
+        protect_text_files(&mut candidate, context.as_ref()).map(|()| candidate)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("Attachment masking failed: {e}")))??;
+    Ok(())
+}
+
+fn has_large_files(value: &Value) -> bool {
+    ["messages", "input"]
+        .iter()
+        .filter_map(|key| value.get(key)?.as_array())
+        .flatten()
+        .filter_map(|message| message.get("content")?.as_array())
+        .flatten()
+        .filter(|part| {
+            matches!(
+                part.get("type").and_then(Value::as_str),
+                Some("file" | "input_file")
+            )
+        })
+        .any(lr_types::secret_context::is_large)
+}
+
 fn transform_text_files(
     value: &mut Value,
     transform: &mut dyn FnMut(&str) -> AppResult<String>,

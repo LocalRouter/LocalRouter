@@ -7,7 +7,7 @@
 
 import { useState, useEffect, useRef, useCallback } from "react"
 import { invoke } from "@tauri-apps/api/core"
-import { open } from "@tauri-apps/plugin-shell"
+import { openLink } from "@/lib/open-link"
 import { toast } from "sonner"
 import {
   Search,
@@ -18,7 +18,6 @@ import {
   RefreshCw,
   Check,
   ChevronRight,
-  ChevronDown,
   ExternalLink,
   Trash2,
   RotateCcw,
@@ -26,7 +25,6 @@ import {
   Tag,
   GitBranch,
   File,
-  FileText,
 } from "lucide-react"
 import { McpIcon, SkillsIcon, StoreIcon } from "@/components/icons/category-icons"
 import { Button } from "@/components/ui/Button"
@@ -47,11 +45,19 @@ import { DisabledOverlay } from "@/components/add-resource/DisabledOverlay"
 import { McpToolDisplay } from "@/components/shared/McpToolDisplay"
 import type { McpToolDisplayItem } from "@/components/shared/McpToolDisplay"
 import { isValidHttpUrl } from "@/utils/url"
+import { addListingTab } from "@/utils/mcp-add-request"
+import { SkillFileList } from "./skill-file-list"
 import { cn } from "@/lib/utils"
 import { TAB_ICONS, TAB_ICON_CLASS } from "@/constants/tab-icons"
 
-import type { McpServerListing, SkillListing } from "@/components/add-resource"
-import type { ToolDefinition } from "@/types/tauri-commands"
+import type {
+  CacheStatus,
+  MarketplaceConfig,
+  MarketplaceSkillSource,
+  McpServerListing,
+  SkillListing,
+  ToolDefinition,
+} from "@/types/tauri-commands"
 
 /** Returns the appropriate noun phrase for the enabled marketplace features. */
 function featureLabel(mcpEnabled: boolean, skillsEnabled: boolean): string {
@@ -59,22 +65,6 @@ function featureLabel(mcpEnabled: boolean, skillsEnabled: boolean): string {
   if (mcpEnabled) return "MCP servers"
   if (skillsEnabled) return "skills"
   return "marketplace items"
-}
-
-interface MarketplaceConfig {
-  mcp_enabled: boolean
-  skills_enabled: boolean
-  registry_url: string
-  skill_sources: { repo_url: string; branch: string; path: string; label: string }[]
-  search_tool_name: string
-  install_tool_name: string
-}
-
-interface CacheStatus {
-  mcp_last_refresh: string | null
-  skills_last_refresh: string | null
-  mcp_cached_queries: number
-  skills_cached_sources: number
 }
 
 interface SkillInfo {
@@ -110,7 +100,7 @@ export function MarketplaceView({ activeSubTab, onTabChange }: MarketplaceViewPr
   const [skillResults, setSkillResults] = useState<SkillListing[]>([])
   const [searchingSkills, setSearchingSkills] = useState(false)
   const [installedSkillNames, setInstalledSkillNames] = useState<string[]>([])
-  const [installedMcpNames, setInstalledMcpNames] = useState<string[]>([])
+  const [installedMcpServers, setInstalledMcpServers] = useState<{ id: string; name: string }[]>([])
   const [selectedSkillSource] = useState<string>("all")
 
   // Settings state
@@ -119,7 +109,7 @@ export function MarketplaceView({ activeSubTab, onTabChange }: MarketplaceViewPr
   const [refreshingCache, setRefreshingCache] = useState(false)
   const [clearingMcpCache, setClearingMcpCache] = useState(false)
   const [clearingSkillsCache, setClearingSkillsCache] = useState(false)
-  const [settingsSources, setSettingsSources] = useState<{ repo_url: string; branch: string; path: string; label: string }[]>([])
+  const [settingsSources, setSettingsSources] = useState<MarketplaceSkillSource[]>([])
   const [newSourceRepoUrl, setNewSourceRepoUrl] = useState("")
   const [newSourceBranch, setNewSourceBranch] = useState("main")
   const [newSourcePath, setNewSourcePath] = useState("")
@@ -134,8 +124,6 @@ export function MarketplaceView({ activeSubTab, onTabChange }: MarketplaceViewPr
   const [showInstallDialog, setShowInstallDialog] = useState(false)
   const [selectedSkillListing, setSelectedSkillListing] = useState<SkillListing | null>(null)
   const [isInstalling, setIsInstalling] = useState(false)
-  const [expandedPreviewFiles, setExpandedPreviewFiles] = useState<Set<string>>(new Set())
-  const [previewFileContents, setPreviewFileContents] = useState<Record<string, string>>({})
 
   // Load config and installed skills
   const loadConfig = useCallback(async () => {
@@ -166,8 +154,7 @@ export function MarketplaceView({ activeSubTab, onTabChange }: MarketplaceViewPr
 
   const loadInstalledMcpServers = useCallback(async () => {
     try {
-      const servers = await invoke<{ id: string; name: string }[]>("list_mcp_servers")
-      setInstalledMcpNames(servers.map(s => s.name))
+      setInstalledMcpServers(await invoke<{ id: string; name: string }[]>("list_mcp_servers"))
     } catch {
       // MCP servers might not be available
     }
@@ -252,16 +239,14 @@ export function MarketplaceView({ activeSubTab, onTabChange }: MarketplaceViewPr
     }
   }, [filter]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  // MCP click → navigate to mcp-servers view with add template
+  // MCP click → open the add dialog of the MCP page for the listing
   const handleMcpClick = (server: McpServerListing) => {
-    onTabChange("mcp-servers", `add/${server.name}`)
+    onTabChange("mcp-servers", addListingTab(server))
   }
 
   // Skill click → open install dialog
   const handleSkillClick = (skill: SkillListing) => {
     setSelectedSkillListing(skill)
-    setExpandedPreviewFiles(new Set())
-    setPreviewFileContents({})
     setShowInstallDialog(true)
   }
 
@@ -291,36 +276,6 @@ export function MarketplaceView({ activeSubTab, onTabChange }: MarketplaceViewPr
   const resetInstallDialog = () => {
     setSelectedSkillListing(null)
     setIsInstalling(false)
-    setExpandedPreviewFiles(new Set())
-    setPreviewFileContents({})
-  }
-
-  const togglePreviewFileExpanded = async (file: { path: string; url: string }) => {
-    const isExpanded = expandedPreviewFiles.has(file.path)
-    if (isExpanded) {
-      setExpandedPreviewFiles(prev => {
-        const next = new Set(prev)
-        next.delete(file.path)
-        return next
-      })
-    } else {
-      setExpandedPreviewFiles(prev => new Set(prev).add(file.path))
-      if (!previewFileContents[file.path]) {
-        try {
-          const response = await fetch(file.url)
-          if (response.ok) {
-            const content = await response.text()
-            const lines = content.split('\n')
-            const preview = lines.slice(0, 200).join('\n') + (lines.length > 200 ? '\n...(truncated)' : '')
-            setPreviewFileContents(prev => ({ ...prev, [file.path]: preview }))
-          } else {
-            setPreviewFileContents(prev => ({ ...prev, [file.path]: '(Failed to load content)' }))
-          }
-        } catch {
-          setPreviewFileContents(prev => ({ ...prev, [file.path]: '(Failed to load content)' }))
-        }
-      }
-    }
   }
 
   // Settings handlers
@@ -620,6 +575,7 @@ export function MarketplaceView({ activeSubTab, onTabChange }: MarketplaceViewPr
                           if (item.type === "mcp") {
                             const server = item.data
                             const pkg = server.packages[0]
+                            const installed = installedMcpServers.find(s => s.name === server.name)
                             return (
                               <Card key={`mcp-${server.name}`} className="p-3">
                                 <div className="flex items-start justify-between gap-2">
@@ -633,7 +589,7 @@ export function MarketplaceView({ activeSubTab, onTabChange }: MarketplaceViewPr
                                       {pkg?.version && (
                                         <span className="text-xs text-muted-foreground">v{pkg.version}</span>
                                       )}
-                                      {installedMcpNames.includes(server.name) && (
+                                      {installed && (
                                         <Badge variant="secondary" className="text-xs shrink-0">
                                           <Check className="h-3 w-3 mr-0.5" />
                                           Installed
@@ -659,9 +615,6 @@ export function MarketplaceView({ activeSubTab, onTabChange }: MarketplaceViewPr
                                           remote
                                         </Badge>
                                       )}
-                                      {pkg?.license && (
-                                        <Badge variant="outline" className="text-xs">{pkg.license}</Badge>
-                                      )}
                                       {pkg?.runtime && (
                                         <Badge variant="outline" className="text-xs">{pkg.runtime}</Badge>
                                       )}
@@ -669,15 +622,15 @@ export function MarketplaceView({ activeSubTab, onTabChange }: MarketplaceViewPr
                                     {server.homepage && isValidHttpUrl(server.homepage) && (
                                       <button
                                         className="inline-flex items-center gap-1 text-xs text-primary hover:underline mt-2"
-                                        onClick={(e) => { e.stopPropagation(); open(server.homepage!) }}
+                                        onClick={(e) => { e.stopPropagation(); openLink(server.homepage!) }}
                                       >
                                         <ExternalLink className="h-3 w-3" />
                                         Source
                                       </button>
                                     )}
                                   </div>
-                                  {installedMcpNames.includes(server.name) ? (
-                                    <Button size="sm" variant="secondary" onClick={() => onTabChange("mcp-servers", server.name)}>
+                                  {installed ? (
+                                    <Button size="sm" variant="secondary" onClick={() => onTabChange("mcp-servers", installed.id)}>
                                       View
                                       <ChevronRight className="h-4 w-4 ml-1" />
                                     </Button>
@@ -730,7 +683,7 @@ export function MarketplaceView({ activeSubTab, onTabChange }: MarketplaceViewPr
                                   {skill.source_repo && isValidHttpUrl(skill.source_repo) && (
                                     <button
                                       className="inline-flex items-center gap-1 text-xs text-primary hover:underline mt-2"
-                                      onClick={(e) => { e.stopPropagation(); open(skill.source_repo) }}
+                                      onClick={(e) => { e.stopPropagation(); openLink(skill.source_repo) }}
                                     >
                                       <ExternalLink className="h-3 w-3" />
                                       Source
@@ -1125,7 +1078,7 @@ export function MarketplaceView({ activeSubTab, onTabChange }: MarketplaceViewPr
                       <div className="flex items-center gap-1.5">
                         <File className="h-3.5 w-3.5 text-muted-foreground" />
                         <span className="text-muted-foreground">Files:</span>
-                        <span className="font-medium">{selectedSkillListing.files.length}</span>
+                        <span className="font-medium">{selectedSkillListing.files.length + 1}</span>
                       </div>
                     </div>
 
@@ -1145,55 +1098,15 @@ export function MarketplaceView({ activeSubTab, onTabChange }: MarketplaceViewPr
                 </Card>
 
                 {/* Files Preview */}
-                {selectedSkillListing.files.length > 0 && (
-                  <Card>
-                    <CardHeader className="pb-3">
-                      <CardTitle className="text-sm">Files to Install</CardTitle>
-                      <CardDescription className="text-xs">Click on a file to preview its contents</CardDescription>
-                    </CardHeader>
-                    <CardContent>
-                      <div className="rounded-md border border-border/50 bg-muted/20 py-1 max-h-64 overflow-y-auto">
-                        {[
-                          { path: 'SKILL.md', url: selectedSkillListing.skill_md_url },
-                          ...selectedSkillListing.files
-                        ].map((file) => {
-                          const isExpanded = expandedPreviewFiles.has(file.path)
-                          const content = previewFileContents[file.path]
-                          const fileName = file.path.split('/').pop() || file.path
-                          const ext = fileName.split('.').pop()?.toLowerCase() ?? ''
-                          const isTextFile = ['md', 'txt', 'json', 'yaml', 'yml', 'sh', 'bash', 'py', 'js', 'ts', 'rb', 'pl', 'toml', 'xml', 'html', 'css', 'scss'].includes(ext)
-                          const isSkillMd = file.path === 'SKILL.md'
-
-                          return (
-                            <div key={file.path}>
-                              <button
-                                className="w-full flex items-center gap-1.5 py-1 px-3 text-xs hover:bg-muted/50 transition-colors text-left"
-                                onClick={() => isTextFile && togglePreviewFileExpanded(file)}
-                                disabled={!isTextFile}
-                              >
-                                {isTextFile ? (
-                                  isExpanded
-                                    ? <ChevronDown className="h-3 w-3 shrink-0 text-muted-foreground" />
-                                    : <ChevronRight className="h-3 w-3 shrink-0 text-muted-foreground" />
-                                ) : <div className="w-3" />}
-                                <FileText className={cn("h-3.5 w-3.5 shrink-0", isSkillMd ? "text-amber-500" : "text-muted-foreground")} />
-                                <span className="truncate" title={file.path}>{file.path}</span>
-                                {isSkillMd && (
-                                  <span className="text-[9px] px-1 py-0.5 rounded bg-amber-500/10 text-amber-800 dark:text-amber-400 font-medium uppercase ml-1">Definition</span>
-                                )}
-                              </button>
-                              {isExpanded && (
-                                <pre className="mx-3 mb-1 px-3 py-2 text-[10px] leading-relaxed bg-muted/30 rounded border border-border/50 overflow-x-auto max-h-48 whitespace-pre-wrap break-words">
-                                  {content || 'Loading...'}
-                                </pre>
-                              )}
-                            </div>
-                          )
-                        })}
-                      </div>
-                    </CardContent>
-                  </Card>
-                )}
+                <Card>
+                  <CardHeader className="pb-3">
+                    <CardTitle className="text-sm">Files to Install</CardTitle>
+                    <CardDescription className="text-xs">Click on a file to preview its contents</CardDescription>
+                  </CardHeader>
+                  <CardContent>
+                    <SkillFileList key={selectedSkillListing.skill_md_url} skill={selectedSkillListing} />
+                  </CardContent>
+                </Card>
 
                 {/* Install Actions */}
                 {(() => {

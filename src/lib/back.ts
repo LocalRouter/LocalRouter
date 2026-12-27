@@ -37,14 +37,23 @@ export class BackStack {
 
 const MAX_HISTORY = 50
 
+/** The place itself, or its page when it only opens the add dialog there. */
+function withoutAddDialog<Place extends { subTab?: string | null }>(place: Place): Place {
+  const add = place.subTab?.match(/^(?:(providers)\/)?add\//)
+  return add ? { ...place, subTab: add[1] ?? null } : place
+}
+
 /**
  * The places to go back to after moving from `from` to `to`. Moving to the
- * last one, as a view's own "Back" button does, is a step back.
+ * last one, as a view's own "Back" button does, is a step back. Going back
+ * opens no add dialog.
  */
-export function nextHistory<Place extends object>(history: Place[], from: Place, to: Place): Place[] {
+export function nextHistory<Place extends { subTab?: string | null }>(history: Place[], from: Place, to: Place): Place[] {
   const last = history[history.length - 1]
   if (last && JSON.stringify(last) === JSON.stringify(to)) return history.slice(0, -1)
-  return [...history, from].slice(-MAX_HISTORY)
+  const left = withoutAddDialog(from)
+  if (JSON.stringify(left) === JSON.stringify(to)) return history
+  return [...history, left].slice(-MAX_HISTORY)
 }
 
 export const backStack = new BackStack()

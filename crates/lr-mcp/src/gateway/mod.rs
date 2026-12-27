@@ -16,6 +16,7 @@ mod gateway_resources;
 mod gateway_tools;
 mod listen_subscriptions;
 mod merger;
+mod pending_guard;
 pub mod push_relay;
 mod resource_routing;
 pub mod router;

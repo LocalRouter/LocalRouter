@@ -6,14 +6,15 @@ import { ScrollArea } from "@/components/ui/scroll-area"
 import { Badge } from "@/components/ui/Badge"
 import { cn } from "@/lib/utils"
 import type { McpClientWrapper, Resource, ReadResourceResult } from "@/lib/mcp-client"
-import type { ResourceState } from "./index"
+import { finishRun, type ResourceState } from "./panel-state"
 
 interface ResourcesPanelProps {
   mcpClient: McpClientWrapper | null
   isConnected: boolean
   subscribedUris: Set<string>
-  onSubscribedUrisChange: (uris: Set<string>) => void
+  onSubscribedUrisChange: (uris: SetStateAction<Set<string>>) => void
   resourceUpdates: Map<string, ReadResourceResult>
+  /** Called for each update of a subscribed resource, also when this panel is not shown. */
   onResourceUpdate: (uri: string, content: ReadResourceResult) => void
   onResourceViewed: (uri: string) => void
   resourceState: ResourceState
@@ -40,7 +41,8 @@ export function ResourcesPanel({
   const [subscribingUris, setSubscribingUris] = useState<Set<string>>(new Set())
 
   // Destructure lifted state
-  const { selectedResource, content, isReading, error } = resourceState
+  const { selectedResource, content, error } = resourceState
+  const isReading = resourceState.run !== null
 
   // Helper to update partial state (using functional update to avoid infinite loops)
   const updateState = useCallback(
@@ -69,20 +71,8 @@ export function ResourcesPanel({
   }, [mcpClient, isConnected, updateState])
 
   useEffect(() => {
-    if (isConnected && mcpClient) {
-      fetchResources()
-    } else {
-      setResources([])
-      setFilteredResources([])
-      onResourceStateChange({
-        selectedResource: null,
-        content: null,
-        isReading: false,
-        error: null,
-      })
-      // Note: subscribedUris is cleared by parent on disconnect
-    }
-  }, [isConnected, mcpClient, fetchResources, onResourceStateChange])
+    fetchResources()
+  }, [fetchResources])
 
   // Re-fetch resources when server sends resources/list_changed notification
   useEffect(() => {
@@ -112,16 +102,14 @@ export function ResourcesPanel({
   const readResource = async (resource: Resource) => {
     if (!mcpClient) return
 
-    updateState({ isReading: true, content: null, error: null })
+    const run = {}
+    const finish = (outcome: Partial<ResourceState>) => onResourceStateChange(prev => finishRun(prev, run, outcome))
+    onResourceStateChange({ selectedResource: resource, run, content: null, error: null })
 
     try {
-      const result = await mcpClient.readResource(resource.uri)
-      updateState({ isReading: false, content: result })
+      finish({ content: await mcpClient.readResource(resource.uri) })
     } catch (err) {
-      updateState({
-        isReading: false,
-        error: err instanceof Error ? err.message : "Failed to read resource",
-      })
+      finish({ error: err instanceof Error ? err.message : "Failed to read resource" })
     }
   }
 
@@ -138,19 +126,14 @@ export function ResourcesPanel({
     try {
       if (isSubscribed) {
         await mcpClient.unsubscribeFromResource(uri)
-        const newSet = new Set(subscribedUris)
-        newSet.delete(uri)
-        onSubscribedUrisChange(newSet)
-      } else {
-        await mcpClient.subscribeToResource(uri, (updatedUri, updatedContent) => {
-          // Update content if this resource is currently selected
-          if (selectedResource?.uri === updatedUri) {
-            updateState({ content: updatedContent })
-          }
-          // Notify parent about the update (for tab indicator)
-          onResourceUpdate(updatedUri, updatedContent)
+        onSubscribedUrisChange((prev) => {
+          const newSet = new Set(prev)
+          newSet.delete(uri)
+          return newSet
         })
-        onSubscribedUrisChange(new Set(subscribedUris).add(uri))
+      } else {
+        await mcpClient.subscribeToResource(uri, onResourceUpdate)
+        onSubscribedUrisChange((prev) => new Set(prev).add(uri))
       }
     } catch (err) {
       updateState({
@@ -167,11 +150,6 @@ export function ResourcesPanel({
   }
 
   const handleResourceSelect = (resource: Resource) => {
-    updateState({
-      selectedResource: resource,
-      content: null,
-      error: null,
-    })
     // Mark this resource as viewed (clears update indicator)
     if (resourceUpdates.has(resource.uri)) {
       onResourceViewed(resource.uri)

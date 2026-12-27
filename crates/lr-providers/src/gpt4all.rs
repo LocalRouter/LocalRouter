@@ -33,16 +33,16 @@ impl GPT4AllProvider {
         Self {
             base_url: "http://localhost:4891/v1".to_string(),
             api_key: None,
-            client: crate::http_client::default_client(),
+            client: crate::http_client::loopback_client(),
         }
     }
 
     /// Creates a new GPT4All provider with custom base URL
     pub fn with_base_url(base_url: String) -> Self {
         Self {
+            client: crate::http_client::client_for(&base_url),
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key: None,
-            client: crate::http_client::default_client(),
         }
     }
 
@@ -275,9 +275,11 @@ impl ModelProvider for GPT4AllProvider {
         Ok(PricingInfo::free())
     }
 
-    async fn complete(&self, request: CompletionRequest) -> AppResult<CompletionResponse> {
+    async fn complete(&self, mut request: CompletionRequest) -> AppResult<CompletionResponse> {
         debug!("Sending completion request to GPT4All: {}", self.base_url);
 
+        // GPT4All's server refuses `response_format`.
+        crate::chat_translate::ask_for_json(&mut request);
         let gpt4all_request = GPT4AllChatRequest {
             model: request.model.clone(),
             messages: request.messages.clone(),
@@ -305,15 +307,10 @@ impl ModelProvider for GPT4AllProvider {
         let response = req
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("GPT4All request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("GPT4All request failed", e))?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "GPT4All API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("GPT4All", response).await);
         }
 
         let gpt4all_response: GPT4AllChatResponse = response
@@ -354,13 +351,15 @@ impl ModelProvider for GPT4AllProvider {
 
     async fn stream_complete(
         &self,
-        request: CompletionRequest,
+        mut request: CompletionRequest,
     ) -> AppResult<Pin<Box<dyn Stream<Item = AppResult<CompletionChunk>> + Send>>> {
         debug!(
             "Sending streaming completion request to GPT4All: {}",
             self.base_url
         );
 
+        // GPT4All's server refuses `response_format`.
+        crate::chat_translate::ask_for_json(&mut request);
         let gpt4all_request = GPT4AllChatRequest {
             model: request.model.clone(),
             messages: request.messages.clone(),
@@ -385,18 +384,12 @@ impl ModelProvider for GPT4AllProvider {
             req = req.header("Authorization", auth);
         }
 
-        let response = req
-            .send()
-            .await
-            .map_err(|e| AppError::Provider(format!("GPT4All streaming request failed: {}", e)))?;
+        let response = req.send().await.map_err(|e| {
+            crate::http_client::transport_error("GPT4All streaming request failed", e)
+        })?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "GPT4All streaming API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("GPT4All", response).await);
         }
 
         Ok(stream_usage::usage_once_at_end(parse_stream(
@@ -431,39 +424,38 @@ fn parse_line(line: &str) -> Option<AppResult<CompletionChunk>> {
     if json_str.trim() == "[DONE]" {
         return None;
     }
-    Some(match serde_json::from_str::<GPT4AllStreamChunk>(json_str) {
-        Ok(chunk) => Ok(CompletionChunk {
-            id: chunk.id,
-            object: chunk.object,
-            created: chunk.created,
-            model: chunk.model,
-            choices: chunk
-                .choices
-                .into_iter()
-                .map(|choice| ChunkChoice {
-                    index: choice.index,
-                    delta: ChunkDelta {
-                        annotations: None,
-                        role: choice.delta.role,
-                        content: choice.delta.content,
-                        tool_calls: choice.delta.tool_calls,
-                        reasoning_content: None,
-                    },
-                    finish_reason: choice.finish_reason,
-                })
-                .collect(),
-            extensions: None,
-            usage: chunk
-                .usage
-                .as_ref()
-                .and_then(stream_usage::parse_openai_usage),
-            provider: None,
-        }),
-        Err(e) => Err(AppError::Provider(format!(
-            "Failed to parse GPT4All chunk: {}",
-            e
-        ))),
-    })
+    Some(
+        match crate::http_client::stream_payload::<GPT4AllStreamChunk>(json_str) {
+            Ok(chunk) => Ok(CompletionChunk {
+                id: chunk.id,
+                object: chunk.object,
+                created: chunk.created,
+                model: chunk.model,
+                choices: chunk
+                    .choices
+                    .into_iter()
+                    .map(|choice| ChunkChoice {
+                        index: choice.index,
+                        delta: ChunkDelta {
+                            annotations: None,
+                            role: choice.delta.role,
+                            content: choice.delta.content,
+                            tool_calls: choice.delta.tool_calls,
+                            reasoning_content: None,
+                        },
+                        finish_reason: choice.finish_reason,
+                    })
+                    .collect(),
+                extensions: None,
+                usage: chunk
+                    .usage
+                    .as_ref()
+                    .and_then(stream_usage::parse_openai_usage),
+                provider: None,
+            }),
+            Err(e) => Err(e),
+        },
+    )
 }
 
 #[cfg(test)]

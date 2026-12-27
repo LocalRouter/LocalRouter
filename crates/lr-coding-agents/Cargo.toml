@@ -22,6 +22,7 @@ dashmap = { workspace = true }
 async-trait = { workspace = true }
 thiserror = { workspace = true }
 which = { workspace = true }
+tempfile = "3"
 dirs = { workspace = true }
 # Quotes binary_path overrides for the executors crate's shell-style splitter.
 shlex = "1"
@@ -34,6 +35,9 @@ command-group = { version = "5.0", features = ["with-tokio"] }
 # anything in localrouterai that touches approvals.
 executors = { git = "https://github.com/matusfaro/vibe-kanban.git", rev = "b56f317591a3a2b19721a80fd65404d02cb5ab99", package = "executors" }
 workspace_utils = { git = "https://github.com/matusfaro/vibe-kanban.git", rev = "b56f317591a3a2b19721a80fd65404d02cb5ab99", package = "utils" }
+
+[dev-dependencies]
+futures = { workspace = true }
 
 [lints]
 workspace = true

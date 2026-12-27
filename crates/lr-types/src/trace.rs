@@ -355,6 +355,18 @@ where
     ))
 }
 
+/// [`spawn_traced`] for synchronous work that would hold up the other
+/// requests of an async worker thread.
+pub fn spawn_blocking_traced<R: Send + 'static>(
+    work: impl FnOnce() -> R + Send + 'static,
+) -> tokio::task::JoinHandle<R> {
+    let context = crate::secret_context::current();
+    let trace = current_outbound_trace();
+    tokio::task::spawn_blocking(move || {
+        crate::secret_context::sync_scope(context, || OUTBOUND_TRACE.sync_scope(trace, work))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

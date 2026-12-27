@@ -252,11 +252,11 @@ impl NativeBatchTransport {
         root.set_path(&path);
         Ok(Self {
             kind,
+            client: crate::http_client::native_client_for(root.as_str())?,
             root,
             key: key.into(),
             headers,
             preferences,
-            client: crate::http_client::native_client()?,
         })
     }
     pub fn kind(&self) -> NativeBatchKind {

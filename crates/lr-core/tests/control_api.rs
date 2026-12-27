@@ -164,7 +164,17 @@ fn a_ui_in_another_process_controls_the_core() {
         let info = limited.info().await.unwrap();
         assert_eq!(info.grants, [Grant::Read, Grant::Monitor]);
         assert_eq!(ok(&limited, "list_clients", json!({})).await[0]["name"], "Elsewhere");
-        for command in ["create_client", "get_config", "create_control_token"] {
+        ok(&limited, "replay_list", json!({})).await;
+        for command in [
+            "create_client",
+            "get_config",
+            "create_control_token",
+            // Seeing recorded requests is not deleting them.
+            "replay_delete",
+            "replay_save_dataset",
+            "clear_monitor_events",
+            "clear_response_cache",
+        ] {
             assert!(
                 matches!(
                     limited.invoke(command, &json!({})).await,
@@ -235,6 +245,18 @@ fn a_ui_in_another_process_controls_the_core() {
             Err(InvokeError::Client(ClientError::Forbidden(_)))
         ));
         ok(&local, "update_provider_instance", provider(elsewhere)).await;
+        // Nor by taking the name it is stored under.
+        lr_providers::key_storage::store_provider_key("Kept", "k").unwrap();
+        let rename = |name: &str| json!({ "instanceName": "Mine", "newName": name });
+        assert!(matches!(
+            models.invoke("rename_provider_instance", &rename("Kept")).await,
+            Err(InvokeError::Client(ClientError::Forbidden(_)))
+        ));
+        assert!(matches!(
+            models.invoke("rename_provider_instance", &rename("Kept:custom_headers")).await,
+            Err(InvokeError::Rejected(_))
+        ));
+        ok(&models, "rename_provider_instance", rename("Mine too")).await;
 
         // An open gateway stream ends with its token.
         let everything = json!({ "name": "Desk", "grants": ["configuration", "secrets"] });

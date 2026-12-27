@@ -78,7 +78,7 @@ pub fn run(context: tauri::Context) {
 }
 
 #[cfg(target_os = "android")]
-pub use android::{start_server, stop_server, watch_servers};
+pub use android::{hold_app, start_server, stop_server, watch_servers};
 
 #[cfg(target_os = "android")]
 mod android {
@@ -130,6 +130,14 @@ mod android {
     pub fn watch_servers(app: &AppHandle) {
         if let Err(e) = call(app, "watch") {
             warn!("No notifications about the servers: {e}");
+        }
+    }
+
+    /// Have the system let the app run while the user is in the browser, for a
+    /// sign-in that returns to it.
+    pub fn hold_app(app: &AppHandle) {
+        if let Err(e) = call(app, "hold") {
+            warn!("The app may not notice the browser's return: {e}");
         }
     }
 

@@ -46,7 +46,8 @@ closed and after a restart of the phone.
   secrets found in a request that was already sent. Tap a notification to open the
   dialog, with everything else it offers: change the request, allow it always,
   look at a secret, fill in a form. Allowing needs the phone unlocked, and the
-  lock screen does not show what the request is about.
+  lock screen does not show what the request is about. Before Android 12 the
+  button that allows opens the dialog, and you allow the request there.
 
 Swiping a notification away answers nothing. A request then waits in the app until
 it is answered or expires. A problem stays away until something else breaks, or it
@@ -123,6 +124,11 @@ storePassword=…
 keyAlias=…
 keyPassword=…
 ```
+
+Releases are signed in `.github/workflows/android.yml` with the key in the
+repository secret `ANDROID_KEYSTORE` (a PKCS #12 keystore as base64, with the
+key `localrouter`) and its password in `ANDROID_KEYSTORE_PASSWORD`. Keep a copy
+of both: without them no installed app can be updated.
 
 Android installs an update only if it has the same key as the installed app and
 its version is not older. The version comes from the root `package.json`, which

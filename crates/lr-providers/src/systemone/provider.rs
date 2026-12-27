@@ -124,7 +124,7 @@ impl SystemOneProvider {
             flavor,
             base_url: normalize_base_url(&base),
             api_key: api_key.filter(|k| !k.trim().is_empty()),
-            client: crate::http_client::extended_client()?,
+            client: crate::http_client::client_for(&base),
         })
     }
 

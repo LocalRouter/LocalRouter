@@ -13,6 +13,7 @@
 //!
 //! Extracted from `chat.rs` (Commit 1 of the shared-pipeline refactor).
 
+use std::collections::HashMap;
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
@@ -62,9 +63,11 @@ pub(crate) fn maybe_repair_json_content(
         return content;
     }
     let schema = match &request.response_format {
-        Some(crate::types::ResponseFormat::JsonObject { .. }) => None,
-        Some(crate::types::ResponseFormat::JsonSchema { schema, .. }) => Some(schema),
-        _ => return content,
+        Some(crate::types::ResponseFormat::JsonObject) => None,
+        Some(crate::types::ResponseFormat::JsonSchema { json_schema }) => {
+            json_schema.schema.as_ref()
+        }
+        Some(crate::types::ResponseFormat::Text) | None => return content,
     };
 
     let config = state.config_manager.get();
@@ -122,7 +125,8 @@ pub(crate) fn maybe_repair_json_content(
 /// Streaming JSON repair for one chat response. Records a JsonRepair monitor
 /// event next to the LLM call when the finished stream needed repairs.
 pub(crate) struct StreamingRepair {
-    repairer: lr_json_repair::StreamingJsonRepairer,
+    /// One per choice, by its index.
+    repairers: HashMap<u32, lr_json_repair::StreamingJsonRepairer>,
     state: AppState,
     llm_event_id: String,
     model: String,
@@ -139,7 +143,7 @@ impl StreamingRepair {
     ) -> Option<Self> {
         if !matches!(
             request.response_format,
-            Some(crate::types::ResponseFormat::JsonObject { .. })
+            Some(crate::types::ResponseFormat::JsonObject)
                 | Some(crate::types::ResponseFormat::JsonSchema { .. })
         ) || lr_types::is_duplicate_hop()
         {
@@ -156,47 +160,60 @@ impl StreamingRepair {
             .and_then(|c| c.json_repair.syntax_repair)
             .unwrap_or(config.json_repair.syntax_repair);
         (enabled && syntax_repair).then(|| Self {
-            repairer: lr_json_repair::StreamingJsonRepairer::new(
-                None,
-                lr_json_repair::RepairOptions::default(),
-            ),
+            repairers: HashMap::new(),
             state: state.clone(),
             llm_event_id: llm_event_id.to_string(),
             model: request.model.clone(),
         })
     }
 
-    /// Repair the content of a chunk's choices in place. A choice carrying a
-    /// finish reason flushes the repairer and records any repairs made.
+    /// Repair the content of a chunk's choices in place and record the repairs
+    /// of those that end with it.
     pub(crate) fn apply(&mut self, choices: &mut [crate::types::ChatCompletionChunkChoice]) {
         for choice in choices {
-            if let Some(text) = choice.delta.content.take() {
-                let repaired = self.repairer.push_content(&text);
-                if !repaired.is_empty() {
-                    choice.delta.content = Some(repaired);
-                }
-            }
-            if choice.finish_reason.is_some() {
-                let flushed = self.repairer.finish();
-                if !flushed.is_empty() {
-                    let existing = choice.delta.content.take().unwrap_or_default();
-                    choice.delta.content = Some(format!("{}{}", existing, flushed));
-                }
-                let actions = self.repairer.take_actions();
-                if !actions.is_empty() {
-                    super::monitor_helpers::record_json_repair(
-                        &self.state,
-                        &self.llm_event_id,
-                        &self.model,
-                        true,
-                        &actions,
-                        None,
-                        None,
-                    );
-                }
+            let actions = repair_choice(&mut self.repairers, choice);
+            if !actions.is_empty() {
+                super::monitor_helpers::record_json_repair(
+                    &self.state,
+                    &self.llm_event_id,
+                    &self.model,
+                    true,
+                    &actions,
+                    None,
+                    None,
+                );
             }
         }
     }
+}
+
+/// Repair the content of one choice of a chunk in place. A finish reason
+/// flushes its repairer; the repairs made are returned then.
+fn repair_choice(
+    repairers: &mut HashMap<u32, lr_json_repair::StreamingJsonRepairer>,
+    choice: &mut crate::types::ChatCompletionChunkChoice,
+) -> Vec<lr_json_repair::RepairAction> {
+    let repairer = repairers.entry(choice.index).or_insert_with(|| {
+        lr_json_repair::StreamingJsonRepairer::new(None, lr_json_repair::RepairOptions::default())
+    });
+    if let Some(text) = choice.delta.content.take() {
+        let repaired = repairer.push_content(&text);
+        if !repaired.is_empty() {
+            choice.delta.content = Some(repaired);
+        }
+    }
+    if choice.finish_reason.is_none() {
+        return Vec::new();
+    }
+    let flushed = repairer.finish();
+    if !flushed.is_empty() {
+        choice
+            .delta
+            .content
+            .get_or_insert_default()
+            .push_str(&flushed);
+    }
+    repairer.take_actions()
 }
 
 /// The usage a turn is charged for: the upstream's, with `prompt_tokens`
@@ -239,14 +256,43 @@ pub(crate) struct FinalizeInputs<'a> {
     /// True for streaming endpoints — recorded in
     /// `complete_llm_call` and `GenerationDetails`.
     pub streamed: bool,
-    /// Skip `complete_llm_call` + `update_llm_call_response_body` in
-    /// the shared finalize helpers. Used by the MCP-via-LLM path
-    /// where the orchestrator emits richer per-iteration monitor
-    /// events with tool-call metadata that the generic finalize
-    /// view would overwrite. All other telemetry (cost / metrics /
-    /// tray / access log / `metrics-updated` / generation tracker)
-    /// still fires.
+    /// The MCP-via-LLM orchestrator completes the turn's monitor event call
+    /// by call, with tool-call metadata that the generic view would
+    /// overwrite. The finalize helpers then complete the event only if the
+    /// orchestrator did not (a stream passed through without a tool loop, a
+    /// first call that broke off or was abandoned). All other telemetry
+    /// (cost / metrics / tray / access log / `metrics-updated` / generation
+    /// tracker) fires either way.
     pub skip_monitor_completion: bool,
+    /// Set when the turn failed although the provider answered (at least in
+    /// part). Tokens and cost are recorded all the same, since the provider
+    /// charges for them; the request is recorded as failed.
+    pub failure: Option<&'a CallFailure>,
+}
+
+/// Why a turn failed after its provider call had started: the stream broke
+/// off, or the guardrails withheld the answer.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct CallFailure {
+    pub status: u16,
+    pub message: String,
+    /// The routing explanation the error carried, if any.
+    pub routing: Option<serde_json::Value>,
+}
+
+impl From<&crate::middleware::error::ApiErrorResponse> for CallFailure {
+    fn from(error: &crate::middleware::error::ApiErrorResponse) -> Self {
+        Self {
+            status: error.status.as_u16(),
+            message: error.error.error.message.clone(),
+            routing: error
+                .error
+                .extensions
+                .as_ref()
+                .and_then(|extensions| extensions.get("localrouter.routing"))
+                .cloned(),
+        }
+    }
 }
 
 /// Per-turn numbers computed by `finalize_metrics_and_monitor`. The
@@ -258,6 +304,8 @@ pub(crate) struct FinalizeMetrics {
     pub cost_known: bool,
     pub pricing: lr_providers::PricingInfo,
     pub completed_at: Instant,
+    /// The monitor event was completed here, not by the orchestrator.
+    completed_event: bool,
 }
 
 /// Record cost / metrics / tray graph / access log / monitor
@@ -283,6 +331,7 @@ pub(crate) async fn finalize_metrics_and_monitor(
         compression_tokens_saved,
         routing_metadata,
         streamed,
+        failure,
         ..
     } = *inputs;
 
@@ -336,18 +385,23 @@ pub(crate) async fn finalize_metrics_and_monitor(
         .unwrap_or_else(|| "default".to_string());
 
     let latency_ms = completed_at.duration_since(started_at).as_millis() as u64;
-    state
-        .metrics_collector
-        .record_success(&lr_monitoring::metrics::RequestMetrics {
-            api_key_name: &auth.api_key_id,
-            provider: &response.provider,
-            model: &response.model,
-            strategy_id: &strategy_id,
-            input_tokens: prompt_tokens as u64,
-            output_tokens: response.usage.completion_tokens as u64,
-            cost_usd: cost,
-            latency_ms,
-        });
+    let request_metrics = lr_monitoring::metrics::RequestMetrics {
+        api_key_name: &auth.api_key_id,
+        provider: &response.provider,
+        model: &response.model,
+        strategy_id: &strategy_id,
+        input_tokens: prompt_tokens as u64,
+        output_tokens: response.usage.completion_tokens as u64,
+        cost_usd: cost,
+        latency_ms,
+    };
+    if failure.is_some() {
+        state
+            .metrics_collector
+            .record_failure_with_usage(&request_metrics);
+    } else {
+        state.metrics_collector.record_success(&request_metrics);
+    }
 
     // Per-account usage ledger: API-equivalent cost of subscription traffic
     // and spend of API keys, for the Dashboard's usage view.
@@ -374,10 +428,19 @@ pub(crate) async fn finalize_metrics_and_monitor(
     }
 
     // Tray graph tokens flow through the metrics collector's
-    // on_metrics_recorded callback (fed by record_success above) — no
+    // on_metrics_recorded callback (fed by the metrics recorded above) — no
     // direct record_tokens call here or it would double-count.
 
-    if let Err(e) = if cost_known {
+    if let Err(e) = if let Some(failure) = failure {
+        state.access_logger.log_failure(
+            &auth.api_key_id,
+            &response.provider,
+            &response.model,
+            latency_ms,
+            generation_id,
+            failure.status,
+        )
+    } else if cost_known {
         state.access_logger.log_success(
             &auth.api_key_id,
             &response.provider,
@@ -428,20 +491,29 @@ pub(crate) async fn finalize_metrics_and_monitor(
         .and_then(|d| d.reasoning_tokens.or(d.thinking_tokens))
         .map(|t| t as u64);
 
-    if let Some(meta) = response
-        .extensions
-        .as_ref()
-        .and_then(|extensions| extensions.get("localrouter.routing"))
+    if let Some(meta) = failure
+        .and_then(|failure| failure.routing.as_ref())
+        .or_else(|| {
+            response
+                .extensions
+                .as_ref()
+                .and_then(|extensions| extensions.get("localrouter.routing"))
+        })
         .or(routing_metadata)
     {
         super::monitor_helpers::update_llm_call_routing(state, llm_event_id, meta);
     }
-    if inputs.skip_monitor_completion {
+    if inputs.skip_monitor_completion && !state.monitor_store.is_pending(llm_event_id) {
+        // The calls recorded on the event finished; the turn did not.
+        if let Some(failure) = failure {
+            super::monitor_helpers::mark_llm_call_failed(state, llm_event_id, &failure.message);
+        }
         return FinalizeMetrics {
             cost,
             cost_known,
             pricing,
             completed_at,
+            completed_event: false,
         };
     }
     super::monitor_helpers::complete_llm_call(
@@ -449,7 +521,7 @@ pub(crate) async fn finalize_metrics_and_monitor(
         llm_event_id,
         &response.provider,
         &response.model,
-        200,
+        failure.map_or(200, |failure| failure.status),
         prompt_tokens as u64,
         response.usage.completion_tokens as u64,
         reasoning_tokens,
@@ -459,12 +531,16 @@ pub(crate) async fn finalize_metrics_and_monitor(
         &content_preview,
         streamed,
     );
+    if let Some(failure) = failure {
+        super::monitor_helpers::mark_llm_call_failed(state, llm_event_id, &failure.message);
+    }
 
     FinalizeMetrics {
         cost,
         cost_known,
         pricing,
         completed_at,
+        completed_event: true,
     }
 }
 
@@ -587,11 +663,9 @@ pub(crate) fn update_response_body_and_record_generation(
         ..
     } = *inputs;
 
-    // MCP-via-LLM callers set `skip_monitor_completion = true` — the
-    // orchestrator already populated `response_body` per-iteration
-    // with full tool-call metadata, and overwriting it here with the
-    // adapter's text-only view would lose fidelity.
-    if !inputs.skip_monitor_completion {
+    // An event the orchestrator completed has the response body of its call,
+    // with full tool-call metadata.
+    if metrics.completed_event {
         super::monitor_helpers::update_llm_call_response_body(state, llm_event_id, wire_body);
     }
 
@@ -662,6 +736,34 @@ fn upstream_ledger_entry(
         cache_write_tokens: cache_write,
         cost_usd: cost,
     })
+}
+#[cfg(test)]
+mod streaming_repair_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_choices_of_a_stream_are_repaired_apart() {
+        let mut repairers = HashMap::new();
+        let mut texts = [String::new(), String::new()];
+        for (index, content, finish_reason) in [
+            (0, "{\"a\": ", None),
+            (1, "I can't help ", None),
+            (0, "\"x\ny", None),
+            (1, "with that.", Some("stop")),
+            (0, "\",", Some("stop")),
+        ] {
+            let mut choice = serde_json::from_value(json!({
+                "index": index, "delta": {"content": content}, "finish_reason": finish_reason
+            }))
+            .unwrap();
+            let actions = repair_choice(&mut repairers, &mut choice);
+            let repaired = index == 0 && finish_reason.is_some();
+            assert_eq!(!actions.is_empty(), repaired, "{index} {content}");
+            texts[index].push_str(&choice.delta.content.unwrap_or_default());
+        }
+        assert_eq!(texts, [r#"{"a": "x\ny"}"#, "I can't help with that."]);
+    }
 }
 #[cfg(test)]
 mod response_cache_ledger_tests {

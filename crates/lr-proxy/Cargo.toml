@@ -40,6 +40,7 @@ rustls-native-certs = "0.8"
 # HTTP framing for the MITM data-path
 hyper = { version = "1", features = ["http1", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+gethostname = "1.1"
 http-body = "1"
 http-body-util = "0.1"
 http = "1"
@@ -57,7 +58,7 @@ tempfile = "3.8"
 lr-guardrails = { workspace = true }
 codex-client = { git = "https://github.com/openai/codex.git", tag = "rust-v0.124.0" }
 lr-api-keys = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 http-body-util = "0.1"
 hyper-util = { version = "0.1", features = ["tokio"] }
 rustls-pemfile = "2"

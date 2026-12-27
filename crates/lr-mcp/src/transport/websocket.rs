@@ -157,19 +157,20 @@ impl WebSocketTransport {
                                     callback(notification);
                                 }
                             }
-                            Ok(JsonRpcMessage::Request(_)) => {
+                            Ok(JsonRpcMessage::Request(request)) => {
                                 // Unexpected: server shouldn't send requests to client
                                 tracing::warn!(
                                     "Received unexpected request from server (ignored): {}",
-                                    text
+                                    request.method
                                 );
                             }
                             Err(e) => {
                                 tracing::error!(
-                                    "Failed to parse JSON-RPC message: {}\nMessage: {}",
-                                    e,
-                                    text
+                                    "Failed to parse JSON-RPC message of {} bytes: {}",
+                                    text.len(),
+                                    lr_types::errors::json_error_place(&e)
                                 );
+                                tracing::trace!("Unparsed JSON-RPC message: {text}");
                             }
                         }
                     }

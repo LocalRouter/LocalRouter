@@ -40,7 +40,6 @@ keyring = { workspace = true }
 anyhow = { workspace = true }
 sha2 = { workspace = true }
 jsonschema = { workspace = true }
-image = { workspace = true }
 regex = { workspace = true }
 serde_json_path = { workspace = true }
 

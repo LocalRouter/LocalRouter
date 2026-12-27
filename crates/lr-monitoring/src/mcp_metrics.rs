@@ -215,9 +215,8 @@ impl McpTimeSeries {
         points
     }
 
-    /// Clean up data older than retention period
-    fn cleanup(&self, retention_hours: i64) {
-        let cutoff = Utc::now() - Duration::hours(retention_hours);
+    /// Drop data from before `cutoff`
+    fn cleanup(&self, cutoff: DateTime<Utc>) {
         let cutoff_ts = Self::get_minute_timestamp(cutoff);
 
         self.data.retain(|ts, _| *ts >= cutoff_ts);
@@ -361,17 +360,17 @@ impl McpMetricsCollector {
             .unwrap_or_default()
     }
 
-    /// Clean up old data
-    pub fn cleanup(&self) {
-        self.global.cleanup(self.retention_hours);
-
-        self.per_client.iter().for_each(|entry| {
-            entry.value().cleanup(self.retention_hours);
-        });
-
-        self.per_server.iter().for_each(|entry| {
-            entry.value().cleanup(self.retention_hours);
-        });
+    /// Drop data older than the retention period, and the series of clients
+    /// and servers that have none left.
+    pub fn cleanup(&self, now: DateTime<Utc>) {
+        let cutoff = now - Duration::hours(self.retention_hours);
+        self.global.cleanup(cutoff);
+        for series in [&self.per_client, &self.per_server] {
+            series.retain(|_, points| {
+                points.cleanup(cutoff);
+                !points.data.is_empty()
+            });
+        }
     }
 }
 
@@ -536,7 +535,7 @@ mod tests {
         collector.record_at(&new_metrics, now);
 
         // Cleanup should remove old data
-        collector.cleanup();
+        collector.cleanup(now);
 
         let global_points = collector.get_global_range(
             old_timestamp - Duration::minutes(5),

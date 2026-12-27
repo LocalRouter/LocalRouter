@@ -730,7 +730,7 @@ export function CodingAgentsView({ activeSubTab, onTabChange }: CodingAgentsView
                                       {
                                         key: "supervised",
                                         label: "Supervised",
-                                        desc: "Tools require explicit approval",
+                                        desc: "Asks you before a tool runs, or refuses it if the agent cannot ask",
                                       },
                                       {
                                         key: "plan",

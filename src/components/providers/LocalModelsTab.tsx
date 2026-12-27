@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react"
 import { invoke } from "@tauri-apps/api/core"
-import { open } from "@tauri-apps/plugin-shell"
+import { openLink } from "@/lib/open-link"
 import { toast } from "sonner"
 import { pickPath } from "@/lib/pick-path"
 import { MachineName } from "@/components/servers/ServerHostNotice"
@@ -265,7 +265,7 @@ function LibrarySection({
   }
 
   const stateBadge = (entry: LibraryEntry) => {
-    if (loading.has(entry.id)) {
+    if (loading.has(entry.id) || states[entry.id]?.state === "starting") {
       return (
         <Badge variant="info">
           <Loader2 className="mr-1 h-3 w-3 animate-spin" />
@@ -321,7 +321,7 @@ function LibrarySection({
         ) : (
           entries.map((entry) => {
             const servable = SERVABLE_KINDS.has(entry.kind)
-            const running = states[entry.id]?.state === "running"
+            const running = ["running", "starting"].includes(states[entry.id]?.state ?? "")
             const s = states[entry.id]
             return (
               <div key={entry.id} className="space-y-1 rounded-md border p-3 text-sm">
@@ -472,7 +472,8 @@ function DownloadsSection({ jobs, onCleared }: { jobs: DownloadJobView[]; onClea
             <CardTitle className="text-base">Downloads</CardTitle>
             <CardDescription>
               Downloads are verified against Hugging Face's checksums. Paused downloads resume
-              where they stopped.
+              where they stopped. Clearing the list also deletes what cancelled and failed downloads
+              left on disk.
             </CardDescription>
           </div>
           {hasFinished && (
@@ -710,7 +711,7 @@ function RepoDialog({
                     {details.gate_prompt}
                   </p>
                 )}
-                <Button variant="outline" size="sm" onClick={() => open(details.repo_url)}>
+                <Button variant="outline" size="sm" onClick={() => openLink(details.repo_url)}>
                   <ExternalLink className="mr-1 h-4 w-4" />
                   Request access on huggingface.co
                 </Button>

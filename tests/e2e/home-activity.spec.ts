@@ -64,7 +64,8 @@ async function fixedTimeline(
 
 test.beforeEach(async ({ page }) => {
   await page.goto('/demo')
-  await expect(page.getByRole('heading', { name: 'Dashboard' })).toBeVisible()
+  // The first page load compiles the demo.
+  await expect(page.getByRole('heading', { name: 'Dashboard' })).toBeVisible({ timeout: 20_000 })
   await expect(
     page.getByRole('region', { name: 'Request traffic' }).locator('.traffic-llm'),
   ).toHaveCount(1)

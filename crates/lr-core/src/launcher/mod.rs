@@ -15,6 +15,7 @@ pub mod proxy;
 pub mod proxy_setup;
 pub(crate) mod proxy_stream;
 pub mod proxy_sync;
+pub mod proxy_values;
 pub mod reverse_proxy;
 pub mod reverse_setup;
 

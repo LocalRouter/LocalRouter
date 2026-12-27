@@ -32,9 +32,27 @@ pub fn to_file() -> AppResult<()> {
     // Development builds always use the file.
     #[cfg(all(target_os = "linux", not(debug_assertions)))]
     if std::env::var_os("LOCALROUTER_KEYCHAIN").is_none() {
-        keyring_to_file()?;
+        keyring_to_file(Newer::Keyring)?;
     }
     Ok(())
+}
+
+/// The same for a server that was told to use the file and has: add what only
+/// the keyring has. Without the mark this leaves, the app would take the file
+/// for a forgotten one, move its contents to the keyring and delete it.
+pub fn stay_in_file() -> AppResult<()> {
+    #[cfg(all(target_os = "linux", not(debug_assertions)))]
+    keyring_to_file(Newer::File)?;
+    Ok(())
+}
+
+/// Which of two secrets with the same name is kept.
+#[cfg(all(target_os = "linux", not(debug_assertions)))]
+#[derive(Clone, Copy, PartialEq)]
+enum Newer {
+    /// A file from before the handover is a leftover.
+    Keyring,
+    File,
 }
 
 /// The credentials of LocalRouter's server among the keys the kernel lists,
@@ -61,7 +79,7 @@ fn entries(proc_keys: &str) -> Vec<(String, String)> {
 }
 
 #[cfg(all(target_os = "linux", not(debug_assertions)))]
-fn keyring_to_file() -> AppResult<()> {
+fn keyring_to_file(newer: Newer) -> AppResult<()> {
     use std::collections::HashMap;
 
     use crate::keychain_trait::{
@@ -98,13 +116,15 @@ fn keyring_to_file() -> AppResult<()> {
         secrets.len(),
         file.display()
     );
-    // What is in the keyring is newer than a file left from before.
-    FileKeychain::new(file.clone())?.store_all(secrets)?;
+    FileKeychain::new(file.clone())?.store_all(secrets, newer == Newer::Keyring)?;
     // Last, so an interrupted copy starts over: from now on the file is used.
     std::fs::write(file.with_file_name(MARKER), [])
         .map_err(|e| AppError::Internal(format!("Cannot keep credentials in a file: {e}")))?;
+    let storage = redacted_secret_storage();
     for (account, secret) in redacted {
-        redacted_secret_storage().store(REDACTED, &account, &secret)?;
+        if newer == Newer::Keyring || storage.get(REDACTED, &account)?.is_none() {
+            storage.store(REDACTED, &account, &secret)?;
+        }
     }
     Ok(())
 }

@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use super::graphs::TimeRange;
 use super::mcp_metrics::McpMetricsCollector;
-use super::storage::{MetricRow, MetricsDatabase};
+use super::storage::{MetricRow, MetricsDatabase, UsageSums};
 use super::traffic::{self, LiveTraffic, TrafficTimeline, LLM_GLOBAL, MCP_GLOBAL};
 
 /// Aggregated feature statistics from the metrics database
@@ -259,14 +259,28 @@ impl MetricsCollector {
         self.record_success_at(metrics, Utc::now());
     }
 
+    /// Record a request that failed after it had used tokens: a stream that
+    /// broke off, or an answer the guardrails withheld. It counts as failed,
+    /// and its tokens and cost count against the limits like any other's.
+    pub fn record_failure_with_usage(&self, metrics: &RequestMetrics) {
+        if lr_types::is_duplicate_hop() {
+            return;
+        }
+        self.record_usage_at(metrics, false, Utc::now());
+    }
+
     /// Record a successful request at a specific timestamp (for testing)
     pub fn record_success_at(&self, metrics: &RequestMetrics, timestamp: DateTime<Utc>) {
+        self.record_usage_at(metrics, true, timestamp);
+    }
+
+    fn record_usage_at(&self, metrics: &RequestMetrics, success: bool, timestamp: DateTime<Utc>) {
         let minute_timestamp = timestamp
             .duration_trunc(chrono::Duration::minutes(1))
             .unwrap();
 
-        // Write to all five tiers using atomic upsert
-        let metric_types = vec![
+        // All five tiers
+        let metric_types = [
             LLM_GLOBAL.to_string(),
             format!("llm_key:{}", metrics.api_key_name),
             format!("llm_provider:{}", metrics.provider),
@@ -274,18 +288,19 @@ impl MetricsCollector {
             format!("llm_strategy:{}", metrics.strategy_id),
         ];
 
-        for metric_type in metric_types {
-            let _ = self.db.atomic_record_success(
-                &metric_type,
-                minute_timestamp,
-                metrics.latency_ms,
-                metrics.input_tokens,
-                metrics.output_tokens,
-                metrics.cost_usd,
-            );
+        if let Err(e) = self.db.record_usage_many(
+            &metric_types,
+            minute_timestamp,
+            success,
+            metrics.latency_ms,
+            metrics.input_tokens,
+            metrics.output_tokens,
+            metrics.cost_usd,
+        ) {
+            tracing::warn!("Failed to record a request in the metrics: {}", e);
         }
         self.live
-            .record_llm(timestamp.timestamp(), true, metrics.cost_usd);
+            .record_llm(timestamp.timestamp(), success, metrics.cost_usd);
 
         // Notify callback that metrics were recorded, passing the request's
         // dimensions and token count so real-time consumers (tray graph)
@@ -345,8 +360,8 @@ impl MetricsCollector {
             .duration_trunc(chrono::Duration::minutes(1))
             .unwrap();
 
-        // Write to all five tiers using atomic upsert
-        let metric_types = vec![
+        // All five tiers
+        let metric_types = [
             LLM_GLOBAL.to_string(),
             format!("llm_key:{}", api_key_name),
             format!("llm_provider:{}", provider),
@@ -354,10 +369,11 @@ impl MetricsCollector {
             format!("llm_strategy:{}", strategy_id),
         ];
 
-        for metric_type in metric_types {
-            let _ = self
-                .db
-                .atomic_record_failure(&metric_type, minute_timestamp, latency_ms);
+        if let Err(e) = self
+            .db
+            .record_failure_many(&metric_types, minute_timestamp, latency_ms)
+        {
+            tracing::warn!("Failed to record a failed request in the metrics: {}", e);
         }
         self.live.record_llm(timestamp.timestamp(), false, 0.0);
     }
@@ -448,10 +464,10 @@ impl MetricsCollector {
         let end = Utc::now();
         let start = end - Duration::seconds(window_secs.max(0));
         match self.db.get_usage_for_type(metric_type, start, end) {
-            Ok((requests, tokens, cost_usd)) => UsageTotals {
-                requests,
-                tokens,
-                cost_usd,
+            Ok(usage) => UsageTotals {
+                requests: usage.requests,
+                tokens: usage.tokens(),
+                cost_usd: usage.cost_usd,
             },
             Err(e) => {
                 tracing::warn!("Failed to query usage for {}: {}", metric_type, e);
@@ -501,18 +517,24 @@ impl MetricsCollector {
             .collect()
     }
 
-    /// Get recent usage for a strategy within a time window (for rate limiting)
-    /// Returns (total_requests, total_tokens, total_cost)
-    /// Uses SQL aggregation for performance
+    /// A strategy's usage in the rolling `window_secs` window ending now, as
+    /// (requests, tokens, cost). See [`Self::strategy_usage`].
     pub fn get_recent_usage_for_strategy(
         &self,
         strategy_id: &str,
         window_secs: i64,
     ) -> (u64, u64, f64) {
-        self.recent_usage_for_strategy_at(strategy_id, window_secs, Utc::now())
+        let usage = self.strategy_usage(strategy_id, window_secs);
+        (usage.requests, usage.tokens(), usage.cost_usd)
     }
 
-    /// [`Self::get_recent_usage_for_strategy`] as of `now`.
+    /// A strategy's usage in the rolling `window_secs` window ending now, as
+    /// its rate limits count it.
+    pub fn strategy_usage(&self, strategy_id: &str, window_secs: i64) -> UsageSums {
+        self.strategy_usage_at(strategy_id, window_secs, Utc::now())
+    }
+
+    /// [`Self::strategy_usage`] as of `now`.
     ///
     /// Rows are stored per minute, stamped with the minute's start, so a
     /// request made inside the window can sit in a row stamped before the
@@ -520,12 +542,12 @@ impl MetricsCollector {
     /// minute that contains its start: nothing recorded inside it is missed,
     /// and at most one earlier minute is counted with it, which errs on the
     /// side of the limit.
-    fn recent_usage_for_strategy_at(
+    fn strategy_usage_at(
         &self,
         strategy_id: &str,
         window_secs: i64,
         now: DateTime<Utc>,
-    ) -> (u64, u64, f64) {
+    ) -> UsageSums {
         let start = now - chrono::Duration::seconds(window_secs);
         let start = start
             .duration_trunc(chrono::Duration::minutes(1))
@@ -535,13 +557,13 @@ impl MetricsCollector {
 
         // Use SQL aggregation instead of Rust-side summing for performance
         self.db
-            .get_aggregated_usage(&metric_type, start, now)
-            .unwrap_or((0, 0, 0.0))
+            .get_usage_for_type(&metric_type, start, now)
+            .unwrap_or_default()
     }
 
     /// Seconds until the strategy's recorded usage in a `window_secs` window
-    /// (as [`Self::get_recent_usage_for_strategy`] counts it) has fallen to
-    /// what `fits(requests, tokens, cost)` accepts, assuming nothing new is
+    /// (as [`Self::strategy_usage`] counts it) has fallen to what `fits`
+    /// accepts, assuming nothing new is
     /// recorded meanwhile.
     ///
     /// Usage only falls when a row stops counting: a row stamped `ts` drops
@@ -557,7 +579,7 @@ impl MetricsCollector {
         &self,
         strategy_id: &str,
         window_secs: i64,
-        fits: impl Fn(u64, u64, f64) -> bool,
+        fits: impl Fn(&UsageSums) -> bool,
     ) -> u64 {
         self.strategy_retry_after_at(strategy_id, window_secs, Utc::now(), fits)
     }
@@ -568,7 +590,7 @@ impl MetricsCollector {
         strategy_id: &str,
         window_secs: i64,
         now: DateTime<Utc>,
-        fits: impl Fn(u64, u64, f64) -> bool,
+        fits: impl Fn(&UsageSums) -> bool,
     ) -> u64 {
         let window_secs = window_secs.max(0);
         let floor_minute = |secs: i64| secs.div_euclid(60) * 60;
@@ -595,10 +617,7 @@ impl MetricsCollector {
         // Usage never grows as rows drop out (a roll-up covers at least the
         // minute rows it gives way to), so the first instant that fits is
         // found by bisection.
-        let index = drops.partition_point(|at| {
-            let (requests, tokens, cost) = usage_at(*at);
-            !fits(requests, tokens, cost)
-        });
+        let index = drops.partition_point(|at| !fits(&usage_at(*at)));
         let at = drops
             .get(index)
             .copied()
@@ -628,12 +647,9 @@ impl MetricsCollector {
             .unwrap_or((0, 0, 0.0));
 
         if total_requests == 0 {
-            // No recent data, use conservative estimates
-            // 1k tokens (typical small request), $0.00 cost (assume free until proven otherwise)
-            // Note: We use 0.0 for cost because:
-            // 1. Many providers are free (Ollama, LMStudio, local models)
-            // 2. Router checks "if avg_cost == 0.0" to skip cost limits for free models
-            // 3. After first request, actual cost will be recorded and used
+            // No recent data: 1k tokens (a typical small request) and no
+            // cost, since many models are free. Cost already recorded in a
+            // limit's window counts whatever the estimate.
             return (1000.0, 0.0);
         }
 
@@ -714,19 +730,9 @@ impl MetricsCollector {
         }
     }
 
-    /// Get database reference for aggregation task
+    /// The metrics database
     pub fn db(&self) -> Arc<MetricsDatabase> {
         self.db.clone()
-    }
-
-    /// Clean up old metrics data (called by aggregation task)
-    pub fn cleanup(&self) {
-        if let Err(e) = self.db.cleanup_old_data() {
-            tracing::error!("Failed to cleanup metrics: {}", e);
-        }
-
-        // Clean up MCP metrics
-        self.mcp_metrics.cleanup();
     }
 
     /// Get total number of data points in global metrics (for testing)
@@ -807,15 +813,17 @@ mod tests {
         // 50 s ago, in the row stamped 11:59:00.
         collector.record_success_at(&metrics, now - Duration::seconds(50));
         assert_eq!(
-            collector.recent_usage_for_strategy_at("limited", 60, now),
-            (1, 15, 0.5)
+            collector.strategy_usage_at("limited", 60, now),
+            UsageSums {
+                requests: 1,
+                input_tokens: 10,
+                output_tokens: 5,
+                cost_usd: 0.5
+            }
         );
         // Rows from before the window's first minute stay out.
         collector.record_success_at(&metrics, now - Duration::seconds(95));
-        assert_eq!(
-            collector.recent_usage_for_strategy_at("limited", 60, now).0,
-            1
-        );
+        assert_eq!(collector.strategy_usage_at("limited", 60, now).requests, 1);
     }
 
     fn strategy_request(strategy_id: &str) -> RequestMetrics<'_> {
@@ -848,14 +856,11 @@ mod tests {
         collector.record_success_at(&metrics, now - Duration::seconds(50));
         collector.record_success_at(&metrics, now - Duration::seconds(40));
         collector.record_success_at(&metrics, now - Duration::seconds(20));
-        assert_eq!(
-            collector.recent_usage_for_strategy_at("limited", 60, now).0,
-            3
-        );
+        assert_eq!(collector.strategy_usage_at("limited", 60, now).requests, 3);
         // Limit 3: the next request fits once at most 2 are recorded. The
         // 11:59 row stops counting when the window starts at 12:00:00, at
         // 12:01:00.
-        let fits = |limit: u64| move |requests: u64, _: u64, _: f64| requests < limit;
+        let fits = |limit: u64| move |usage: &UsageSums| usage.requests < limit;
         assert_eq!(
             collector.strategy_retry_after_at("limited", 60, now, fits(3)),
             30
@@ -868,7 +873,7 @@ mod tests {
         // Usage that cannot fit even in an empty window (in-flight requests
         // above the limit): a whole window from the current minute.
         assert_eq!(
-            collector.strategy_retry_after_at("limited", 60, now, |_, _, _| false),
+            collector.strategy_retry_after_at("limited", 60, now, |_| false),
             90
         );
         // Sub-second rounding is up, never to zero.
@@ -892,45 +897,41 @@ mod tests {
         // Outside the window: never counted, never waited for.
         collector.record_success_at(&metrics, at("2026-11-22T11:00:00Z"));
         assert_eq!(
-            collector
-                .recent_usage_for_strategy_at("daily", 86_400, now)
-                .0,
+            collector.strategy_usage_at("daily", 86_400, now).requests,
             3
         );
         let day = 86_400;
         // Limit 3/day: one of three must leave. The 13:00 row leaves at
         // 13:01:00 today.
         assert_eq!(
-            collector.strategy_retry_after_at("daily", day, now, |r, _, _| r < 3),
+            collector.strategy_retry_after_at("daily", day, now, |u| u.requests < 3),
             3_630
         );
         // One more request in flight: two must leave; the 18:30 row leaves
         // at 18:31:00 today.
         assert_eq!(
-            collector.strategy_retry_after_at("daily", day, now, |r, _, _| r + 1 < 3),
+            collector.strategy_retry_after_at("daily", day, now, |u| u.requests + 1 < 3),
             6 * 3_600 + 30 * 60 + 30
         );
         // Token limit (15 tokens per request): 40 tokens/day leaves room for
         // the next 15 once 25 or fewer are recorded, so two must leave.
         assert_eq!(
-            collector.strategy_retry_after_at("daily", day, now, |_, t, _| t + 15 <= 40),
+            collector.strategy_retry_after_at("daily", day, now, |u| u.tokens() + 15 <= 40),
             6 * 3_600 + 30 * 60 + 30
         );
         // Cost limit ($0.50 per request): $1.20/day, $0.50 projected.
         assert_eq!(
-            collector.strategy_retry_after_at("daily", day, now, |_, _, c| c + 0.5 <= 1.2),
+            collector.strategy_retry_after_at("daily", day, now, |u| u.cost_usd + 0.5 <= 1.2),
             6 * 3_600 + 30 * 60 + 30
         );
         // The retry instant is consistent with the check itself: one second
         // before it the request is still refused, at it the request fits.
-        let wait = collector.strategy_retry_after_at("daily", day, now, |r, _, _| r < 3);
+        let wait = collector.strategy_retry_after_at("daily", day, now, |u| u.requests < 3);
         let then = now + Duration::seconds(wait as i64);
-        assert!(collector.recent_usage_for_strategy_at("daily", day, then).0 < 3);
+        assert!(collector.strategy_usage_at("daily", day, then).requests < 3);
         let before = then - Duration::seconds(1);
         assert_eq!(
-            collector
-                .recent_usage_for_strategy_at("daily", day, before)
-                .0,
+            collector.strategy_usage_at("daily", day, before).requests,
             3
         );
     }
@@ -948,26 +949,18 @@ mod tests {
         collector.record_success_at(&metrics, hour + Duration::minutes(30));
         collector.db.aggregate_to_hourly(hour).unwrap();
         let day = 86_400;
-        assert_eq!(
-            collector.recent_usage_for_strategy_at("rolled", day, now).0,
-            2
-        );
+        assert_eq!(collector.strategy_usage_at("rolled", day, now).requests, 2);
         // At most one recorded: when the hourly row leaves (13:01:00), the
         // 13:30 minute row is back on its own.
         assert_eq!(
-            collector.strategy_retry_after_at("rolled", day, now, |r, _, _| r < 2),
+            collector.strategy_retry_after_at("rolled", day, now, |u| u.requests < 2),
             3_630
         );
         let then = at("2026-11-23T13:01:00Z");
-        assert_eq!(
-            collector
-                .recent_usage_for_strategy_at("rolled", day, then)
-                .0,
-            1
-        );
+        assert_eq!(collector.strategy_usage_at("rolled", day, then).requests, 1);
         // None recorded: the 13:30 row leaves at 13:31:00.
         assert_eq!(
-            collector.strategy_retry_after_at("rolled", day, now, |r, _, _| r < 1),
+            collector.strategy_retry_after_at("rolled", day, now, |u| u.requests < 1),
             5_430
         );
     }
@@ -1009,6 +1002,32 @@ mod tests {
         let now = Utc::now();
         let global = collector.get_global_range(now - Duration::hours(1), now + Duration::hours(1));
         assert_eq!(global.iter().map(|m| m.requests).sum::<u64>(), 2);
+    }
+
+    /// A request that failed after using tokens is a failed request whose
+    /// tokens and cost still count against the strategy's limits.
+    #[test]
+    fn failures_with_usage_count_as_failed_and_against_the_limits() {
+        let (collector, _dir) = create_test_collector();
+        collector.record_failure_with_usage(&RequestMetrics {
+            api_key_name: "key",
+            provider: "openai",
+            model: "gpt-4",
+            strategy_id: "limited",
+            input_tokens: 100,
+            output_tokens: 20,
+            cost_usd: 0.5,
+            latency_ms: 10,
+        });
+        assert_eq!(
+            collector.get_recent_usage_for_strategy("limited", 60),
+            (1, 120, 0.5)
+        );
+        let now = Utc::now();
+        let points = collector.get_global_range(now - chrono::Duration::minutes(2), now);
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].failed_requests, 1);
+        assert_eq!(points[0].successful_requests, 0);
     }
 
     /// A request LocalRouter refused itself (no provider call in its probe)

@@ -397,7 +397,7 @@ pub(crate) fn build_tray_menu(app: &AppHandle, update_available: bool) -> Vec<Tr
                                     server.name.clone()
                                 };
 
-                                let is_allowed = client.mcp_server_access.can_access(&server.id);
+                                let is_allowed = mcp_server_allowed(client, &server.id);
                                 let label = if is_allowed {
                                     format!("✓  {}", server_name)
                                 } else {
@@ -442,8 +442,11 @@ pub(crate) fn build_tray_menu(app: &AppHandle, update_available: bool) -> Vec<Tr
                             client_submenu = client_submenu.item(no_skills_item);
                         } else {
                             for skill_info in all_skills.iter().take(MAX_TRAY_ITEMS) {
-                                let is_allowed = skill_info.enabled
-                                    && client.skills_access.can_access_by_name(&skill_info.name);
+                                let is_allowed = skill_allowed(
+                                    client,
+                                    &skill_info.source_path,
+                                    &skill_info.name,
+                                );
                                 let label = if !skill_info.enabled {
                                     format!("{}{} (disabled)", TRAY_INDENT, skill_info.name)
                                 } else if is_allowed {
@@ -696,9 +699,11 @@ pub(crate) async fn handle_create_and_copy_api_key(app: &AppHandle) -> Result<St
         .map_err(|e| e.to_string())?;
 
     // Store client secret in keychain and add to client manager
-    let secret = client_manager
-        .add_client_with_secret(client.clone())
-        .map_err(|e| e.to_string())?;
+    let secret = super::commands_clients::add_secret_or_remove_client(
+        &client,
+        &client_manager,
+        &config_manager,
+    )?;
 
     // Persist to disk
     config_manager.save().await.map_err(|e| e.to_string())?;
@@ -865,23 +870,7 @@ pub(crate) async fn handle_add_mcp_to_client(
 ) -> Result<(), String> {
     info!("Adding MCP server {} to client {}", server_id, client_id);
 
-    // Get managers from state
-    let client_manager = app.state::<Arc<ClientManager>>();
-    let config_manager = app.state::<ConfigManager>();
-
-    // Add MCP server to client's allowed list
-    client_manager
-        .add_mcp_server(client_id, server_id)
-        .map_err(|e| e.to_string())?;
-
-    // Save to config
-    config_manager
-        .update(|cfg| {
-            cfg.clients = client_manager.get_configs();
-        })
-        .map_err(|e| e.to_string())?;
-
-    config_manager.save().await.map_err(|e| e.to_string())?;
+    set_mcp_access(app, client_id, server_id, |_| true).await?;
 
     // Rebuild tray menu
     rebuild_tray_menu(app)?;
@@ -1079,6 +1068,55 @@ pub(crate) async fn handle_toggle_catalog_compression(
     Ok(())
 }
 
+/// Whether the client may use the server, also if it has to ask.
+fn mcp_server_allowed(client: &lr_config::Client, server_id: &str) -> bool {
+    client
+        .mcp_permissions
+        .resolve_server(server_id)
+        .is_enabled()
+}
+
+/// Whether the client may use the skill, also if it has to ask.
+fn skill_allowed(client: &lr_config::Client, source: &str, name: &str) -> bool {
+    client
+        .skills_permissions
+        .resolve_skill(source, name)
+        .is_enabled()
+}
+
+/// Allow a client an MCP server or take it away; `allow` gets whether it is
+/// allowed now.
+async fn set_mcp_access(
+    app: &AppHandle,
+    client_id: &str,
+    server_id: &str,
+    allow: impl FnOnce(bool) -> bool,
+) -> Result<(), String> {
+    let config_manager = app.state::<ConfigManager>();
+    let mut found = false;
+    config_manager
+        .update(|cfg| {
+            if let Some(client) = cfg.clients.iter_mut().find(|c| c.id == client_id) {
+                let permission = if allow(mcp_server_allowed(client, server_id)) {
+                    lr_config::PermissionState::Allow
+                } else {
+                    lr_config::PermissionState::Off
+                };
+                info!("MCP {server_id} of client {client_id}: {permission:?}");
+                client
+                    .mcp_permissions
+                    .servers
+                    .insert(server_id.to_string(), permission);
+                found = true;
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    if !found {
+        return Err("Client not found".to_string());
+    }
+    config_manager.save().await.map_err(|e| e.to_string())
+}
+
 /// Handle toggling MCP server access for a client
 pub(crate) async fn handle_toggle_mcp_access(
     app: &AppHandle,
@@ -1087,35 +1125,7 @@ pub(crate) async fn handle_toggle_mcp_access(
 ) -> Result<(), String> {
     info!("Toggling MCP {} access for client {}", server_id, client_id);
 
-    // Get managers from state
-    let client_manager = app.state::<Arc<ClientManager>>();
-    let config_manager = app.state::<ConfigManager>();
-
-    // Check if server is currently allowed and toggle using new permission system
-    let is_allowed = client_manager.has_mcp_server_access(client_id, server_id);
-
-    if is_allowed {
-        // Remove MCP server permission (set to Off)
-        client_manager
-            .remove_mcp_server(client_id, server_id)
-            .map_err(|e| e.to_string())?;
-        info!("MCP {} removed from client {}", server_id, client_id);
-    } else {
-        // Add MCP server permission (set to Allow)
-        client_manager
-            .add_mcp_server(client_id, server_id)
-            .map_err(|e| e.to_string())?;
-        info!("MCP {} added to client {}", server_id, client_id);
-    }
-
-    // Save to config
-    config_manager
-        .update(|cfg| {
-            cfg.clients = client_manager.get_configs();
-        })
-        .map_err(|e| e.to_string())?;
-
-    config_manager.save().await.map_err(|e| e.to_string())?;
+    set_mcp_access(app, client_id, server_id, |allowed| !allowed).await?;
 
     // Rebuild tray menu
     rebuild_tray_menu(app)?;
@@ -1135,47 +1145,18 @@ pub(crate) async fn handle_toggle_client_enabled(
 ) -> Result<(), String> {
     info!("Toggling enabled state for client {}", client_id);
 
-    let client_manager = app.state::<Arc<ClientManager>>();
-    let config_manager = app.state::<ConfigManager>();
-
-    // Check current state and toggle
-    let is_enabled = client_manager
-        .list_clients()
-        .iter()
-        .find(|c| c.id == client_id)
-        .map(|c| c.enabled)
-        .unwrap_or(true);
-
-    if is_enabled {
-        client_manager
-            .disable_client(client_id)
-            .map_err(|e| e.to_string())?;
-        info!("Client {} disabled", client_id);
-    } else {
-        client_manager
-            .enable_client(client_id)
-            .map_err(|e| e.to_string())?;
-        info!("Client {} enabled", client_id);
-    }
-
-    // Save to config
-    config_manager
-        .update(|cfg| {
-            cfg.clients = client_manager.get_configs();
-        })
-        .map_err(|e| e.to_string())?;
-
-    config_manager.save().await.map_err(|e| e.to_string())?;
-
-    // Rebuild tray menu
-    rebuild_tray_menu(app)?;
-
-    // Emit event for UI updates
-    if let Err(e) = app.emit("clients-changed", ()) {
-        error!("Failed to emit clients-changed event: {}", e);
-    }
-
-    Ok(())
+    let config = app.state::<ConfigManager>().get();
+    let client = config.clients.iter().find(|c| c.id == client_id);
+    let enabled = client.ok_or("Client not found")?.enabled;
+    super::commands_clients::toggle_client_enabled(
+        client_id.to_string(),
+        app.state(),
+        !enabled,
+        app.state(),
+        app.state(),
+        app.clone(),
+    )
+    .await
 }
 
 /// Toggle skill access for a client from tray menu
@@ -1203,11 +1184,7 @@ pub(crate) async fn handle_toggle_skill_access(
         .update(|cfg| {
             if let Some(client) = cfg.clients.iter_mut().find(|c| c.id == client_id) {
                 // Check if skill is currently allowed using the new permission system
-                let is_allowed = client
-                    .skills_permissions
-                    .resolve_skill(&skill_source, skill_name)
-                    .is_enabled();
-                if is_allowed {
+                if skill_allowed(client, &skill_source, skill_name) {
                     // Set skill permission to Off
                     client
                         .skills_permissions

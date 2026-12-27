@@ -17,7 +17,10 @@
 //! - `reasoning_effort: "low" | "medium" | "high"` → `Reasoning {
 //!   effort: Some(...) }`. When set we also request
 //!   `include: ["usage"]` so token counts come back on the stream.
-//! - `response_format: JsonSchema` → `text.format = JsonSchema`.
+//! - `response_format`: a `json_schema` → `text.format`. `json_object` is
+//!   asked for in the instructions: the Responses API refuses that format
+//!   unless a message of the input (the instructions do not count) mentions
+//!   JSON.
 //! - `tool_choice`: the client's choice (`"auto"`, `"none"`,
 //!   `"required"`, or a specific function as `{"type": "function",
 //!   "name": ...}`), `"auto"` when unset.
@@ -29,7 +32,9 @@
 use super::types::{
     ContentItem, Reasoning, ResponseItem, ResponsesApiRequest, TextControls, TextFormat,
 };
+use crate::chat_translate::JsonOutput;
 use crate::{ChatMessageContent, CompletionRequest, ContentPart, ResponseFormat};
+use lr_types::{AppError, AppResult};
 use serde_json::json;
 
 /// Translate a chat-completions request into a Responses API request.
@@ -137,18 +142,23 @@ pub fn translate_completion_request(req: &CompletionRequest, store: bool) -> Res
         _ => (None, vec![]),
     };
 
-    let text = req.response_format.as_ref().and_then(|f| match f {
-        ResponseFormat::JsonSchema { schema, .. } => Some(TextControls {
+    let text = match &req.response_format {
+        Some(ResponseFormat::JsonSchema { json_schema }) => Some(TextControls {
             verbosity: None,
             format: Some(TextFormat {
                 format_type: "json_schema".into(),
-                strict: true,
-                schema: schema.clone(),
-                name: String::new(),
+                name: json_schema.name.clone(),
+                description: json_schema.description.clone(),
+                schema: json_schema.schema.clone(),
+                strict: json_schema.strict,
             }),
         }),
-        ResponseFormat::JsonObject { .. } => None, // /responses doesn't have a non-schema JSON mode
-    });
+        Some(ResponseFormat::JsonObject) => {
+            instructions_parts.push(JsonOutput::Object.instruction());
+            None
+        }
+        Some(ResponseFormat::Text) | None => None,
+    };
 
     let tools = req
         .tools
@@ -196,11 +206,23 @@ pub fn translate_completion_request(req: &CompletionRequest, store: bool) -> Res
 /// for any other provider the router drops them.
 pub const INPUT_REASONING_EXTENSION: &str = "localrouter.responses.reasoning_items";
 
-/// Drop the carried `reasoning` input items unless the provider speaks the
-/// Responses API (structured: the provider's `upstream_api()`).
-pub fn retain_for_upstream(request: &mut CompletionRequest, upstream: lr_types::LlmApi) {
+/// Fit a request to an upstream that does not speak the Responses API
+/// (structured: the provider's `upstream_api()`): the carried `reasoning`
+/// input items are dropped, and custom tools, which it cannot call, are an
+/// error.
+pub fn retain_for_upstream(
+    request: &mut CompletionRequest,
+    upstream: lr_types::LlmApi,
+) -> AppResult<()> {
+    if !takes_custom_tools(request, upstream) {
+        return Err(AppError::InvalidParams(
+            "Tools of type `custom` need a provider that speaks the Responses API; \
+             declare them as `function` tools for this model"
+                .into(),
+        ));
+    }
     if upstream == lr_types::LlmApi::Responses {
-        return;
+        return Ok(());
     }
     if let Some(extensions) = request.extensions.as_mut() {
         extensions.remove(INPUT_REASONING_EXTENSION);
@@ -208,6 +230,18 @@ pub fn retain_for_upstream(request: &mut CompletionRequest, upstream: lr_types::
             request.extensions = None;
         }
     }
+    Ok(())
+}
+
+/// Whether the upstream can be given the request's tools: tools of type
+/// `custom` exist only in the Responses API.
+pub fn takes_custom_tools(request: &CompletionRequest, upstream: lr_types::LlmApi) -> bool {
+    upstream == lr_types::LlmApi::Responses
+        || !request
+            .tools
+            .iter()
+            .flatten()
+            .any(|tool| tool.tool_type == "custom")
 }
 
 /// Reasoning items to replay, by the output they preceded.
@@ -494,13 +528,15 @@ mod tests {
         );
         assert!(out.tools[0].get("parameters").is_none());
 
-        // A chat-completions upstream gets no reasoning items; a Responses
-        // upstream keeps them.
+        // A chat-completions upstream gets no reasoning items, and takes no
+        // custom tools; a Responses upstream keeps both.
         let mut chat = req.clone();
-        retain_for_upstream(&mut chat, lr_types::LlmApi::ChatCompletions);
+        assert!(retain_for_upstream(&mut chat, lr_types::LlmApi::ChatCompletions).is_err());
+        chat.tools = None;
+        retain_for_upstream(&mut chat, lr_types::LlmApi::ChatCompletions).unwrap();
         assert!(chat.extensions.is_none());
         let mut responses = req;
-        retain_for_upstream(&mut responses, lr_types::LlmApi::Responses);
+        retain_for_upstream(&mut responses, lr_types::LlmApi::Responses).unwrap();
         assert!(responses.extensions.is_some());
     }
 
@@ -576,15 +612,31 @@ mod tests {
     fn json_schema_response_format_translates() {
         let schema = serde_json::json!({"type":"object","properties":{"x":{"type":"number"}}});
         let mut req = base_request(vec![msg("user", "n")]);
-        req.response_format = Some(ResponseFormat::JsonSchema {
-            format_type: "json_schema".into(),
-            schema: schema.clone(),
-        });
+        for strict in [None, Some(true), Some(false)] {
+            let mut json_schema = crate::JsonSchemaFormat::of(schema.clone());
+            json_schema.name = "point".into();
+            json_schema.strict = strict;
+            req.response_format = Some(ResponseFormat::JsonSchema { json_schema });
+            let mut expected =
+                serde_json::json!({"type": "json_schema", "name": "point", "schema": schema});
+            if let Some(strict) = strict {
+                expected["strict"] = strict.into();
+            }
+            let text = plain(req.clone()).text;
+            assert_eq!(serde_json::to_value(text).unwrap()["format"], expected);
+        }
+    }
+
+    #[test]
+    fn json_object_is_asked_for_in_the_instructions() {
+        let mut req = base_request(vec![msg("system", "Be brief."), msg("user", "n")]);
+        req.response_format = Some(ResponseFormat::Text);
+        assert_eq!(plain(req.clone()).instructions, "Be brief.");
+        req.response_format = Some(ResponseFormat::JsonObject);
         let out = plain(req);
-        let fmt = out.text.unwrap().format.unwrap();
-        assert_eq!(fmt.format_type, "json_schema");
-        assert!(fmt.strict);
-        assert_eq!(fmt.schema, schema);
+        assert!(out.text.is_none());
+        assert!(out.instructions.starts_with("Be brief.\n"));
+        assert!(out.instructions.contains("JSON object"));
     }
 
     #[test]

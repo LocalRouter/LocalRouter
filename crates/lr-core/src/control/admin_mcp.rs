@@ -156,7 +156,7 @@ const TOOLS: &[Tool] = &[
     tool!("lr_installed_skills_manage", "mcp-servers", Manage, "Enable or disable an installed skill.", "name:s enabled:b", true),
     tool!("lr_accounts_manage", "configuration", Manage, "Inspect usage accounts or update usage tracking settings. Connect accounts in the desktop.", "action:s account_id:s? settings:o?", true),
     tool!("lr_monitor_metrics", "monitoring", Monitor, "Read recent metrics by client, provider, or model. Omit filters for global totals.", "minutes:i? client_id:s? provider:s? model:s?"),
-    tool!("lr_monitor_events_wait", "monitoring", Monitor, "Wait briefly for newer Monitor metadata after a sequence number.", "after_sequence:u seconds:i? client_id:s?"),
+    tool!("lr_monitor_events_wait", "monitoring", Monitor, "Wait briefly for the oldest event after a sequence number. Continue with the returned sequence; start with one from lr_monitor_events_list.", "after_sequence:u seconds:i? client_id:s?"),
 
     tool!("lr_clients_list", "client-setup", Configuration, "List clients. Use their IDs in other tools.", ""),
     tool!("lr_clients_get", "client-setup", Configuration, "Inspect a client and its strategy binding.", "client_id:s"),

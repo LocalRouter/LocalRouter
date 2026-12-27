@@ -43,11 +43,8 @@ export function ModelsPermissionTree({
       // If the new state differs, set an explicit override
       const shouldClear = state === parentState
 
-      // Parse the key to determine the level
-      // Format: provider_name or provider_name__model_id
-      const parts = key.split("__")
-
-      if (parts.length === 1) {
+      // The key is a provider, or provider__model; both may contain "__"
+      if (Object.keys(modelsByProvider).includes(key)) {
         // Provider level - also clear all child permissions (models)
         await invoke("clear_client_model_child_permissions", {
           clientId,

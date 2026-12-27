@@ -269,15 +269,10 @@ impl ModelProvider for GroqProvider {
             .json(&request)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Groq request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("Groq request failed", e))?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "Groq API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("Groq", response).await);
         }
 
         let groq_response: OpenAIChatResponse = response
@@ -324,15 +319,10 @@ impl ModelProvider for GroqProvider {
             .json(&stream_usage::streaming_body(&request, "groq")?)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Groq streaming request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("Groq streaming request failed", e))?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "Groq streaming API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("Groq", response).await);
         }
 
         let stream = crate::sse_lines::line_batches(response.bytes_stream());
@@ -354,7 +344,7 @@ impl ModelProvider for GroqProvider {
                             break;
                         }
 
-                        match serde_json::from_str::<OpenAIStreamChunk>(data) {
+                        match crate::http_client::stream_payload::<OpenAIStreamChunk>(data) {
                             Ok(groq_chunk) => {
                                 let chunk = CompletionChunk {
                                     id: groq_chunk.id,
@@ -379,12 +369,7 @@ impl ModelProvider for GroqProvider {
                                 };
                                 chunks.push(Ok(chunk));
                             }
-                            Err(e) => {
-                                chunks.push(Err(AppError::Provider(format!(
-                                    "Failed to parse stream chunk: {}",
-                                    e
-                                ))));
-                            }
+                            Err(e) => chunks.push(Err(e)),
                         }
                     }
 
@@ -424,8 +409,8 @@ impl ModelProvider for GroqProvider {
         if let Some(prompt) = request.prompt {
             form = form.text("prompt", prompt);
         }
-        if let Some(response_format) = request.response_format {
-            form = form.text("response_format", response_format);
+        if let Some(response_format) = &request.response_format {
+            form = form.text("response_format", response_format.clone());
         }
         if let Some(temperature) = request.temperature {
             form = form.text("temperature", temperature.to_string());
@@ -443,34 +428,15 @@ impl ModelProvider for GroqProvider {
             .multipart(form)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Groq transcription request failed: {}", e)))?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-
-            return Err(match status {
-                reqwest::StatusCode::UNAUTHORIZED => AppError::Unauthorized,
-                reqwest::StatusCode::TOO_MANY_REQUESTS => AppError::RateLimitExceeded,
-                _ => AppError::Provider(format!(
-                    "Groq transcription API error ({}): {}",
-                    status, error_text
-                )),
-            });
-        }
-
-        let transcription: super::AudioTranscriptionResponse =
-            response.json().await.map_err(|e| {
-                AppError::Provider(format!(
-                    "Failed to parse Groq transcription response: {}",
-                    e
-                ))
+            .map_err(|e| {
+                crate::http_client::transport_error("Groq transcription request failed", e)
             })?;
 
-        Ok(transcription)
+        if !response.status().is_success() {
+            return Err(crate::http_client::provider_error("Groq", response).await);
+        }
+
+        crate::transcripts::read(response, request.response_format.as_deref()).await
     }
 
     async fn translate_audio(
@@ -493,8 +459,8 @@ impl ModelProvider for GroqProvider {
         if let Some(prompt) = request.prompt {
             form = form.text("prompt", prompt);
         }
-        if let Some(response_format) = request.response_format {
-            form = form.text("response_format", response_format);
+        if let Some(response_format) = &request.response_format {
+            form = form.text("response_format", response_format.clone());
         }
         if let Some(temperature) = request.temperature {
             form = form.text("temperature", temperature.to_string());
@@ -508,34 +474,14 @@ impl ModelProvider for GroqProvider {
             .send()
             .await
             .map_err(|e| {
-                AppError::Provider(format!("Groq audio translation request failed: {}", e))
+                crate::http_client::transport_error("Groq audio translation request failed", e)
             })?;
 
-        let status = response.status();
-        if !status.is_success() {
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-
-            return Err(match status {
-                reqwest::StatusCode::UNAUTHORIZED => AppError::Unauthorized,
-                reqwest::StatusCode::TOO_MANY_REQUESTS => AppError::RateLimitExceeded,
-                _ => AppError::Provider(format!(
-                    "Groq audio translation API error ({}): {}",
-                    status, error_text
-                )),
-            });
+        if !response.status().is_success() {
+            return Err(crate::http_client::provider_error("Groq", response).await);
         }
 
-        let translation: super::AudioTranslationResponse = response.json().await.map_err(|e| {
-            AppError::Provider(format!(
-                "Failed to parse Groq audio translation response: {}",
-                e
-            ))
-        })?;
-
-        Ok(translation)
+        crate::transcripts::read(response, request.response_format.as_deref()).await
     }
 
     async fn speech(&self, request: super::SpeechRequest) -> AppResult<super::SpeechResponse> {
@@ -547,23 +493,10 @@ impl ModelProvider for GroqProvider {
             .json(&request)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Groq speech request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("Groq speech request failed", e))?;
 
-        let status = response.status();
-        if !status.is_success() {
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-
-            return Err(match status {
-                reqwest::StatusCode::UNAUTHORIZED => AppError::Unauthorized,
-                reqwest::StatusCode::TOO_MANY_REQUESTS => AppError::RateLimitExceeded,
-                _ => AppError::Provider(format!(
-                    "Groq speech API error ({}): {}",
-                    status, error_text
-                )),
-            });
+        if !response.status().is_success() {
+            return Err(crate::http_client::provider_error("Groq", response).await);
         }
 
         // Determine content type from response headers or requested format

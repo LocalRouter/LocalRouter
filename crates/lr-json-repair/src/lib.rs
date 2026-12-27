@@ -149,4 +149,68 @@ mod tests {
         let result = repair_content(content, None, &options);
         assert!(!result.was_modified);
     }
+
+    /// Repair `content` at once and as a stream of single characters.
+    fn repair_both_ways(content: &str) -> RepairResult {
+        let options = RepairOptions::default();
+        let result = repair_content(content, None, &options);
+        let mut repairer = StreamingJsonRepairer::new(None, options);
+        let mut streamed: String = content
+            .chars()
+            .map(|c| repairer.push(&c.to_string()))
+            .collect();
+        streamed.push_str(&repairer.finish());
+        assert_eq!(streamed, result.repaired);
+        assert_eq!(repairer.finish(), "", "a second finish repeats nothing");
+        result
+    }
+
+    #[test]
+    fn a_reply_without_json_is_returned_unchanged() {
+        for reply in [
+            "I can't help with that.",
+            "42",
+            "\"yes\"",
+            "```json\nnot an object\n```\nSorry.",
+            "```",
+        ] {
+            let result = repair_both_ways(reply);
+            assert_eq!(result.repaired, reply);
+            assert!(!result.was_modified);
+            assert!(result.repairs.is_empty());
+        }
+        assert_eq!(repair_both_ways("").repaired, "");
+    }
+
+    #[test]
+    fn raw_control_characters_in_strings_are_escaped() {
+        for (content, expected) in [
+            ("{\"a\": \"x\ny\tz\r\"}", json!({"a": "x\ny\tz\r"})),
+            ("{\"a\nb\": 1}", json!({"a\nb": 1})),
+            ("{'a': 'x\ny'}", json!({"a": "x\ny"})),
+            ("[\"\u{1}\"]", json!(["\u{1}"])),
+            // A backslash before the line break, and an escaped one.
+            ("[\"x\\\ny\"]", json!(["x\ny"])),
+            ("[\"x\\\\\ny\"]", json!(["x\\\ny"])),
+            // Cut off within an escape
+            ("[\"x\\", json!(["x"])),
+        ] {
+            let result = repair_both_ways(content);
+            let parsed: Value = serde_json::from_str(&result.repaired)
+                .unwrap_or_else(|e| panic!("{content:?} -> {:?}: {e}", result.repaired));
+            assert_eq!(parsed, expected);
+            assert!(!result.repairs.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_number_followed_by_a_line_break_is_still_coerced() {
+        let schema = json!({ "properties": { "age": { "type": "integer" } } });
+        let options = RepairOptions {
+            schema_coercion: true,
+            ..Default::default()
+        };
+        let result = repair_content("{\"age\": \"30\n\"}", Some(&schema), &options);
+        assert_eq!(result.repaired, "{\"age\": 30}");
+    }
 }

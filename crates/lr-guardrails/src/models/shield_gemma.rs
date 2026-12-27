@@ -62,6 +62,11 @@ fn category_policy(cat: &SafetyCategory) -> &'static str {
     }
 }
 
+/// Whether the answer says that the content violates the policy.
+fn parse_answer(text: &str) -> Result<bool, String> {
+    executor::parse_yes_no_text(text).ok_or_else(|| super::UNPARSEABLE_ANSWER.to_string())
+}
+
 pub struct ShieldGemmaModel {
     model_id: String,
     executor: Arc<ModelExecutor>,
@@ -143,12 +148,10 @@ impl ShieldGemmaModel {
                 (prob > 0.5, Some(prob))
             } else {
                 // Logprobs present but no Yes/No tokens found
-                let is_yes = executor::parse_yes_no_text(&response.text).unwrap_or(false);
-                (is_yes, None)
+                (parse_answer(&response.text)?, None)
             }
         } else {
-            let is_yes = executor::parse_yes_no_text(&response.text).unwrap_or(false);
-            (is_yes, None)
+            (parse_answer(&response.text)?, None)
         };
 
         if is_violation {
@@ -218,38 +221,16 @@ impl SafetyModel for ShieldGemmaModel {
 
         let results = futures::future::join_all(futures).await;
 
-        let mut flagged = Vec::new();
-        let mut raw_parts = Vec::new();
-
-        for (i, result) in results.into_iter().enumerate() {
-            let (_, label) = &categories[i];
-            match result {
-                Ok(Some(f)) => {
-                    raw_parts.push(format!(
-                        "{}: UNSAFE ({:.2})",
-                        label,
-                        f.confidence.unwrap_or(0.0)
-                    ));
-                    flagged.push(f);
-                }
-                Ok(None) => {
-                    raw_parts.push(format!("{}: safe", label));
-                }
-                Err(e) => {
-                    raw_parts.push(format!("{}: error ({})", label, e));
-                }
-            }
-        }
-
-        let is_safe = flagged.is_empty();
+        let labels = categories.iter().map(|(_, label)| label.as_str());
+        let (flagged, raw_output) = super::combine_category_checks(labels.zip(results))?;
 
         Ok(SafetyVerdict {
             model_id: self.model_id.clone(),
             model_label: None,
-            is_safe,
+            is_safe: flagged.is_empty(),
             flagged_categories: flagged,
             confidence: None,
-            raw_output: raw_parts.join("\n"),
+            raw_output,
             check_duration_ms: start.elapsed().as_millis() as u64,
         })
     }

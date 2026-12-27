@@ -215,6 +215,28 @@ pub fn flatten_models(response: ModelsDevResponse) -> Vec<FlattenedModel> {
         .collect()
 }
 
+impl Default for ModelsDevModel {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            family: None,
+            attachment: false,
+            reasoning: false,
+            tool_call: false,
+            structured_output: false,
+            temperature: true,
+            knowledge: None,
+            release_date: None,
+            last_updated: None,
+            modalities: Modalities::default(),
+            open_weights: false,
+            cost: Cost::default(),
+            limit: Limits::default(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,27 +334,5 @@ mod tests {
         assert_eq!(flattened[0].full_id, "openai/gpt-4");
         assert_eq!(flattened[0].provider_id, "openai");
         assert_eq!(flattened[0].model_id, "gpt-4");
-    }
-}
-
-impl Default for ModelsDevModel {
-    fn default() -> Self {
-        Self {
-            id: String::new(),
-            name: String::new(),
-            family: None,
-            attachment: false,
-            reasoning: false,
-            tool_call: false,
-            structured_output: false,
-            temperature: true,
-            knowledge: None,
-            release_date: None,
-            last_updated: None,
-            modalities: Modalities::default(),
-            open_weights: false,
-            cost: Cost::default(),
-            limit: Limits::default(),
-        }
     }
 }

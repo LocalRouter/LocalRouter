@@ -270,18 +270,26 @@ impl ClientManager {
 
         let clients = self.clients.read();
         let mut found_client_id: Option<String> = None;
+        let mut unreadable = None;
 
         for client in clients.iter() {
             if !client.credentials_active() {
                 continue;
             }
 
-            let stored_secret = self.keychain.get(CLIENT_SERVICE, &client.id).map_err(|e| {
-                AppError::Config(format!(
-                    "Failed to retrieve client secret from keychain: {}",
-                    e
-                ))
-            })?;
+            let stored_secret = match self.keychain.get(CLIENT_SERVICE, &client.id) {
+                Ok(stored_secret) => stored_secret,
+                // Only this client cannot be recognized.
+                Err(e) => {
+                    tracing::warn!(
+                        "Failed to retrieve the secret of client {} from keychain: {}",
+                        client.id,
+                        e
+                    );
+                    unreadable.get_or_insert(e);
+                    continue;
+                }
+            };
 
             if let Some(s) = stored_secret {
                 let is_match: bool = s.as_bytes().ct_eq(secret.as_bytes()).into();
@@ -293,6 +301,14 @@ impl ClientManager {
         }
 
         drop(clients);
+
+        if let (None, Some(e)) = (&found_client_id, unreadable) {
+            // The secret may belong to a client that could not be checked.
+            return Err(AppError::Config(format!(
+                "Failed to retrieve client secret from keychain: {}",
+                e
+            )));
+        }
 
         if let Some(client_id) = found_client_id {
             let mut clients = self.clients.write();
@@ -669,6 +685,53 @@ mod tests {
                 accounts.remove(account);
             }
             Ok(())
+        }
+    }
+
+    /// Refuses to hand out the secret of one account.
+    struct RefusingKeychain(MockKeychain, String);
+
+    impl KeychainStorage for RefusingKeychain {
+        fn store(&self, service: &str, account: &str, secret: &str) -> AppResult<()> {
+            self.0.store(service, account, secret)
+        }
+        fn get(&self, service: &str, account: &str) -> AppResult<Option<String>> {
+            if account == self.1 {
+                return Err(AppError::Internal("denied by the user".into()));
+            }
+            self.0.get(service, account)
+        }
+        fn delete(&self, service: &str, account: &str) -> AppResult<()> {
+            self.0.delete(service, account)
+        }
+    }
+
+    #[test]
+    fn an_unreadable_secret_locks_out_only_its_client() {
+        let named = |id: &str| {
+            let mut client = Client::new_with_strategy(id.to_string(), "default".to_string());
+            client.id = id.to_string();
+            client
+        };
+        for refused_first in [true, false] {
+            let mut clients = vec![named("refused"), named("readable")];
+            if !refused_first {
+                clients.reverse();
+            }
+            let keychain = RefusingKeychain(MockKeychain::new(), "refused".to_string());
+            keychain
+                .store(CLIENT_SERVICE, "refused", "lr-refused")
+                .unwrap();
+            keychain
+                .store(CLIENT_SERVICE, "readable", "lr-readable")
+                .unwrap();
+            let manager = ClientManager::with_keychain(clients, Arc::new(keychain));
+
+            let found = manager.verify_secret("lr-readable").unwrap().unwrap();
+            assert_eq!(found.id, "readable");
+            // Not "unknown": it is the one that cannot be read.
+            assert!(manager.verify_secret("lr-refused").is_err());
+            assert!(manager.verify_secret("lr-unknown").is_err());
         }
     }
 

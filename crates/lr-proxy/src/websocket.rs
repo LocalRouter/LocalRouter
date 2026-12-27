@@ -100,8 +100,8 @@ const CLOSE_POLICY: u16 = 1008;
 const CLOSE_TOO_BIG: u16 = 1009;
 const CLOSE_INTERNAL: u16 = 1011;
 
-/// Cap on the SSE-shaped capture buffer per request/response cycle. Matches
-/// the HTTP path's per-body capture cap.
+/// Cap on the head of the SSE-shaped capture per request/response cycle; its
+/// end is kept too. Matches the HTTP path's per-body capture.
 const CAPTURE_CAP: usize = 1024 * 1024;
 
 /// Largest client message checked for being a control message. Control
@@ -590,13 +590,28 @@ struct Cycle {
     request: CycleRequest,
     /// Server messages, re-shaped as an SSE stream (`data: {...}\n\n`) so the
     /// existing reconstruction pipeline parses them unchanged.
-    capture: String,
+    capture: crate::tap::ResponseCapture,
     started: Instant,
     restorer: Option<lr_secret_scanner::wire::ResponseRestorer>,
     response_id: Option<String>,
     item_ids: std::collections::BTreeSet<String>,
     /// The firewall's rate-limit reservation for this cycle.
     admission: crate::interceptor::ExchangeAdmission,
+}
+
+impl Cycle {
+    /// Add one server message to the capture, as an SSE event.
+    fn capture_event(&mut self, text: &str) {
+        self.capture.push(b"data: ");
+        // A pretty-printed message continues in further `data:` lines.
+        for (i, line) in text.split('\n').enumerate() {
+            if i > 0 {
+                self.capture.push(b"\ndata: ");
+            }
+            self.capture.push(line.as_bytes());
+        }
+        self.capture.push(b"\n\n");
+    }
 }
 
 /// How a client data message is handled, decided when it starts.
@@ -963,9 +978,7 @@ impl WsSession {
                 restorer.abandon_messages("Streamed request stopped; original content delivered"),
             );
         }
-        cycle.capture.push_str("data: ");
-        cycle.capture.push_str(reply);
-        cycle.capture.push_str("\n\n");
+        cycle.capture_event(reply);
         self.record_cycle(cycle, Some(status), Some(error)).await;
     }
 
@@ -1056,7 +1069,7 @@ impl WsSession {
                 session_id: ex.session_id,
                 event_id,
                 request,
-                capture: String::new(),
+                capture: crate::tap::ResponseCapture::with_tail(CAPTURE_CAP),
                 started: Instant::now(),
                 restorer,
                 response_id: None,
@@ -1234,18 +1247,7 @@ impl WsSession {
             } else {
                 vec![text.into()]
             };
-            let needed = text.len() + 8;
-            if cycle.capture.len() + needed > CAPTURE_CAP && terminal {
-                cycle.capture.clear();
-                cycle
-                    .capture
-                    .push_str("data: {\"type\":\"localrouter.truncated\"}\n\n");
-            }
-            if needed <= CAPTURE_CAP && cycle.capture.len() + needed <= CAPTURE_CAP {
-                cycle.capture.push_str("data: ");
-                cycle.capture.push_str(text);
-                cycle.capture.push_str("\n\n");
-            }
+            cycle.capture_event(text);
             let finished = if terminal {
                 if index < previous.len() {
                     Some(previous.remove(index))
@@ -1284,7 +1286,10 @@ impl WsSession {
                 .is_none()
                 .then(|| "WebSocket disconnected before a terminal response event".into())
         });
-        ex.response_body = (!cycle.capture.is_empty()).then(|| cycle.capture.into_bytes());
+        let mut capture = cycle.capture.finish(None);
+        ex.response_tail = capture.take_tail();
+        ex.response_usage = capture.usage.take();
+        ex.response_body = (!capture.bytes.is_empty()).then_some(capture.bytes);
         ex.response_is_sse = true;
         ex.latency_ms = Some(cycle.started.elapsed().as_millis() as u64);
         self.interceptor.on_response(&ex).await;
@@ -2839,7 +2844,76 @@ mod tests {
         let events = store.list(0, 10, None);
         assert_eq!(events.events.len(), 1);
         assert_eq!(events.events[0].status, EventStatus::Complete);
+        assert_eq!(recorded_call(&store)["input_tokens"], 12);
+        assert_eq!(recorded_call(&store)["output_tokens"], 3);
         assert!(session.cycle.lock().is_none());
+    }
+
+    /// The most recent recorded LLM call.
+    fn recorded_call(store: &MonitorEventStore) -> Value {
+        let id = store.list(0, 1, None).events.remove(0).id;
+        serde_json::to_value(&store.get(&id).unwrap().data).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_terminal_event_beyond_the_captured_end_still_reports_its_usage() {
+        let store = Arc::new(MonitorEventStore::new(16));
+        let session = WsSession::new(
+            Arc::new(PassiveInterceptor::new(store.clone())),
+            WireFormat::OpenAiResponses,
+            base_exchange(),
+        );
+        session
+            .on_client_message(response_create().as_bytes())
+            .await;
+        let mut event: Value = serde_json::from_str(&completed_event()).unwrap();
+        event["response"]["output"] = json!([{"type": "image_generation_call",
+            "result": "x".repeat(CAPTURE_CAP + crate::tap::TAIL_LINE_CAP + crate::tap::TAIL_CAP)}]);
+        session.on_server_message(&event.to_string()).await.unwrap();
+        let call = recorded_call(&store);
+        assert_eq!(call["input_tokens"], 12);
+        assert_eq!(call["output_tokens"], 3);
+    }
+
+    #[tokio::test]
+    async fn a_long_turn_keeps_its_text_and_its_last_tool_call() {
+        let store = Arc::new(MonitorEventStore::new(16));
+        let session = WsSession::new(
+            Arc::new(PassiveInterceptor::new(store.clone())),
+            WireFormat::OpenAiResponses,
+            base_exchange(),
+        );
+        session
+            .on_client_message(response_create().as_bytes())
+            .await;
+        // The envelope of an event is far larger than its text.
+        let delta = json!({"type":"response.output_text.delta","item_id":"msg_1","output_index":0,
+            "content_index":0,"delta":"word ","obfuscation":"x".repeat(1024)})
+        .to_string();
+        for _ in 0..(3 * CAPTURE_CAP / delta.len()) {
+            session.on_server_message(&delta).await.unwrap();
+        }
+        // Codex leaves the terminal `output` empty: the call is only here.
+        let call = json!({"type":"response.output_item.done","output_index":1,"item":{
+            "type":"function_call","id":"fc_1","call_id":"call_1","name":"shell","arguments":"{}"}});
+        session.on_server_message(&call.to_string()).await.unwrap();
+        let mut done: Value = serde_json::from_str(&completed_event()).unwrap();
+        done["response"]["output"] = json!([]);
+        // Pretty-printed, as a server may send it.
+        session
+            .on_server_message(&serde_json::to_string_pretty(&done).unwrap())
+            .await
+            .unwrap();
+        let recorded = recorded_call(&store);
+        assert_eq!(recorded["input_tokens"], 12);
+        assert!(recorded["content_preview"]
+            .as_str()
+            .unwrap()
+            .starts_with("word word"));
+        assert!(
+            recorded["response_body"].to_string().contains("shell"),
+            "the tool call is kept"
+        );
     }
 
     #[tokio::test]

@@ -302,6 +302,9 @@ impl State {
 
     /// The name of the MCP server `id`, which may also be a name already.
     fn mcp_name<'a>(&'a self, id: &'a str) -> &'a str {
+        if id == lr_mcp::gateway::firewall::CODING_AGENT_TOOLS_ID {
+            return "Coding agent";
+        }
         let known = self.health.as_ref().and_then(|h| h.mcp_servers.get(id));
         known.map_or(id, |item| &item.name)
     }
@@ -585,11 +588,12 @@ fn sampling(details: &Value, state: &State) -> About {
     }
 }
 
-/// The same cases as `getRequestType` in `FirewallApprovalCard.tsx`.
+/// The same cases as `getRequestType` in `src/utils/approval-request.ts`.
 fn firewall(request: &ApprovalRequest, details: &Value, state: &State) -> About {
     let is = |name: &str| details[name] == true;
     let (client, tool) = (text(details, "client_name"), text(details, "tool_name"));
-    let server = state.mcp_name(text(details, "server_name"));
+    // Of a tool, the id of its server. An MCP server cannot choose its own.
+    let server_id = text(details, "server_name");
 
     if is("is_push_event_request") {
         let push = &details["push_event_details"];
@@ -626,7 +630,6 @@ fn firewall(request: &ApprovalRequest, details: &Value, state: &State) -> About 
             details: found.join("\n"),
         };
     }
-    let has = |text: &str, part: &str| text.to_lowercase().contains(part);
     let kind = if is("is_auto_router_request") {
         "auto_router"
     } else if is("is_free_tier_fallback") {
@@ -637,14 +640,19 @@ fn firewall(request: &ApprovalRequest, details: &Value, state: &State) -> About 
         "resource"
     } else if details["mcp_item"]["kind"] == "prompt" {
         "prompt"
-    } else if has(server, "marketplace") || has(tool, "marketplace") {
-        "marketplace"
-    } else if tool.starts_with("skill_") || tool.starts_with("Skill") || has(server, "skill") {
-        "skill"
     } else if is("is_model_request") {
         "model"
+    } else if server_id == "_marketplace" {
+        "marketplace"
+    } else if server_id == "_skills" {
+        "skill"
     } else {
         "tool"
+    };
+    let shown = match kind {
+        // They may be longer than the preview.
+        "marketplace" | "skill" | "tool" => details["full_arguments"].as_str(),
+        _ => None,
     };
     let flagged = &details["guardrail_details"]["flagged_text"];
     About {
@@ -655,12 +663,13 @@ fn firewall(request: &ApprovalRequest, details: &Value, state: &State) -> About 
         },
         text: match kind {
             "guardrail" => joined(&[client, tool]),
-            "auto_router" | "free_tier_fallback" => client.to_string(),
-            _ => joined(&[client, server]),
+            "auto_router" | "free_tier_fallback" | "marketplace" | "skill" => client.to_string(),
+            _ if server_id == "_coding_agents" => joined(&[client, "Coding Agents"]),
+            _ => joined(&[client, state.mcp_name(server_id)]),
         },
         details: match flagged.as_str() {
             Some(flagged) => flagged.to_string(),
-            None => arguments(text(details, "arguments_preview")),
+            None => arguments(shown.unwrap_or(text(details, "arguments_preview"))),
         },
     }
 }

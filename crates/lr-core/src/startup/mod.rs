@@ -3,7 +3,7 @@
 
 mod compaction_llm;
 mod marketplace_install;
-mod safety_engine;
+pub(crate) mod safety_engine;
 
 use std::sync::Arc;
 
@@ -48,13 +48,15 @@ pub(crate) async fn bring_up(app: &AppHandle) -> anyhow::Result<()> {
     let event_sink: SharedEventSink = Arc::new(app.clone());
 
     // Initialize managers
-    let mut config_manager = config::ConfigManager::load().await.unwrap_or_else(|e| {
-        warn!("Failed to load config, using defaults: {}", e);
-        config::ConfigManager::new(
-            config::AppConfig::default(),
-            lr_utils::paths::config_file().unwrap(),
+    let mut config_manager = config::ConfigManager::load().await.with_context(|| {
+        let file = lr_utils::paths::config_file().unwrap_or_else(|_| "settings.yaml".into());
+        format!(
+            "{} cannot be used and was not changed. Correct it, or replace it with one of the \
+             backups next to it",
+            file.display()
         )
-    });
+    })?;
+    config::migrate_secrets_file_to_keychain(&config_manager.get());
 
     // Initialize unified client manager
     // Replaces both API key manager and OAuth client manager
@@ -260,41 +262,16 @@ pub(crate) async fn bring_up(app: &AppHandle) -> anyhow::Result<()> {
             }
         }
 
-        // Inject api_key from keychain if not already in config_map
-        // (post-migration: key in keychain only; legacy: key still in JSON)
-        if !config_map.contains_key("api_key") {
-            match lr_providers::key_storage::get_provider_key(&provider_config.name) {
-                Ok(Some(api_key)) => {
-                    config_map.insert("api_key".to_string(), api_key);
-                }
-                Ok(None) => {} // No key — fine for local providers (Ollama, LMStudio, etc.)
-                Err(e) => {
-                    tracing::warn!(
-                        "Failed to retrieve API key for provider '{}' from keychain: {}",
-                        provider_config.name,
-                        e
-                    );
-                }
-            }
-        }
-
-        // Inject custom headers from keychain (they may carry credentials, so
-        // they are never written to the config file)
-        if !config_map.contains_key("custom_headers") {
-            let account = lr_providers::key_storage::custom_headers_account(&provider_config.name);
-            match lr_providers::key_storage::get_provider_key(&account) {
-                Ok(Some(headers)) => {
-                    config_map.insert("custom_headers".to_string(), headers);
-                }
-                Ok(None) => {} // No custom headers configured
-                Err(e) => {
-                    tracing::warn!(
-                        "Failed to retrieve custom headers for provider '{}' from keychain: {}",
-                        provider_config.name,
-                        e
-                    );
-                }
-            }
+        // The API key and custom headers are in the keychain, not in the
+        // config file (an older file may still hold them).
+        if let Err(e) =
+            lr_providers::key_storage::add_stored_secrets(&provider_config.name, &mut config_map)
+        {
+            tracing::warn!(
+                "Failed to read the stored secrets of provider '{}': {}",
+                provider_config.name,
+                e
+            );
         }
 
         // Create the provider instance
@@ -341,13 +318,11 @@ pub(crate) async fn bring_up(app: &AppHandle) -> anyhow::Result<()> {
 
     // Initialize OAuth manager for subscription-based providers
     info!("Initializing OAuth manager...");
-    let oauth_storage_path = lr_utils::paths::config_dir()
-        .expect("Failed to get config directory")
-        .join("oauth_credentials.json");
+    let oauth_storage_path = lr_utils::paths::config_dir()?.join("oauth_credentials.json");
     let oauth_storage = Arc::new(
-        providers::oauth::storage::OAuthStorage::new(oauth_storage_path)
+        providers::oauth::storage::OAuthStorage::new(oauth_storage_path.clone())
             .await
-            .expect("Failed to initialize OAuth storage"),
+            .with_context(|| format!("Cannot use {}", oauth_storage_path.display()))?,
     );
     let oauth_manager = Arc::new(providers::oauth::OAuthManager::new(oauth_storage));
 
@@ -375,12 +350,9 @@ pub(crate) async fn bring_up(app: &AppHandle) -> anyhow::Result<()> {
     let metrics_db_path = lr_utils::paths::config_dir()
         .unwrap_or_else(|_| std::path::PathBuf::from("."))
         .join("metrics.db");
-    let metrics_db = Arc::new(
-        monitoring::storage::MetricsDatabase::new(metrics_db_path).unwrap_or_else(|e| {
-            tracing::error!("Failed to initialize metrics database: {}", e);
-            panic!("Metrics database initialization failed");
-        }),
-    );
+    let metrics_db = Arc::new(monitoring::storage::MetricsDatabase::open_or_replace(
+        metrics_db_path,
+    )?);
     let metrics_collector = Arc::new(monitoring::metrics::MetricsCollector::new(metrics_db));
 
     // Initialize free tier manager
@@ -877,6 +849,12 @@ pub(crate) async fn bring_up(app: &AppHandle) -> anyhow::Result<()> {
             let coding_agent_manager = Arc::new(
                 lr_coding_agents::manager::CodingAgentManager::new(coding_agents_config),
             );
+            coding_agent_manager.set_tool_approver(Arc::new(
+                lr_mcp::gateway::coding_agent_approval::FirewallToolApprover::new(
+                    app_state.mcp_gateway.firewall_manager.clone(),
+                    config_manager.clone(),
+                ),
+            ));
             // Register coding agents virtual server
             let coding_agents_vs = Arc::new(
                 lr_mcp::gateway::virtual_coding_agents::CodingAgentVirtualServer::new(
@@ -908,6 +886,10 @@ pub(crate) async fn bring_up(app: &AppHandle) -> anyhow::Result<()> {
             info!("Guardrails: {} safety models loaded", engine.model_count());
             *app_state.safety_engine.write() = Some(Arc::new(engine));
         }
+
+        // Prompt compression, if the default or a client has it on. The
+        // model loads with the first text to compress.
+        app_state.sync_compression_service().await;
 
         // The secret scanner is built in AppState::new, before the
         // server accepts requests.
@@ -954,18 +936,36 @@ pub(crate) async fn bring_up(app: &AppHandle) -> anyhow::Result<()> {
             });
         }
 
-        // Push Relay settings take effect as soon as they are written.
+        // The engine has a copy of its providers' addresses and keys.
+        {
+            let handle = app.clone();
+            let config_manager = config_manager.clone();
+            let state = app_state.clone();
+            app.listen("providers-changed", move |_event| {
+                if config_manager.get().guardrails.safety_models.is_empty() {
+                    return;
+                }
+                let (handle, config_manager, state) =
+                    (handle.clone(), config_manager.clone(), state.clone());
+                tokio::task::spawn_blocking(move || {
+                    safety_engine::rebuild(&handle, &config_manager, &state);
+                });
+            });
+        }
+
+        // Push Relay and prompt compression settings take effect as soon as
+        // they are written.
         // Every settings write goes through `ConfigManager::update`
         // (which emits config-changed after syncing the client
         // manager the relay reads clients from); client edits also
-        // emit clients-changed. Both reach the relay through
-        // `sync_push_relay_settings`, which is idempotent.
+        // emit clients-changed. Both sync functions are idempotent.
         for event in ["config-changed", "clients-changed"] {
             let app_state = app_state.clone();
             app.listen(event, move |_event| {
                 let app_state = app_state.clone();
                 tokio::spawn(async move {
                     app_state.sync_push_relay_settings();
+                    app_state.sync_compression_service().await;
                 });
             });
         }
@@ -1085,10 +1085,7 @@ pub(crate) async fn bring_up(app: &AppHandle) -> anyhow::Result<()> {
         state.set_event_sink(event_sink.clone());
 
         // Spawn background aggregation task for metrics
-        let metrics_db = state.metrics_collector.db();
-        tokio::spawn(async move {
-            let _ = monitoring::aggregation_task::spawn_aggregation_task(metrics_db).await;
-        });
+        monitoring::aggregation_task::spawn_aggregation_task(state.metrics_collector.clone());
         info!("Spawned metrics aggregation task");
 
         // Initialize health cache with current providers and MCP servers

@@ -33,16 +33,16 @@ impl LlamaCppProvider {
         Self {
             base_url: "http://localhost:8080/v1".to_string(),
             api_key: None,
-            client: crate::http_client::default_client(),
+            client: crate::http_client::loopback_client(),
         }
     }
 
     /// Creates a new llama.cpp provider with custom base URL
     pub fn with_base_url(base_url: String) -> Self {
         Self {
+            client: crate::http_client::client_for(&base_url),
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key: None,
-            client: crate::http_client::default_client(),
         }
     }
 
@@ -118,6 +118,8 @@ struct LlamaCppChatRequest {
     tools: Option<Vec<Tool>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<ToolChoice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_format: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     logprobs: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -295,9 +297,15 @@ impl ModelProvider for LlamaCppProvider {
         Ok(PricingInfo::free())
     }
 
-    async fn complete(&self, request: CompletionRequest) -> AppResult<CompletionResponse> {
+    fn enforces_json(&self) -> bool {
+        true
+    }
+
+    async fn complete(&self, mut request: CompletionRequest) -> AppResult<CompletionResponse> {
         debug!("Sending completion request to llama.cpp: {}", self.base_url);
 
+        let response_format =
+            crate::chat_translate::json_setting(&mut request, |output| output.openai());
         let llamacpp_request = LlamaCppChatRequest {
             model: request.model.clone(),
             messages: request.messages.clone(),
@@ -309,6 +317,7 @@ impl ModelProvider for LlamaCppProvider {
             stop: request.stop.clone(),
             tools: request.tools.clone(),
             tool_choice: request.tool_choice.clone(),
+            response_format,
             logprobs: request.logprobs,
             top_logprobs: request.top_logprobs,
             stream: false,
@@ -327,15 +336,10 @@ impl ModelProvider for LlamaCppProvider {
         let response = req
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("llama.cpp request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("llama.cpp request failed", e))?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "llama.cpp API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("llama.cpp", response).await);
         }
 
         let llamacpp_response: LlamaCppChatResponse = response.json().await.map_err(|e| {
@@ -378,13 +382,15 @@ impl ModelProvider for LlamaCppProvider {
 
     async fn stream_complete(
         &self,
-        request: CompletionRequest,
+        mut request: CompletionRequest,
     ) -> AppResult<Pin<Box<dyn Stream<Item = AppResult<CompletionChunk>> + Send>>> {
         debug!(
             "Sending streaming completion request to llama.cpp: {}",
             self.base_url
         );
 
+        let response_format =
+            crate::chat_translate::json_setting(&mut request, |output| output.openai());
         let llamacpp_request = LlamaCppChatRequest {
             model: request.model.clone(),
             messages: request.messages.clone(),
@@ -396,6 +402,7 @@ impl ModelProvider for LlamaCppProvider {
             stop: request.stop,
             tools: request.tools,
             tool_choice: request.tool_choice,
+            response_format,
             logprobs: None,
             top_logprobs: None,
             stream: true,
@@ -415,16 +422,11 @@ impl ModelProvider for LlamaCppProvider {
         }
 
         let response = req.send().await.map_err(|e| {
-            AppError::Provider(format!("llama.cpp streaming request failed: {}", e))
+            crate::http_client::transport_error("llama.cpp streaming request failed", e)
         })?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "llama.cpp streaming API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("llama.cpp", response).await);
         }
 
         Ok(stream_usage::usage_once_at_end(parse_stream(
@@ -460,7 +462,7 @@ fn parse_line(line: &str) -> Option<AppResult<CompletionChunk>> {
         return None;
     }
     Some(
-        match serde_json::from_str::<LlamaCppStreamChunk>(json_str) {
+        match crate::http_client::stream_payload::<LlamaCppStreamChunk>(json_str) {
             Ok(chunk) => Ok(CompletionChunk {
                 id: chunk.id,
                 object: chunk.object,
@@ -488,10 +490,7 @@ fn parse_line(line: &str) -> Option<AppResult<CompletionChunk>> {
                     .and_then(stream_usage::parse_openai_usage),
                 provider: None,
             }),
-            Err(e) => Err(AppError::Provider(format!(
-                "Failed to parse llama.cpp chunk: {}",
-                e
-            ))),
+            Err(e) => Err(e),
         },
     )
 }

@@ -144,32 +144,13 @@ pub(crate) fn validate_request(request: &ChatCompletionRequest) -> ApiResult<()>
         ));
     }
 
-    // Validate response_format if present
-    if let Some(ref format) = request.response_format {
-        match format {
-            crate::types::ResponseFormat::JsonObject { r#type } => {
-                if r#type != "json_object" {
-                    return Err(ApiErrorResponse::bad_request(
-                        "response_format type must be 'json_object'",
-                    )
-                    .with_param("response_format"));
-                }
-            }
-            crate::types::ResponseFormat::JsonSchema { r#type, schema } => {
-                if r#type != "json_schema" {
-                    return Err(ApiErrorResponse::bad_request(
-                        "response_format type must be 'json_schema'",
-                    )
-                    .with_param("response_format"));
-                }
-                // Basic validation that schema is an object
-                if !schema.is_object() {
-                    return Err(ApiErrorResponse::bad_request(
-                        "response_format schema must be a JSON object",
-                    )
-                    .with_param("response_format"));
-                }
-            }
+    if let Some(crate::types::ResponseFormat::JsonSchema { json_schema }) = &request.response_format
+    {
+        if json_schema.schema.as_ref().is_some_and(|s| !s.is_object()) {
+            return Err(ApiErrorResponse::bad_request(
+                "response_format schema must be a JSON object",
+            )
+            .with_param("response_format"));
         }
     }
 
@@ -270,6 +251,7 @@ pub(crate) async fn apply_model_access_checks(
     llm_guard: &mut super::monitor_helpers::LlmCallGuard,
     is_duplicate: bool,
     endpoint: &str,
+    runs_mcp_via_llm: bool,
 ) -> ApiResult<()> {
     // Normalize auto model name: bare "auto" or custom model_name →
     // "localrouter/auto" so all downstream hardcoded checks work
@@ -291,7 +273,8 @@ pub(crate) async fn apply_model_access_checks(
                             lr_mcp::gateway::firewall::InterceptCategory::Llm,
                         ))
                 {
-                    let is_mcp_via_llm = client.is_mcp_via_llm()
+                    let is_mcp_via_llm = runs_mcp_via_llm
+                        && client.is_mcp_via_llm()
                         && !lr_providers::replay::tools_disabled(request.extensions.as_ref());
 
                     let mut request_json = serde_json::to_value(&request)
@@ -367,18 +350,19 @@ pub(crate) async fn apply_model_access_checks(
         }
     }
 
-    // Per-model firewall permission (skipped for auto-routing and
-    // for MCP-via-LLM clients — those get their own firewall pass,
+    // Per-model firewall permission (skipped for auto-routing, and for
+    // MCP-via-LLM turns where the endpoint runs their own firewall pass,
     // `check_mcp_via_llm_model_firewall`, which shows the request with
     // the MCP tools injected).
     if request.model != "localrouter/auto" {
-        let is_mcp_via_llm_client = client_auth
-            .as_ref()
-            .and_then(|ext| state.client_manager.get_client(&ext.0.client_id))
-            .is_some_and(|c| {
-                c.is_mcp_via_llm()
-                    && !lr_providers::replay::tools_disabled(request.extensions.as_ref())
-            });
+        let has_own_pass = runs_mcp_via_llm
+            && client_auth
+                .as_ref()
+                .and_then(|ext| state.client_manager.get_client(&ext.0.client_id))
+                .is_some_and(|c| {
+                    c.is_mcp_via_llm()
+                        && !lr_providers::replay::tools_disabled(request.extensions.as_ref())
+                });
 
         let strategy_permission = get_client_with_strategy(state, &auth.api_key_id)
             .ok()
@@ -386,7 +370,7 @@ pub(crate) async fn apply_model_access_checks(
 
         // A duplicate hop never prompts: the first hop already got the
         // user's answer for this request.
-        if !is_mcp_via_llm_client && !is_duplicate {
+        if !has_own_pass && !is_duplicate {
             let firewall_edits = check_model_firewall_permission(
                 state,
                 client_auth.map(|e| &e.0),
@@ -492,6 +476,97 @@ pub(crate) async fn request_auto_router_popup(
             Err(llm_guard.capture_err(ApiErrorResponse::forbidden("Auto-routing denied by user")))
         }
     }
+}
+
+/// The approvals of a request that is no chat turn (images, embeddings,
+/// audio): the auto-router popup for `localrouter/auto`, else the model's own.
+///
+/// `request` is what the popup shows: metadata and text, no file contents.
+/// These routes cannot apply edits made there, so an edited request is
+/// refused instead of being sent as it was.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn approve_native_request(
+    state: &AppState,
+    auth: &AuthContext,
+    client_auth: Option<&Extension<ClientAuthContext>>,
+    session_id: &str,
+    model: &str,
+    request: serde_json::Value,
+    endpoint: &str,
+    llm_guard: &mut super::monitor_helpers::LlmCallGuard,
+) -> ApiResult<()> {
+    if lr_types::is_duplicate_hop() {
+        return Ok(());
+    }
+    let (client, strategy) =
+        get_client_with_strategy(state, &auth.api_key_id).map_err(|e| llm_guard.capture_err(e))?;
+    let edits = if model == "localrouter/auto" {
+        let Some(auto_config) = strategy.auto_config.as_ref().filter(|auto| {
+            auto.permission.is_enabled()
+                && (auto.permission.requires_approval()
+                    || state.mcp_gateway.firewall_manager.should_intercept(
+                        &client.id,
+                        lr_mcp::gateway::firewall::InterceptCategory::Llm,
+                    ))
+        }) else {
+            return Ok(());
+        };
+        request_auto_router_popup(
+            state,
+            auth,
+            client_auth,
+            session_id,
+            &client,
+            auto_config,
+            request.clone(),
+            false,
+            endpoint,
+            llm_guard,
+        )
+        .await?
+    } else {
+        check_model_firewall_for(
+            state,
+            client_auth.map(|e| &e.0),
+            model,
+            || request.clone(),
+            false,
+            strategy
+                .auto_config
+                .as_ref()
+                .map(|ac| ac.permission.clone()),
+            session_id,
+        )
+        .await
+        .map_err(|e| llm_guard.capture_err(e))?
+    };
+    if edits.is_some_and(|edits| changes_request(&request, &edits)) {
+        return Err(llm_guard.capture_err(ApiErrorResponse::bad_request(format!(
+            "The request was edited in the approval popup, which {endpoint} does not support: \
+             send it again with the changes"
+        ))));
+    }
+    Ok(())
+}
+
+/// Whether the popup's `edits` ask for anything other than `request`. The
+/// editor also sends the chat fields it offers, empty when the request has
+/// none, and writes `1.0` as `1`.
+fn changes_request(request: &serde_json::Value, edits: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    let Some(edits) = edits.as_object() else {
+        return !edits.is_null();
+    };
+    edits
+        .iter()
+        .any(|(field, edited)| match (request.get(field), edited) {
+            (None | Some(Value::Null), Value::Null) => false,
+            (None, Value::Array(items)) => !items.is_empty(),
+            (Some(Value::Number(before)), Value::Number(after)) => {
+                before.as_f64() != after.as_f64()
+            }
+            (before, after) => before != Some(after),
+        })
 }
 
 /// Check model firewall permission for LLM access
@@ -708,10 +783,8 @@ pub(crate) async fn check_model_firewall_for(
         // ("Allow Permanent") or a still-valid time-based approval
         // ("Allow 1 Minute"/"Allow 1 Hour"). Without this carve-out those
         // popup buttons would be no-ops and every request would re-ask.
-        let has_explicit_model_allow = strategy_model_permissions
-            .models
-            .get(&format!("{provider}__{model_id}"))
-            .is_some_and(|s| matches!(s, lr_config::PermissionState::Allow));
+        let has_explicit_model_allow = strategy_model_permissions.model_entry(&provider, &model_id)
+            == Some(lr_config::PermissionState::Allow);
         if r == FirewallCheckResult::Allow && !has_explicit_model_allow && !has_time_based_approval
         {
             if let Some(ref sp) = strategy_permission {
@@ -879,10 +952,45 @@ pub fn guardrails_allow_everything(actions: &[lr_config::CategoryActionEntry]) -
     has_global_allow && actions.iter().all(|e| e.action == "allow")
 }
 
-/// Run guardrails scan on request content using safety engine
-///
-/// Returns Some(SafetyCheckResult) if violations were found that need action,
-/// or None if no scan is needed or content is safe.
+/// The text compression may shorten: a message's content when it is text and
+/// nothing else. `None` for a message without content (tool calls only) or
+/// with an image or a file.
+fn compressible_text(message: &ChatMessage) -> Option<String> {
+    match message.content.as_ref()? {
+        MessageContent::Text(text) => Some(text.clone()),
+        MessageContent::Parts(parts) => parts
+            .iter()
+            .map(|part| match part {
+                crate::types::ContentPart::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(|texts| texts.join("\n")),
+    }
+}
+
+/// Put the compressor's output back into the conversation. Only text that
+/// changed is replaced; tool calls, tool call ids, names, reasoning, images
+/// and unchanged messages stay exactly as they are.
+fn apply_compressed_messages(
+    messages: &mut [ChatMessage],
+    compressed: &[lr_compression::CompressedMessage],
+) {
+    if messages.len() != compressed.len() {
+        tracing::warn!(
+            "Prompt compression returned {} messages for {}; sending the original",
+            compressed.len(),
+            messages.len()
+        );
+        return;
+    }
+    for (message, compressed) in messages.iter_mut().zip(compressed) {
+        if compressible_text(message).is_some_and(|text| text != compressed.content) {
+            message.content = Some(MessageContent::Text(compressed.content.clone()));
+        }
+    }
+}
+
 /// Run prompt compression if enabled for this client.
 /// Returns compressed messages or None if compression is not needed/enabled.
 pub(crate) async fn run_prompt_compression(
@@ -917,27 +1025,15 @@ pub(crate) async fn run_prompt_compression(
         return Ok(None);
     }
 
-    // Convert request messages to CompressedMessage format
+    // One entry per message, so that positions (`preserve_recent`) match. A
+    // message that is not plain text goes in empty: the engine neither
+    // changes nor counts it.
     let messages: Vec<lr_compression::CompressedMessage> = request
         .messages
         .iter()
         .map(|m| lr_compression::CompressedMessage {
             role: m.role.clone(),
-            content: match &m.content {
-                Some(MessageContent::Text(t)) => t.clone(),
-                Some(MessageContent::Parts(parts)) => parts
-                    .iter()
-                    .filter_map(|p| {
-                        if let crate::types::ContentPart::Text { text } = p {
-                            Some(text.as_str())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                None => String::new(),
-            },
+            content: compressible_text(m).unwrap_or_default(),
         })
         .collect();
 
@@ -1414,11 +1510,10 @@ pub async fn handle_guardrail_outcome(
     };
     let client_context = Some(&client_ctx);
 
-    // If all flagged categories are "block", silently deny without popup
-    if result.all_blocked() {
-        tracing::info!(
-            "Guardrail: silently blocking request (all flagged categories set to block)"
-        );
+    // One flagged category set to "block" refuses the request without a
+    // popup, whatever the other flagged categories are set to.
+    if result.has_block() {
+        tracing::info!("Guardrail: blocking request (a flagged category is set to block)");
         return Err(ApiErrorResponse::forbidden(
             "Request blocked by safety guardrails".to_string(),
         ));
@@ -1679,7 +1774,8 @@ pub(crate) fn build_flagged_text_preview(
 
 /// Check outbound request for leaked secrets and handle based on configured action.
 ///
-/// Runs synchronously before guardrails since regex+entropy is sub-millisecond.
+/// Runs before the guardrails, so that nothing is sent to a safety model
+/// before the user has decided about it.
 /// If action=Ask, blocks the request and shows a popup for user decision.
 /// If action=Notify, allows the request but emits a notification event.
 pub(crate) async fn run_secret_scan_check(
@@ -1701,9 +1797,10 @@ pub(crate) async fn run_secret_scan_check(
         return Ok(());
     };
     if let Some(context) = lr_types::secret_context::current() {
-        crate::documents::protect_text_files(&mut original, context.as_ref())
+        crate::documents::protect_text_files_async(&mut original, &context)
+            .await
             .map_err(ApiErrorResponse::from)?;
-        lr_types::secret_context::prepare(context.as_ref(), &mut original)
+        lr_types::secret_context::prepare(&context, &mut original)
             .await
             .map_err(ApiErrorResponse::from)?;
         match serde_json::from_value(original.clone()) {
@@ -1765,7 +1862,8 @@ pub enum SecretScanOutcome {
 /// OpenAI Responses shape) share one implementation — including the monitor
 /// events, the approval popup, and the per-client action override.
 ///
-/// Regex + entropy is sub-millisecond, so this runs synchronously inline.
+/// The scan of a large request runs on the blocking pool: it takes some
+/// milliseconds for each 100 KB of text.
 pub async fn scan_request_for_secrets(
     state: &AppState,
     client_id: &str,
@@ -1835,81 +1933,64 @@ pub async fn scan_request_for_secrets_fresh(
     let Some(policy) = stream_scan::SecretScanPolicy::resolve(state, client_id, session_id) else {
         return SecretScanOutcome::Allow;
     };
-    let effective_action = &policy.action;
+    let effective_action = policy.action.clone();
     let bypass = policy.bypass;
     let scanner = policy.scanner.clone();
 
-    // Extract text from request using guardrails text extractor. It recognizes
-    // every request shape we inspect (chat messages, Responses input,
-    // Anthropic system blocks), so no format handling is needed here.
-    let guardrail_texts = lr_guardrails::text_extractor::extract_request_text(body);
-    if guardrail_texts.is_empty() {
-        return SecretScanOutcome::Allow;
-    }
-
-    // Convert to secret scanner's ExtractedText type
-    let texts: Vec<lr_secret_scanner::ExtractedText> = guardrail_texts
-        .iter()
-        .enumerate()
-        .map(|(i, t)| lr_secret_scanner::ExtractedText {
-            label: t.label.clone(),
-            text: t.text.clone(),
-            message_index: i,
+    let inspected = if lr_types::secret_context::is_large(body) {
+        let state = state.clone();
+        let (client_id, model) = (client_id.to_owned(), model.to_owned());
+        let source_hint = source_hint.map(str::to_owned);
+        let body = body.clone();
+        lr_types::spawn_blocking_traced(move || {
+            inspect_for_secrets(
+                &state,
+                &client_id,
+                &model,
+                &body,
+                source_hint.as_deref(),
+                &policy,
+            )
         })
-        .collect();
-
-    let scan_start = std::time::Instant::now();
-    let mut result = scanner.scan(&texts);
+        .await
+    } else {
+        Ok(inspect_for_secrets(
+            state,
+            client_id,
+            model,
+            body,
+            source_hint,
+            &policy,
+        ))
+    };
+    let inspected = inspected.unwrap_or_else(|e| {
+        tracing::error!("Secret scan failed: {e}");
+        secret_scan_warning(
+            state,
+            client_id,
+            Some(session_id),
+            "Secret Scan failed on this request; content forwarded",
+        );
+        None
+    });
+    let Some(SecretInspection {
+        texts,
+        result,
+        mut popup_details,
+        mut redaction,
+        dismissed_count,
+        scan_latency,
+    }) = inspected
+    else {
+        return SecretScanOutcome::Allow;
+    };
 
     // The event store masks only secrets selected for redaction. Notify/allowed
     // findings retain their actual content for local inspection.
     let monitor_preview = texts.first().map(|t| t.text.clone()).unwrap_or_default();
 
-    // Build context before filtering remembered secrets so those values are
-    // masked too, including during sequential approvals of later findings.
-    let mut popup_details = (!result.findings.is_empty()).then(|| {
-        let mut details = secret_scan_popup_content(&result, &guardrail_texts, body);
-        let matching_providers: Vec<_> = if source_hint.is_none() && !model.contains('/') {
-            state
-                .provider_registry
-                .get_all_cached_models_instant()
-                .iter()
-                .filter(|m| m.id.eq_ignore_ascii_case(model))
-                .map(|m| m.provider.clone())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        details.llm_source = Some(secret_scan_llm_source(
-            model,
-            source_hint,
-            &state.provider_registry.list_providers(),
-            &matching_providers,
-        ));
-        details
-    });
-
-    // Remembered redactions take priority over ignored values and time bypasses.
-    let mut redaction = lr_secret_scanner::redaction::Redaction::default();
-    let mut dismissed_count = 0;
-    result.findings.retain(|finding| {
-        match policy.remembered(state, client_id, &finding.raw_text) {
-            stream_scan::Remembered::Redact => {
-                redaction.add(&finding.raw_text);
-                false
-            }
-            stream_scan::Remembered::Ignore => {
-                dismissed_count += 1;
-                false
-            }
-            stream_scan::Remembered::New => true,
-        }
-    });
-
-    let scan_latency = scan_start.elapsed().as_millis() as u64;
-
     if result.findings.is_empty()
-        || (bypass && *effective_action != lr_config::SecretScanAction::Redact)
+        || (bypass && effective_action != lr_config::SecretScanAction::Redact)
     {
         if dismissed_count > 0 {
             tracing::debug!(
@@ -1955,10 +2036,19 @@ pub async fn scan_request_for_secrets_fresh(
                 );
                 return SecretScanOutcome::Allow;
             };
-            for finding in &result.findings {
-                if context.register(&finding.raw_text).is_err() {
-                    secret_scan_warning(state, client_id, Some(session_id), "Secret mapping could not be stored; request forwarded with incomplete coverage");
-                }
+            // Writes to the system keychain.
+            let found: Vec<_> = result.findings.iter().map(|f| f.raw_text.clone()).collect();
+            let registered = lr_types::spawn_blocking_traced(move || {
+                context.register_all(&found.iter().map(String::as_str).collect::<Vec<_>>())
+            })
+            .await;
+            if !matches!(registered, Ok(Ok(()))) {
+                secret_scan_warning(
+                    state,
+                    client_id,
+                    Some(session_id),
+                    "Secret mapping could not be stored; request forwarded with incomplete coverage",
+                );
             }
             SecretScanOutcome::Allow
         }
@@ -2030,6 +2120,101 @@ pub async fn scan_request_for_secrets_fresh(
         SecretScanOutcome::Allow if !redaction.is_empty() => SecretScanOutcome::Redact(redaction),
         other => other,
     }
+}
+
+/// What a scan found in a request, before the policy's action is applied.
+struct SecretInspection {
+    texts: Vec<lr_secret_scanner::ExtractedText>,
+    /// Without the findings the client has a remembered decision for
+    result: lr_secret_scanner::ScanResult,
+    /// Present if there were findings
+    popup_details: Option<lr_mcp::gateway::firewall::SecretScanApprovalDetails>,
+    /// The remembered redactions
+    redaction: lr_secret_scanner::redaction::Redaction,
+    dismissed_count: usize,
+    scan_latency: u64,
+}
+
+/// Scan the text of `body`; `None` if it has none.
+fn inspect_for_secrets(
+    state: &AppState,
+    client_id: &str,
+    model: &str,
+    body: &serde_json::Value,
+    source_hint: Option<&str>,
+    policy: &stream_scan::SecretScanPolicy,
+) -> Option<SecretInspection> {
+    // Extract text from request using guardrails text extractor. It recognizes
+    // every request shape we inspect (chat messages, Responses input,
+    // Anthropic system blocks), so no format handling is needed here.
+    let guardrail_texts = lr_guardrails::text_extractor::extract_request_text(body);
+    if guardrail_texts.is_empty() {
+        return None;
+    }
+
+    // Convert to secret scanner's ExtractedText type
+    let texts: Vec<lr_secret_scanner::ExtractedText> = guardrail_texts
+        .iter()
+        .enumerate()
+        .map(|(i, t)| lr_secret_scanner::ExtractedText {
+            label: t.label.clone(),
+            text: t.text.clone(),
+            message_index: i,
+        })
+        .collect();
+
+    let scan_start = std::time::Instant::now();
+    let mut result = policy.scanner.scan(&texts);
+
+    // Build context before filtering remembered secrets so those values are
+    // masked too, including during sequential approvals of later findings.
+    let popup_details = (!result.findings.is_empty()).then(|| {
+        let mut details = secret_scan_popup_content(&result, &guardrail_texts, body);
+        let matching_providers: Vec<_> = if source_hint.is_none() && !model.contains('/') {
+            state
+                .provider_registry
+                .get_all_cached_models_instant()
+                .iter()
+                .filter(|m| m.id.eq_ignore_ascii_case(model))
+                .map(|m| m.provider.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        details.llm_source = Some(secret_scan_llm_source(
+            model,
+            source_hint,
+            &state.provider_registry.list_providers(),
+            &matching_providers,
+        ));
+        details
+    });
+
+    // Remembered redactions take priority over ignored values and time bypasses.
+    let mut redaction = lr_secret_scanner::redaction::Redaction::default();
+    let mut dismissed_count = 0;
+    result.findings.retain(|finding| {
+        match policy.remembered(state, client_id, &finding.raw_text) {
+            stream_scan::Remembered::Redact => {
+                redaction.add(&finding.raw_text);
+                false
+            }
+            stream_scan::Remembered::Ignore => {
+                dismissed_count += 1;
+                false
+            }
+            stream_scan::Remembered::New => true,
+        }
+    });
+
+    Some(SecretInspection {
+        texts,
+        result,
+        popup_details,
+        redaction,
+        dismissed_count,
+        scan_latency: scan_start.elapsed().as_millis() as u64,
+    })
 }
 
 fn secret_scan_llm_source(
@@ -2431,21 +2616,6 @@ pub(crate) fn convert_to_provider_request(
         },
     });
 
-    // Convert response_format from server types to provider types (Bug #7 fix)
-    let response_format = request.response_format.as_ref().map(|format| match format {
-        crate::types::ResponseFormat::JsonObject { r#type } => {
-            lr_providers::ResponseFormat::JsonObject {
-                format_type: r#type.clone(),
-            }
-        }
-        crate::types::ResponseFormat::JsonSchema { r#type, schema } => {
-            lr_providers::ResponseFormat::JsonSchema {
-                format_type: r#type.clone(),
-                schema: schema.clone(),
-            }
-        }
-    });
-
     Ok(ProviderCompletionRequest {
         model: request.model.clone(),
         messages,
@@ -2476,7 +2646,7 @@ pub(crate) fn convert_to_provider_request(
         tools,
         tool_choice,
         // Response format (Bug #7 fix)
-        response_format,
+        response_format: request.response_format.clone(),
         // Log probabilities (Bug #6 fix)
         logprobs: request.logprobs,
         top_logprobs: request.top_logprobs,
@@ -2517,51 +2687,79 @@ pub(crate) fn spawn_decision_classification(
 /// Per-endpoint capability flags. Adapters opt into the features
 /// they want to run for a given turn. Each stage in
 /// `run_turn_pipeline` consults the corresponding flag.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct PipelineCaps {
-    /// Run prompt compression (mutates the request's messages
-    /// in-place when the compressor produces a shorter version).
+    /// Run prompt compression (shortens the text of the request's messages
+    /// in place).
     pub allow_compression: bool,
     /// Resolve `localrouter/auto` requests via Decision routing classification
     /// and bake the decision into `provider_request.pre_computed_routing`.
     pub allow_decision_routing: bool,
-    /// Spawn the guardrail scan as a parallel `JoinHandle` (returned
-    /// on `TurnContext`). When `false`, the scan runs sequentially
-    /// inside `run_turn_pipeline` and any result is handled via
-    /// `handle_guardrail_approval` before the helper returns.
+    /// The caller can take the guardrail scan as an in-flight `JoinHandle`
+    /// (returned on `TurnContext`) and hold the answer back until its verdict.
+    /// Whether it gets one also depends on the "Parallel Scanning" setting and
+    /// on the request ([`has_side_effects`]); otherwise the scan runs and is
+    /// handled inside `run_turn_pipeline`, before anything leaves.
     pub parallel_guardrails: bool,
+    /// The caller hands the turn of an MCP-via-LLM client to the tool loop,
+    /// after `check_mcp_via_llm_model_firewall`; the per-model approval is
+    /// left to that pass. On every other endpoint such a client's request is
+    /// a plain LLM call with the plain approval.
+    pub runs_mcp_via_llm: bool,
 }
 
 impl PipelineCaps {
-    /// Defaults for `/v1/chat/completions` — every stage enabled,
-    /// guardrails spawn as a parallel handle so the caller can
-    /// dispatch the LLM call while the scan runs.
+    /// `/v1/chat/completions`: every stage enabled, and the caller can
+    /// dispatch the LLM call while the guardrail scan runs.
     pub(crate) fn chat() -> Self {
         Self {
             allow_compression: true,
             allow_decision_routing: true,
             parallel_guardrails: true,
+            runs_mcp_via_llm: true,
         }
     }
 
     /// Responses uses the same policy routing and preserves metadata.
     pub(crate) fn responses() -> Self {
         Self {
-            allow_compression: true,
-            allow_decision_routing: true,
             parallel_guardrails: false,
+            ..Self::chat()
         }
     }
 
-    /// Defaults for legacy `/v1/completions` — every stage enabled.
-    /// Uses the shared compression and configured decision-policy stages.
+    /// Legacy `/v1/completions`: as chat, but always a plain LLM call, never
+    /// an MCP-via-LLM turn.
     pub(crate) fn completions() -> Self {
         Self {
-            allow_compression: true,
-            allow_decision_routing: true,
-            parallel_guardrails: true,
+            runs_mcp_via_llm: false,
+            ..Self::chat()
         }
     }
+
+    /// Validation, access checks, approvals and scans only.
+    pub(crate) fn checks_only() -> Self {
+        Self::default()
+    }
+}
+
+/// Whether the request itself may act on the world (server-side tools, or a
+/// model that searches the web), so that nothing of it may be sent before
+/// the guardrails have decided.
+fn has_side_effects(request: &ChatCompletionRequest) -> bool {
+    if request.extensions.as_ref().is_some_and(|extensions| {
+        extensions.contains_key(lr_providers::server_tools::INGRESS_EXTENSION)
+    }) {
+        return true;
+    }
+    // Non-function tools (web_search_preview, code_interpreter, ...)
+    if let Some(tools) = &request.tools {
+        if tools.iter().any(|t| t.tool_type != "function") {
+            return true;
+        }
+    }
+    // Perplexity Sonar models perform web searches inherently
+    request.model.to_lowercase().contains("sonar")
 }
 
 /// Aggregated output of `run_turn_pipeline`. The caller drives the
@@ -2586,11 +2784,10 @@ pub(crate) struct TurnContext {
     /// message payload. Passed to the finalize helper for the
     /// `feature_compression` cost-saved metric.
     pub compression_tokens_saved: u64,
-    /// When `caps.parallel_guardrails = true` and a scan was spawned,
-    /// this is the in-flight task. Caller awaits it before mutating
-    /// side effects (tool calls, etc.) and feeds the result into
-    /// `handle_guardrail_approval`. Responses.rs (sequential mode)
-    /// sees `None` here and doesn't need to await.
+    /// The guardrail scan, when it runs beside the LLM call. The caller
+    /// awaits it before side effects (tool calls, etc.) and before the
+    /// client sees any of the answer, and feeds the result into
+    /// `handle_guardrail_approval`. `None`: nothing left to wait for.
     pub guardrail_handle:
         Option<tokio::task::JoinHandle<ApiResult<Option<lr_guardrails::SafetyCheckResult>>>>,
     /// True when an earlier LocalRouter hop already handled this
@@ -2689,11 +2886,7 @@ pub(crate) async fn run_turn_pipeline(
     let is_duplicate = lr_types::is_duplicate_hop();
     let native_files = crate::documents::has_native_files(&chat_req);
     let caps = if is_duplicate || native_files {
-        PipelineCaps {
-            allow_compression: false,
-            allow_decision_routing: false,
-            parallel_guardrails: false,
-        }
+        PipelineCaps::checks_only()
     } else {
         caps
     };
@@ -2708,6 +2901,7 @@ pub(crate) async fn run_turn_pipeline(
         llm_guard,
         is_duplicate,
         endpoint,
+        caps.runs_mcp_via_llm,
     )
     .await?;
 
@@ -2737,7 +2931,7 @@ pub(crate) async fn run_turn_pipeline(
             endpoint,
             &e.error.error.message,
             429,
-            None,
+            e.retry_after_secs,
         );
         return Err(llm_guard.capture_err(e));
     }
@@ -2747,11 +2941,11 @@ pub(crate) async fn run_turn_pipeline(
         .await
         .map_err(|e| llm_guard.capture_err(e))?;
 
-    // Stage 5: guardrails (parallel or sequential per caps)
+    // Stage 5: guardrails, beside the LLM call or before everything that
+    // sends the request anywhere (the routing classifier included)
     let guardrail_handle = if caps.parallel_guardrails
-        && !chat_req.extensions.as_ref().is_some_and(|extensions| {
-            extensions.contains_key(lr_providers::server_tools::INGRESS_EXTENSION)
-        })
+        && state.config_manager.get().guardrails.parallel_guardrails
+        && !has_side_effects(&chat_req)
         && client_auth.is_some()
         && state
             .safety_engine
@@ -2775,7 +2969,9 @@ pub(crate) async fn run_turn_pipeline(
     } else {
         // Sequential path: await + block here if the scan denies.
         if let Some(result) =
-            run_guardrails_scan(state, client_auth.map(|e| &e.0), &chat_req, &session_id).await?
+            run_guardrails_scan(state, client_auth.map(|e| &e.0), &chat_req, &session_id)
+                .await
+                .map_err(|e| llm_guard.capture_err(e))?
         {
             handle_guardrail_approval(
                 state,
@@ -2800,7 +2996,7 @@ pub(crate) async fn run_turn_pipeline(
     // conversion step.
     let compression_task = if caps.allow_compression
         && state.compression_service.read().is_some()
-        && state.config_manager.get().prompt_compression.enabled
+        && compression_enabled_for(state, client_auth.map(|e| &e.0)) == Some(true)
     {
         let state_ref = state.clone();
         let client_ctx = client_auth.map(|e| e.0.clone());
@@ -2855,20 +3051,11 @@ pub(crate) async fn run_turn_pipeline(
                         .metrics_collector
                         .record_feature_event("feature_compression", saved, 0.0);
                     compression_tokens_saved = saved;
+                    apply_compressed_messages(
+                        &mut chat_req.messages,
+                        &compressed.compressed_messages,
+                    );
                 }
-                chat_req.messages = compressed
-                    .compressed_messages
-                    .iter()
-                    .map(|m| ChatMessage {
-                        annotations: None,
-                        role: m.role.clone(),
-                        content: Some(MessageContent::Text(m.content.clone())),
-                        name: None,
-                        tool_calls: None,
-                        tool_call_id: None,
-                        reasoning_content: None,
-                    })
-                    .collect();
             }
             Ok(None) => {
                 // Compression disabled or skipped — no-op, normal case.
@@ -3476,6 +3663,164 @@ mod tests {
     fn global_ask_prevents_the_short_circuit() {
         let actions = vec![entry("__global", "ask")];
         assert!(!guardrails_allow_everything(&actions));
+    }
+
+    // === prompt compression ===
+
+    #[test]
+    fn empty_chat_fields_of_the_popup_editor_are_no_change() {
+        use serde_json::json;
+        let request = json!({"model": "a/b", "input": "Hi", "speed": 1.0, "size": null});
+        for same in [
+            json!(null),
+            json!({}),
+            request.clone(),
+            json!({"model": "a/b", "speed": 1, "size": null}),
+            json!({"model": "a/b", "messages": [], "max_tokens": null}),
+        ] {
+            assert!(!changes_request(&request, &same), "{same}");
+        }
+        for changed in [
+            json!({"model": "a/c"}),
+            json!({"input": null}),
+            json!({"speed": 1.5}),
+            json!({"size": "1024x1024"}),
+            json!({"max_tokens": 5}),
+            json!("text"),
+        ] {
+            assert!(changes_request(&request, &changed), "{changed}");
+        }
+    }
+
+    /// Only plain text that got shorter is replaced; everything else of the
+    /// conversation reaches the provider as the client sent it.
+    #[test]
+    fn compression_changes_only_text() {
+        let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "p/m",
+            "messages": [
+                {"role": "user", "content": "a long question", "name": "ann"},
+                {"role": "assistant", "content": null, "reasoning_content": "hm",
+                 "tool_calls": [{"id": "call_1", "type": "function",
+                                 "function": {"name": "look", "arguments": "{}"}}]},
+                {"role": "tool", "content": "a long result", "tool_call_id": "call_1"},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "what is this"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]},
+                {"role": "user", "content": "short"}
+            ]
+        }))
+        .unwrap();
+        let mut messages = request.messages.clone();
+        let inputs: Vec<_> = messages.iter().map(compressible_text).collect();
+        assert_eq!(inputs[1], None, "tool calls only");
+        assert_eq!(inputs[3], None, "an image");
+
+        let compressed: Vec<_> = ["long question", "", "long result", "", "short"]
+            .iter()
+            .zip(&messages)
+            .map(|(content, message)| lr_compression::CompressedMessage {
+                role: message.role.clone(),
+                content: content.to_string(),
+            })
+            .collect();
+        apply_compressed_messages(&mut messages, &compressed);
+
+        let mut expected = serde_json::to_value(&request.messages).unwrap();
+        expected[0]["content"] = "long question".into();
+        expected[2]["content"] = "long result".into();
+        assert_eq!(serde_json::to_value(&messages).unwrap(), expected);
+
+        // A result that does not line up is not applied.
+        apply_compressed_messages(&mut messages, &compressed[1..]);
+        assert_eq!(serde_json::to_value(&messages).unwrap(), expected);
+    }
+
+    // === build_flagged_text_preview tests ===
+
+    use lr_guardrails::text_extractor::ExtractedText;
+
+    #[test]
+    fn test_build_flagged_text_preview_ascii() {
+        let texts = vec![ExtractedText {
+            text: "a".repeat(600),
+            message_index: Some(0),
+            label: "user".to_string(),
+            role: "user".to_string(),
+        }];
+        let result = build_flagged_text_preview(&texts);
+        assert!(result.len() <= 500);
+        assert!(result.ends_with("..."));
+        assert!(result.starts_with("[user] "));
+    }
+
+    #[test]
+    fn test_build_flagged_text_preview_empty() {
+        let result = build_flagged_text_preview(&[]);
+        assert_eq!(result, "");
+    }
+
+    #[test]
+    fn test_build_flagged_text_preview_multibyte_utf8() {
+        // Each Chinese character is 3 bytes. Fill with enough to exceed MAX_LEN.
+        let text = "你好世界".repeat(200); // 4 chars * 200 = 800 chars, 2400 bytes
+        let texts = vec![ExtractedText {
+            text,
+            message_index: Some(0),
+            label: "user".to_string(),
+            role: "user".to_string(),
+        }];
+        let result = build_flagged_text_preview(&texts);
+        // Must not panic and must be valid UTF-8
+        assert!(result.ends_with("..."));
+        assert!(result.starts_with("[user] "));
+    }
+
+    #[test]
+    fn test_build_flagged_text_preview_emoji() {
+        // Emoji are 4 bytes each
+        let text = "😀".repeat(200);
+        let texts = vec![ExtractedText {
+            text,
+            message_index: Some(0),
+            label: "user".to_string(),
+            role: "user".to_string(),
+        }];
+        let result = build_flagged_text_preview(&texts);
+        assert!(result.ends_with("..."));
+    }
+
+    #[test]
+    fn test_build_flagged_text_preview_short_text() {
+        let texts = vec![ExtractedText {
+            text: "Hello".to_string(),
+            message_index: Some(0),
+            label: "user".to_string(),
+            role: "user".to_string(),
+        }];
+        let result = build_flagged_text_preview(&texts);
+        assert_eq!(result, "[user] Hello");
+        assert!(!result.ends_with("..."));
+    }
+
+    #[test]
+    fn test_build_flagged_text_preview_prefers_user() {
+        let texts = vec![
+            ExtractedText {
+                text: "system prompt".to_string(),
+                message_index: Some(0),
+                label: "system".to_string(),
+                role: "system".to_string(),
+            },
+            ExtractedText {
+                text: "user message".to_string(),
+                message_index: Some(1),
+                label: "user".to_string(),
+                role: "user".to_string(),
+            },
+        ];
+        let result = build_flagged_text_preview(&texts);
+        assert_eq!(result, "[user] user message");
     }
 }
 

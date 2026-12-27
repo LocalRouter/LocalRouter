@@ -9,8 +9,8 @@
 //! Retention policy (matches the approved plan):
 //!
 //! - `store: true` on the request → record this turn's full message
-//!   history + the final cached response; retention defaults to 30
-//!   days (OpenAI's documented window).
+//!   history; retention defaults to 30 days (OpenAI's documented
+//!   window).
 //! - `store: false` → nothing is persisted; the streaming reply is
 //!   piped through and the row never exists.
 //! - An `active_window_hours` cap (default 24h) bounds how long a
@@ -31,9 +31,8 @@ use tracing::{debug, info, warn};
 
 use lr_providers::{ChatMessage, Tool};
 
-/// Row stored in the `responses_sessions` table. The `final_response_json`
-/// is cached so idempotent re-reads of the same response id return the
-/// same body without hitting the upstream again.
+/// Row stored in the `responses_sessions` table. (The table's
+/// `final_response_json` column is unused: no route reads a response again.)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResponsesSession {
     /// UUID we mint for each stored response. Clients pass this back
@@ -55,8 +54,6 @@ pub struct ResponsesSession {
     /// Tools carried across the chain so follow-up turns don't have
     /// to re-specify them.
     pub tools_json: Option<String>,
-    /// Full cached response body (JSON) for idempotent re-reads.
-    pub final_response_json: Option<String>,
     /// What a continuation replays beyond `messages_json` ([`ReplayState`],
     /// JSON). `None` for rows written before the column existed, and when
     /// there is nothing to replay.
@@ -153,12 +150,12 @@ pub struct ResponsesSessionStore {
 
 impl ResponsesSessionStore {
     /// Open (or create) the SQLite DB at `path`, applying WAL mode and
-    /// initializing the schema.
+    /// initializing the schema. Its folder is the store's own: it is closed
+    /// to other users of the machine, which covers the `-wal` and `-shm`
+    /// files too.
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         if let Some(parent) = path.parent() {
-            // Best-effort — if mkdir fails, `Connection::open` will
-            // return a concrete error below.
-            let _ = std::fs::create_dir_all(parent);
+            create_private_dir(parent);
         }
         let conn = Connection::open(path)?;
         // journal_mode returns a result row, so use prepare+query
@@ -291,8 +288,8 @@ impl ResponsesSessionStore {
             "INSERT OR REPLACE INTO responses_sessions
               (id, client_id, previous_response_id, model, created_at,
                last_activity, store, metadata_json, messages_json,
-               tools_json, final_response_json, replay_json)
-              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+               tools_json, replay_json)
+              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 session.id,
                 session.client_id,
@@ -304,7 +301,6 @@ impl ResponsesSessionStore {
                 session.metadata_json,
                 session.messages_json,
                 session.tools_json,
-                session.final_response_json,
                 session.replay_json,
             ],
         )?;
@@ -345,8 +341,7 @@ impl ResponsesSessionStore {
             .query_row(
                 "SELECT id, client_id, previous_response_id, model,
                         created_at, last_activity, store, metadata_json,
-                        messages_json, tools_json, final_response_json,
-                        replay_json
+                        messages_json, tools_json, replay_json
                    FROM responses_sessions WHERE id = ?1
                      AND (?2 IS NULL OR client_id = ?2)",
                 params![id, client_id],
@@ -362,8 +357,7 @@ impl ResponsesSessionStore {
                         metadata_json: r.get(7)?,
                         messages_json: r.get(8)?,
                         tools_json: r.get(9)?,
-                        final_response_json: r.get(10)?,
-                        replay_json: r.get(11)?,
+                        replay_json: r.get(10)?,
                     })
                 },
             )
@@ -426,6 +420,27 @@ impl ResponsesSessionStore {
     }
 }
 
+/// Create `dir`, or take an existing one, with access for its owner only.
+/// Best effort: a folder that cannot be created makes `Connection::open`
+/// fail with a concrete error.
+fn create_private_dir(dir: &Path) {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    let _ = builder.create(dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)) {
+            warn!("Failed to close {} to other users: {}", dir.display(), e);
+        }
+    }
+}
+
 /// Helper: serialize the messages + tools slice to JSON strings for
 /// storage. Fail-safe: if serialization breaks, log + return empty.
 pub fn serialize_history(
@@ -481,7 +496,6 @@ mod tests {
             metadata_json: None,
             messages_json: messages.into(),
             tools_json: None,
-            final_response_json: None,
             replay_json: None,
         }
     }
@@ -641,6 +655,21 @@ mod tests {
             .get_pending_mixed("resp_3", "client-1")
             .unwrap()
             .is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_folder_is_closed_to_other_users() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let existing = root.path().join("existing");
+        std::fs::create_dir(&existing).unwrap();
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for dir in [existing, root.path().join("missing")] {
+            ResponsesSessionStore::open(&dir.join("sessions.db")).unwrap();
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "{}: {mode:o}", dir.display());
+        }
     }
 
     #[test]

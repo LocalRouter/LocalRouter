@@ -361,15 +361,10 @@ impl ModelProvider for MistralProvider {
             .json(&request)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Mistral request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("Mistral request failed", e))?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "Mistral API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("Mistral", response).await);
         }
 
         let mistral_response: OpenAIChatResponse = response
@@ -416,15 +411,12 @@ impl ModelProvider for MistralProvider {
             .json(&request)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Mistral streaming request failed: {}", e)))?;
+            .map_err(|e| {
+                crate::http_client::transport_error("Mistral streaming request failed", e)
+            })?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "Mistral streaming API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("Mistral", response).await);
         }
 
         let stream = crate::sse_lines::line_batches(response.bytes_stream());
@@ -446,7 +438,7 @@ impl ModelProvider for MistralProvider {
                             break;
                         }
 
-                        match serde_json::from_str::<OpenAIStreamChunk>(data) {
+                        match crate::http_client::stream_payload::<OpenAIStreamChunk>(data) {
                             Ok(mistral_chunk) => {
                                 let chunk = CompletionChunk {
                                     id: mistral_chunk.id,
@@ -471,12 +463,7 @@ impl ModelProvider for MistralProvider {
                                 };
                                 chunks.push(Ok(chunk));
                             }
-                            Err(e) => {
-                                chunks.push(Err(AppError::Provider(format!(
-                                    "Failed to parse stream chunk: {}",
-                                    e
-                                ))));
-                            }
+                            Err(e) => chunks.push(Err(e)),
                         }
                     }
 

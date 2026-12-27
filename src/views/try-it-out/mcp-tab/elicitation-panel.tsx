@@ -8,7 +8,8 @@ import { Badge } from "@/components/ui/Badge"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/Card"
 import { Textarea } from "@/components/ui/textarea"
 import { cn } from "@/lib/utils"
-import type { PendingElicitationRequest, ElicitationState, CompletedElicitationRequest } from "./index"
+import type { PendingElicitationRequest, CompletedElicitationRequest } from "./index"
+import type { ElicitationState } from "./panel-state"
 
 interface SchemaProperty {
   type: string

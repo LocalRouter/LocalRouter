@@ -177,38 +177,19 @@ pub async fn create_message(
         &mut guard,
         "/v1/messages",
         session_id,
-        PipelineCaps {
-            allow_compression: false,
-            allow_decision_routing: false,
-            parallel_guardrails: false,
-        },
+        PipelineCaps::checks_only(),
     )
     .await?;
     turn.provider_request.native_messages = Some(Box::new(MessagesContext {
         request: native,
         headers,
     }));
+    let provider_request = turn.provider_request;
+    let turn = super::dispatch::Turn::new(state, auth, client_auth, turn.chat_req, 0);
     if turn.chat_req.stream {
-        return super::messages_stream::stream_message(
-            state,
-            auth,
-            turn.chat_req,
-            turn.provider_request,
-            guard.into_event_id(),
-        )
-        .await;
+        return super::messages_stream::stream_message(turn, provider_request, guard).await;
     }
-    let response = super::chat::handle_non_streaming(
-        state,
-        auth,
-        client_auth,
-        turn.chat_req,
-        turn.provider_request,
-        None,
-        0,
-        guard.into_event_id(),
-    )
-    .await?;
+    let response = super::chat::handle_non_streaming(turn, provider_request, None, guard).await?;
     translate_non_streaming(response).await
 }
 
@@ -275,11 +256,7 @@ pub async fn count_tokens(
         &mut guard,
         "/v1/messages/count_tokens",
         session_id,
-        PipelineCaps {
-            allow_compression: false,
-            allow_decision_routing: false,
-            parallel_guardrails: false,
-        },
+        PipelineCaps::checks_only(),
     )
     .await?;
     turn.provider_request.native_messages = Some(Box::new(MessagesContext {

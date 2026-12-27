@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFile, access } from 'node:fs/promises'
+import { access, readFile, readdir } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -48,6 +48,20 @@ for (const page of pages) {
     }
   }
   for (const match of html.matchAll(/(?:src|href)="(\/assets\/[^"?#]*)/g)) await access(path.join(dist, match[1]))
+}
+// The demo is built elsewhere (scripts/build-winxp.sh): nothing in it may load
+// from another site by itself, and the policy blocks what one of its apps tries.
+const winxp = path.join(dist, 'winxp')
+const winxpIndex = await readFile(path.join(winxp, 'index.html'), 'utf8')
+const policy = winxpIndex.match(/^<!doctype html><html[^>]*><head><meta http-equiv="Content-Security-Policy" content="([^"]*)"/)?.[1]
+assert(policy, 'the Windows XP demo needs a content security policy as its first element')
+assert(policy.includes("default-src 'self'") && !policy.includes('http'), policy)
+assert(!/(?:src|href|content)="https?:/.test(winxpIndex), 'the Windows XP demo loads from another site')
+for (const folder of ['static/js', 'static/css']) {
+  for (const file of (await readdir(path.join(winxp, folder))).filter((name) => /\.(js|css)$/.test(name))) {
+    const remote = (await readFile(path.join(winxp, folder, file), 'utf8')).match(/url\(\s*\\?['"]?https?:[^)]*\)/)
+    assert.equal(remote, null, `${file} loads ${remote?.[0]}`)
+  }
 }
 const missing = await readFile(path.join(dist, '404.html'), 'utf8')
 assert(missing.includes('noindex,follow') && missing.includes('Page not found'))

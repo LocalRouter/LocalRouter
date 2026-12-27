@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from "react"
 import { invoke } from "@tauri-apps/api/core"
-import { open } from "@tauri-apps/plugin-shell"
+import { openLink } from "@/lib/open-link"
 import { toast } from "sonner"
 import { isValidHttpUrl } from "@/utils/url"
 import {
@@ -29,60 +29,7 @@ import {
 } from "@/components/ui/Select"
 import { DisabledOverlay } from "./DisabledOverlay"
 import { cn } from "@/lib/utils"
-
-// Types matching the backend - exported for use by parent components
-export interface McpPackageInfo {
-  registry: string
-  name: string
-  version: string | null
-  runtime: string | null
-  license: string | null
-}
-
-export interface McpRemoteInfo {
-  transport_type: string
-  url: string
-}
-
-export interface McpServerListing {
-  name: string
-  description: string
-  source_id: string
-  homepage: string | null
-  vendor: string | null
-  packages: McpPackageInfo[]
-  remotes: McpRemoteInfo[]
-  available_transports: string[]
-  install_hint: string | null
-}
-
-export interface SkillFileInfo {
-  path: string
-  url: string
-}
-
-export interface SkillListing {
-  name: string
-  description: string | null
-  source_id: string
-  version: string | null
-  author: string | null
-  tags: string[]
-  source_label: string
-  source_repo: string
-  source_path: string
-  source_branch: string
-  skill_md_url: string
-  is_multi_file: boolean
-  files: SkillFileInfo[]
-}
-
-interface MarketplaceConfig {
-  mcp_enabled: boolean
-  skills_enabled: boolean
-  registry_url: string
-  skill_sources: { repo_url: string; branch: string; path: string; label: string }[]
-}
+import type { MarketplaceConfig, McpServerListing, SkillListing } from "@/types/tauri-commands"
 
 type ResourceType = "mcp" | "skill"
 
@@ -303,11 +250,6 @@ export function MarketplaceSearchPanel({
                                 remote
                               </Badge>
                             )}
-                            {pkg?.license && (
-                              <Badge variant="outline" className="text-xs">
-                                {pkg.license}
-                              </Badge>
-                            )}
                             {pkg?.runtime && (
                               <Badge variant="outline" className="text-xs">
                                 {pkg.runtime}
@@ -319,7 +261,7 @@ export function MarketplaceSearchPanel({
                               className="inline-flex items-center gap-1 text-xs text-primary hover:underline mt-2"
                               onClick={(e) => {
                                 e.stopPropagation()
-                                open(server.homepage!).catch(console.error)
+                                openLink(server.homepage!).catch(console.error)
                               }}
                             >
                               <ExternalLink className="h-3 w-3" />

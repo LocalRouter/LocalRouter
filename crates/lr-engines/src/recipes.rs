@@ -32,6 +32,9 @@ pub const VON_PYTHON: &str = "3.12";
 /// Python version for Decider (requires >=3.11; its README uses 3.12).
 pub const DECIDER_PYTHON: &str = "3.12";
 
+/// The `decider-ai` release that downloads fetch (bump by PR after testing).
+pub const DECIDER_VERSION: &str = "1.10.0";
+
 /// Ollaya release LocalRouter downloads. Ollaya ships several releases a
 /// day, so the download is pinned (bump by PR after testing).
 pub const OLLAYA_VERSION: &str = "v0.9.0";
@@ -256,13 +259,23 @@ pub fn kev_uv_run_args(python_args: &[&str]) -> Vec<String> {
     args
 }
 
-/// The `--from` spec for Decider. Apple Silicon adds the `metal` extra
-/// (MLX kernels).
+/// The `--from` spec for running Decider: the release that a download has put
+/// in uv's cache. Apple Silicon adds the `metal` extra (MLX kernels).
 pub fn decider_from_spec(apple_silicon: bool) -> String {
     if apple_silicon {
         "decider-ai[serve,metal]".to_string()
     } else {
         "decider-ai[serve]".to_string()
+    }
+}
+
+/// Turn the arguments that run Decider into those that fetch the pinned
+/// release first.
+pub fn pin_decider(args: &mut [String]) {
+    if let Some(from) = args.iter().position(|arg| arg == "--from") {
+        if let Some(spec) = args.get_mut(from + 1) {
+            spec.push_str(&format!("=={DECIDER_VERSION}"));
+        }
     }
 }
 
@@ -489,7 +502,7 @@ fn kev(p: &Platform) -> EngineRecipe {
             prepare,
             "uv",
             false,
-            Some("Downloads Kev and PyTorch (several GB) into uv's cache so the first start is quick. Optional: the first start does this anyway."),
+            Some("Downloads Kev and PyTorch (several GB) into uv's cache so the first model download is quick. Optional: that download does this anyway."),
         )],
         docs_url: "https://github.com/jaredpalmer/kev",
         unsupported_reason: p.is_intel_mac().then_some(NO_INTEL_MAC_PYTORCH),
@@ -519,7 +532,7 @@ fn von(p: &Platform) -> EngineRecipe {
 
 fn decider(p: &Platform) -> EngineRecipe {
     let prepare = format!(
-        "uv tool run --python {DECIDER_PYTHON} --from \"{}\" python -c \"import decider.serve; print('Decider is installed and ready.')\"",
+        "uv tool run --python {DECIDER_PYTHON} --from \"{}=={DECIDER_VERSION}\" python -c \"import decider.serve; print('Decider is installed and ready.')\"",
         decider_from_spec(p.is_apple_silicon())
     );
     EngineRecipe {
@@ -534,7 +547,7 @@ fn decider(p: &Platform) -> EngineRecipe {
             prepare,
             "uv",
             false,
-            Some("Downloads Decider and PyTorch into uv's cache so the first start is quick. Optional: the first start does this anyway."),
+            Some("Downloads Decider and PyTorch into uv's cache so the first model download is quick. Optional: that download does this anyway."),
         )],
         docs_url: "https://github.com/Mapika/decider",
         unsupported_reason: p.is_intel_mac().then_some(NO_INTEL_MAC_PYTORCH),
@@ -932,17 +945,20 @@ mod tests {
             .command
             .as_deref()
             .unwrap()
-            .contains("decider-ai[serve,metal]"));
+            .contains(&format!("\"decider-ai[serve,metal]=={DECIDER_VERSION}\"")));
         let linux = recipe(RecipeId::Decider, &plat(Os::Linux, Arch::X86_64, None));
         assert!(linux.install[0]
             .command
             .as_deref()
             .unwrap()
-            .contains("\"decider-ai[serve]\""));
-        let args = decider_uv_run_args(false);
+            .contains(&format!("\"decider-ai[serve]=={DECIDER_VERSION}\"")));
+        let mut args = decider_uv_run_args(false);
         assert_eq!(&args[..2], &["tool", "run"]);
         assert!(args.windows(2).any(|w| w == ["--host", "127.0.0.1"]));
         assert!(args.contains(&"decider.serve:app".to_string()));
+        assert!(args.contains(&"decider-ai[serve]".to_string()));
+        pin_decider(&mut args);
+        assert!(args.contains(&format!("decider-ai[serve]=={DECIDER_VERSION}")));
     }
 
     #[test]

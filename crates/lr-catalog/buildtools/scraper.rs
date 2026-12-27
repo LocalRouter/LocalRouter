@@ -3,7 +3,8 @@
 // This module fetches the model catalog from models.dev API during compilation.
 // PRIVACY: This ONLY runs at build time, never at runtime.
 
-use crate::buildtools::models::{flatten_models, FlattenedModel, ModelsDevResponse};
+use super::models::FlattenedModel;
+use super::snapshot;
 use std::fs;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -51,7 +52,6 @@ impl CatalogFetcher {
             println!("cargo:warning=Fetching fresh model catalog from models.dev...");
             match self.fetch_from_api() {
                 Ok(models) => {
-                    // Save raw response to cache
                     self.update_timestamp()?;
                     println!(
                         "cargo:warning=Successfully fetched {} models from models.dev",
@@ -86,17 +86,7 @@ impl CatalogFetcher {
             return Err(format!("models.dev API returned status: {}", response.status()).into());
         }
 
-        let body = response.text()?;
-
-        // Save raw response to cache file
-        fs::write(&self.cache_file, &body)?;
-
-        let parsed: ModelsDevResponse = serde_json::from_str(&body)?;
-
-        // Flatten the nested structure
-        let flattened = flatten_models(parsed);
-
-        Ok(flattened)
+        snapshot::store_response(Path::new(&self.cache_file), &response.text()?)
     }
 
     /// Load catalog from cache file
@@ -105,13 +95,7 @@ impl CatalogFetcher {
             return Err("Cache file does not exist and fetching is disabled".into());
         }
 
-        let content = fs::read_to_string(&self.cache_file)?;
-        let parsed: ModelsDevResponse = serde_json::from_str(&content)?;
-
-        // Flatten the nested structure
-        let flattened = flatten_models(parsed);
-
-        Ok(flattened)
+        snapshot::parse(&fs::read_to_string(&self.cache_file)?)
     }
 
     /// Check if cache is stale (>7 days old)

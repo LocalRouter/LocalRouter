@@ -171,6 +171,7 @@ pub(crate) async fn rate_limit(state: &AppState, api_key_id: &str) -> ApiResult<
     ));
     if let Some(retry_after) = result.retry_after_secs {
         error.error.error.code = Some(format!("retry_after_{}", retry_after));
+        error.retry_after_secs = Some(retry_after.max(0).unsigned_abs());
     }
     Err(error)
 }
@@ -232,7 +233,7 @@ impl Refusal {
                 endpoint,
                 &self.error.error.error.message,
                 429,
-                None,
+                self.error.retry_after_secs,
             );
         }
         super::monitor_helpers::emit_llm_call(

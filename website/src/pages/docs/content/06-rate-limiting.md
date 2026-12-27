@@ -12,7 +12,7 @@ Since actual token counts are unknown until the response arrives, token limits a
 
 Cost-based rate limits cap spending in USD within a time window. Cost is calculated per-request using the model's pricing and actual token counts.
 
-Useful for enforcing budget caps like $10/day per client. Free and local models are excluded from cost limit calculations.
+Useful for enforcing budget caps like $10/day per client. Free and local models add nothing to the spending. Once a cap is reached, it holds for every request under it, whichever model it asks for, until enough spending has left the window.
 
 <!-- @entry per-key-vs-per-router -->
 

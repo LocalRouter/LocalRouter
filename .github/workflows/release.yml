@@ -17,17 +17,33 @@ on:
         required: false
         type: string
 
+# Jobs that write to the repository or the release ask for it themselves.
 permissions:
-  contents: write
+  contents: read
 
+# Actions from outside actions/* are pinned to a commit: build-binaries holds
+# the keys that sign updates, which apps install by themselves.
 jobs:
   version-bump:
     name: Bump Version
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: write
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
+      # Before anything is tagged. The website links to the APK of the latest
+      # release, so none goes out without it.
+      - name: Check that the Android signing key is there
+        env:
+          FOUND: ${{ secrets.ANDROID_KEYSTORE != '' && secrets.ANDROID_KEYSTORE_PASSWORD != '' }}
+        run: |
+          if [ "$FOUND" != "true" ]; then
+            echo "::error::Set the secrets ANDROID_KEYSTORE and ANDROID_KEYSTORE_PASSWORD (docs/MOBILE.md)"
+            exit 1
+          fi
+
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
@@ -59,7 +75,9 @@ jobs:
           echo "Updated Cargo.toml version"
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
 
       - name: Sync Cargo.lock with new version
         run: |
@@ -132,12 +150,13 @@ jobs:
           cache: 'npm'
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: stable
           targets: ${{ matrix.settings.target }}
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ${{ matrix.settings.target }}
           cache-targets: "true"
@@ -305,11 +324,23 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+  build-android:
+    name: Build - Android
+    needs: version-bump
+    uses: ./.github/workflows/android.yml
+    with:
+      ref: v${{ needs.version-bump.outputs.version }}
+    secrets:
+      ANDROID_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+
   create-release:
     name: Create GitHub Release
-    needs: [version-bump, build-binaries]
+    needs: [version-bump, build-binaries, build-android]
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -416,6 +447,10 @@ jobs:
             done
           fi
 
+          # --- Android ---
+          cp artifacts/artifacts-aarch64-linux-android/LocalRouter.apk \
+            "release-assets/LocalRouter_${VERSION}_android.apk"
+
           # --- Server without a UI (scripts/package-server.sh names the archives) ---
           find artifacts -type f -path "*/server/localrouterd-*" -exec cp {} release-assets/ \;
 
@@ -425,6 +460,7 @@ jobs:
           for f in *_x64.dmg; do [ -f "$f" ] && cp "$f" "LocalRouter_x64.dmg"; done
           for f in *_x64-setup.exe; do [ -f "$f" ] && cp "$f" "LocalRouter_x64-setup.exe"; done
           for f in *_x64_en-US.msi; do [ -f "$f" ] && cp "$f" "LocalRouter_x64.msi"; done
+          cp "LocalRouter_${VERSION}_android.apk" LocalRouter_android.apk
           for f in *_amd64.deb; do [ -f "$f" ] && cp "$f" "LocalRouter_amd64.deb"; done
           for f in *_amd64.AppImage; do [ -f "$f" ] && cp "$f" "LocalRouter_amd64.AppImage"; done
           for f in *_arm64.deb; do [ -f "$f" ] && cp "$f" "LocalRouter_arm64.deb"; done
@@ -462,68 +498,15 @@ jobs:
           cat release-notes.md
 
       - name: Create latest.json for updater
+        # The release notes go in whole, as the updater dialog shows them.
+        env:
+          VERSION: ${{ needs.version-bump.outputs.version }}
         run: |
-          VERSION="${{ needs.version-bump.outputs.version }}"
-          REPO="${{ github.repository }}"
-          BASE_URL="https://github.com/${REPO}/releases/download/v${VERSION}"
-          PUB_DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-          # Embed the full release notes (already markdown) directly in
-          # latest.json so the in-app updater dialog renders them via
-          # ReactMarkdown (`updateAvailable.body`) instead of showing just
-          # "See release notes at <url>". `jq -Rs .` reads the file raw
-          # and outputs a JSON-escaped string — including the surrounding
-          # quotes — so we drop it in unquoted below.
-          NOTES_JSON=$(jq -Rs . < release-notes.md)
-
-          # Read signature files - all renamed to consistent pattern in prepare step
-          get_sig() {
-            local sig_file="release-assets/$1"
-            if [ -f "$sig_file" ]; then
-              cat "$sig_file"
-            else
-              echo ""
-            fi
-          }
-
-          # Tauri v2 updater artifacts: macOS uses .app.tar.gz bundles; Linux
-          # and Windows use the raw AppImage / installer with a detached .sig.
-          MACOS_X64_SIG=$(get_sig "LocalRouter_${VERSION}_x64.app.tar.gz.sig")
-          MACOS_AARCH64_SIG=$(get_sig "LocalRouter_${VERSION}_aarch64.app.tar.gz.sig")
-          LINUX_SIG=$(get_sig "LocalRouter_${VERSION}_amd64.AppImage.sig")
-          LINUX_ARM_SIG=$(get_sig "LocalRouter_${VERSION}_aarch64.AppImage.sig")
-          WINDOWS_SETUP_SIG=$(get_sig "LocalRouter_${VERSION}_x64-setup.exe.sig")
-
-          cat > release-assets/latest.json << EOF
-          {
-            "version": "v${VERSION}",
-            "notes": ${NOTES_JSON},
-            "pub_date": "${PUB_DATE}",
-            "platforms": {
-              "darwin-x86_64": {
-                "signature": "${MACOS_X64_SIG}",
-                "url": "${BASE_URL}/LocalRouter_${VERSION}_x64.app.tar.gz"
-              },
-              "darwin-aarch64": {
-                "signature": "${MACOS_AARCH64_SIG}",
-                "url": "${BASE_URL}/LocalRouter_${VERSION}_aarch64.app.tar.gz"
-              },
-              "linux-x86_64": {
-                "signature": "${LINUX_SIG}",
-                "url": "${BASE_URL}/LocalRouter_${VERSION}_amd64.AppImage"
-              },
-              "linux-aarch64": {
-                "signature": "${LINUX_ARM_SIG}",
-                "url": "${BASE_URL}/LocalRouter_${VERSION}_aarch64.AppImage"
-              },
-              "windows-x86_64": {
-                "signature": "${WINDOWS_SETUP_SIG}",
-                "url": "${BASE_URL}/LocalRouter_${VERSION}_x64-setup.exe"
-              }
-            }
-          }
-          EOF
-          # Remove leading whitespace from heredoc
-          sed -i 's/^          //' release-assets/latest.json
+          python3 scripts/create-latest-json.py \
+            --version "$VERSION" \
+            --repo "$GITHUB_REPOSITORY" \
+            --assets-dir release-assets \
+            --notes release-notes.md > release-assets/latest.json
           echo "Created latest.json:"
           cat release-assets/latest.json
 
@@ -533,7 +516,7 @@ jobs:
       # and publishing the release are retried on transient errors, and a
       # rerun of this job resumes the draft that a failed attempt left behind.
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           tag_name: v${{ needs.version-bump.outputs.version }}
           name: LocalRouter v${{ needs.version-bump.outputs.version }}
@@ -570,6 +553,8 @@ jobs:
             arch: aarch64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -595,6 +580,19 @@ jobs:
             --version "${{ needs.version-bump.outputs.version }}" \
             --only flatpak \
             --out-dir /tmp/pkgout
+
+      # An end-of-life runtime gets no security fixes, and with it the engine
+      # that shows the app's window.
+      - name: Check that the runtime is supported
+        working-directory: /tmp/pkgout/flatpak
+        run: |
+          version="$(sed -n "s/^runtime-version: '\(.*\)'$/\1/p" ai.localrouter.app.yml)"
+          info="$(flatpak remote-info --user flathub \
+            "org.gnome.Platform/${{ matrix.arch }}/$version")"
+          echo "$info"
+          if grep -qi 'end-of-life' <<< "$info"; then
+            echo "::warning::The GNOME $version runtime is no longer supported; raise runtime-version in packaging/flatpak"
+          fi
 
       - name: Build the flatpak
         working-directory: /tmp/pkgout/flatpak
@@ -647,6 +645,8 @@ jobs:
             arch: arm64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

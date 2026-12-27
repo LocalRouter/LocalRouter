@@ -325,7 +325,7 @@ test('the detail docks on the right by toggle or by dragging, and back below', a
   let l = (await list.boundingBox())!
   let d = (await detail.boundingBox())!
   expect(d.x).toBeGreaterThanOrEqual(l.x + l.width - 1)
-  expect(await page.evaluate(() => localStorage.getItem('monitor.detailDock'))).toBe('right')
+  expect(await page.evaluate(() => localStorage.getItem('monitor.detailDock'))).toBe('"right"')
   await page.screenshot({ path: 'test-results/monitor/monitor-docked-right.png' })
 
   // Drag the grip towards the bottom edge to dock below again.
@@ -356,10 +356,10 @@ test('selected events have one connector, a dismissible filter, and clean conver
   await expect(list.getByText('Related to selected event', { exact: true })).toHaveCount(0)
   await scan.click()
   await expect(request.getByTestId('event-links')).toHaveAttribute('data-related', 'true')
-  await expect(list.getByText('Related to selected event', { exact: true })).toHaveCount(4)
+  await expect(list.getByText('Related to selected event', { exact: true })).toHaveCount(5)
   const dot = request.getByRole('button', { name: /^Toggle conversation filter:/ })
   await dot.click()
-  await expect(list.locator('[data-event-id]')).toHaveCount(4)
+  await expect(list.locator('[data-event-id]')).toHaveCount(5)
   await expect(dot).toHaveAttribute('aria-pressed', 'true')
   await expect(scan).toHaveAttribute('aria-selected', 'true')
   await expect(request).toHaveAttribute('aria-selected', 'false')
@@ -368,7 +368,7 @@ test('selected events have one connector, a dismissible filter, and clean conver
   await expect(dot).toHaveAttribute('aria-pressed', 'false')
   await expect(scan).toHaveAttribute('aria-selected', 'true')
   await page.getByRole('button', { name: 'Filter to this conversation', exact: true }).click()
-  await expect(list.locator('[data-event-id]')).toHaveCount(4)
+  await expect(list.locator('[data-event-id]')).toHaveCount(5)
   await page.evaluate(async () => {
     const module: string = '/src/stubs/tauri-api-event.ts'
     const { emit } = await import(/* @vite-ignore */ module)
@@ -377,7 +377,7 @@ test('selected events have one connector, a dismissible filter, and clean conver
       conversation: { id: 'conv-demo-retry', title: 'How should I retry failed API requests?', source: 'explicit' },
       status: 'complete', question: 'Follow-up from the same conversation', answer: '', summary: '', duration_ms: 1 }))
   })
-  await expect(list.locator('[data-event-id]')).toHaveCount(5)
+  await expect(list.locator('[data-event-id]')).toHaveCount(6)
   await page.getByRole('button', { name: /Dismiss conversation filter/ }).click()
   await expect(list.locator('[data-event-id="mon-live-3"]')).toBeVisible()
   await page.getByRole('button', { name: 'Filter to this conversation', exact: true }).click()

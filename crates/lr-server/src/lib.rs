@@ -26,7 +26,8 @@ mod gateway_tls;
 mod port_sharing;
 mod secret_placeholders;
 pub use gateway_tls::{
-    generate_gateway_certificate, load_gateway_tls, GatewayConnection, GatewayListener,
+    certificate_expiry, generate_gateway_certificate, load_gateway_tls, GatewayConnection,
+    GatewayListener,
 };
 pub use port_sharing::{GatewaySockets, PortSharer, PortSharing};
 pub use secret_placeholders::attach_monitor as attach_secret_monitor;
@@ -63,6 +64,11 @@ use self::state::AppState;
 /// Actual listener port, supplied to request handlers after binding.
 #[derive(Clone, Copy)]
 pub struct BoundServerPort(pub u16);
+
+/// Cancelled when the server stops. The kill switch ends responses, but a
+/// WebSocket goes on in a task of its own, which has to watch this.
+#[derive(Clone)]
+pub struct ServerShutdown(pub(crate) CancellationToken);
 
 /// Web server configuration
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,7 +129,7 @@ pub struct ServerBindError {
 }
 
 impl ServerBindError {
-    fn new(host: &str, port: u16, error: &std::io::Error) -> Self {
+    pub fn new(host: &str, port: u16, error: &std::io::Error) -> Self {
         let port_in_use = error.kind() == std::io::ErrorKind::AddrInUse;
         let message = match error.kind() {
             std::io::ErrorKind::AddrInUse => format!(
@@ -227,7 +233,12 @@ pub async fn serve_state(
     sharing: PortSharing,
 ) -> anyhow::Result<(tokio::task::JoinHandle<()>, u16, CancellationToken)> {
     let tls_config = config.tls.clone();
-    let tls = tokio::task::spawn_blocking(move || load_gateway_tls(&tls_config)).await??;
+    let tls = tokio::task::spawn_blocking(move || {
+        let tls = load_gateway_tls(&tls_config)?;
+        gateway_tls::warn_about_expiry(&tls_config);
+        anyhow::Ok(tls)
+    })
+    .await??;
     let (hostname, allow_remote_http) = match &config.tls {
         lr_config::GatewayTlsConfig::Pem {
             hostname,
@@ -239,6 +250,9 @@ pub async fn serve_state(
         ),
         lr_config::GatewayTlsConfig::Off => (None, false),
     };
+    // The bounds on pending connections keep other machines from shutting
+    // local apps out only while the process can open that many.
+    lr_utils::open_files::raise_limit();
     // Bind every selected address before starting any server tasks. If port
     // zero was requested, reuse the first socket's OS-assigned port.
     let mut port = config.port;
@@ -270,12 +284,16 @@ pub async fn serve_state(
             sharing.clone(),
             port_sharing::dispatch,
         ));
+    let bound = listeners
+        .iter()
+        .map(TcpListener::local_addr)
+        .collect::<std::io::Result<Vec<_>>>()?;
     if let Some(relay) = &state.push_relay {
-        relay.set_local_base_url(format!("http://127.0.0.1:{port}"));
+        relay.set_local_base_url(local_base_url(&bound));
     }
 
-    for listener in &listeners {
-        info!(address = ?listener.local_addr(), "Gateway listening");
+    for address in &bound {
+        info!(?address, "Gateway listening");
     }
 
     // Idle clients cannot drive reconnection themselves once tools disappear.
@@ -366,6 +384,26 @@ pub async fn serve_state(
     Ok((handle, port, shutdown))
 }
 
+/// Where programs on this machine reach a gateway listening on `bound`. That
+/// is loopback when it can be, where plain HTTP works beside HTTPS too.
+fn local_base_url(bound: &[SocketAddr]) -> String {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    let covers = |ip: std::net::IpAddr| {
+        bound.iter().find(|address| {
+            address.ip() == ip
+                || (address.is_ipv4() == ip.is_ipv4() && address.ip().is_unspecified())
+        })
+    };
+    let v4 = Ipv4Addr::LOCALHOST.into();
+    let v6 = Ipv6Addr::LOCALHOST.into();
+    let address = [v4, v6]
+        .into_iter()
+        .find_map(|ip| Some(SocketAddr::new(ip, covers(ip)?.port())))
+        .or(bound.first().copied())
+        .unwrap_or_else(|| SocketAddr::new(v4, 0));
+    format!("http://{address}")
+}
+
 /// Audio transcription/translation uploads (OpenAI's 25 MB file limit).
 const AUDIO_UPLOAD_LIMIT: usize = 25 * 1024 * 1024;
 /// Image edit uploads: reference images plus mask.
@@ -377,6 +415,10 @@ const IMAGE_UPLOAD_LIMIT: usize = 50 * 1024 * 1024;
 /// in-flight requests are aborted and streaming response bodies stop emitting,
 /// instead of being allowed to run to completion.
 fn build_app(state: AppState, enable_cors: bool, shutdown: CancellationToken) -> Router {
+    // Configurable request limit plus the in-flight large-body budget, which
+    // every route below shares.
+    let body_limits = body_limits::BodyLimits::new(state.config_manager.clone());
+
     // Build MCP routes with client auth middleware
     // MCP routes: unified gateway at root (/) and /mcp
     // GET returns SSE if Accept: text/event-stream, otherwise API info
@@ -399,6 +441,14 @@ fn build_app(state: AppState, enable_cors: bool, shutdown: CancellationToken) ->
             "/mcp/elicitation/respond/{request_id}",
             post(routes::elicitation_response_handler), // Submit elicitation responses
         )
+        // Inside authentication, so nobody else's bodies are read.
+        .layer(axum::extract::DefaultBodyLimit::max(
+            lr_config::MAX_REQUEST_BODY_BYTES as usize,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            body_limits.clone(),
+            body_limits::middleware,
+        ))
         .layer(axum::middleware::from_fn(
             middleware::client_auth::client_auth_middleware,
         ))
@@ -412,6 +462,14 @@ fn build_app(state: AppState, enable_cors: bool, shutdown: CancellationToken) ->
                 .post(routes::mcp_gateway_handler)
                 .delete(routes::mcp_gateway_delete_handler),
         )
+        // Inside authentication, so nobody else's bodies are read.
+        .layer(axum::extract::DefaultBodyLimit::max(
+            lr_config::MAX_REQUEST_BODY_BYTES as usize,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            body_limits.clone(),
+            body_limits::middleware,
+        ))
         .layer(axum::middleware::from_fn(
             middleware::client_auth::client_auth_middleware,
         ))
@@ -605,11 +663,9 @@ fn build_app(state: AppState, enable_cors: bool, shutdown: CancellationToken) ->
         state.clone(),
         secret_placeholders::middleware,
     ));
-    // Configurable request limit plus the in-flight large-body budget, both
-    // applied after authentication so unauthenticated callers can neither
-    // occupy the budget nor have their bodies read. Applied BEFORE merging
-    // the audio and image routes, which keep their own fixed limits.
-    let body_limits = body_limits::BodyLimits::new(state.config_manager.clone());
+    // Limits and budget apply after authentication so unauthenticated callers
+    // can neither occupy the budget nor have their bodies read. Applied BEFORE
+    // merging the audio and image routes, which keep their own fixed limits.
     router = router.layer(axum::middleware::from_fn_with_state(
         body_limits.clone(),
         body_limits::middleware,
@@ -717,6 +773,8 @@ fn build_app(state: AppState, enable_cors: bool, shutdown: CancellationToken) ->
 
         router = router.layer(cors);
     }
+
+    router = router.layer(axum::Extension(ServerShutdown(shutdown.clone())));
 
     // Kill-switch (outermost layer): when `shutdown` is cancelled (server Stop),
     // abort in-flight requests so they don't run to completion. Added last so it
@@ -1020,6 +1078,28 @@ async fn logging_middleware(req: Request, next: Next) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_programs_are_given_an_address_that_listens() {
+        for (bound, url) in [
+            (&["127.0.0.1:3625"][..], "http://127.0.0.1:3625"),
+            (
+                &["192.0.2.7:3625", "127.0.0.1:3625"],
+                "http://127.0.0.1:3625",
+            ),
+            (&["0.0.0.0:3625"], "http://127.0.0.1:3625"),
+            (
+                &["192.0.2.7:3625", "192.0.2.8:3625"],
+                "http://192.0.2.7:3625",
+            ),
+            (&["[::]:3625"], "http://[::1]:3625"),
+            (&["192.0.2.7:3625", "[::1]:3625"], "http://[::1]:3625"),
+            (&["[2001:db8::7]:3625"], "http://[2001:db8::7]:3625"),
+        ] {
+            let bound: Vec<_> = bound.iter().map(|a| a.parse().unwrap()).collect();
+            assert_eq!(local_base_url(&bound), url);
+        }
+    }
 
     #[test]
     fn test_server_config_default() {
@@ -1341,3 +1421,7 @@ mod kill_switch_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "mcp_endpoint_tests.rs"]
+mod mcp_endpoint_tests;

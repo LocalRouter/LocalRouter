@@ -20,6 +20,16 @@ pub(crate) fn mask_secrets(
     }
 }
 
+/// `text` with its secrets masked, or `None` when that is not possible.
+pub(crate) fn mask_text(
+    text: &str,
+    context: &dyn lr_types::secret_context::SecretContext,
+) -> Option<String> {
+    let mut value = Value::from(text);
+    context.redact_monitor(&mut value).ok()?;
+    value.as_str().map(str::to_owned)
+}
+
 pub(crate) fn redact(event: &mut MonitorEvent) {
     event.payload_redacted = true;
     event.client_name = None;

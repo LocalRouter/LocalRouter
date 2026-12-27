@@ -75,6 +75,30 @@ pub fn fingerprint(value: Value) -> String {
     )
 }
 
+/// What an assessment needs to know that is the same for every candidate of
+/// a request.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RequestFacts {
+    input_tokens: u64,
+    /// Set while a rate limit of the strategy is full: seconds until it has
+    /// room.
+    strategy_limit_retry_after: Option<u64>,
+}
+
+impl RequestFacts {
+    /// For a request whose strategy limits are checked elsewhere: on entry,
+    /// and again when each attempt reserves its share.
+    pub(crate) fn within_limits(request: &CompletionRequest) -> Self {
+        Self {
+            input_tokens: lr_providers::usage_estimate::prompt_tokens(
+                &request.messages,
+                request.tools.as_deref(),
+            ),
+            strategy_limit_retry_after: None,
+        }
+    }
+}
+
 type AutoModelSelection = (
     Vec<(String, String)>,
     Vec<CandidateExplanation>,
@@ -139,22 +163,38 @@ impl Router {
         priority: usize,
         endpoint: EndpointType,
     ) -> CandidateExplanation {
-        let input_tokens = lr_providers::usage_estimate::prompt_tokens(
-            &request.messages,
-            request.tools.as_deref(),
-        );
-        self.assess_candidate_with_input_tokens(
+        self.assess_candidate_with(
             strategy,
             provider,
             model,
             request,
             priority,
             endpoint,
-            input_tokens,
+            self.request_facts(strategy, request),
         )
     }
+
+    /// The facts of a request, with the strategy's limits as they stand now.
+    pub(crate) fn request_facts(
+        &self,
+        strategy: &Strategy,
+        request: &CompletionRequest,
+    ) -> RequestFacts {
+        let strategy_limit_retry_after = match self.check_strategy_rate_limits(strategy) {
+            Err(lr_types::AppError::StrategyRateLimited {
+                retry_after_secs, ..
+            }) => Some(retry_after_secs),
+            _ => None,
+        };
+        RequestFacts {
+            strategy_limit_retry_after,
+            ..RequestFacts::within_limits(request)
+        }
+    }
+
+    /// [`Self::assess_candidate`] for one of several candidates of a request.
     #[allow(clippy::too_many_arguments)]
-    fn assess_candidate_with_input_tokens(
+    pub(crate) fn assess_candidate_with(
         &self,
         strategy: &Strategy,
         provider: &str,
@@ -162,7 +202,7 @@ impl Router {
         request: &CompletionRequest,
         priority: usize,
         endpoint: EndpointType,
-        input_tokens: u64,
+        facts: RequestFacts,
     ) -> CandidateExplanation {
         let adaptive = strategy
             .auto_config
@@ -240,6 +280,10 @@ impl Router {
                 result
                     .exclusions
                     .push("messages_transport_unsupported".into());
+            }
+            if !lr_providers::openai_responses::takes_custom_tools(request, instance.upstream_api())
+            {
+                result.exclusions.push("custom_tools_unsupported".into());
             }
         }
         if instance.is_none() {
@@ -358,14 +402,9 @@ impl Router {
             result.exclusions.push("backoff".into());
             result.retry_after_secs = Some(backoff.retry_after_secs);
         }
-        if let Err(error) = self.check_strategy_rate_limits(strategy, provider, model) {
+        if let Some(retry_after_secs) = facts.strategy_limit_retry_after {
             result.exclusions.push("strategy_rate_limit".into());
-            if let lr_types::AppError::StrategyRateLimited {
-                retry_after_secs, ..
-            } = error
-            {
-                result.retry_after_secs = Some(retry_after_secs);
-            }
+            result.retry_after_secs = Some(retry_after_secs);
         }
         if strategy.free_tier_only {
             let kind = self.get_effective_free_tier(provider);
@@ -419,7 +458,7 @@ impl Router {
             result.unknown_checks.push("service_tier_pricing".into());
         }
         if let Some(pricing) = &result.pricing {
-            let input = input_tokens;
+            let input = facts.input_tokens;
             result.estimated_request_cost_usd = Some(
                 (pricing.input_per_million * input as f64
                     + pricing.output_per_million * result.estimated_output_tokens as f64)
@@ -486,7 +525,8 @@ impl Router {
         }
     }
 
-    pub(crate) fn ranked_candidates(
+    #[allow(clippy::too_many_arguments)]
+    fn ranked_candidates(
         &self,
         strategy: &Strategy,
         policy: &RoutingPolicy,
@@ -494,6 +534,7 @@ impl Router {
         models: &[(String, String)],
         request: &CompletionRequest,
         endpoint: EndpointType,
+        facts: RequestFacts,
     ) -> Vec<CandidateExplanation> {
         let baseline = strategy
             .auto_config
@@ -526,22 +567,12 @@ impl Router {
                 })
                 .unwrap_or(groups.len())
         };
-        let input_tokens = lr_providers::usage_estimate::prompt_tokens(
-            &request.messages,
-            request.tools.as_deref(),
-        );
         let mut candidates: Vec<_> = models
             .iter()
             .enumerate()
             .map(|(priority, (provider, model))| {
-                self.assess_candidate_with_input_tokens(
-                    strategy,
-                    provider,
-                    model,
-                    request,
-                    priority,
-                    endpoint,
-                    input_tokens,
+                self.assess_candidate_with(
+                    strategy, provider, model, request, priority, endpoint, facts,
                 )
             })
             .collect();
@@ -719,8 +750,9 @@ impl Router {
         let route = decision
             .map(|decision| decision.route.as_str())
             .unwrap_or("baseline");
+        let facts = self.request_facts(strategy, request);
         let mut reports =
-            self.ranked_candidates(strategy, &policy, route, models, request, endpoint);
+            self.ranked_candidates(strategy, &policy, route, models, request, endpoint, facts);
         let mut models: Vec<(String, String)> = reports
             .iter()
             .map(|candidate| (candidate.provider.clone(), candidate.model.clone()))
@@ -919,11 +951,12 @@ impl Router {
                 })
                 .collect()
         };
+        let facts = self.request_facts(strategy, request);
         let routes: Vec<RouteExplanation> = routes
             .into_iter()
             .map(|(route, models)| {
-                let candidates =
-                    self.ranked_candidates(strategy, policy, &route, &models, request, endpoint);
+                let candidates = self
+                    .ranked_candidates(strategy, policy, &route, &models, request, endpoint, facts);
                 RouteExplanation { route, candidates }
             })
             .collect();

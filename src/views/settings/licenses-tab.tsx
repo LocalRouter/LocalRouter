@@ -1,4 +1,4 @@
-import { open } from "@tauri-apps/plugin-shell"
+import { openLink } from "@/lib/open-link"
 import { Heart } from "lucide-react"
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/Card"
 
@@ -63,7 +63,7 @@ const credits: Credit[] = [
 
 export function LicensesTab() {
   const handleOpenUrl = (url: string) => {
-    open(url)
+    openLink(url)
   }
 
   return (

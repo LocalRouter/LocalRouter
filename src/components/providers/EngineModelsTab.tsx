@@ -162,7 +162,8 @@ export function EngineModelsTab({ providerType, instanceName, enabled }: EngineM
           ) : (
             catalog.map((m) => {
               const state = stateOf(m.id)
-              const loaded = state?.state === "running"
+              const starting = state?.state === "starting"
+              const loaded = state?.state === "running" || starting
               return (
                 <div key={m.id} className="min-w-0 space-y-2 rounded-md border p-3 text-sm">
                   <div className="flex flex-wrap items-center gap-2">
@@ -185,7 +186,7 @@ export function EngineModelsTab({ providerType, instanceName, enabled }: EngineM
                     ) : (
                       <Badge variant="outline">Not downloaded</Badge>
                     )}
-                    {loaded && <Badge variant="secondary">Loaded</Badge>}
+                    {loaded && <Badge variant="secondary">{starting ? "Loading" : "Loaded"}</Badge>}
                     <div className="ml-auto flex flex-wrap gap-2">
                       {m.downloaded && m.removable && !loaded && (
                         <Button
@@ -226,7 +227,7 @@ export function EngineModelsTab({ providerType, instanceName, enabled }: EngineM
                             variant="outline"
                             size="sm"
                             onClick={() => unload(m.id)}
-                            disabled={busy === m.id}
+                            disabled={busy === m.id && !starting}
                           >
                             <Square className="mr-1 h-4 w-4" />
                             Unload
@@ -282,7 +283,7 @@ export function EngineModelsTab({ providerType, instanceName, enabled }: EngineM
                       Download failed: {m.download_error}
                     </p>
                   )}
-                  {state?.last_error && state.state !== "running" && (
+                  {state?.last_error && !loaded && (
                     <p className="whitespace-pre-wrap break-words text-xs text-red-500">
                       {state.last_error}
                     </p>

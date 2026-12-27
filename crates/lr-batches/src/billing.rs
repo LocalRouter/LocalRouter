@@ -164,7 +164,6 @@ impl BatchStore {
             chrono::Utc::now().timestamp()
         };
         tx.execute("INSERT INTO batch_billing VALUES (?1,?2,?3,?4) ON CONFLICT(job_id) DO UPDATE SET fingerprint=excluded.fingerprint,record=excluded.record",params![id,fingerprint,observed_at,encode(&billing)?])?;
-        job.last_error = None;
         save(&tx, &mut job)?;
         tx.commit()?;
         Ok(true)

@@ -1,7 +1,7 @@
 import { GatewayRoutingSettings, GATEWAY_CONFIG_KEY } from '@/components/providers/GatewayRoutingSettings'
 import { useState, useEffect, useCallback } from 'react'
 import { invoke } from '@tauri-apps/api/core'
-import { open } from '@tauri-apps/plugin-shell'
+import { openLink } from '@/lib/open-link'
 import { SignInReturn } from '@/components/servers/SignInReturn'
 import { isValidHttpUrl } from '@/utils/url'
 import Button from './ui/Button'
@@ -240,7 +240,7 @@ export default function ProviderForm({
         // Device code flows (like GitHub Copilot) show a code instead
         if (!result.user_code && isValidHttpUrl(result.verification_url)) {
           try {
-            await open(result.verification_url)
+            await openLink(result.verification_url)
           } catch (e) {
             console.error('Failed to open browser:', e)
           }
@@ -409,7 +409,7 @@ export default function ProviderForm({
                               type="button"
                               size="sm"
                               variant="secondary"
-                              onClick={() => oauthResult.verification_url && open(oauthResult.verification_url)}
+                              onClick={() => oauthResult.verification_url && openLink(oauthResult.verification_url)}
                             >
                               Open in Browser
                             </Button>
@@ -547,7 +547,7 @@ export default function ProviderForm({
             {showKeyHelp && (
               <button
                 type="button"
-                onClick={() => open(keyUrl!)}
+                onClick={() => openLink(keyUrl!)}
                 className="mt-1.5 text-xs text-blue-600 dark:text-blue-400 hover:underline focus:outline-none"
               >
                 Where do I find my {providerType.display_name} API key?

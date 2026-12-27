@@ -17,11 +17,13 @@
 # NOTE: `runtime-version` must be a currently-supported runtime. Verify
 # against https://docs.flatpak.org/en/latest/available-runtimes.html when
 # bumping — an EOL runtime stops getting security fixes (and is an automatic
-# rejection if this is ever submitted to Flathub).
+# rejection if this is ever submitted to Flathub). The runtime must also still
+# have webkit2gtk-4.1, which the app links. The release warns once the runtime
+# is no longer supported.
 app-id: ai.localrouter.app
 branch: stable
 runtime: org.gnome.Platform
-runtime-version: '48'
+runtime-version: '51'
 sdk: org.gnome.Sdk
 command: localrouter
 

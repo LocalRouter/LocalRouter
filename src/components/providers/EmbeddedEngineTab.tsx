@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { invoke } from "@tauri-apps/api/core"
-import { open } from "@tauri-apps/plugin-shell"
+import { openLink } from "@/lib/open-link"
 import { toast } from "sonner"
 import { pickPath } from "@/lib/pick-path"
 import { MachineName } from "@/components/servers/ServerHostNotice"
@@ -518,7 +518,7 @@ export function EmbeddedEngineTab({ providerType, instanceName, binaryPath }: Em
             <button
               type="button"
               className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:underline"
-              onClick={() => open(status.docs_url)}
+              onClick={() => openLink(status.docs_url)}
             >
               <ExternalLink className="h-3 w-3" /> Installation docs
             </button>
@@ -568,7 +568,7 @@ export function EmbeddedEngineTab({ providerType, instanceName, binaryPath }: Em
                       <ScrollText className="mr-1 h-4 w-4" />
                       Logs
                     </Button>
-                    {p.state === "running" && (
+                    {(p.state === "running" || p.state === "starting") && (
                       <Button variant="outline" size="sm" onClick={() => stop(p.key)}>
                         <Square className="mr-1 h-4 w-4" />
                         Stop
@@ -576,7 +576,7 @@ export function EmbeddedEngineTab({ providerType, instanceName, binaryPath }: Em
                     )}
                   </div>
                 </div>
-                {p.last_error && p.state !== "running" && (
+                {p.last_error && (p.state === "failed" || p.state === "exited") && (
                   <p className="whitespace-pre-wrap break-words text-xs text-red-500">
                     {p.last_error}
                   </p>

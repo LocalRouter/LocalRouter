@@ -149,10 +149,10 @@ pub(crate) fn unmaskable() -> ApiErrorResponse {
 /// Redact registers every new finding, so one still present was not
 /// reached by masking, or could not be registered. In Ask a value the user
 /// allowed is not in the vault and passes.
-pub(crate) fn verify_masked(
+pub(crate) async fn verify_masked(
     state: &AppState,
     owner: &str,
-    vault: &Vault,
+    vault: &Arc<Vault>,
     projection: &Value,
 ) -> Result<(), ApiErrorResponse> {
     let session = crate::secret_placeholders::monitor_request_session();
@@ -174,11 +174,23 @@ pub(crate) fn verify_masked(
     if texts.is_empty() {
         return Ok(());
     }
-    let survived = policy.scanner.scan(&texts).findings.iter().any(|finding| {
-        let remembered = policy.remembered(state, owner, &finding.raw_text);
-        remembered != crate::routes::pipeline::stream_scan::Remembered::Ignore
-            && (redact || vault.knows(&finding.raw_text).unwrap_or(true))
-    });
+    let survived = {
+        let (state, owner, vault) = (state.clone(), owner.to_owned(), vault.clone());
+        move || {
+            policy.scanner.scan(&texts).findings.iter().any(|finding| {
+                let remembered = policy.remembered(&state, &owner, &finding.raw_text);
+                remembered != crate::routes::pipeline::stream_scan::Remembered::Ignore
+                    && (redact || vault.knows(&finding.raw_text).unwrap_or(true))
+            })
+        }
+    };
+    let survived = if secret_context::is_large(projection) {
+        lr_types::spawn_blocking_traced(survived)
+            .await
+            .unwrap_or(true)
+    } else {
+        survived()
+    };
     if survived {
         Err(unmaskable())
     } else {
@@ -254,8 +266,11 @@ pub(crate) async fn scan_form_fields(
         crate::routes::pipeline::SecretScanOutcome::Allow => {}
     }
     if let Some(vault) = vault {
-        secret_context::protect(vault.as_ref(), &mut value).map_err(ApiErrorResponse::from)?;
-        verify_masked(state, owner, &vault, &value)?;
+        let context: Arc<dyn SecretContext> = vault.clone();
+        secret_context::protect(&context, &mut value)
+            .await
+            .map_err(ApiErrorResponse::from)?;
+        verify_masked(state, owner, &vault, &value).await?;
         vault.mark_scanned();
     }
     for (field, message) in fields.iter_mut().zip(

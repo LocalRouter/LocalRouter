@@ -25,7 +25,7 @@ interface McpServersViewProps {
 
 export function McpServersView({ activeSubTab, onTabChange }: McpServersViewProps) {
   // Parse subTab to determine server selection
-  // Format: "server-id" or "add/template-id"
+  // Format: "server-id", or "add/…" for the add dialog (see parseAddRequest)
   const parseSubTab = (subTab: string | null) => {
     if (!subTab) return { selectedId: null, addTemplateId: null }
     if (subTab.startsWith("add/")) {

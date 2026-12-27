@@ -395,7 +395,7 @@ async fn streaming_loop(
         }
 
         // Per-iteration LlmCall event (iteration 0 reuses the endpoint's event)
-        let iter_event_id = monitor.iteration_event(
+        let iter_event = monitor.iteration_event(
             iteration,
             (client_id, client_name),
             &stream_request,
@@ -408,7 +408,7 @@ async fn streaming_loop(
         {
             Ok(routed) => routed,
             Err(error) => {
-                monitor.fail_iteration(iteration, &iter_event_id, &error.to_string());
+                iter_event.failed(&error.to_string());
                 return Err(McpViaLlmError::from(error));
             }
         };
@@ -547,7 +547,7 @@ async fn streaming_loop(
                     }
                 }
                 Err(e) => {
-                    monitor.fail_iteration(iteration, &iter_event_id, &e.to_string());
+                    iter_event.failed(&e.to_string());
                     let _ = tx.send(Err(e)).await;
                     return Ok(());
                 }
@@ -602,7 +602,7 @@ async fn streaming_loop(
         };
 
         // Complete the per-iteration LlmCall event
-        if !iter_event_id.is_empty() {
+        if !iter_event.id.is_empty() {
             if let Some(ref update_fn) = monitor.update {
                 let latency = iter_start.elapsed().as_millis() as u64;
                 let content = {
@@ -663,7 +663,7 @@ async fn streaming_loop(
                 };
                 let usage = iteration_usage.clone();
                 update_fn(
-                    &iter_event_id,
+                    &iter_event.id,
                     Box::new(move |event| {
                         event.status = lr_monitor::EventStatus::Complete;
                         event.duration_ms = Some(latency);
@@ -705,6 +705,7 @@ async fn streaming_loop(
                 );
             }
         }
+        iter_event.completed();
 
         let fr = finish_reason.as_deref().unwrap_or("stop");
 
@@ -744,7 +745,10 @@ async fn streaming_loop(
                     if mcp_calls.is_empty() && client_calls.is_empty() {
                         // Only unknown calls — add error results and continue loop
                         let mut msg = accumulated_message;
-                        orchestrator::sanitize_tool_call_arguments(&mut msg);
+                        orchestrator::sanitize_tool_call_arguments(
+                            &mut msg,
+                            request.tools.as_deref(),
+                        );
                         request.messages.push(msg);
                         reply.end_message();
                         if options.separate_assistant_messages
@@ -792,7 +796,10 @@ async fn streaming_loop(
                     );
 
                     let mut full_assistant_message = accumulated_message;
-                    orchestrator::sanitize_tool_call_arguments(&mut full_assistant_message);
+                    orchestrator::sanitize_tool_call_arguments(
+                        &mut full_assistant_message,
+                        request.tools.as_deref(),
+                    );
                     let client_tool_call_ids: Vec<String> =
                         client_calls.iter().map(|tc| tc.id.clone()).collect();
 
@@ -945,7 +952,10 @@ async fn streaming_loop(
 
                 // Sanitize malformed arguments to prevent provider errors on next iteration
                 let mut accumulated_message = accumulated_message;
-                orchestrator::sanitize_tool_call_arguments(&mut accumulated_message);
+                orchestrator::sanitize_tool_call_arguments(
+                    &mut accumulated_message,
+                    request.tools.as_deref(),
+                );
                 request.messages.push(accumulated_message);
                 // The text so far was one assistant message; what the model
                 // writes after the tool results is another.
@@ -1173,25 +1183,9 @@ async fn streaming_loop(
                         .memory_folder
                         .clone()
                         .unwrap_or_else(|| client_id.to_string());
-                    let file_stem = path
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                    let exchange = format!("{}\n\n{}", user_text, assistant_text);
-                    let timestamp = chrono::Utc::now().to_rfc3339();
                     lr_types::spawn_traced(async move {
-                        if let Err(e) = svc
-                            .transcript
-                            .append_exchange(&path, &user_text, &assistant_text, &timestamp)
-                            .await
-                        {
-                            tracing::warn!("Memory: failed to write streaming transcript: {}", e);
-                        }
-                        svc.touch_session(&path);
-                        if let Err(e) = svc.index_transcript(&memory_folder, &file_stem, &exchange)
-                        {
-                            tracing::warn!("Memory: FTS5 index failed: {}", e);
-                        }
+                        svc.record_exchange(&memory_folder, &path, &user_text, &assistant_text)
+                            .await;
                     });
                 }
             }

@@ -12,12 +12,15 @@ use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
-use tracing::{debug, error};
+use tracing::{debug, error, trace};
 
 use super::{
     Capability, ChatMessage, ChunkChoice, ChunkDelta, CompletionChoice, CompletionChunk,
     CompletionRequest, CompletionResponse, HealthStatus, ModelInfo, ModelProvider, PricingInfo,
     ProviderHealth, PullProgress, TokenUsage, Tool,
+};
+use crate::chat_translate::{
+    is_system, json_setting, parse_lines, pieces, JsonOutput, Piece, StreamParser,
 };
 use lr_types::{AppError, AppResult};
 
@@ -41,7 +44,7 @@ impl OllamaProvider {
         let base_url = "http://localhost:11434".to_string();
 
         Self {
-            http_client: crate::http_client::default_client(),
+            http_client: crate::http_client::loopback_client(),
             base_url,
             decision_models: Arc::default(),
             installed_decision_models: Arc::default(),
@@ -52,7 +55,7 @@ impl OllamaProvider {
     /// Creates a new Ollama provider with custom base URL
     pub fn with_base_url(base_url: String) -> Self {
         Self {
-            http_client: crate::http_client::default_client(),
+            http_client: crate::http_client::client_for(&base_url),
             base_url,
             decision_models: Arc::default(),
             installed_decision_models: Arc::default(),
@@ -197,7 +200,7 @@ impl OllamaProvider {
 }
 
 // Ollama API types for HTTP requests
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize)]
 struct OllamaChatRequest {
     model: String,
     /// Messages in Ollama's native format (arguments as JSON objects, not strings)
@@ -218,6 +221,49 @@ struct OllamaChatRequest {
     logprobs: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     top_logprobs: Option<u32>,
+    /// `"json"` or a JSON Schema the answer is held to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format: Option<serde_json::Value>,
+}
+
+impl OllamaChatRequest {
+    fn new(mut request: CompletionRequest, stream: bool) -> AppResult<Self> {
+        let format = json_setting(&mut request, |output| match output {
+            JsonOutput::Object => "json".into(),
+            JsonOutput::Schema(schema) => schema.clone(),
+        });
+        // Streamed chunks carry no log probabilities.
+        let logprobs = request.logprobs.filter(|_| !stream);
+        Ok(Self {
+            messages: request
+                .messages
+                .iter()
+                .map(OllamaMessage::from_chat_message)
+                .collect::<AppResult<_>>()?,
+            model: request.model,
+            stream,
+            options: Some(OllamaOptions {
+                temperature: request.temperature,
+                num_predict: request.max_tokens,
+                top_p: request.top_p,
+                top_k: request.top_k,
+                seed: request.seed,
+                frequency_penalty: request.frequency_penalty,
+                presence_penalty: request.presence_penalty,
+                repeat_penalty: request.repetition_penalty,
+                stop: request.stop,
+            }),
+            tools: request.tools,
+            // Map reasoning_effort to Ollama's think parameter:
+            // "none" → disable thinking, any other value → enable, absent → model default
+            think: request
+                .reasoning_effort
+                .map(|effort| !effort.eq_ignore_ascii_case("none")),
+            logprobs,
+            top_logprobs: logprobs.filter(|l| *l).and(request.top_logprobs),
+            format,
+        })
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -247,6 +293,8 @@ struct OllamaChatResponse {
     message: OllamaMessage,
     #[serde(default)]
     done: bool,
+    #[serde(default)]
+    done_reason: Option<String>,
     /// Token counts — top-level in Ollama non-streaming responses
     #[serde(default)]
     prompt_eval_count: Option<i64>,
@@ -274,6 +322,9 @@ struct OllamaStreamResponse {
     message: OllamaMessage,
     #[serde(default)]
     done: bool,
+    /// Sent with `done: true`.
+    #[serde(default)]
+    done_reason: Option<String>,
     /// Prompt tokens evaluated; sent on the final (`done: true`) message.
     #[serde(default)]
     prompt_eval_count: Option<i64>,
@@ -309,6 +360,9 @@ struct OllamaMessage {
     role: String,
     #[serde(default)]
     content: String,
+    /// Base64 image bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    images: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tool_calls: Option<Vec<OllamaToolCall>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -338,7 +392,15 @@ struct OllamaFunctionCall {
 impl OllamaMessage {
     /// Convert from a standard ChatMessage to Ollama's format
     /// (arguments as JSON objects instead of strings)
-    fn from_chat_message(msg: &ChatMessage) -> Self {
+    fn from_chat_message(msg: &ChatMessage) -> AppResult<Self> {
+        let mut images = Vec::new();
+        if msg.content.has_images() {
+            for piece in pieces(&msg.content)? {
+                if let Piece::Image(image) = piece {
+                    images.push(image.inline("Ollama")?.1.to_string());
+                }
+            }
+        }
         let tool_calls = msg.tool_calls.as_ref().map(|tcs| {
             tcs.iter()
                 .map(|tc| OllamaToolCall {
@@ -355,13 +417,18 @@ impl OllamaMessage {
                 .collect()
         });
 
-        OllamaMessage {
-            role: msg.role.clone(),
+        Ok(OllamaMessage {
+            role: if is_system(msg) {
+                "system".to_string()
+            } else {
+                msg.role.clone()
+            },
             content: msg.content.as_text(),
+            images: (!images.is_empty()).then_some(images),
             tool_calls,
             tool_call_id: msg.tool_call_id.clone(),
             thinking: msg.reasoning_content.clone(),
-        }
+        })
     }
 
     /// Convert to the standard ChatMessage format
@@ -398,6 +465,121 @@ impl OllamaMessage {
             reasoning_content: self.thinking,
         }
     }
+}
+
+/// OpenAI's finish reason for a `done_reason`.
+fn finish_reason(done_reason: Option<&str>, called_tools: bool) -> &'static str {
+    let reason = if done_reason == Some("length") {
+        "length"
+    } else {
+        "stop"
+    };
+    crate::chat_translate::finish_reason(reason, called_tools)
+}
+
+/// Converts the messages of one stream to OpenAI chunks.
+struct OllamaStreamParser {
+    id: String,
+    model: String,
+    /// No chunk with content or a tool call was made yet.
+    first: bool,
+    /// Ollama sends each tool call whole, in one message or spread over
+    /// several.
+    next_tool_index: u32,
+}
+
+impl OllamaStreamParser {
+    fn new(model: String) -> Self {
+        Self {
+            id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
+            model,
+            first: true,
+            next_tool_index: 0,
+        }
+    }
+
+    fn chunk(&mut self, response: OllamaStreamResponse) -> CompletionChunk {
+        let usage = response.usage();
+        let message = response.message.into_chat_message();
+        let content = message.content.as_text();
+
+        let tool_calls: Vec<_> = message
+            .tool_calls
+            .unwrap_or_default()
+            .into_iter()
+            .map(|call| {
+                let index = self.next_tool_index;
+                self.next_tool_index += 1;
+                super::ToolCallDelta {
+                    index,
+                    id: Some(call.id),
+                    tool_type: Some(call.tool_type),
+                    function: Some(super::FunctionCallDelta {
+                        name: Some(call.function.name),
+                        arguments: Some(call.function.arguments),
+                    }),
+                }
+            })
+            .collect();
+
+        let role = self.first.then(|| "assistant".to_string());
+        if !content.is_empty() || !tool_calls.is_empty() {
+            self.first = false;
+        }
+        CompletionChunk {
+            id: self.id.clone(),
+            object: "chat.completion.chunk".to_string(),
+            created: Utc::now().timestamp(),
+            model: self.model.clone(),
+            choices: vec![ChunkChoice {
+                index: 0,
+                delta: ChunkDelta {
+                    annotations: None,
+                    role,
+                    content: (!content.is_empty()).then_some(content),
+                    tool_calls: (!tool_calls.is_empty()).then_some(tool_calls),
+                    reasoning_content: message.reasoning_content,
+                },
+                finish_reason: response.done.then(|| {
+                    finish_reason(response.done_reason.as_deref(), self.next_tool_index > 0)
+                        .to_string()
+                }),
+            }],
+            extensions: None,
+            usage,
+            provider: None,
+        }
+    }
+}
+
+impl StreamParser for OllamaStreamParser {
+    fn line(&mut self, line: &str) -> Vec<AppResult<CompletionChunk>> {
+        if line.trim().is_empty() {
+            return Vec::new();
+        }
+        // A failure after the start is sent as `{"error": "..."}`.
+        if let Ok(OllamaStreamError { error }) = serde_json::from_str(line) {
+            error!("Ollama streaming error: {} - Model: {}", error, self.model);
+            return vec![Err(AppError::Provider(format!("Ollama error: {error}")))];
+        }
+        match serde_json::from_str(line) {
+            Ok(response) => vec![Ok(self.chunk(response))],
+            Err(e) => {
+                error!(
+                    "Failed to parse Ollama stream chunk of {} bytes: {}",
+                    line.len(),
+                    lr_types::errors::json_error_place(&e)
+                );
+                trace!("Unparsed Ollama stream chunk: {line}");
+                Vec::new()
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct OllamaStreamError {
+    error: String,
 }
 
 // Types for /api/tags endpoint
@@ -601,6 +783,10 @@ impl ModelProvider for OllamaProvider {
         Ok(PricingInfo::free())
     }
 
+    fn enforces_json(&self) -> bool {
+        true
+    }
+
     async fn complete(&self, request: CompletionRequest) -> AppResult<CompletionResponse> {
         let url = format!("{}/api/chat", self.base_url);
         debug!(
@@ -608,35 +794,8 @@ impl ModelProvider for OllamaProvider {
             url, request.model
         );
 
-        let ollama_request = OllamaChatRequest {
-            model: request.model.clone(),
-            messages: request
-                .messages
-                .iter()
-                .map(OllamaMessage::from_chat_message)
-                .collect(),
-            stream: false,
-            options: Some(OllamaOptions {
-                temperature: request.temperature,
-                num_predict: request.max_tokens,
-                top_p: request.top_p,
-                top_k: request.top_k,
-                seed: request.seed,
-                frequency_penalty: request.frequency_penalty,
-                presence_penalty: request.presence_penalty,
-                repeat_penalty: request.repetition_penalty,
-                stop: request.stop.clone(),
-            }),
-            tools: request.tools.clone(),
-            // Map reasoning_effort to Ollama's think parameter:
-            // "none" → disable thinking, any other value → enable, absent → model default
-            think: request
-                .reasoning_effort
-                .as_ref()
-                .map(|effort| !effort.eq_ignore_ascii_case("none")),
-            logprobs: request.logprobs,
-            top_logprobs: request.logprobs.filter(|l| *l).and(request.top_logprobs),
-        };
+        let model = request.model.clone();
+        let ollama_request = OllamaChatRequest::new(request, false)?;
 
         let response = self
             .http_client
@@ -644,25 +803,11 @@ impl ModelProvider for OllamaProvider {
             .json(&ollama_request)
             .send()
             .await
-            .map_err(|e| {
-                error!(
-                    "Ollama request failed - URL: {} - Model: {} - Error: {}",
-                    url, request.model, e
-                );
-                AppError::Provider(format!("Ollama request failed: {}", e))
-            })?;
+            .map_err(|e| crate::http_client::transport_error("Ollama request failed", e))
+            .inspect_err(|e| error!("{} - URL: {} - Model: {}", e, url, model))?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            error!(
-                "Ollama completion failed: {} - Model: {} - Error: {}",
-                status, request.model, error_text
-            );
-            return Err(AppError::Provider(format!(
-                "Ollama API error: {} - {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("Ollama", response).await);
         }
 
         let ollama_response: OllamaChatResponse = response
@@ -698,18 +843,19 @@ impl ModelProvider for OllamaProvider {
         // Convert Ollama message to standard ChatMessage
         let message = ollama_response.message.into_chat_message();
 
-        // Determine finish_reason based on whether tool calls are present
-        let finish_reason = if message.tool_calls.as_ref().is_some_and(|tc| !tc.is_empty()) {
-            Some("tool_calls".to_string())
-        } else {
-            Some("stop".to_string())
-        };
+        let finish_reason = Some(
+            finish_reason(
+                ollama_response.done_reason.as_deref(),
+                message.tool_calls.as_ref().is_some_and(|tc| !tc.is_empty()),
+            )
+            .to_string(),
+        );
 
         Ok(CompletionResponse {
             id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
             object: "chat.completion".to_string(),
             created: Utc::now().timestamp(),
-            model: request.model,
+            model,
             provider: self.name().to_string(),
             choices: vec![CompletionChoice {
                 index: 0,
@@ -742,36 +888,10 @@ impl ModelProvider for OllamaProvider {
             url, request.model
         );
 
-        let ollama_request = OllamaChatRequest {
-            model: request.model.clone(),
-            messages: request
-                .messages
-                .iter()
-                .map(OllamaMessage::from_chat_message)
-                .collect(),
-            stream: true,
-            options: Some(OllamaOptions {
-                temperature: request.temperature,
-                num_predict: request.max_tokens,
-                top_p: request.top_p,
-                top_k: request.top_k,
-                seed: request.seed,
-                frequency_penalty: request.frequency_penalty,
-                presence_penalty: request.presence_penalty,
-                repeat_penalty: request.repetition_penalty,
-                stop: request.stop.clone(),
-            }),
-            tools: request.tools.clone(),
-            think: request
-                .reasoning_effort
-                .as_ref()
-                .map(|effort| !effort.eq_ignore_ascii_case("none")),
-            // Streamed chunks carry no log probabilities.
-            logprobs: None,
-            top_logprobs: None,
-        };
+        let model = request.model.clone();
+        let ollama_request = OllamaChatRequest::new(request, true)?;
 
-        debug!("Ollama streaming request body: {:?}", ollama_request);
+        trace!("Ollama streaming request body: {:?}", ollama_request);
 
         let response = self
             .http_client
@@ -779,163 +899,15 @@ impl ModelProvider for OllamaProvider {
             .json(&ollama_request)
             .send()
             .await
-            .map_err(|e| {
-                error!(
-                    "Ollama streaming request failed - URL: {} - Model: {} - Error: {}",
-                    url, request.model, e
-                );
-                AppError::Provider(format!("Ollama streaming request failed: {}", e))
-            })?;
+            .map_err(|e| crate::http_client::transport_error("Ollama streaming request failed", e))
+            .inspect_err(|e| error!("{} - URL: {} - Model: {}", e, url, model))?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_body = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unable to read error body".to_string());
-            error!(
-                "Ollama streaming request failed: {} - Model: {} - Error: {}",
-                status, request.model, error_body
-            );
-            return Err(AppError::Provider(format!(
-                "Ollama streaming API error: {} - {}",
-                status, error_body
-            )));
+            return Err(crate::http_client::provider_error("Ollama", response).await);
         }
 
-        let model = request.model.clone();
-        let stream = crate::sse_lines::line_batches(response.bytes_stream());
-
-        // Track state across chunks
-        use std::sync::{Arc, Mutex};
-        let is_first_chunk = Arc::new(Mutex::new(true));
-        // Track if any chunk in this stream contained tool calls
-        let seen_tool_calls = Arc::new(Mutex::new(false));
-
-        let converted_stream = stream.flat_map(move |result| {
-            let model = model.clone();
-            let is_first_chunk = is_first_chunk.clone();
-            let seen_tool_calls = seen_tool_calls.clone();
-
-            let chunks: Vec<AppResult<CompletionChunk>> = match result {
-                Ok(lines) => {
-                    let mut chunks = Vec::new();
-
-                    for line in lines {
-                        if line.trim().is_empty() {
-                            continue;
-                        }
-
-                        // Check for Ollama error responses (e.g. {"error":"..."})
-                        if let Ok(error_obj) = serde_json::from_str::<serde_json::Value>(&line) {
-                            if let Some(error_msg) = error_obj.get("error").and_then(|v| v.as_str())
-                            {
-                                error!("Ollama streaming error: {} - Model: {}", error_msg, model);
-                                chunks.push(Err(AppError::Provider(format!(
-                                    "Ollama error: {}",
-                                    error_msg
-                                ))));
-                                continue;
-                            }
-                        }
-
-                        match serde_json::from_str::<OllamaStreamResponse>(&line) {
-                            Ok(ollama_chunk) => {
-                                let usage = ollama_chunk.usage();
-                                let message = ollama_chunk.message.into_chat_message();
-                                let delta_content = message.content.as_text();
-                                let mut first = is_first_chunk.lock().unwrap();
-                                let is_first = *first;
-
-                                let has_tool_calls =
-                                    message.tool_calls.as_ref().is_some_and(|tc| !tc.is_empty());
-
-                                if !delta_content.is_empty() || has_tool_calls {
-                                    *first = false;
-                                }
-
-                                // Track tool calls across chunks
-                                if has_tool_calls {
-                                    *seen_tool_calls.lock().unwrap() = true;
-                                }
-
-                                // Convert tool calls to streaming delta format
-                                let tool_call_deltas = message.tool_calls.map(|tcs| {
-                                    tcs.into_iter()
-                                        .enumerate()
-                                        .map(|(i, tc)| super::ToolCallDelta {
-                                            index: i as u32,
-                                            id: Some(tc.id),
-                                            tool_type: Some(tc.tool_type),
-                                            function: Some(super::FunctionCallDelta {
-                                                name: Some(tc.function.name),
-                                                arguments: Some(tc.function.arguments),
-                                            }),
-                                        })
-                                        .collect()
-                                });
-
-                                let finish_reason = if ollama_chunk.done {
-                                    // Check both current chunk and any previous chunks
-                                    if has_tool_calls || *seen_tool_calls.lock().unwrap() {
-                                        Some("tool_calls".to_string())
-                                    } else {
-                                        Some("stop".to_string())
-                                    }
-                                } else {
-                                    None
-                                };
-
-                                let chunk = CompletionChunk {
-                                    id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
-                                    object: "chat.completion.chunk".to_string(),
-                                    created: Utc::now().timestamp(),
-                                    model: model.clone(),
-                                    choices: vec![ChunkChoice {
-                                        index: 0,
-                                        delta: ChunkDelta {
-                                            annotations: None,
-                                            role: if is_first {
-                                                Some("assistant".to_string())
-                                            } else {
-                                                None
-                                            },
-                                            content: if !delta_content.is_empty() {
-                                                Some(delta_content)
-                                            } else {
-                                                None
-                                            },
-                                            tool_calls: tool_call_deltas,
-                                            reasoning_content: message.reasoning_content,
-                                        },
-                                        finish_reason,
-                                    }],
-                                    extensions: None,
-                                    usage,
-                                    provider: None,
-                                };
-                                chunks.push(Ok(chunk));
-                            }
-                            Err(e) => {
-                                error!(
-                                    "Failed to parse Ollama stream chunk: {} - Line: {}",
-                                    e, line
-                                );
-                            }
-                        }
-                    }
-
-                    chunks
-                }
-                Err(e) => vec![Err(AppError::Provider(
-                    crate::http_client::format_stream_error(&e),
-                ))],
-            };
-
-            futures::stream::iter(chunks)
-        });
-
-        Ok(Box::pin(converted_stream))
+        let lines = crate::sse_lines::line_batches(response.bytes_stream());
+        Ok(Box::pin(parse_lines(lines, OllamaStreamParser::new(model))))
     }
 
     fn supports_pull(&self) -> bool {
@@ -1014,7 +986,7 @@ impl ModelProvider for OllamaProvider {
             super::EmbeddingInput::Single(text) => OllamaEmbedInput::Single(text),
             super::EmbeddingInput::Multiple(texts) => OllamaEmbedInput::Multiple(texts),
             super::EmbeddingInput::Tokens(_) => {
-                return Err(AppError::Provider(
+                return Err(AppError::InvalidParams(
                     "Ollama embeddings do not support pre-tokenized input".to_string(),
                 ));
             }
@@ -1034,15 +1006,10 @@ impl ModelProvider for OllamaProvider {
             .json(&ollama_request)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Ollama embed request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("Ollama embed request failed", e))?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "Ollama embed API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("Ollama", response).await);
         }
 
         let ollama_response: OllamaEmbedResponse = response.json().await.map_err(|e| {
@@ -1103,15 +1070,10 @@ impl ModelProvider for OllamaProvider {
             .json(&body)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Ollama image request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("Ollama image request failed", e))?;
 
-        let status = response.status();
-        if !status.is_success() {
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "Ollama image API error {}: {}",
-                status, error_text
-            )));
+        if !response.status().is_success() {
+            return Err(crate::http_client::provider_error("Ollama", response).await);
         }
 
         let api_response: serde_json::Value = response.json().await.map_err(|e| {
@@ -1137,6 +1099,25 @@ impl ModelProvider for OllamaProvider {
     }
 }
 
+/// A record of a pull. A failed one ends with `{"error": "<reason>"}`.
+fn parse_pull_record(line: &str) -> AppResult<PullProgress> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Record {
+        Failed { error: String },
+        Progress(PullProgress),
+    }
+    match serde_json::from_str(line) {
+        Ok(Record::Progress(progress)) => Ok(progress),
+        Ok(Record::Failed { error }) => {
+            Err(AppError::Provider(format!("Ollama pull failed: {error}")))
+        }
+        Err(e) => Err(AppError::Provider(format!(
+            "Invalid Ollama pull progress: {e}"
+        ))),
+    }
+}
+
 /// Decode pull progress as NDJSON records, independent of network read sizes.
 fn pull_progress_stream<S, B>(
     bytes: S,
@@ -1149,11 +1130,7 @@ where
         crate::sse_lines::lines(bytes).filter_map(|line| async move {
             match line {
                 Ok(line) if line.trim().is_empty() => None,
-                Ok(line) => Some(
-                    serde_json::from_str::<PullProgress>(&line).map_err(|error| {
-                        AppError::Provider(format!("Invalid Ollama pull progress: {error}"))
-                    }),
-                ),
+                Ok(line) => Some(parse_pull_record(&line)),
                 Err(error) => Some(Err(AppError::Provider(
                     crate::http_client::format_stream_error(&error),
                 ))),
@@ -1190,7 +1167,11 @@ mod tests {
                 .collect()
                 .await;
         assert_eq!(progress.len(), 1);
-        assert!(progress[0].is_err());
+        let error = progress[0].as_ref().unwrap_err().to_string();
+        assert!(
+            error.ends_with("Ollama pull failed: pull failed"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1454,5 +1435,79 @@ mod tests {
         // The router's letter mode reads these as option probabilities.
         let dist = crate::systemone::emulation::parse_letter_response(&resp, 2).unwrap();
         assert!(dist[0] > dist[1]);
+    }
+
+    /// Chunks of a stream of these messages, each sent as one line.
+    async fn chunks(messages: &[serde_json::Value]) -> Vec<CompletionChunk> {
+        use crate::openai_compatible::stream_usage::test_support::*;
+
+        let body: String = messages.iter().map(|m| format!("{m}\n")).collect();
+        let server = stream_server("/api/chat", body, "application/x-ndjson").await;
+        let stream = OllamaProvider::with_base_url(server.uri())
+            .stream_complete(stream_request("m"))
+            .await
+            .unwrap();
+        collect(stream).await
+    }
+
+    fn calls(names: &[&str]) -> serde_json::Value {
+        let calls: Vec<_> = names
+            .iter()
+            .map(|name| serde_json::json!({"function": {"name": name, "arguments": {}}}))
+            .collect();
+        serde_json::json!({
+            "message": {"role": "assistant", "content": "", "tool_calls": calls},
+            "done": false,
+        })
+    }
+
+    #[tokio::test]
+    async fn streamed_tool_calls_are_numbered_across_messages() {
+        use crate::openai_compatible::stream_usage::test_support::finish_reasons;
+
+        let done = serde_json::json!({
+            "message": {"role": "assistant", "content": ""}, "done": true, "done_reason": "stop",
+        });
+        for (messages, expected) in [
+            (vec![calls(&["a"]), calls(&["b"])], vec![(0, "a"), (1, "b")]),
+            (
+                vec![calls(&["a", "b"]), calls(&["c"])],
+                vec![(0, "a"), (1, "b"), (2, "c")],
+            ),
+        ] {
+            let messages: Vec<_> = messages.into_iter().chain([done.clone()]).collect();
+            let chunks = chunks(&messages).await;
+            let seen: Vec<_> = chunks
+                .iter()
+                .flat_map(|chunk| chunk.choices[0].delta.tool_calls.iter().flatten())
+                .map(|call| {
+                    let name = call.function.as_ref().unwrap().name.as_deref().unwrap();
+                    (call.index, name)
+                })
+                .collect();
+            assert_eq!(seen, expected);
+            assert_eq!(finish_reasons(&chunks), ["tool_calls"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_cut_at_the_limit_says_so() {
+        use crate::openai_compatible::stream_usage::test_support::*;
+
+        let cut = serde_json::json!({
+            "message": {"role": "assistant", "content": "Hel"},
+            "done": true, "done_reason": "length",
+        });
+        assert_eq!(
+            finish_reasons(&chunks(std::slice::from_ref(&cut)).await),
+            ["length"]
+        );
+
+        let server = stream_server("/api/chat", cut.to_string(), "application/json").await;
+        let answer = OllamaProvider::with_base_url(server.uri())
+            .complete(stream_request("m"))
+            .await
+            .unwrap();
+        assert_eq!(answer.choices[0].finish_reason.as_deref(), Some("length"));
     }
 }

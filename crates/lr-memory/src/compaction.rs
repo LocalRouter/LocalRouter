@@ -6,7 +6,10 @@
 
 use std::path::Path;
 
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+
 use crate::session_manager::short_display_id;
+use crate::transcript::TRANSCRIPT_FILES;
 
 /// Result of a successful LLM compaction call, carrying full response metadata
 /// for monitor event observability.
@@ -131,7 +134,8 @@ or incomplete work, add a `## Open Items` section at the end.";
 
 /// Archive an expired session transcript and optionally summarize it with an LLM.
 ///
-/// 1. Moves the session file from `session_path` to `archive_dir/{file_stem}.md`
+/// 1. Moves the session file from `session_path` to `archive_dir/{file_stem}.md`.
+///    A session that continued after it was archived is added to that file.
 /// 2. If `llm` and `model` are provided, generates an LLM summary and saves it
 ///    as `archive_dir/{file_stem}-summary.md`
 pub async fn compact_session(
@@ -154,32 +158,36 @@ pub async fn compact_session(
     std::fs::create_dir_all(archive_dir)
         .map_err(|e| format!("Failed to create archive dir: {}", e))?;
 
-    // Read content before moving (needed for summarization)
-    let content = if llm.is_some() && model.is_some() {
-        Some(
-            tokio::fs::read_to_string(session_path)
-                .await
-                .map_err(|e| format!("Failed to read session for summarization: {}", e))?,
-        )
-    } else {
-        None
-    };
-
     // Move original to archive (preserving full filename with timestamp)
     let archive_path = archive_dir.join(format!("{}.md", file_stem));
-    tokio::fs::rename(session_path, &archive_path)
-        .await
-        .map_err(|e| format!("Failed to archive session: {}", e))?;
+    let summary_path = archive_dir.join(format!("{}-summary.md", file_stem));
+    if archive_path.exists() {
+        append_to_archive(session_path, &archive_path)
+            .await
+            .map_err(|e| format!("Failed to add to archived session: {}", e))?;
+        // It covers only the part archived before.
+        let _ = tokio::fs::remove_file(&summary_path).await;
+    } else {
+        tokio::fs::rename(session_path, &archive_path)
+            .await
+            .map_err(|e| format!("Failed to archive session: {}", e))?;
+    }
 
     tracing::info!("Session {} archived", display_id);
 
     // Summarize with LLM if available
-    if let (Some(llm), Some(model), Some(content)) = (llm, model, content) {
+    if let (Some(llm), Some(model)) = (llm, model) {
+        let content = match tokio::fs::read_to_string(&archive_path).await {
+            Ok(content) => content,
+            Err(e) => {
+                tracing::warn!("Failed to read session {} to summarize: {}", display_id, e);
+                return Ok(CompactionOutcome::ArchivedOnly);
+            }
+        };
         if content.trim().is_empty() {
             return Ok(CompactionOutcome::ArchivedOnly);
         }
 
-        let summary_path = archive_dir.join(format!("{}-summary.md", file_stem));
         match summarize_and_write(llm, model, &content, &summary_path, &display_id, thinking).await
         {
             SummarizeOutcome::Written(result) => {
@@ -200,6 +208,32 @@ pub async fn compact_session(
     }
 
     Ok(CompactionOutcome::ArchivedOnly)
+}
+
+/// Add a transcript to the end of its archived part, then remove it. If that
+/// fails, the archived part is left as it was.
+async fn append_to_archive(session_path: &Path, archive_path: &Path) -> std::io::Result<()> {
+    let _files = TRANSCRIPT_FILES.lock().await;
+    let content = tokio::fs::read(session_path).await?;
+    let mut archive = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(archive_path)
+        .await?;
+    let archived_len = archive.seek(std::io::SeekFrom::End(0)).await?;
+
+    let moved = async {
+        archive.write_all(&content).await?;
+        // `sync_all` does not report that a write failed.
+        archive.flush().await?;
+        archive.sync_all().await?;
+        tokio::fs::remove_file(session_path).await
+    }
+    .await;
+    if moved.is_err() {
+        // The next attempt adds the whole transcript again.
+        let _ = archive.set_len(archived_len).await;
+    }
+    moved
 }
 
 /// Result of re-compacting a session.

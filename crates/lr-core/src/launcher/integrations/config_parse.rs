@@ -14,6 +14,18 @@ pub(super) fn json(data: &str, path: &Path) -> Result<serde_json::Value, String>
     Ok(value)
 }
 
+/// JSON with comments and trailing commas.
+pub(super) fn jsonc(
+    data: &str,
+    path: &Path,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    match super::jsonc::parse(data) {
+        Ok(serde_json::Value::Object(object)) => Ok(object),
+        Ok(_) => Err(format!("Expected a JSON object in {}", path.display())),
+        Err(error) => Err(format!("Failed to parse {}: {error}", path.display())),
+    }
+}
+
 pub(super) fn yaml(data: &str, path: &Path) -> Result<serde_yaml::Value, String> {
     let value: serde_yaml::Value = serde_yaml::from_str(data)
         .map_err(|error| format!("Failed to parse {}: {error}", path.display()))?;

@@ -757,7 +757,7 @@ impl McpGateway {
             };
             if let Some(message) = message {
                 let mut value = Value::String(message.clone());
-                lr_types::secret_context::prepare(context.as_ref(), &mut value).await?;
+                lr_types::secret_context::prepare(&context, &mut value).await?;
                 *message = value.as_str().unwrap_or_default().into();
             }
         }
@@ -1298,7 +1298,8 @@ impl McpGateway {
                 }
             };
 
-            let result = if is_internal_test {
+            // Installing asks even in Try It Out, where a model may call the tool
+            let result = if is_internal_test && vs.id() != "_marketplace" {
                 VirtualFirewallResult::Handled(FirewallDecisionResult::Proceed)
             } else {
                 let approved = session_read.firewall_session_approvals.contains(tool_name);
@@ -1460,11 +1461,11 @@ impl McpGateway {
             match &mut result {
                 VirtualToolCallResult::Success(response)
                 | VirtualToolCallResult::SuccessWithSideEffects { response, .. } => {
-                    lr_types::secret_context::prepare(context.as_ref(), response).await?
+                    lr_types::secret_context::prepare(&context, response).await?
                 }
                 VirtualToolCallResult::ToolError(message) => {
                     let mut value = Value::String(message.clone());
-                    lr_types::secret_context::prepare(context.as_ref(), &mut value).await?;
+                    lr_types::secret_context::prepare(&context, &mut value).await?;
                     *message = value.as_str().unwrap_or_default().into();
                 }
                 _ => {}

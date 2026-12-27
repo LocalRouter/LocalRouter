@@ -52,6 +52,10 @@
                 android:value="Stays connected to the user's own LocalRouter servers to show their status and to ask the user to approve requests, until the user turns the servers off." />
         </service>
 
+        <service
+            android:name=".AppService"
+            android:exported="false" />
+
         <receiver
             android:name=".StartReceiver"
             android:exported="false">

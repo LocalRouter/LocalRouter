@@ -617,3 +617,155 @@ async fn an_applied_outside_edit_emits_changed_then_reloaded() {
         serde_json::json!({ "applied": true })
     );
 }
+
+/// Every file in `dir` with its content.
+fn files(dir: &Path) -> std::collections::BTreeMap<std::ffi::OsString, Vec<u8>> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (entry.file_name(), std::fs::read(entry.path()).unwrap())
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn opening_never_repairs_a_file_that_is_being_edited() {
+    let (dir, manager, _) = manager().await;
+    manager.update(|c| c.server.port = 4001).unwrap();
+    manager.save().await.unwrap();
+    assert!(backups(dir.path()) > 0, "there is a backup to restore");
+
+    for broken in ["server: [not, a, server", "", "server:\n  port: many\n"] {
+        write_like_an_editor(manager.config_path(), broken.as_bytes());
+        let before = files(dir.path());
+        assert!(ConfigManager::open_path(manager.config_path().clone())
+            .await
+            .is_err());
+        assert_eq!(files(dir.path()), before);
+    }
+}
+
+#[tokio::test]
+async fn an_opened_configuration_can_be_changed_and_saved() {
+    let (_dir, manager, _) = manager().await;
+    let opened = ConfigManager::open_path(manager.config_path().clone())
+        .await
+        .unwrap();
+    opened.update(|c| c.update.check_interval_days = 3).unwrap();
+    // Somebody else's edit in between is kept.
+    edit_port(manager.config_path(), 4300);
+    opened.save().await.unwrap();
+
+    let on_disk = ConfigManager::open_path(manager.config_path().clone())
+        .await
+        .unwrap()
+        .get();
+    assert_eq!(on_disk.update.check_interval_days, 3);
+    assert_eq!(on_disk.server.port, 4300);
+}
+
+#[tokio::test]
+async fn opening_a_missing_file_gives_the_defaults_and_writes_nothing() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("settings.yaml");
+    let opened = ConfigManager::open_path(path.clone()).await.unwrap();
+    assert_eq!(opened.get().server.port, AppConfig::default().server.port);
+    assert!(files(dir.path()).is_empty());
+
+    opened.save().await.unwrap();
+    assert!(path.exists());
+}
+
+#[test]
+fn the_newest_client_list_is_delivered_last() {
+    let mut manager = ConfigManager::new(AppConfig::default(), PathBuf::from("unused"));
+    let (client, _) = manager
+        .create_client_with_strategy("Agent".to_string())
+        .unwrap();
+    let delivered = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let (entered, has_entered) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let first = parking_lot::Mutex::new(Some(released));
+    let lists = delivered.clone();
+    manager.set_client_sync_callback(Arc::new(move |clients: Vec<Client>| {
+        let waits = first.lock().take();
+        if let Some(released) = waits {
+            entered.send(()).unwrap();
+            released.recv().unwrap();
+        }
+        lists.lock().push(clients[0].enabled);
+    }));
+
+    std::thread::scope(|scope| {
+        // Delivers a list in which the client is enabled, slowly.
+        let other = scope.spawn(|| manager.update(|c| c.server.port = 4001).unwrap());
+        has_entered.recv().unwrap();
+        let disable = scope.spawn(|| {
+            manager
+                .update(|c| {
+                    c.clients.iter_mut().for_each(|known| {
+                        known.enabled = known.id != client.id;
+                    })
+                })
+                .unwrap()
+        });
+        while manager.get().clients[0].enabled {
+            std::thread::yield_now();
+        }
+        // Long enough to deliver its list first, if nothing kept it waiting.
+        std::thread::sleep(Duration::from_millis(100));
+        release.send(()).unwrap();
+        other.join().unwrap();
+        disable.join().unwrap();
+    });
+    assert_eq!(*delivered.lock(), [true, false]);
+}
+
+#[tokio::test]
+async fn an_invalid_edit_replaced_by_saves_is_kept() {
+    for seen_by_watcher in [true, false] {
+        let (dir, manager, _) = manager().await;
+        let broken = b"server: [half an edit\n";
+        write_like_an_editor(manager.config_path(), broken);
+        if seen_by_watcher {
+            assert!(manager.reload_from_disk(false).await.is_err());
+        }
+        // More saves than there are backups.
+        for port in 5000..5006 {
+            manager.update(|c| c.server.port = port).unwrap();
+            manager.save().await.unwrap();
+        }
+        let kept: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.to_string_lossy().contains("settings.yaml.unreadable-"))
+            .collect();
+        assert_eq!(kept.len(), 1, "{seen_by_watcher}");
+        assert_eq!(std::fs::read(&kept[0]).unwrap(), broken);
+    }
+}
+
+#[tokio::test]
+async fn a_process_without_the_server_does_not_replace_a_half_finished_edit() {
+    let (dir, server, _) = manager().await;
+    server.update(|c| c.server.port = 4001).unwrap();
+    server.save().await.unwrap();
+    let before = backups(dir.path());
+    let broken = b"server: [half an edit\n";
+    write_like_an_editor(server.config_path(), broken);
+
+    assert!(ConfigManager::open_path(server.config_path().clone())
+        .await
+        .is_err());
+    assert_eq!(std::fs::read(server.config_path()).unwrap(), broken);
+    assert_eq!(backups(dir.path()), before);
+
+    // On a new machine it can save settings before the server has run.
+    let path = dir.path().join("new").join("settings.yaml");
+    let settings = ConfigManager::open_path(path.clone()).await.unwrap();
+    assert!(!path.exists());
+    settings.update(|c| c.server.port = 4002).unwrap();
+    settings.save().await.unwrap();
+    assert_eq!(read_config(&path).await.unwrap().server.port, 4002);
+}

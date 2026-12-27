@@ -199,7 +199,7 @@ pub struct Backend {
     switching: tokio::sync::Mutex<()>,
     started_at: DateTime<Utc>,
     /// Where this machine reaches the gateway of a remote server.
-    gateway: tokio::sync::OnceCell<String>,
+    gateway: tokio::sync::Mutex<Option<relay::GatewayRelay>>,
     /// Waits for the browser to return from a sign-in.
     sign_in: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -624,10 +624,13 @@ impl Backend {
         if !matches!(self.route().await, Route::Remote(_)) {
             return Ok(None);
         }
-        let serve = || relay::serve_gateway(self.route.subscribe());
-        let url = self.gateway.get_or_try_init(serve).await;
-        let url = url.map_err(|e| format!("No free port to reach the gateway through: {e}"))?;
-        Ok(Some(url.clone()))
+        let mut gateway = self.gateway.lock().await;
+        if gateway.is_none() {
+            let relay = relay::GatewayRelay::start(self.route.subscribe()).await;
+            *gateway =
+                Some(relay.map_err(|e| format!("No free port to reach the gateway through: {e}"))?);
+        }
+        Ok(gateway.as_ref().map(relay::GatewayRelay::url))
     }
 
     /// Prepare for the browser's return from the sign-in at `auth_url`,
@@ -647,6 +650,8 @@ impl Backend {
             None => true,
             Some(Ok(waiting)) => {
                 *self.sign_in.lock() = Some(waiting);
+                #[cfg(target_os = "android")]
+                crate::mobile::hold_app(&self.app);
                 true
             }
             Some(Err(e)) => {
@@ -672,8 +677,15 @@ impl Backend {
             crate::mobile::watch_servers(&self.app);
         }
         #[cfg(target_os = "ios")]
-        if let Some(core) = self.builtin_core() {
-            ios::revive_gateway(&core).await;
+        {
+            if let Some(relay) = self.gateway.lock().await.as_mut() {
+                if let Err(e) = relay.revive(self.route.subscribe()).await {
+                    warn!("The way to the server's gateway did not reopen: {e}");
+                }
+            }
+            if let Some(core) = self.builtin_core() {
+                ios::revive_gateway(&core).await;
+            }
         }
     }
 
@@ -694,7 +706,8 @@ impl Backend {
                 return Ok(config.inner().clone());
             }
         }
-        ConfigManager::load().await.map_err(|e| e.to_string())
+        // Another process may own the configuration.
+        ConfigManager::open().await.map_err(|e| e.to_string())
     }
 
     /// When a client last used the gateway that an update of the app
@@ -732,6 +745,12 @@ impl Backend {
             && (cfg!(mobile) || [TRAY_MENU_CHANGED, TRAY_PRESENTATION_CHANGED].contains(&event))
         {
             return;
+        }
+        if event == FIREWALL_APPROVAL_ENDED {
+            match serde_json::from_str::<String>(&payload) {
+                Ok(request_id) => popups::ended(&self.app, &request_id),
+                Err(e) => error!("Unreadable approval: {e}"),
+            }
         }
         match event {
             TRAY_MENU_CHANGED => tray::refresh_menu(&self.app),
@@ -788,6 +807,7 @@ impl Backend {
                         match ended.kind {
                             // Stays, for information, until dismissed.
                             ApprovalKind::Firewall => {
+                                popups::ended(&backend.app, &ended.request_id);
                                 backend.emit(FIREWALL_APPROVAL_ENDED, ended.request_id)
                             }
                             _ => popups::close(&backend.app, &ended),

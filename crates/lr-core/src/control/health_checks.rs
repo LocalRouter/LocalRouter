@@ -212,19 +212,42 @@ pub(super) async fn refresh_all(state: &AppState, reason: Check) {
     }
 }
 
+/// Put a new sign-in to use: make the providers it is for again, since they
+/// take their token (or find that there is one) when they are made, and check
+/// them. Disabled ones too, so they have it when they are enabled.
 pub(super) async fn provider_signed_in(state: &AppState, oauth_id: &str) {
     let provider_type = match oauth_id {
         "openai-codex" => "openai-chatgpt-plus",
         "github-copilot" => "github-copilot",
         _ => return,
     };
-    let names = state
-        .provider_registry
+    let registry = &state.provider_registry;
+    let providers: Vec<_> = registry
         .list_providers()
         .into_iter()
-        .filter(|provider| provider.enabled && provider.provider_type == provider_type)
+        .filter(|provider| provider.provider_type == provider_type)
+        .collect();
+    for provider in &providers {
+        let name = &provider.instance_name;
+        let Some(config) = registry.get_provider_config(name) else {
+            continue;
+        };
+        if let Err(e) = registry
+            .update_provider(name.clone(), provider_type.into(), config)
+            .await
+        {
+            tracing::warn!("Provider '{name}' keeps its earlier sign-in: {e}");
+        }
+    }
+    if !providers.is_empty() {
+        state.emit_event("providers-changed", "");
+        state.emit_event("models-changed", "");
+    }
+    let targets = providers
+        .into_iter()
+        .filter(|provider| provider.enabled)
         .map(|provider| HealthTarget::Provider(provider.instance_name));
-    stream::iter(names)
+    stream::iter(targets)
         .for_each_concurrent(CHECK_CONCURRENCY, |target| async move {
             check(state, target, Check::CredentialsChanged).await;
         })
@@ -251,6 +274,122 @@ pub async fn run(state: AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    fn state_in(directory: &std::path::Path) -> AppState {
+        let config_manager = Arc::new(lr_config::ConfigManager::new(
+            lr_config::AppConfig::default(),
+            directory.join("settings.yaml"),
+        ));
+        let providers = Arc::new(lr_providers::registry::ProviderRegistry::new());
+        let rate_limiter = Arc::new(lr_router::RateLimiterManager::new(None));
+        let metrics = Arc::new(lr_monitoring::metrics::MetricsCollector::new(Arc::new(
+            lr_monitoring::storage::MetricsDatabase::new(directory.join("metrics.db")).unwrap(),
+        )));
+        let router = Arc::new(lr_router::Router::new(
+            config_manager.clone(),
+            providers.clone(),
+            rate_limiter.clone(),
+            metrics.clone(),
+            Arc::new(lr_router::FreeTierManager::new(None)),
+        ));
+        AppState::new(
+            router,
+            rate_limiter,
+            providers,
+            config_manager,
+            Arc::new(lr_clients::ClientManager::new(vec![])),
+            Arc::new(lr_clients::TokenStore::new()),
+            metrics,
+            None,
+        )
+    }
+
+    /// Makes providers the way the GitHub Copilot factory does: with the
+    /// token that is stored at that moment.
+    struct TokenAtCreation {
+        token: Arc<parking_lot::Mutex<String>>,
+        upstream: String,
+    }
+
+    impl lr_providers::factory::ProviderFactory for TokenAtCreation {
+        fn provider_type(&self) -> &str {
+            "github-copilot"
+        }
+        fn display_name(&self) -> &str {
+            "Copilot"
+        }
+        fn category(&self) -> lr_providers::factory::ProviderCategory {
+            lr_providers::factory::ProviderCategory::Subscription
+        }
+        fn description(&self) -> &str {
+            ""
+        }
+        fn setup_parameters(&self) -> Vec<lr_providers::factory::SetupParameter> {
+            vec![]
+        }
+        fn create(
+            &self,
+            name: String,
+            _config: std::collections::HashMap<String, String>,
+        ) -> lr_types::AppResult<Arc<dyn lr_providers::ModelProvider>> {
+            Ok(Arc::new(
+                lr_providers::openai_compatible::OpenAICompatibleProvider::new(
+                    name,
+                    self.upstream.clone(),
+                    Some(self.token.lock().clone()),
+                ),
+            ))
+        }
+        fn validate_config(
+            &self,
+            _config: &std::collections::HashMap<String, String>,
+        ) -> lr_types::AppResult<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_sign_in_reaches_the_running_providers() {
+        use wiremock::{matchers, Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(matchers::method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"object": "list", "data": []})),
+            )
+            .mount(&server)
+            .await;
+        let directory = tempfile::tempdir().unwrap();
+        let state = state_in(directory.path());
+        let token = Arc::new(parking_lot::Mutex::new("revoked".to_string()));
+        let registry = &state.provider_registry;
+        registry.register_factory(Arc::new(TokenAtCreation {
+            token: token.clone(),
+            upstream: server.uri(),
+        }));
+        for name in ["Copilot", "Copilot off"] {
+            registry
+                .create_provider(name.into(), "github-copilot".into(), Default::default())
+                .await
+                .unwrap();
+        }
+        registry.set_provider_enabled("Copilot off", false).unwrap();
+
+        *token.lock() = "renewed".into();
+        provider_signed_in(&state, "github-copilot").await;
+
+        assert_eq!(registry.is_provider_enabled("Copilot off"), Some(false));
+        registry.set_provider_enabled("Copilot off", true).unwrap();
+        for name in ["Copilot", "Copilot off"] {
+            let _ = registry.get_provider(name).unwrap().list_models().await;
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests.len() >= 2);
+        for request in requests {
+            assert_eq!(request.headers["authorization"], "Bearer renewed");
+        }
+    }
 
     #[tokio::test]
     async fn failed_mcp_health_is_rechecked_without_client_traffic() {
@@ -275,36 +414,9 @@ mod tests {
             capability_snapshot: None,
         };
         let directory = tempfile::tempdir().unwrap();
-        let config_manager = Arc::new(lr_config::ConfigManager::new(
-            lr_config::AppConfig::default(),
-            directory.path().join("settings.yaml"),
-        ));
-        let providers = Arc::new(lr_providers::registry::ProviderRegistry::new());
-        let rate_limiter = Arc::new(lr_router::RateLimiterManager::new(None));
-        let metrics = Arc::new(lr_monitoring::metrics::MetricsCollector::new(Arc::new(
-            lr_monitoring::storage::MetricsDatabase::new(directory.path().join("metrics.db"))
-                .unwrap(),
-        )));
-        let router = Arc::new(lr_router::Router::new(
-            config_manager.clone(),
-            providers.clone(),
-            rate_limiter.clone(),
-            metrics.clone(),
-            Arc::new(lr_router::FreeTierManager::new(None)),
-        ));
         let manager = Arc::new(lr_mcp::McpServerManager::new_for_test());
         manager.add_config(config.clone());
-        let state = AppState::new(
-            router,
-            rate_limiter,
-            providers,
-            config_manager,
-            Arc::new(lr_clients::ClientManager::new(vec![])),
-            Arc::new(lr_clients::TokenStore::new()),
-            metrics,
-            None,
-        )
-        .with_mcp(manager.clone());
+        let state = state_in(directory.path()).with_mcp(manager.clone());
         let target = HealthTarget::McpServer(config.id.clone());
 
         Mock::given(matchers::method("GET"))

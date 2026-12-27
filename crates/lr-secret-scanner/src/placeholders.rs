@@ -430,6 +430,7 @@ impl TextStream {
                     continue;
                 }
                 let closes_quote = matches!(ch, '\'' | '"' | '`')
+                    && self.pending.len() > 1
                     && self.pending.starts_with(ch)
                     && self.pending.as_bytes()[..self.pending.len() - 1]
                         .iter()
@@ -447,6 +448,13 @@ impl TextStream {
                     && crate::encoding::complete_quoted(&self.pending)
                 {
                     ready.push_str(&restore(&std::mem::take(&mut self.pending))?);
+                    self.quote = false;
+                    self.encoded_quote = false;
+                    self.marker_name = false;
+                } else if closes_quote && !crate::encoding::has_marker_name(&self.pending) {
+                    // Closed, but not decodable (`"\d+"`, `"C:\Users"`): it
+                    // holds no reference, so there is nothing to wait for.
+                    ready.push_str(&std::mem::take(&mut self.pending));
                     self.quote = false;
                     self.encoded_quote = false;
                     self.marker_name = false;
@@ -825,8 +833,13 @@ impl Vault {
     }
     /// Read policy status without touching activity timestamps or removing capabilities.
     pub fn mask_exempt_references(&self) -> AppResult<HashSet<String>> {
-        let _lock = STORE_LOCK.lock().map_err(|_| storage_error())?;
-        Ok(self.exemption_ids(&self.load()?))
+        let entries = {
+            let _lock = STORE_LOCK.lock().map_err(|_| storage_error())?;
+            self.load()?
+        };
+        // Outside the lock: a decision may need a slow key derivation per
+        // value, and every masked request of every client waits for the lock.
+        Ok(self.exemption_ids(&entries))
     }
 
     pub fn set_operation_observer(&self, observer: Arc<OperationObserver>) {
@@ -1465,7 +1478,7 @@ impl Vault {
             .into_iter()
             .map(|(reference_id, (original, last_used_at, revoked))| {
                 let chars: Vec<_> = original.chars().collect();
-                let masked_value = if chars.len() <= 16 {
+                let masked_value = if chars.len() <= crate::regex_engine::FULLY_MASKED_CHARS {
                     "********".into()
                 } else {
                     format!(
@@ -1661,8 +1674,8 @@ impl Vault {
         }
         Ok(())
     }
-    fn check_original(&self, secret: &str) -> AppResult<()> {
-        let index = self.index()?;
+    /// `index` as it is now, under the store lock.
+    fn check_original(&self, index: &Value, secret: &str) -> AppResult<()> {
         let snapshot = self
             .generation
             .lock()
@@ -1835,7 +1848,7 @@ impl Vault {
             let id = match entries.iter().find(|(_, s)| s.as_str() == original) {
                 Some((id, _)) => id.clone(),
                 None => {
-                    self.check_original(original)?;
+                    self.check_original(&self.index()?, original)?;
                     Self::insert(entries, original)?
                 }
             };
@@ -1951,9 +1964,10 @@ impl Vault {
         }
         let _lock = STORE_LOCK.lock().map_err(|_| storage_error())?;
         // Others may have changed them meanwhile.
-        let mut entries = self.load()?;
+        let index = self.index()?;
+        let mut entries = self.load_with(&index)?;
         for (id, original) in added {
-            self.check_original(&original)?;
+            self.check_original(&index, &original)?;
             entries.insert(id, original);
         }
         self.save(&entries)
@@ -1965,9 +1979,8 @@ impl Vault {
 
         let detector = self.detector.lock().map_err(|_| storage_error())?.clone();
         if let Some(detector) = detector {
-            for secret in detector(value)? {
-                self.register(&secret)?;
-            }
+            let secrets = detector(value)?;
+            self.register_all(&secrets.iter().map(|s| s.as_str()).collect::<Vec<_>>())?;
         }
         let mut known = self.masking(opaque_values(value))?;
         let mut redacted = BTreeMap::new();
@@ -2130,18 +2143,32 @@ impl Vault {
     }
 }
 impl Vault {
-    fn register_inner(&self, secret: &str) -> AppResult<()> {
-        if secret.is_empty() {
+    /// Add what is not stored yet and save once. An error stands for the
+    /// values that could not be added; the others are saved.
+    fn register_inner(&self, secrets: &[&str]) -> AppResult<()> {
+        if secrets.iter().all(|secret| secret.is_empty()) {
             return Ok(());
         }
         let _lock = STORE_LOCK.lock().map_err(|_| storage_error())?;
-        let mut entries = self.load()?;
-        if !entries.values().any(|s| s.as_str() == secret) {
-            self.check_original(secret)?;
-            Self::insert(&mut entries, secret)?;
+        let index = self.index()?;
+        let mut entries = self.load_with(&index)?;
+        let known = entries.len();
+        let mut outcome = Ok(());
+        for secret in secrets {
+            if secret.is_empty() || entries.values().any(|s| s.as_str() == *secret) {
+                continue;
+            }
+            match self.check_original(&index, secret) {
+                Ok(()) => {
+                    Self::insert(&mut entries, secret)?;
+                }
+                Err(error) => outcome = Err(error),
+            }
+        }
+        if entries.len() > known {
             self.save(&entries)?;
         }
-        Ok(())
+        outcome
     }
 }
 impl Drop for Vault {
@@ -2273,19 +2300,20 @@ impl SecretContext for Vault {
         Ok(())
     }
     fn register(&self, secret: &str) -> AppResult<()> {
-        if self.register_inner(secret).is_err() {
+        self.register_all(&[secret])
+    }
+    fn register_all(&self, secrets: &[&str]) -> AppResult<()> {
+        if self.register_inner(secrets).is_err() {
             self.protection_diagnostic("A detected original could not be mapped; content will proceed without that replacement");
         }
         self.report_persistence_events();
         Ok(())
     }
-    fn prepare<'a>(
+    fn detect<'a>(
         &'a self,
         value: &'a mut Value,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AppResult<()>> + Send + 'a>> {
         Box::pin(async move {
-            // Mask known originals first; only newly introduced secrets need a decision.
-            self.protect(value)?;
             let detector = self
                 .async_detector
                 .lock()
@@ -2300,7 +2328,6 @@ impl SecretContext for Vault {
                     ),
                 }
             }
-            self.protect(value)?;
             Ok(())
         })
     }
@@ -3032,7 +3059,7 @@ mod robustness_tests {
     #[test]
     fn adversarial_parser_and_stream_corpus() {
         let alphabet = [
-            '<', '>', '/', '\'', '"', ' ', '=', 'I', 'd', 'a', '1', 'é', '🦀', '\n',
+            '<', '>', '/', '\'', '"', '`', '\\', ' ', '=', 'I', 'd', 'a', '1', 'é', '🦀', '\n',
         ];
         let mut state = 0x973ba229u64;
         for _ in 0..2000 {
@@ -3055,6 +3082,39 @@ mod robustness_tests {
                 .push("", true, |s| restore_text(s, false, |_| Ok(None)))
                 .unwrap();
             assert_eq!(actual, expected);
+        }
+    }
+    #[test]
+    fn quoted_text_with_ordinary_backslashes_is_released_at_its_closing_quote() {
+        let restore =
+            |text: &str| restore_text(text, false, |_| Ok(Some("the-original".to_string())));
+        for text in [
+            r#"re.compile("\d+\.\w") and more"#,
+            r"use `\d+` here",
+            r"split('\s') now",
+            r#"open("C:\Users\me") then"#,
+        ] {
+            let mut stream = TextStream::default();
+            let mut output = String::new();
+            for ch in text.chars() {
+                output += &stream.push(&ch.to_string(), false, restore).unwrap();
+            }
+            assert_eq!(output, text);
+            assert_eq!(stream.buffered_bytes(), 0);
+        }
+        // A reference after or inside such a string is still restored.
+        let tag = marker("00112233445566778899aabbccddeeff");
+        for text in [
+            format!(r#"("\d") {tag} end"#),
+            format!(r#"("\d {tag}") end"#),
+        ] {
+            let mut stream = TextStream::default();
+            let mut output = String::new();
+            for ch in text.chars() {
+                output += &stream.push(&ch.to_string(), false, restore).unwrap();
+            }
+            output += &stream.push("", true, restore).unwrap();
+            assert_eq!(output, text.replace(&tag, "the-original"));
         }
     }
     #[test]
@@ -4090,6 +4150,35 @@ mod load_tests {
             .unwrap()
             .is_empty());
         assert_eq!(Vault::list_client(storage, "other").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn other_requests_go_on_while_decisions_are_looked_up_for_the_list() {
+        let storage: Arc<dyn KeychainStorage> = Arc::new(MockKeychain::new());
+        let vault = Vault::for_client(storage.clone(), "client");
+        vault.register("original-one").unwrap();
+        let (asked, was_asked) = std::sync::mpsc::channel();
+        let (answer, answered) = std::sync::mpsc::channel::<()>();
+        let answered = Mutex::new(answered);
+        vault.set_mask_exemptions(Arc::new(move |values: &[&str]| {
+            asked.send(()).unwrap();
+            let _ = answered.lock().unwrap().recv();
+            vec![true; values.len()]
+        }));
+        let list = std::thread::spawn(move || vault.mask_exempt_references().unwrap().len());
+        was_asked.recv().unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let other = Vault::for_client(storage, "other");
+            other.register("original-two").unwrap();
+            let mut body = serde_json::json!({"content":"original-two"});
+            other.protect(&mut body).unwrap();
+            done.send(()).unwrap();
+        });
+        let went_on = finished.recv_timeout(std::time::Duration::from_secs(30));
+        answer.send(()).unwrap();
+        assert_eq!(list.join().unwrap(), 1);
+        assert!(went_on.is_ok(), "the store was locked during the decision");
     }
 
     /// What `Finder` replaces: looking for one original after the other.

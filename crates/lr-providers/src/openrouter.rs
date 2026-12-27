@@ -56,7 +56,7 @@ impl OpenRouterProvider {
         .ok()
         .map(std::sync::Arc::new);
         Self {
-            client: crate::http_client::default_client(),
+            client: crate::http_client::client_for(&base_url),
             api_key,
             app_name: Some("LocalRouter".to_string()),
             app_url: Some("https://github.com/localrouter/localrouter".to_string()),
@@ -134,7 +134,7 @@ impl OpenRouterProvider {
         server_tools: bool,
     ) -> AppResult<reqwest_middleware::RequestBuilder> {
         let client = if server_tools {
-            crate::http_client::native_client()?
+            crate::http_client::native_client_for(&self.base_url)?
         } else {
             self.client.clone()
         };
@@ -387,7 +387,9 @@ impl ModelProvider for OpenRouterProvider {
             .json(&body)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Failed to send completion request: {}", e)))?;
+            .map_err(|e| {
+                crate::http_client::transport_error("Failed to send completion request", e)
+            })?;
 
         if !response.status().is_success() {
             return Err(crate::http_client::response_error(response).await);
@@ -481,10 +483,10 @@ impl ModelProvider for OpenRouterProvider {
             .send()
             .await
             .map_err(|e| {
-                AppError::Provider(format!(
-                    "Failed to send streaming completion request: {}",
-                    e
-                ))
+                crate::http_client::transport_error(
+                    "Failed to send streaming completion request",
+                    e,
+                )
             })?;
 
         if !response.status().is_success() {
@@ -519,7 +521,7 @@ impl ModelProvider for OpenRouterProvider {
                                 continue;
                             }
 
-                            match serde_json::from_str::<OpenRouterChunk>(json_str) {
+                            match crate::http_client::stream_payload::<OpenRouterChunk>(json_str) {
                                 Ok(chunk) => {
                                     let mut attribution =
                                         serde_json::from_str::<serde_json::Value>(json_str)
@@ -559,12 +561,7 @@ impl ModelProvider for OpenRouterProvider {
                                         provider: None,
                                     }));
                                 }
-                                Err(e) => {
-                                    parsed_chunks.push(Err(AppError::Provider(format!(
-                                        "Failed to parse chunk: {}",
-                                        e
-                                    ))));
-                                }
+                                Err(e) => parsed_chunks.push(Err(e)),
                             }
                         }
                     }
@@ -589,11 +586,7 @@ impl ModelProvider for OpenRouterProvider {
         let input = match request.input {
             super::EmbeddingInput::Single(text) => serde_json::json!(text),
             super::EmbeddingInput::Multiple(texts) => serde_json::json!(texts),
-            super::EmbeddingInput::Tokens(_) => {
-                return Err(AppError::Provider(
-                    "OpenRouter embeddings do not support pre-tokenized input".to_string(),
-                ));
-            }
+            super::EmbeddingInput::Tokens(tokens) => serde_json::json!(tokens),
         };
 
         let mut embed_request = serde_json::json!({
@@ -601,12 +594,8 @@ impl ModelProvider for OpenRouterProvider {
             "input": input,
         });
 
-        if let Some(fmt) = request.encoding_format {
-            let format_str = match fmt {
-                super::EncodingFormat::Float => "float",
-                super::EncodingFormat::Base64 => "base64",
-            };
-            embed_request["encoding_format"] = serde_json::json!(format_str);
+        if let Some(format) = request.encoding_format {
+            embed_request["encoding_format"] = serde_json::json!(format);
         }
 
         if let Some(dims) = request.dimensions {
@@ -621,7 +610,7 @@ impl ModelProvider for OpenRouterProvider {
             .json(&embed_request)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("Request failed", e))?;
 
         let status = response.status();
         if !status.is_success() {

@@ -521,6 +521,49 @@ mod model_permissions {
         );
     }
 
+    /// A model's entry applies however the client spells the model.
+    #[test]
+    fn test_model_entry_applies_to_every_spelling() {
+        for state in [PermissionState::Off, PermissionState::Ask] {
+            let perms = ModelPermissions {
+                global: PermissionState::Off,
+                providers: [("ollama".to_string(), PermissionState::Allow)].into(),
+                models: [
+                    ("ollama__llama3.1:8b".to_string(), state.clone()),
+                    ("ollama__llama3.2:latest".to_string(), state.clone()),
+                    ("ollama__Phi4".to_string(), state.clone()),
+                ]
+                .into(),
+            };
+            for model in ["llama3.1:8b", "LLAMA3.1:8b", "llama3.2", "Llama3.2:Latest"] {
+                assert_eq!(perms.resolve_model("ollama", model), state, "{model}");
+            }
+            assert_eq!(perms.resolve_model("ollama", "phi4:latest"), state);
+            for other in ["llama3.1", "llama3.1:70b", "phi4:mini"] {
+                let resolved = perms.resolve_model("ollama", other);
+                assert_eq!(resolved, PermissionState::Allow, "{other}");
+            }
+        }
+    }
+
+    /// Two entries that differ only in case each apply to their own
+    /// spelling, and the stricter one to any other.
+    #[test]
+    fn test_model_entries_that_differ_in_case() {
+        let perms = ModelPermissions {
+            global: PermissionState::Allow,
+            models: [
+                ("p__Model".to_string(), PermissionState::Allow),
+                ("p__model".to_string(), PermissionState::Off),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        assert_eq!(perms.resolve_model("p", "Model"), PermissionState::Allow);
+        assert_eq!(perms.resolve_model("p", "model"), PermissionState::Off);
+        assert_eq!(perms.resolve_model("p", "MODEL"), PermissionState::Off);
+    }
+
     #[test]
     fn test_provider_override_inherits_to_models() {
         let mut providers = HashMap::new();

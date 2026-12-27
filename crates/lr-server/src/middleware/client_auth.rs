@@ -249,7 +249,7 @@ pub async fn client_auth_middleware(mut req: Request, next: Next) -> Response {
         return mcp_unauthorized_response("Client credential is expired or disabled");
     }
 
-    if let Err(error) = crate::privacy::check_ingress(&state, &client_id, req.uri().path()) {
+    if let Err(error) = crate::privacy::check_mcp_ingress(&state, &client_id) {
         return axum::response::IntoResponse::into_response(error);
     }
 

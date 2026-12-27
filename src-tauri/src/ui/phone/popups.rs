@@ -80,6 +80,9 @@ pub fn close(app: &AppHandle, closed: &ApprovalClosed) {
     tell(app, APPROVAL_CLOSED, closed.clone());
 }
 
+/// The page keeps it, for information, until dismissed.
+pub fn ended(_app: &AppHandle, _request_id: &str) {}
+
 /// The page loads again when the server changes, which removes them there.
 pub fn close_all(_app: &AppHandle, _of: Origin) {
     SHOWN.lock().clear();
