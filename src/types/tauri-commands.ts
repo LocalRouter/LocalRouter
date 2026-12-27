@@ -4642,10 +4642,16 @@ export type InstallSource =
 /** Rust: src-tauri/src/ui/commands.rs - InstallSourceInfo struct */
 export interface InstallSourceInfo {
   source: InstallSource
-  /** Human-readable name of the owning package manager, e.g. "Homebrew". */
+  /** Human-readable name of how it was installed, e.g. "Homebrew". */
   label: string
-  /** False when a package manager owns updates for this install. */
+  /** False when the updater must not replace this install. */
   self_updatable: boolean
+  /** Whether the app looks for new versions, if only to tell the user. */
+  checks_for_updates: boolean
+  /** Whether an update installs without a question of the system. */
+  installs_unattended: boolean
+  /** Where to get a new version if no package manager has it. */
+  download_url: string | null
   /** Command the user should run to upgrade, when one is known. */
   upgrade_command: string | null
 }
