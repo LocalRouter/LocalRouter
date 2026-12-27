@@ -5,13 +5,17 @@
 
 use async_trait::async_trait;
 use chrono::Utc;
-use futures::stream::{Stream, StreamExt};
+use futures::stream::Stream;
 use reqwest_middleware::ClientWithMiddleware;
 use serde::{Deserialize, Serialize};
 use std::pin::Pin;
 use std::time::Instant;
 use tracing::{debug, info};
 
+use crate::chat_translate::{
+    is_system, parse_lines, pieces, system_text, text_only, with_instruction, ImageSource,
+    JsonOutput, Piece, StreamParser,
+};
 use crate::openai_compatible::stream_usage;
 use lr_api_keys::{keychain_trait::KeychainStorage, CachedKeychain};
 use lr_types::{AppError, AppResult};
@@ -122,84 +126,170 @@ impl AnthropicProvider {
             .is_some()
     }
 
-    /// Convert OpenAI format messages to Anthropic format
-    /// Resolve the extended-thinking budget for a request, if any.
-    ///
-    /// Sources, in priority order:
-    /// 1. `extensions.anthropic_thinking.thinking_budget` — set by the
-    ///    `extended_thinking` feature adapter or passed directly by clients
-    /// 2. `reasoning_effort` (OpenAI-style), translated to a token budget
-    ///
-    /// Budgets are clamped to Anthropic's minimum of 1024 tokens.
-    fn thinking_budget(request: &CompletionRequest) -> Option<u32> {
-        if let Some(budget) = request
+    /// The thinking budget the `extended_thinking` feature adapter or a client
+    /// set in `extensions.anthropic_thinking.thinking_budget`.
+    fn requested_budget(request: &CompletionRequest) -> Option<u32> {
+        request
             .extensions
             .as_ref()
             .and_then(|ext| ext.get("anthropic_thinking"))
             .and_then(|cfg| cfg.get("thinking_budget"))
             .and_then(|v| v.as_u64())
-        {
-            return Some((budget as u32).max(1024));
-        }
+            .map(|budget| u32::try_from(budget).unwrap_or(u32::MAX))
+    }
 
+    /// Thinking for models with a fixed budget: the requested budget, at
+    /// Anthropic's minimum of 1024 tokens or more, else one that fits
+    /// `reasoning_effort`.
+    fn thinking_budget(request: &CompletionRequest) -> Option<u32> {
+        if let Some(budget) = Self::requested_budget(request) {
+            return Some(budget.max(1024));
+        }
         match request.reasoning_effort.as_deref() {
             Some("minimal") => Some(1024),
             Some("low") => Some(2048),
             Some("medium") => Some(8192),
             Some("high") => Some(16384),
+            // The largest two leave room for an answer within the 32,000
+            // output tokens every one of these models has.
+            Some("xhigh") => Some(24_576),
+            Some("max") => Some(27_904),
             _ => None,
         }
     }
 
-    /// Compute the thinking config plus the `max_tokens`/`temperature`
-    /// adjustments the Messages API requires when thinking is enabled:
-    /// `max_tokens` must exceed `budget_tokens`, and `temperature` must be
-    /// omitted (Anthropic only accepts 1 with thinking).
-    fn thinking_params(
-        request: &CompletionRequest,
-    ) -> (Option<AnthropicThinkingConfig>, u32, Option<f32>) {
-        let thinking =
-            Self::thinking_budget(request).map(|budget_tokens| AnthropicThinkingConfig {
-                config_type: "enabled".to_string(),
-                budget_tokens,
+    /// The `output_config.effort` for models that decide how much to think.
+    fn effort(request: &CompletionRequest) -> Option<&'static str> {
+        if let Some(budget) = Self::requested_budget(request) {
+            return Some(match budget {
+                0..=2048 => "low",
+                2049..=8192 => "medium",
+                8193..=16_384 => "high",
+                16_385..=32_768 => "xhigh",
+                _ => "max",
             });
-
-        let mut max_tokens = request.max_tokens.unwrap_or(4096);
-        let mut temperature = request.temperature;
-        if let Some(t) = &thinking {
-            if max_tokens <= t.budget_tokens {
-                max_tokens = t.budget_tokens.saturating_add(4096);
-            }
-            temperature = None;
         }
-
-        (thinking, max_tokens, temperature)
+        match request.reasoning_effort.as_deref()? {
+            "none" | "minimal" | "low" => Some("low"),
+            "medium" => Some("medium"),
+            "high" => Some("high"),
+            "xhigh" => Some("xhigh"),
+            "max" => Some("max"),
+            _ => None,
+        }
     }
 
-    /// Anthropic's newer Claude models use provider-controlled sampling.
-    fn supports_sampling(model: &str) -> bool {
-        let Some(model) = model.strip_prefix("claude-") else {
-            return true;
+    /// Compute the thinking config, the effort, and the
+    /// `max_tokens`/`temperature` adjustments they require.
+    ///
+    /// With a fixed budget, `max_tokens` must exceed it and `temperature`
+    /// must be omitted (Anthropic only accepts 1 with thinking).
+    ///
+    /// `forced_tool`: the request requires a tool call, which Anthropic
+    /// refuses together with an explicit thinking config.
+    fn thinking_params(request: &CompletionRequest, forced_tool: bool) -> ThinkingParams {
+        let mut params = ThinkingParams {
+            thinking: None,
+            effort: None,
+            max_tokens: request.max_tokens.unwrap_or(4096),
+            temperature: request.temperature,
         };
-        let mut parts = model.split(['-', '.']);
-        match parts.next() {
-            Some("fable" | "mythos") => false,
-            Some("opus" | "sonnet" | "haiku") => {
-                let major = parts.next().and_then(|part| part.parse::<u8>().ok());
-                // A date suffix on a major-only model is not a minor version.
-                let minor = parts.next().and_then(|part| part.parse::<u8>().ok());
-                major.is_none_or(|major| (major, minor.unwrap_or(0)) < (4, 7))
+        if Self::decides_thinking(&request.model) {
+            params.effort = Self::effort(request);
+            let thinks = params.effort.is_some()
+                && (Self::requested_budget(request).is_some()
+                    || request.reasoning_effort.as_deref() != Some("none"));
+            if thinks && !forced_tool {
+                params.thinking = Some(AnthropicThinkingConfig {
+                    config_type: "adaptive",
+                    budget_tokens: None,
+                    display: Some("summarized"),
+                });
             }
-            _ => true,
+            // Thinking counts towards the limit, and most of these models
+            // think without being asked to.
+            params.max_tokens = request.max_tokens.unwrap_or(32_000);
+            params.temperature = None;
+            return params;
         }
+
+        let budget = Self::thinking_budget(request).filter(|_| {
+            // These models want the thinking of a turn back with its tool
+            // results, and a chat request has no place for it.
+            let in_tool_loop = request
+                .messages
+                .iter()
+                .rfind(|message| !is_system(message))
+                .is_some_and(|last| last.role == "tool" || last.tool_call_id.is_some());
+            Self::has_thinking(&request.model) && !forced_tool && !in_tool_loop
+        });
+        if let Some(budget) = budget {
+            params.thinking = Some(AnthropicThinkingConfig {
+                config_type: "enabled",
+                budget_tokens: Some(budget),
+                display: None,
+            });
+            if params.max_tokens <= budget {
+                params.max_tokens = budget.saturating_add(4096);
+            }
+            params.temperature = None;
+        }
+        params
+    }
+
+    /// Family and version of a Claude model, e.g. `("opus", (4, 7))`. `None`
+    /// for other names, including those of Claude 3.x (`claude-3-5-sonnet`).
+    fn family_and_version(model: &str) -> Option<(&str, (u8, u8))> {
+        let mut parts = model.strip_prefix("claude-")?.split(['-', '.']);
+        let family = parts.next()?;
+        if !matches!(family, "fable" | "mythos" | "opus" | "sonnet" | "haiku") {
+            return None;
+        }
+        // A name without a version is that of the newest model.
+        let major = parts.next().and_then(|part| part.parse::<u8>().ok());
+        let Some(major) = major else {
+            return Some((family, (u8::MAX, 0)));
+        };
+        // A date suffix on a major-only model is not a minor version.
+        let minor = parts.next().and_then(|part| part.parse::<u8>().ok());
+        Some((family, (major, minor.unwrap_or(0))))
+    }
+
+    /// Whether the model decides itself how much to think. Such models take
+    /// an effort in place of a thinking budget, and no sampling parameters.
+    fn decides_thinking(model: &str) -> bool {
+        Self::family_and_version(model).is_some_and(|(family, version)| {
+            matches!(family, "fable" | "mythos") || version >= (4, 7)
+        })
+    }
+
+    /// Whether a model with a fixed budget can think at all.
+    fn has_thinking(model: &str) -> bool {
+        !model.starts_with("claude-3-") || model.starts_with("claude-3-7")
+    }
+
+    /// Whether `tool_choice` may require a tool call.
+    fn takes_forced_tool(model: &str) -> bool {
+        !Self::family_and_version(model).is_some_and(|(family, version)| match family {
+            "fable" | "mythos" => version >= (5, 1),
+            "opus" | "sonnet" => version >= (5, 5),
+            _ => false,
+        })
+    }
+
+    /// Whether the model can be held to a JSON Schema.
+    fn takes_output_schema(model: &str) -> bool {
+        Self::family_and_version(model).is_some_and(|(family, version)| {
+            matches!(family, "fable" | "mythos") || version >= (4, 5)
+        })
     }
 
     fn completion_request(request: CompletionRequest, stream: bool) -> AppResult<AnthropicRequest> {
-        let (system, messages) = Self::convert_messages(&request.messages)?;
+        let (mut system, messages) = Self::convert_messages(&request.messages)?;
 
         // Convert tools and tool_choice from OpenAI format to Anthropic format.
         // Anthropic has no native "none" mode — strip tools entirely to prevent tool use.
-        let (tools, tool_choice) = if request
+        let (tools, mut tool_choice) = if request
             .tool_choice
             .as_ref()
             .is_some_and(|tc| tc.is_none_mode())
@@ -212,7 +302,7 @@ impl AnthropicProvider {
                     .map(|t| AnthropicTool {
                         name: t.function.name.clone(),
                         description: t.function.description.clone(),
-                        input_schema: t.function.parameters.clone(),
+                        input_schema: input_schema(&t.function.parameters),
                     })
                     .collect()
             });
@@ -236,17 +326,53 @@ impl AnthropicProvider {
             (tools, tool_choice)
         };
 
-        let (thinking, max_tokens, temperature) = Self::thinking_params(&request);
-        let (temperature, top_p) = if Self::supports_sampling(&request.model) {
-            // Older Claude models accept only one of temperature and top_p.
-            // With extended thinking, only top_p in [0.95, 1] is supported.
-            let top_p = request.top_p.filter(|p| {
-                temperature.is_none() && (thinking.is_none() || (0.95..=1.0).contains(p))
+        let mut forced_tool = tool_choice
+            .as_ref()
+            .is_some_and(|choice| choice.choice_type != "auto");
+        if forced_tool && !Self::takes_forced_tool(&request.model) {
+            // The newest models refuse the setting, so it is said in words.
+            let instruction = match tool_choice.and_then(|choice| choice.name) {
+                Some(name) => format!("Answer by calling the tool `{name}`."),
+                None => "Answer by calling one of the tools.".to_string(),
+            };
+            system = Some(with_instruction(system, &instruction));
+            tool_choice = Some(AnthropicToolChoice {
+                choice_type: "auto".to_string(),
+                name: None,
             });
-            (temperature, top_p)
-        } else {
-            (None, None)
-        };
+            forced_tool = false;
+        }
+
+        let mut format = None;
+        if let Some(output) = JsonOutput::of(request.response_format.as_ref()) {
+            let schema = match output {
+                JsonOutput::Schema(schema) if Self::takes_output_schema(&request.model) => {
+                    crate::anthropic_schema::output_schema(schema)
+                }
+                _ => None,
+            };
+            if schema.as_ref().is_none_or(|schema| schema.relaxed) {
+                system = Some(with_instruction(system, &output.instruction()));
+            }
+            format = schema.map(|schema| AnthropicOutputFormat {
+                format_type: "json_schema",
+                schema: schema.schema,
+            });
+        }
+
+        let ThinkingParams {
+            thinking,
+            effort,
+            max_tokens,
+            temperature,
+        } = Self::thinking_params(&request, forced_tool);
+        // Older Claude models accept only one of temperature and top_p.
+        // With extended thinking, only top_p in [0.95, 1] is supported.
+        let top_p = request.top_p.filter(|p| {
+            !Self::decides_thinking(&request.model)
+                && temperature.is_none()
+                && (thinking.is_none() || (0.95..=1.0).contains(p))
+        });
         Ok(AnthropicRequest {
             model: request.model,
             messages,
@@ -259,113 +385,77 @@ impl AnthropicProvider {
             tools,
             tool_choice,
             thinking,
+            output_config: (effort.is_some() || format.is_some())
+                .then_some(AnthropicOutputConfig { effort, format }),
         })
     }
 
+    /// Convert OpenAI format messages to Anthropic format: the system text,
+    /// which is a field of its own, and the conversation.
     fn convert_messages(
         messages: &[ChatMessage],
     ) -> AppResult<(Option<String>, Vec<AnthropicMessage>)> {
-        let mut system_prompt = None;
         let mut anthropic_messages = Vec::new();
 
         for msg in messages {
-            match msg.role.as_str() {
-                "system" => {
-                    // Anthropic uses a separate system parameter
-                    if system_prompt.is_some() {
-                        return Err(AppError::Provider(
-                            "Multiple system messages not supported".to_string(),
+            if is_system(msg) {
+                continue;
+            }
+            let (role, content) = match msg.role.as_str() {
+                "user" | "tool" => match &msg.tool_call_id {
+                    Some(tool_call_id) => (
+                        "user",
+                        AnthropicMessageContent::Blocks(vec![AnthropicContentBlock::ToolResult {
+                            tool_use_id: tool_call_id.clone(),
+                            content: AnthropicMessageContent::of(&msg.content)?,
+                        }]),
+                    ),
+                    None if msg.role == "tool" => {
+                        return Err(AppError::InvalidParams(
+                            "Tool message missing tool_call_id".to_string(),
                         ));
                     }
-                    system_prompt = Some(msg.content.as_text());
-                }
-                "user" => {
-                    // User messages can include tool results
-                    if let Some(tool_call_id) = &msg.tool_call_id {
-                        // This is a tool result message
-                        let content = AnthropicMessageContent::Blocks(vec![
-                            AnthropicContentBlock::ToolResult {
-                                tool_use_id: tool_call_id.clone(),
-                                content: msg.content.as_text(),
-                            },
-                        ]);
-                        anthropic_messages.push(AnthropicMessage {
-                            role: "user".to_string(),
-                            content,
-                        });
-                    } else {
-                        // Regular user message
-                        anthropic_messages.push(AnthropicMessage {
-                            role: msg.role.clone(),
-                            content: AnthropicMessageContent::Text(msg.content.as_text()),
-                        });
-                    }
-                }
+                    None => ("user", AnthropicMessageContent::of(&msg.content)?),
+                },
                 "assistant" => {
-                    // Assistant messages can include tool calls
-                    if let Some(tool_calls) = &msg.tool_calls {
-                        // Convert tool calls to Anthropic tool_use blocks
+                    let text = text_only(msg, "Anthropic")?;
+                    let tool_calls = msg.tool_calls.as_deref().unwrap_or_default();
+                    let content = if tool_calls.is_empty() {
+                        AnthropicMessageContent::Text(text)
+                    } else {
                         let mut blocks = Vec::new();
-
-                        // Add text content if present and non-empty
-                        let text_content = msg.content.as_text();
-                        if !text_content.is_empty() {
-                            blocks.push(AnthropicContentBlock::Text { text: text_content });
+                        if !text.is_empty() {
+                            blocks.push(AnthropicContentBlock::Text { text });
                         }
-
-                        // Add tool use blocks
                         for tool_call in tool_calls {
                             let input: serde_json::Value =
                                 serde_json::from_str(&tool_call.function.arguments)
-                                    .unwrap_or(serde_json::json!({}));
+                                    .ok()
+                                    .filter(serde_json::Value::is_object)
+                                    .unwrap_or_else(|| serde_json::json!({}));
                             blocks.push(AnthropicContentBlock::ToolUse {
                                 id: tool_call.id.clone(),
                                 name: tool_call.function.name.clone(),
                                 input,
                             });
                         }
-
-                        anthropic_messages.push(AnthropicMessage {
-                            role: msg.role.clone(),
-                            content: AnthropicMessageContent::Blocks(blocks),
-                        });
-                    } else {
-                        // Regular assistant message
-                        anthropic_messages.push(AnthropicMessage {
-                            role: msg.role.clone(),
-                            content: AnthropicMessageContent::Text(msg.content.as_text()),
-                        });
-                    }
+                        AnthropicMessageContent::Blocks(blocks)
+                    };
+                    ("assistant", content)
                 }
-                "tool" => {
-                    // Tool role messages are converted to user messages with tool_result blocks
-                    if let Some(tool_call_id) = &msg.tool_call_id {
-                        let content = AnthropicMessageContent::Blocks(vec![
-                            AnthropicContentBlock::ToolResult {
-                                tool_use_id: tool_call_id.clone(),
-                                content: msg.content.as_text(),
-                            },
-                        ]);
-                        anthropic_messages.push(AnthropicMessage {
-                            role: "user".to_string(),
-                            content,
-                        });
-                    } else {
-                        return Err(AppError::Provider(
-                            "Tool message missing tool_call_id".to_string(),
-                        ));
-                    }
-                }
-                _ => {
-                    return Err(AppError::Provider(format!(
-                        "Unsupported message role: {}",
-                        msg.role
+                role => {
+                    return Err(AppError::InvalidParams(format!(
+                        "Unsupported message role: {role}"
                     )));
                 }
-            }
+            };
+            anthropic_messages.push(AnthropicMessage {
+                role: role.to_string(),
+                content,
+            });
         }
 
-        Ok((system_prompt, anthropic_messages))
+        Ok((system_text(messages, "Anthropic")?, anthropic_messages))
     }
 
     /// Get model information by ID
@@ -727,7 +817,8 @@ impl ModelProvider for AnthropicProvider {
                     reasoning_content.push_str(thinking);
                 }
                 // Encrypted; nothing user-visible to surface.
-                AnthropicResponseContent::RedactedThinking { .. } => {}
+                AnthropicResponseContent::RedactedThinking { .. }
+                | AnthropicResponseContent::Other => {}
             }
         }
 
@@ -737,18 +828,13 @@ impl ModelProvider for AnthropicProvider {
             Some(tool_calls)
         };
 
-        // Determine finish reason - map Anthropic stop_reason to OpenAI format
-        let finish_reason = if tool_calls_opt.is_some() {
-            Some("tool_calls".to_string())
-        } else {
-            Some(match anthropic_response.stop_reason.as_deref() {
-                Some("end_turn") => "stop".to_string(),
-                Some("max_tokens") => "length".to_string(),
-                Some("stop_sequence") => "stop".to_string(),
-                Some(other) => other.to_string(),
-                None => "stop".to_string(),
-            })
-        };
+        let finish_reason = Some(
+            openai_finish_reason(
+                anthropic_response.stop_reason.as_deref(),
+                tool_calls_opt.is_some(),
+            )?
+            .to_string(),
+        );
 
         Ok(CompletionResponse {
             id: anthropic_response.id,
@@ -805,273 +891,9 @@ impl ModelProvider for AnthropicProvider {
             return Err(crate::http_client::provider_error("Anthropic", response).await);
         }
 
-        let model = anthropic_request.model;
-        let stream = crate::sse_lines::line_batches(response.bytes_stream());
-
-        // Shared state for streaming
-        use std::sync::{Arc, Mutex};
-        let msg_id = Arc::new(Mutex::new(String::new()));
-        let tool_call_idx = Arc::new(Mutex::new(0u32));
-        // Map from Anthropic content block index to OpenAI tool call index
-        let block_to_tc: Arc<Mutex<std::collections::HashMap<u32, u32>>> =
-            Arc::new(Mutex::new(std::collections::HashMap::new()));
-        let usage_totals = Arc::new(Mutex::new(AnthropicStreamUsage::default()));
-
-        let converted_stream = stream.flat_map(move |result| {
-            let model = model.clone();
-            let msg_id = msg_id.clone();
-            let tool_call_idx = tool_call_idx.clone();
-            let block_to_tc = block_to_tc.clone();
-            let usage_totals = usage_totals.clone();
-
-            let chunks: Vec<AppResult<CompletionChunk>> = match result {
-                Ok(lines) => {
-                    let mut chunks = Vec::new();
-
-                    for line in lines {
-                        if line.trim().is_empty() {
-                            continue;
-                        }
-
-                        // Skip SSE event: lines
-                        if line.starts_with("event:") {
-                            continue;
-                        }
-
-                        if let Some(data) = line.strip_prefix("data: ") {
-                            if data == "[DONE]" {
-                                continue;
-                            }
-
-                            match serde_json::from_str::<AnthropicStreamEvent>(data) {
-                                Ok(event) => match event.event_type.as_str() {
-                                    "message_start" => {
-                                        if let Some(msg) = &event.message {
-                                            if let Some(id) = &msg.id {
-                                                *msg_id.lock().unwrap() = id.clone();
-                                            }
-                                            if let Some(usage) = &msg.usage {
-                                                usage_totals.lock().unwrap().merge(usage);
-                                            }
-                                        }
-                                    }
-                                    "content_block_start" => {
-                                        if let Some(block) = &event.content_block {
-                                            if block.block_type == "tool_use" {
-                                                let tc_idx = {
-                                                    let mut idx = tool_call_idx.lock().unwrap();
-                                                    let current = *idx;
-                                                    *idx += 1;
-                                                    current
-                                                };
-                                                if let Some(block_idx) = event.index {
-                                                    block_to_tc
-                                                        .lock()
-                                                        .unwrap()
-                                                        .insert(block_idx, tc_idx);
-                                                }
-                                                chunks.push(Ok(CompletionChunk {
-                                                    id: msg_id.lock().unwrap().clone(),
-                                                    object: "chat.completion.chunk".to_string(),
-                                                    created: Utc::now().timestamp(),
-                                                    model: model.clone(),
-                                                    choices: vec![ChunkChoice {
-                                                        index: 0,
-                                                        delta: ChunkDelta {
-                                                            annotations: None,
-                                                            role: None,
-                                                            content: None,
-                                                            tool_calls: Some(vec![ToolCallDelta {
-                                                                index: tc_idx,
-                                                                id: block.id.clone(),
-                                                                tool_type: Some(
-                                                                    "function".to_string(),
-                                                                ),
-                                                                function: Some(FunctionCallDelta {
-                                                                    name: block.name.clone(),
-                                                                    arguments: Some(String::new()),
-                                                                }),
-                                                            }]),
-                                                            reasoning_content: None,
-                                                        },
-                                                        finish_reason: None,
-                                                    }],
-                                                    extensions: None,
-                                                    usage: None,
-                                                    provider: None,
-                                                }));
-                                            }
-                                        }
-                                    }
-                                    "content_block_delta" => {
-                                        if let Some(delta) = &event.delta {
-                                            if let Some(text) = &delta.text {
-                                                chunks.push(Ok(CompletionChunk {
-                                                    id: msg_id.lock().unwrap().clone(),
-                                                    object: "chat.completion.chunk".to_string(),
-                                                    created: Utc::now().timestamp(),
-                                                    model: model.clone(),
-                                                    choices: vec![ChunkChoice {
-                                                        index: 0,
-                                                        delta: ChunkDelta {
-                                                            annotations: None,
-                                                            role: None,
-                                                            content: Some(text.clone()),
-                                                            tool_calls: None,
-                                                            reasoning_content: None,
-                                                        },
-                                                        finish_reason: None,
-                                                    }],
-                                                    extensions: None,
-                                                    usage: None,
-                                                    provider: None,
-                                                }));
-                                            } else if let Some(thinking) = &delta.thinking {
-                                                chunks.push(Ok(CompletionChunk {
-                                                    id: msg_id.lock().unwrap().clone(),
-                                                    object: "chat.completion.chunk".to_string(),
-                                                    created: Utc::now().timestamp(),
-                                                    model: model.clone(),
-                                                    choices: vec![ChunkChoice {
-                                                        index: 0,
-                                                        delta: ChunkDelta {
-                                                            annotations: None,
-                                                            role: None,
-                                                            content: None,
-                                                            tool_calls: None,
-                                                            reasoning_content: Some(
-                                                                thinking.clone(),
-                                                            ),
-                                                        },
-                                                        finish_reason: None,
-                                                    }],
-                                                    extensions: None,
-                                                    usage: None,
-                                                    provider: None,
-                                                }));
-                                            } else if let Some(partial_json) = &delta.partial_json {
-                                                let tc_idx = event
-                                                    .index
-                                                    .and_then(|bi| {
-                                                        block_to_tc
-                                                            .lock()
-                                                            .unwrap()
-                                                            .get(&bi)
-                                                            .copied()
-                                                    })
-                                                    .unwrap_or(0);
-                                                chunks.push(Ok(CompletionChunk {
-                                                    id: msg_id.lock().unwrap().clone(),
-                                                    object: "chat.completion.chunk".to_string(),
-                                                    created: Utc::now().timestamp(),
-                                                    model: model.clone(),
-                                                    choices: vec![ChunkChoice {
-                                                        index: 0,
-                                                        delta: ChunkDelta {
-                                                            annotations: None,
-                                                            role: None,
-                                                            content: None,
-                                                            tool_calls: Some(vec![ToolCallDelta {
-                                                                index: tc_idx,
-                                                                id: None,
-                                                                tool_type: None,
-                                                                function: Some(FunctionCallDelta {
-                                                                    name: None,
-                                                                    arguments: Some(
-                                                                        partial_json.clone(),
-                                                                    ),
-                                                                }),
-                                                            }]),
-                                                            reasoning_content: None,
-                                                        },
-                                                        finish_reason: None,
-                                                    }],
-                                                    extensions: None,
-                                                    usage: None,
-                                                    provider: None,
-                                                }));
-                                            }
-                                        }
-                                    }
-                                    "message_delta" => {
-                                        let usage = event.usage.as_ref().and_then(|u| {
-                                            let mut total = usage_totals.lock().unwrap();
-                                            total.merge(u);
-                                            total.to_token_usage()
-                                        });
-                                        let stop_reason = event
-                                            .delta
-                                            .as_ref()
-                                            .and_then(|d| d.stop_reason.as_ref());
-                                        if stop_reason.is_none() {
-                                            if let Some(usage) = usage.clone() {
-                                                chunks.push(Ok(CompletionChunk {
-                                                    id: msg_id.lock().unwrap().clone(),
-                                                    object: "chat.completion.chunk".to_string(),
-                                                    created: Utc::now().timestamp(),
-                                                    model: model.clone(),
-                                                    choices: vec![],
-                                                    extensions: None,
-                                                    usage: Some(usage),
-                                                    provider: None,
-                                                }));
-                                            }
-                                        }
-                                        if let Some(delta) = &event.delta {
-                                            if let Some(stop_reason) = &delta.stop_reason {
-                                                let finish_reason = match stop_reason.as_str() {
-                                                    "tool_use" => "tool_calls".to_string(),
-                                                    "end_turn" => "stop".to_string(),
-                                                    "max_tokens" => "length".to_string(),
-                                                    other => other.to_string(),
-                                                };
-                                                chunks.push(Ok(CompletionChunk {
-                                                    id: msg_id.lock().unwrap().clone(),
-                                                    object: "chat.completion.chunk".to_string(),
-                                                    created: Utc::now().timestamp(),
-                                                    model: model.clone(),
-                                                    choices: vec![ChunkChoice {
-                                                        index: 0,
-                                                        delta: ChunkDelta {
-                                                            annotations: None,
-                                                            role: None,
-                                                            content: None,
-                                                            tool_calls: None,
-                                                            reasoning_content: None,
-                                                        },
-                                                        finish_reason: Some(finish_reason),
-                                                    }],
-                                                    extensions: None,
-                                                    usage: usage.clone(),
-                                                    provider: None,
-                                                }));
-                                            }
-                                        }
-                                    }
-                                    _ => {}
-                                },
-                                Err(e) => {
-                                    tracing::error!(
-                                        "Failed to parse Anthropic stream event: {} - Line: {}",
-                                        e,
-                                        data
-                                    );
-                                }
-                            }
-                        }
-                    }
-
-                    chunks
-                }
-                Err(e) => vec![Err(AppError::Provider(
-                    crate::http_client::format_stream_error(&e),
-                ))],
-            };
-
-            futures::stream::iter(chunks)
-        });
-
-        Ok(stream_usage::usage_once_at_end(converted_stream))
+        let parser = AnthropicStreamParser::new(anthropic_request.model);
+        let lines = crate::sse_lines::line_batches(response.bytes_stream());
+        Ok(stream_usage::usage_once_at_end(parse_lines(lines, parser)))
     }
 
     fn supports_feature(&self, feature: &str) -> bool {
@@ -1107,7 +929,7 @@ impl ModelProvider for AnthropicProvider {
             match f.name.as_str() {
                 "Extended Thinking" => {
                     f.support = super::SupportLevel::Partial;
-                    f.notes = Some("Only Claude 4.5 Sonnet/Opus support extended thinking with configurable budget (1K\u{2013}100K tokens); other Claude models do not".into());
+                    f.notes = Some("Claude 3.7 to 4.6 take a thinking budget (1K\u{2013}100K tokens); newer models decide themselves and get the nearest effort level".into());
                 }
                 "Function Calling" => {
                     f.support = super::SupportLevel::Supported;
@@ -1123,11 +945,11 @@ impl ModelProvider for AnthropicProvider {
                     );
                 }
                 "Structured Outputs" => {
-                    f.notes = Some("Claude supports JSON schema enforcement via tool use".into());
+                    f.notes = Some("Claude 4.5 and newer are held to the JSON schema; older models are instructed to follow it".into());
                 }
                 "Reasoning Effort" => {
                     f.support = super::SupportLevel::Translated;
-                    f.notes = Some("Mapped to Anthropic's extended thinking budget_tokens; requires Claude 4.5 models".into());
+                    f.notes = Some("Sent as Anthropic's effort to Claude 4.7 and newer, and as a thinking budget to older models that can think".into());
                 }
                 _ => {}
             }
@@ -1181,14 +1003,45 @@ struct AnthropicRequest {
     /// Extended thinking configuration
     #[serde(skip_serializing_if = "Option::is_none")]
     thinking: Option<AnthropicThinkingConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_config: Option<AnthropicOutputConfig>,
 }
 
-/// Extended thinking configuration for the Anthropic Messages API
+/// What [`AnthropicProvider::thinking_params`] derives from a request.
+struct ThinkingParams {
+    thinking: Option<AnthropicThinkingConfig>,
+    effort: Option<&'static str>,
+    max_tokens: u32,
+    temperature: Option<f32>,
+}
+
+/// Extended thinking configuration for the Anthropic Messages API: `enabled`
+/// with a budget, or `adaptive`, where the model decides.
 #[derive(Debug, Serialize)]
 struct AnthropicThinkingConfig {
     #[serde(rename = "type")]
-    config_type: String,
-    budget_tokens: u32,
+    config_type: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    budget_tokens: Option<u32>,
+    /// Models that decide themselves send empty thinking unless asked for a
+    /// summary.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display: Option<&'static str>,
+}
+
+#[derive(Debug, Serialize)]
+struct AnthropicOutputConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effort: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format: Option<AnthropicOutputFormat>,
+}
+
+#[derive(Debug, Serialize)]
+struct AnthropicOutputFormat {
+    #[serde(rename = "type")]
+    format_type: &'static str,
+    schema: serde_json::Value,
 }
 
 /// Anthropic message with content blocks
@@ -1206,12 +1059,51 @@ enum AnthropicMessageContent {
     Blocks(Vec<AnthropicContentBlock>),
 }
 
+impl AnthropicMessageContent {
+    /// Text and images in order; text alone stays a string.
+    fn of(content: &super::ChatMessageContent) -> AppResult<Self> {
+        if !content.has_images() {
+            return Ok(Self::Text(content.as_text()));
+        }
+        Ok(Self::Blocks(
+            pieces(content)?
+                .into_iter()
+                .map(|piece| match piece {
+                    Piece::Text(text) => AnthropicContentBlock::Text { text: text.into() },
+                    Piece::Image(image) => AnthropicContentBlock::Image {
+                        source: match image {
+                            ImageSource::Inline { media_type, data } => {
+                                AnthropicImageSource::Base64 {
+                                    media_type,
+                                    data: data.into(),
+                                }
+                            }
+                            ImageSource::Remote(url) => {
+                                AnthropicImageSource::Url { url: url.into() }
+                            }
+                        },
+                    },
+                })
+                .collect(),
+        ))
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum AnthropicImageSource {
+    Base64 { media_type: String, data: String },
+    Url { url: String },
+}
+
 /// Anthropic content block
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type")]
 enum AnthropicContentBlock {
     #[serde(rename = "text")]
     Text { text: String },
+    #[serde(rename = "image")]
+    Image { source: AnthropicImageSource },
     #[serde(rename = "tool_use")]
     ToolUse {
         id: String,
@@ -1221,7 +1113,7 @@ enum AnthropicContentBlock {
     #[serde(rename = "tool_result")]
     ToolResult {
         tool_use_id: String,
-        content: String,
+        content: AnthropicMessageContent,
     },
 }
 
@@ -1253,6 +1145,8 @@ enum AnthropicResponseContent {
     /// is encrypted and only meaningful when passed back to the API.
     #[serde(rename = "redacted_thinking")]
     RedactedThinking {},
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1292,6 +1186,43 @@ struct AnthropicStreamEvent {
     /// `message_delta` usage: cumulative counts for the message so far.
     #[serde(default)]
     usage: Option<AnthropicStreamUsage>,
+    /// Set on `error` events, which end the stream.
+    #[serde(default)]
+    error: Option<AnthropicStreamError>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AnthropicStreamError {
+    #[serde(rename = "type", default)]
+    error_type: String,
+    #[serde(default)]
+    message: String,
+}
+
+impl AnthropicStreamError {
+    /// The error Anthropic answers with the matching status when it happens
+    /// before the stream starts.
+    fn into_app_error(self) -> AppError {
+        let message = format!(
+            "Anthropic stream error ({}): {}",
+            self.error_type, self.message
+        );
+        let unavailable = |status, message| AppError::ProviderUnavailable {
+            status,
+            message,
+            retry_after_secs: None,
+        };
+        match self.error_type.as_str() {
+            "overloaded_error" => unavailable(529, message),
+            "api_error" => unavailable(500, message),
+            "timeout_error" => unavailable(504, message),
+            "rate_limit_error" => AppError::RateLimitExceeded,
+            _ => AppError::ProviderStatus {
+                status: 400,
+                message,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1352,6 +1283,199 @@ impl AnthropicStreamUsage {
             self.cache_creation_input_tokens,
             self.cache_read_input_tokens,
         ))
+    }
+}
+
+/// A tool's parameters as Anthropic takes them: always the schema of an
+/// object, also for a tool without parameters.
+fn input_schema(parameters: &serde_json::Value) -> serde_json::Value {
+    let mut schema = match parameters {
+        serde_json::Value::Object(schema) => schema.clone(),
+        _ => serde_json::Map::new(),
+    };
+    schema
+        .entry("type")
+        .or_insert_with(|| serde_json::json!("object"));
+    serde_json::Value::Object(schema)
+}
+
+/// Map a `stop_reason` to OpenAI's `finish_reason`. An answer that did not
+/// come to match its schema is an error: Anthropic says to discard it.
+fn openai_finish_reason(stop_reason: Option<&str>, called_tools: bool) -> AppResult<&'static str> {
+    let reason = match stop_reason {
+        Some("max_tokens" | "model_context_window_exceeded") => "length",
+        Some("refusal") => "content_filter",
+        Some("schema_enforcement_failed") => {
+            return Err(AppError::ProviderUnavailable {
+                status: 502,
+                message: "Anthropic could not produce an answer that matches the JSON schema"
+                    .to_string(),
+                retry_after_secs: None,
+            });
+        }
+        _ => "stop",
+    };
+    Ok(crate::chat_translate::finish_reason(reason, called_tools))
+}
+
+/// Converts the events of one Messages API stream to OpenAI chunks.
+struct AnthropicStreamParser {
+    model: String,
+    message_id: String,
+    /// OpenAI tool call index by Anthropic content block index.
+    tool_calls: std::collections::HashMap<u32, u32>,
+    usage: AnthropicStreamUsage,
+    /// The message has its stop reason, so nothing is missing.
+    complete: bool,
+}
+
+impl AnthropicStreamParser {
+    fn new(model: String) -> Self {
+        Self {
+            model,
+            message_id: String::new(),
+            tool_calls: std::collections::HashMap::new(),
+            usage: AnthropicStreamUsage::default(),
+            complete: false,
+        }
+    }
+
+    fn chunk(&self, delta: ChunkDelta, finish_reason: Option<&str>) -> CompletionChunk {
+        CompletionChunk {
+            id: self.message_id.clone(),
+            object: "chat.completion.chunk".to_string(),
+            created: Utc::now().timestamp(),
+            model: self.model.clone(),
+            choices: vec![ChunkChoice {
+                index: 0,
+                delta,
+                finish_reason: finish_reason.map(str::to_string),
+            }],
+            extensions: None,
+            usage: None,
+            provider: None,
+        }
+    }
+
+    fn event(&mut self, event: AnthropicStreamEvent) -> AppResult<Option<CompletionChunk>> {
+        let mut delta = ChunkDelta {
+            annotations: None,
+            role: None,
+            content: None,
+            tool_calls: None,
+            reasoning_content: None,
+        };
+        match event.event_type.as_str() {
+            "message_start" => {
+                if let Some(message) = event.message {
+                    self.message_id = message.id.unwrap_or_default();
+                    if let Some(usage) = &message.usage {
+                        self.usage.merge(usage);
+                    }
+                }
+                Ok(None)
+            }
+            "content_block_start" => {
+                let Some(block) = event
+                    .content_block
+                    .filter(|block| block.block_type == "tool_use")
+                else {
+                    return Ok(None);
+                };
+                let index = self.tool_calls.len() as u32;
+                self.tool_calls.insert(event.index.unwrap_or(index), index);
+                delta.tool_calls = Some(vec![ToolCallDelta {
+                    index,
+                    id: block.id,
+                    tool_type: Some("function".to_string()),
+                    function: Some(FunctionCallDelta {
+                        name: block.name,
+                        arguments: Some(String::new()),
+                    }),
+                }]);
+                Ok(Some(self.chunk(delta, None)))
+            }
+            "content_block_delta" => {
+                let Some(update) = event.delta else {
+                    return Ok(None);
+                };
+                if let Some(text) = update.text {
+                    delta.content = Some(text);
+                } else if let Some(thinking) = update.thinking {
+                    delta.reasoning_content = Some(thinking);
+                } else if let Some(arguments) = update.partial_json {
+                    // Blocks that are not tool calls of the client, such as
+                    // Anthropic's own server tools, stream input too.
+                    let Some(&index) = event.index.and_then(|i| self.tool_calls.get(&i)) else {
+                        return Ok(None);
+                    };
+                    delta.tool_calls = Some(vec![ToolCallDelta {
+                        index,
+                        id: None,
+                        tool_type: None,
+                        function: Some(FunctionCallDelta {
+                            name: None,
+                            arguments: Some(arguments),
+                        }),
+                    }]);
+                } else {
+                    return Ok(None);
+                }
+                Ok(Some(self.chunk(delta, None)))
+            }
+            "message_delta" => {
+                let usage = event.usage.as_ref().and_then(|usage| {
+                    self.usage.merge(usage);
+                    self.usage.to_token_usage()
+                });
+                let Some(stop_reason) = event.delta.and_then(|delta| delta.stop_reason) else {
+                    return Ok(usage.map(|usage| CompletionChunk {
+                        choices: Vec::new(),
+                        usage: Some(usage),
+                        ..self.chunk(delta, None)
+                    }));
+                };
+                self.complete = true;
+                let finish = openai_finish_reason(Some(&stop_reason), !self.tool_calls.is_empty())?;
+                Ok(Some(CompletionChunk {
+                    usage,
+                    ..self.chunk(delta, Some(finish))
+                }))
+            }
+            "message_stop" => {
+                self.complete = true;
+                Ok(None)
+            }
+            "error" => Err(event.error.unwrap_or_default().into_app_error()),
+            _ => Ok(None),
+        }
+    }
+}
+
+impl StreamParser for AnthropicStreamParser {
+    fn line(&mut self, line: &str) -> Vec<AppResult<CompletionChunk>> {
+        // `event:` lines repeat the type in the data.
+        let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+            return Vec::new();
+        };
+        if data == "[DONE]" {
+            return Vec::new();
+        }
+        match serde_json::from_str(data) {
+            Ok(event) => self.event(event).transpose().into_iter().collect(),
+            Err(e) => {
+                tracing::error!("Failed to parse Anthropic stream event: {e} - Line: {data}");
+                Vec::new()
+            }
+        }
+    }
+
+    fn end(&mut self) -> Option<AppError> {
+        (!self.complete).then(|| AppError::ProviderUnavailable {
+            status: 502,
+            message: "Anthropic's stream ended before the message was complete".to_string(),
+            retry_after_secs: None,
+        })
     }
 }
 
@@ -1622,7 +1746,8 @@ mod tests {
                         content,
                     } => {
                         assert_eq!(tool_use_id, "toolu_123");
-                        assert_eq!(content, r#"{"temperature":72,"conditions":"sunny"}"#);
+                        assert!(matches!(content, AnthropicMessageContent::Text(text)
+                            if text == r#"{"temperature":72,"conditions":"sunny"}"#));
                     }
                     _ => panic!("Expected ToolResult block"),
                 }
@@ -1789,68 +1914,400 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_thinking_params_disabled_by_default() {
-        let request = blank_request();
-        let (thinking, max_tokens, temperature) = AnthropicProvider::thinking_params(&request);
-        assert!(thinking.is_none());
-        assert_eq!(max_tokens, 4096);
-        assert_eq!(temperature, None);
+    /// The wire body for `request`.
+    fn body(request: CompletionRequest) -> serde_json::Value {
+        serde_json::to_value(AnthropicProvider::completion_request(request, false).unwrap())
+            .unwrap()
     }
 
-    #[test]
-    fn test_thinking_params_from_extensions() {
-        let mut request = blank_request();
-        request.temperature = Some(0.7);
-        request.max_tokens = Some(2000);
-        let mut ext = std::collections::HashMap::new();
-        ext.insert(
+    fn request_for(model: &str) -> CompletionRequest {
+        CompletionRequest {
+            model: model.to_string(),
+            messages: vec![message("user", "hi".into())],
+            ..blank_request()
+        }
+    }
+
+    fn message(role: &str, content: serde_json::Value) -> ChatMessage {
+        serde_json::from_value(serde_json::json!({"role": role, "content": content})).unwrap()
+    }
+
+    fn with_budget(mut request: CompletionRequest, budget: u64) -> CompletionRequest {
+        request.extensions = Some(std::collections::HashMap::from([(
             "anthropic_thinking".to_string(),
-            serde_json::json!({ "thinking_budget": 10000 }),
-        );
-        request.extensions = Some(ext);
+            serde_json::json!({ "thinking_budget": budget }),
+        )]));
+        request
+    }
 
-        let (thinking, max_tokens, temperature) = AnthropicProvider::thinking_params(&request);
-
-        let thinking = thinking.expect("thinking enabled");
-        assert_eq!(thinking.config_type, "enabled");
-        assert_eq!(thinking.budget_tokens, 10000);
-        // max_tokens must exceed the budget
-        assert!(max_tokens > 10000);
-        // temperature must be dropped when thinking is enabled
-        assert_eq!(temperature, None);
+    fn with_tool(mut request: CompletionRequest, choice: serde_json::Value) -> CompletionRequest {
+        request.tools = Some(vec![serde_json::from_value(serde_json::json!({
+            "type": "function",
+            "function": {"name": "lookup", "parameters": {}},
+        }))
+        .unwrap()]);
+        request.tool_choice = Some(serde_json::from_value(choice).unwrap());
+        request
     }
 
     #[test]
-    fn test_thinking_params_from_reasoning_effort() {
-        for (effort, expected_budget) in [
-            ("minimal", 1024),
-            ("low", 2048),
-            ("medium", 8192),
-            ("high", 16384),
-        ] {
-            let mut request = blank_request();
-            request.reasoning_effort = Some(effort.to_string());
+    fn thinking_is_off_without_a_setting() {
+        let body = body(request_for("claude-sonnet-4-5"));
+        assert!(body.get("thinking").is_none());
+        assert!(body.get("output_config").is_none());
+        assert_eq!(body["max_tokens"], 4096);
+    }
 
-            let (thinking, max_tokens, _) = AnthropicProvider::thinking_params(&request);
-            let thinking = thinking.unwrap_or_else(|| panic!("{effort} enables thinking"));
-            assert_eq!(thinking.budget_tokens, expected_budget);
-            assert!(max_tokens > expected_budget);
+    #[test]
+    fn older_models_get_a_thinking_budget() {
+        for (effort, budget) in [
+            ("none", None),
+            ("minimal", Some(1024)),
+            ("low", Some(2048)),
+            ("medium", Some(8192)),
+            ("high", Some(16_384)),
+            ("xhigh", Some(24_576)),
+            ("max", Some(27_904)),
+            ("unknown", None),
+        ] {
+            for model in [
+                "claude-opus-4-5",
+                "claude-sonnet-4-20250514",
+                "claude-sonnet-4-6",
+            ] {
+                let mut request = request_for(model);
+                request.reasoning_effort = Some(effort.to_string());
+                request.temperature = Some(0.5);
+                let body = body(request);
+                assert!(body.get("output_config").is_none(), "{model} {effort}");
+                let Some(budget) = budget else {
+                    assert!(body.get("thinking").is_none(), "{model} {effort}");
+                    assert_eq!(body["temperature"], 0.5);
+                    continue;
+                };
+                assert_eq!(
+                    body["thinking"],
+                    serde_json::json!({"type": "enabled", "budget_tokens": budget}),
+                );
+                // The limit must exceed the budget, and temperature is not
+                // allowed with thinking.
+                assert!(body["max_tokens"].as_u64().unwrap() > budget);
+                assert!(body.get("temperature").is_none());
+            }
         }
     }
 
     #[test]
-    fn test_thinking_params_clamps_minimum_budget() {
-        let mut request = blank_request();
-        let mut ext = std::collections::HashMap::new();
-        ext.insert(
-            "anthropic_thinking".to_string(),
-            serde_json::json!({ "thinking_budget": 10 }),
-        );
-        request.extensions = Some(ext);
+    fn models_that_decide_their_thinking_get_an_effort() {
+        for (effort, sent, thinks) in [
+            ("none", Some("low"), false),
+            ("minimal", Some("low"), true),
+            ("low", Some("low"), true),
+            ("medium", Some("medium"), true),
+            ("high", Some("high"), true),
+            ("xhigh", Some("xhigh"), true),
+            ("max", Some("max"), true),
+            ("unknown", None, false),
+        ] {
+            for model in ["claude-opus-4-7", "claude-sonnet-5", "claude-haiku-5-5"] {
+                let mut request = request_for(model);
+                request.reasoning_effort = Some(effort.to_string());
+                let body = body(request);
+                assert_eq!(
+                    body.pointer("/output_config/effort")
+                        .and_then(|v| v.as_str()),
+                    sent,
+                    "{model} {effort}"
+                );
+                assert_eq!(
+                    body.get("thinking"),
+                    thinks
+                        .then(|| serde_json::json!({"type": "adaptive", "display": "summarized"}))
+                        .as_ref(),
+                    "{model} {effort}"
+                );
+                assert_eq!(body["max_tokens"], 32_000);
+            }
+        }
+    }
 
-        let (thinking, _, _) = AnthropicProvider::thinking_params(&request);
-        assert_eq!(thinking.unwrap().budget_tokens, 1024);
+    #[test]
+    fn a_thinking_budget_from_the_extension() {
+        for (budget, older, effort) in [
+            (10, 1024, "low"),
+            (4000, 4000, "medium"),
+            (10_000, 10_000, "high"),
+            (30_000, 30_000, "xhigh"),
+            (100_000, 100_000, "max"),
+        ] {
+            let mut request = with_budget(request_for("claude-opus-4-5"), budget);
+            request.max_tokens = Some(2000);
+            // The extension is the more exact of the two settings.
+            request.reasoning_effort = Some("none".to_string());
+            let older_body = body(request.clone());
+            assert_eq!(older_body["thinking"]["budget_tokens"], older);
+            assert!(older_body["max_tokens"].as_u64().unwrap() > older);
+
+            request.model = "claude-opus-4-7".to_string();
+            let body = body(request);
+            assert_eq!(body["thinking"]["type"], "adaptive");
+            assert_eq!(body["output_config"]["effort"], effort);
+            assert_eq!(body["max_tokens"], 2000, "the client's own limit is kept");
+        }
+    }
+
+    #[test]
+    fn no_budget_where_anthropic_refuses_one() {
+        let mut request = request_for("claude-3-5-haiku-20241022");
+        request.reasoning_effort = Some("high".to_string());
+        assert!(body(request.clone()).get("thinking").is_none());
+
+        // The results of a tool call have to come with the thinking that led
+        // to it, which chat messages do not carry.
+        request.model = "claude-sonnet-4-5".to_string();
+        assert!(body(request.clone()).get("thinking").is_some());
+        let mut result = message("tool", "42".into());
+        result.tool_call_id = Some("toolu_1".to_string());
+        request.messages.push(result);
+        assert!(body(request).get("thinking").is_none());
+    }
+
+    #[test]
+    fn a_required_tool_call_is_asked_for_in_the_form_the_model_takes() {
+        let named = serde_json::json!({"type": "function", "function": {"name": "lookup"}});
+        for model in ["claude-opus-4-5", "claude-opus-5", "claude-haiku-5-5"] {
+            let mut request = with_tool(request_for(model), named.clone());
+            request.reasoning_effort = Some("high".to_string());
+            let body = body(request);
+            assert_eq!(
+                body["tool_choice"],
+                serde_json::json!({"type": "tool", "name": "lookup"}),
+                "{model}"
+            );
+            assert!(body.get("thinking").is_none(), "refused with a forced call");
+            assert!(body.get("system").is_none());
+            assert_eq!(
+                body["tools"][0]["input_schema"],
+                serde_json::json!({"type": "object"})
+            );
+        }
+        for model in ["claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-6"] {
+            let named = body(with_tool(request_for(model), named.clone()));
+            assert_eq!(named["tool_choice"], serde_json::json!({"type": "auto"}));
+            assert!(named["system"].as_str().unwrap().contains("`lookup`"));
+            let any = body(with_tool(request_for(model), "required".into()));
+            assert_eq!(any["tool_choice"], serde_json::json!({"type": "auto"}));
+            assert!(any["system"]
+                .as_str()
+                .unwrap()
+                .contains("calling one of the tools"));
+        }
+    }
+
+    #[test]
+    fn system_and_developer_messages_are_joined_in_order() {
+        let messages = [
+            message("system", "A".into()),
+            message("user", "question".into()),
+            message("system", "B".into()),
+            message("developer", "C".into()),
+            message("user", "more".into()),
+        ];
+        let (system, conversation) = AnthropicProvider::convert_messages(&messages).unwrap();
+        assert_eq!(system.as_deref(), Some("A\n\nB\n\nC"));
+        assert_eq!(
+            serde_json::to_value(conversation).unwrap(),
+            serde_json::json!([
+                {"role": "user", "content": "question"},
+                {"role": "user", "content": "more"},
+            ])
+        );
+    }
+
+    #[test]
+    fn images_are_sent_in_place() {
+        let picture = serde_json::json!([
+            {"type": "text", "text": "Compare"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            {"type": "image_url", "image_url": {"url": "https://example.com/b.jpg"}},
+            {"type": "text", "text": "please"},
+        ]);
+        let blocks = serde_json::json!([
+            {"type": "text", "text": "Compare"},
+            {"type": "image", "source": {
+                "type": "base64", "media_type": "image/png", "data": "AAAA"}},
+            {"type": "image", "source": {"type": "url", "url": "https://example.com/b.jpg"}},
+            {"type": "text", "text": "please"},
+        ]);
+        let mut result = message("tool", picture.clone());
+        result.tool_call_id = Some("toolu_1".to_string());
+        let mut request = request_for("claude-sonnet-4-5");
+        request.messages = vec![message("user", picture.clone()), result];
+        let body = body(request);
+        assert_eq!(body["messages"][0]["content"], blocks);
+        assert_eq!(body["messages"][1]["content"][0]["content"], blocks);
+
+        for role in ["system", "assistant"] {
+            let error =
+                AnthropicProvider::convert_messages(&[message(role, picture.clone())]).unwrap_err();
+            assert!(matches!(error, AppError::UnsupportedInput(_)), "{error:?}");
+        }
+    }
+
+    fn json_format(format: serde_json::Value) -> Option<crate::ResponseFormat> {
+        let format_type = format["type"].as_str().unwrap().to_string();
+        Some(match format.get("schema") {
+            Some(schema) => crate::ResponseFormat::JsonSchema {
+                format_type,
+                schema: schema.clone(),
+            },
+            None => crate::ResponseFormat::JsonObject { format_type },
+        })
+    }
+
+    #[test]
+    fn json_output_is_enforced_or_asked_for() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"n": {"type": "integer"}},
+            "required": ["n"],
+        });
+        let format = serde_json::json!({"type": "json_schema", "schema": schema});
+
+        let mut request = request_for("claude-opus-5-6");
+        request.response_format = json_format(format.clone());
+        request.reasoning_effort = Some("high".to_string());
+        let held = body(request.clone());
+        let mut closed = schema.clone();
+        closed["additionalProperties"] = false.into();
+        assert_eq!(
+            held["output_config"],
+            serde_json::json!({
+                "effort": "high",
+                "format": {"type": "json_schema", "schema": closed},
+            })
+        );
+        assert!(held.get("system").is_none());
+
+        // The schema is in the words where it is not, or not fully, enforced.
+        request.model = "claude-sonnet-4-20250514".to_string();
+        let asked = body(request.clone());
+        assert!(asked.get("output_config").is_none());
+        assert!(asked["system"]
+            .as_str()
+            .unwrap()
+            .contains(&schema.to_string()));
+
+        let mut limited = schema.clone();
+        limited["properties"]["n"]["minimum"] = 1.into();
+        request.model = "claude-opus-4-7".to_string();
+        request.response_format =
+            json_format(serde_json::json!({"type": "json_schema", "schema": limited}));
+        let both = body(request.clone());
+        assert_eq!(both["output_config"]["format"]["schema"], closed);
+        assert!(both["system"].as_str().unwrap().contains("\"minimum\":1"));
+
+        request
+            .messages
+            .insert(0, message("system", "Be brief.".into()));
+        request.response_format = json_format(serde_json::json!({"type": "json_object"}));
+        let object = body(request.clone());
+        assert!(object["output_config"].get("format").is_none());
+        let system = object["system"].as_str().unwrap();
+        assert!(system.starts_with("Be brief.\n\n") && system.contains("JSON object"));
+
+        request.response_format = json_format(serde_json::json!({"type": "text"}));
+        assert_eq!(body(request)["system"], "Be brief.");
+    }
+
+    #[test]
+    fn stop_reasons_become_finish_reasons() {
+        for (stop, tools, finish) in [
+            (Some("end_turn"), false, "stop"),
+            (Some("stop_sequence"), false, "stop"),
+            (Some("pause_turn"), false, "stop"),
+            (None, false, "stop"),
+            (Some("tool_use"), true, "tool_calls"),
+            (Some("max_tokens"), true, "length"),
+            (Some("model_context_window_exceeded"), false, "length"),
+            (Some("refusal"), false, "content_filter"),
+        ] {
+            assert_eq!(
+                openai_finish_reason(stop, tools).unwrap(),
+                finish,
+                "{stop:?}"
+            );
+        }
+        assert!(matches!(
+            openai_finish_reason(Some("schema_enforcement_failed"), true),
+            Err(AppError::ProviderUnavailable { .. })
+        ));
+    }
+
+    const CUT_OFF_SSE: &str = "event: message_start\n\
+data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_01\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\
+\n\
+event: content_block_delta\n\
+data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hel\"}}\n\
+\n";
+
+    /// Streams `events` and expects "Hel" followed by a single error.
+    async fn error_after_text(events: String) -> AppError {
+        use crate::openai_compatible::stream_usage::test_support::*;
+        use futures::StreamExt;
+
+        let server = sse_server("/messages", events).await;
+        let provider = AnthropicProvider::with_base_url("k".to_string(), server.uri()).unwrap();
+        let mut items: Vec<_> = provider
+            .stream_complete(stream_request("claude-sonnet-4-5"))
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        assert_eq!(items.len(), 2, "{items:?}");
+        let error = items.pop().unwrap().unwrap_err();
+        assert_eq!(content(&[items.pop().unwrap().unwrap()]), "Hel");
+        error
+    }
+
+    #[tokio::test]
+    async fn an_error_event_ends_the_stream_with_that_error() {
+        let with = |kind: &str| {
+            format!(
+                "{CUT_OFF_SSE}event: error\ndata: {}\n\n",
+                serde_json::json!({"type": "error", "error": {"type": kind, "message": "busy"}})
+            )
+        };
+        for (kind, status) in [
+            ("overloaded_error", 529),
+            ("api_error", 500),
+            ("timeout_error", 504),
+        ] {
+            let error = error_after_text(with(kind)).await;
+            assert!(
+                matches!(&error, AppError::ProviderUnavailable { status: s, message, .. }
+                    if *s == status && message.contains("busy")),
+                "{error:?}"
+            );
+        }
+        assert!(matches!(
+            error_after_text(with("rate_limit_error")).await,
+            AppError::RateLimitExceeded
+        ));
+        assert!(matches!(
+            error_after_text(with("invalid_request_error")).await,
+            AppError::ProviderStatus { status: 400, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_stops_early_ends_with_an_error() {
+        let error = error_after_text(CUT_OFF_SSE.to_string()).await;
+        assert!(
+            matches!(&error, AppError::ProviderUnavailable { message, .. }
+                if message.contains("before the message was complete")),
+            "{error:?}"
+        );
     }
 
     #[test]
@@ -1885,19 +2342,6 @@ mod tests {
             serde_json::from_str(r#"{ "type": "thinking_delta", "thinking": "hmm" }"#).unwrap();
         assert_eq!(delta.thinking.as_deref(), Some("hmm"));
         assert!(delta.text.is_none());
-    }
-
-    #[test]
-    fn test_thinking_request_serialization() {
-        let config = AnthropicThinkingConfig {
-            config_type: "enabled".to_string(),
-            budget_tokens: 2048,
-        };
-        let json = serde_json::to_value(&config).unwrap();
-        assert_eq!(
-            json,
-            serde_json::json!({ "type": "enabled", "budget_tokens": 2048 })
-        );
     }
 
     /// Recorded-style Messages API stream: `message_start` carries the

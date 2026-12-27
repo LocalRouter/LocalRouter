@@ -122,8 +122,10 @@ pub struct PullProgress {
 }
 
 pub mod anthropic;
+mod anthropic_schema;
 pub mod batches;
 pub mod cerebras;
+mod chat_translate;
 pub mod cohere;
 pub mod deepinfra;
 pub mod documents;
@@ -336,6 +338,12 @@ pub trait ModelProvider: Send + Sync {
             "Provider '{}' does not support image edits",
             self.name()
         )))
+    }
+
+    /// Whether the provider translates `response_format` to a setting of its
+    /// own that holds answers to JSON or to a JSON Schema.
+    fn enforces_json(&self) -> bool {
+        false
     }
 
     /// Check if this provider supports a specific feature
@@ -1043,29 +1051,36 @@ pub fn default_feature_support(
         },
         FeatureSupport {
             name: "Structured Outputs".into(),
-            support: if provider.supports_feature("structured_outputs") {
+            support: if provider.supports_feature("structured_outputs") || provider.enforces_json()
+            {
                 SupportLevel::Supported
             } else {
                 SupportLevel::NotSupported
             },
-            notes: Some(if provider.supports_feature("structured_outputs") {
-                "Enforce JSON schema compliance in model responses".into()
-            } else {
-                "This provider does not support strict JSON schema enforcement".into()
-            }),
+            notes: Some(
+                if provider.supports_feature("structured_outputs") || provider.enforces_json() {
+                    "Enforce JSON schema compliance in model responses".into()
+                } else {
+                    "This provider does not support strict JSON schema enforcement".into()
+                },
+            ),
         },
         FeatureSupport {
             name: "JSON Mode".into(),
-            support: if provider.get_feature_adapter("json_mode").is_some() {
+            support: if provider.get_feature_adapter("json_mode").is_some()
+                || provider.enforces_json()
+            {
                 SupportLevel::Supported
             } else {
                 SupportLevel::NotSupported
             },
-            notes: Some(if provider.get_feature_adapter("json_mode").is_some() {
-                "Force model to output valid JSON".into()
-            } else {
-                "This provider does not support JSON-only output mode".into()
-            }),
+            notes: Some(
+                if provider.get_feature_adapter("json_mode").is_some() || provider.enforces_json() {
+                    "Force model to output valid JSON".into()
+                } else {
+                    "This provider does not support JSON-only output mode".into()
+                },
+            ),
         },
         FeatureSupport {
             name: "Log Probabilities".into(),
