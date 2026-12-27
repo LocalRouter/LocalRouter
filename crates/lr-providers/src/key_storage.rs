@@ -38,7 +38,7 @@ fn get_keychain() -> &'static CachedKeychain {
 /// gateway token), so their values are kept in the keyring next to the API
 /// key instead of the plaintext config file.
 pub fn custom_headers_account(provider_name: &str) -> String {
-    format!("{}:custom_headers", provider_name)
+    lr_config::provider_headers_account(provider_name)
 }
 
 /// Store a provider API key in the system keyring

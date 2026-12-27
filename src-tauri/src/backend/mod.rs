@@ -694,7 +694,7 @@ impl Backend {
                 return Ok(config.inner().clone());
             }
         }
-        ConfigManager::load().await.map_err(|e| e.to_string())
+        ConfigManager::open().await.map_err(|e| e.to_string())
     }
 
     /// When a client last used the gateway that an update of the app

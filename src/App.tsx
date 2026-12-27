@@ -37,6 +37,7 @@ const DebugView = import.meta.env.DEV
   ? lazy(() => import('./views/debug').then(m => ({ default: m.DebugView })))
   : () => null
 
+import type { ConfigRecovery } from '@/types/tauri-commands'
 import type { McpPermissions, SkillsPermissions, ModelPermissions, PermissionState } from '@/components/permissions'
 
 interface Client {
@@ -61,6 +62,7 @@ interface Location {
 /** One toast slot for config-file reload results, so a fix replaces the error. */
 const CONFIG_RELOAD_TOAST_ID = 'config-file-reload'
 const CONFIG_MERGE_TOAST_ID = 'config-file-merge'
+const CONFIG_RECOVERY_TOAST_ID = 'config-file-recovery'
 
 function App() {
   const [activeView, setActiveView] = useState<View>('dashboard')
@@ -100,6 +102,26 @@ function App() {
       .catch((error) => console.error('Failed to check setup wizard status:', error))
   }, [epoch])
 
+  // The server started from a backup because settings.yaml was damaged.
+  useEffect(() => {
+    invoke<ConfigRecovery | null>('get_config_recovery')
+      .then((recovery) => {
+        if (!recovery) {
+          toast.dismiss(CONFIG_RECOVERY_TOAST_ID)
+          return
+        }
+        const kept = recovery.kept_as ? ` The damaged file is kept as ${recovery.kept_as}.` : ''
+        toast.warning('Settings were restored from a backup', {
+          id: CONFIG_RECOVERY_TOAST_ID,
+          description: `settings.yaml could not be used, so the last changes may be missing.${kept} ${recovery.error}`,
+          duration: Infinity,
+          closeButton: true,
+        })
+      })
+      // Servers of earlier versions do not know the question.
+      .catch(() => {})
+  }, [epoch])
+
   const handleWizardComplete = async (clientId: string) => {
     try {
       await invoke('set_setup_wizard_shown')
@@ -121,11 +143,11 @@ function App() {
       // settings.yaml was edited outside the app but could not be applied.
       // The running configuration is unchanged; the toast stays until it is
       // dismissed or the file is fixed, since the next change made in the
-      // app would overwrite the edit.
+      // app would replace the edit.
       listenSafe<string>('config-reload-failed', (event) => {
         toast.error('settings.yaml was changed on disk but not applied', {
           id: CONFIG_RELOAD_TOAST_ID,
-          description: `${event.payload} — the running configuration is unchanged. Fix the file, or the next change made in the app will overwrite it.`,
+          description: `${event.payload} — the running configuration is unchanged. Fix the file, or the next change made in the app will replace it. A copy of it is then kept in the same folder.`,
           duration: Infinity,
           closeButton: true,
         })

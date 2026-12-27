@@ -9,6 +9,12 @@ pub(crate) const CONFIG_VERSION: u32 = 35;
 /// Keyring service name for provider API keys
 pub const PROVIDER_KEYRING_SERVICE: &str = "LocalRouter-Providers";
 
+/// Account of [`PROVIDER_KEYRING_SERVICE`] that holds a provider's custom HTTP
+/// headers.
+pub fn provider_headers_account(provider_name: &str) -> String {
+    format!("{provider_name}:custom_headers")
+}
+
 /// Keyring service name for MCP server secrets
 pub const MCP_KEYRING_SERVICE: &str = "LocalRouter-McpServers";
 
@@ -4683,7 +4689,7 @@ pub struct ProviderConfig {
     /// **OpenAI:**
     /// ```yaml
     /// provider_config:
-    ///   endpoint: "https://api.openai.com/v1"  # Custom endpoint
+    ///   base_url: "https://api.openai.com/v1"  # Custom endpoint
     ///   organization: "org-xyz"                 # Organization ID
     ///   timeout_seconds: 30                     # Request timeout
     /// ```
@@ -4691,7 +4697,7 @@ pub struct ProviderConfig {
     /// **Anthropic:**
     /// ```yaml
     /// provider_config:
-    ///   endpoint: "https://api.anthropic.com/v1"
+    ///   base_url: "https://api.anthropic.com/v1"
     ///   version: "2023-06-01"                   # API version
     /// ```
     ///

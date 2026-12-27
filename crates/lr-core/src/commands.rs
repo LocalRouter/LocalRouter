@@ -72,6 +72,7 @@ pub static TABLE: &[CommandSpec] = command_table! {
         crate::control::commands::get_json_repair_config,
         crate::control::commands::get_all_safety_categories,
         crate::control::commands::get_setup_wizard_shown,
+        crate::control::commands::get_config_recovery,
         crate::control::commands::get_request_dedupe_config,
         crate::control::commands_usage::get_usage_tracking_config,
         crate::control::commands_decision_routing::preview_routing_policy,

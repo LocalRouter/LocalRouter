@@ -36,6 +36,16 @@ export type TakeTappedApprovalResult = ApprovalClosed | null
 /** Rust: src-tauri/src/ui/commands.rs - show_approval_popup returns (). */
 export type ShowApprovalPopupResult = null
 
+/** Rust: crates/lr-config/src/storage.rs - ConfigRecovery struct; get_config_recovery returns Option of it. */
+export interface ConfigRecovery {
+  /** Why settings.yaml could not be used */
+  error: string
+  /** Where the unusable file is now; null if it was empty */
+  kept_as: string | null
+  /** The backup whose settings are used */
+  restored_from: string
+}
+
 /** Rust: crates/lr-core/src/control/commands.rs - get_server_status returns this string. */
 export type ServerStatus = 'running' | 'stopped'
 

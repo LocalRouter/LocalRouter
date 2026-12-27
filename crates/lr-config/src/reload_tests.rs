@@ -662,3 +662,51 @@ fn the_newest_client_list_is_delivered_last() {
     });
     assert_eq!(*delivered.lock(), [true, false]);
 }
+
+#[tokio::test]
+async fn an_invalid_edit_replaced_by_saves_is_kept() {
+    for seen_by_watcher in [true, false] {
+        let (dir, manager, _) = manager().await;
+        let broken = b"server: [half an edit\n";
+        write_like_an_editor(manager.config_path(), broken);
+        if seen_by_watcher {
+            assert!(manager.reload_from_disk(false).await.is_err());
+        }
+        // More saves than there are backups.
+        for port in 5000..5006 {
+            manager.update(|c| c.server.port = port).unwrap();
+            manager.save().await.unwrap();
+        }
+        let kept: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.to_string_lossy().contains("settings.yaml.unreadable-"))
+            .collect();
+        assert_eq!(kept.len(), 1, "{seen_by_watcher}");
+        assert_eq!(std::fs::read(&kept[0]).unwrap(), broken);
+    }
+}
+
+#[tokio::test]
+async fn a_process_without_the_server_does_not_replace_a_half_finished_edit() {
+    let (dir, server, _) = manager().await;
+    server.update(|c| c.server.port = 4001).unwrap();
+    server.save().await.unwrap();
+    let before = backups(dir.path());
+    let broken = b"server: [half an edit\n";
+    write_like_an_editor(server.config_path(), broken);
+
+    assert!(ConfigManager::open_path(server.config_path().clone())
+        .await
+        .is_err());
+    assert_eq!(std::fs::read(server.config_path()).unwrap(), broken);
+    assert_eq!(backups(dir.path()), before);
+
+    // On a new machine it can save settings before the server has run.
+    let path = dir.path().join("new").join("settings.yaml");
+    let settings = ConfigManager::open_path(path.clone()).await.unwrap();
+    assert!(!path.exists());
+    settings.update(|c| c.server.port = 4002).unwrap();
+    settings.save().await.unwrap();
+    assert_eq!(read_config(&path).await.unwrap().server.port, 4002);
+}

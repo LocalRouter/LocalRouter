@@ -37,7 +37,7 @@ import { routingPolicyIssue } from '@app/components/strategy/routing-policy-stat
 import { matchesFilter } from '@app/views/monitor/monitor-events'
 import type { MonitorEventFilter, MonitorEventSummary, SetUiStateParams, UiStateMap } from '@app/types/tauri-commands'
 // Types for mock return values - see src/types/tauri-commands.ts for full type definitions
-import type { RoutingPolicyPreview, GraphData, TrafficTimeline, ProviderFeatureSupport, FeatureEndpointMatrix, InstallSourceInfo, RequestDedupeConfig } from '@app/types/tauri-commands'
+import type { RoutingPolicyPreview, GraphData, TrafficTimeline, ProviderFeatureSupport, FeatureEndpointMatrix, InstallSourceInfo, RequestDedupeConfig, ConfigRecovery } from '@app/types/tauri-commands'
 import type {
   FreeTierKind,
   GetProviderModelMetadataParams,
@@ -1584,6 +1584,7 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
   // ============================================================================
   'get_setup_wizard_shown': () => true, // Skip wizard in demo
   'set_setup_wizard_shown': () => null,
+  'get_config_recovery': (): ConfigRecovery | null => null,
   'get_home_dir': () => mockData.homeDir,
   'get_config_dir': () => mockData.configDir,
   'detect_available_runtimes': () => ({ npx: true, uvx: true, docker: true }),

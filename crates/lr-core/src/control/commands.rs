@@ -86,6 +86,16 @@ pub async fn reload_config(config_manager: State<'_, ConfigManager>) -> Result<(
     config_manager.reload().await.map_err(|e| e.to_string())
 }
 
+/// The backup that replaced a damaged settings file when this server started.
+///
+/// Asked for by a UI when it connects, which may be long after the start.
+#[command]
+pub async fn get_config_recovery(
+    config_manager: State<'_, ConfigManager>,
+) -> Result<Option<lr_config::ConfigRecovery>, String> {
+    Ok(config_manager.recovery().cloned())
+}
+
 // ============================================================================
 // Server Configuration Commands
 // ============================================================================

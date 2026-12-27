@@ -48,13 +48,15 @@ pub(crate) async fn bring_up(app: &AppHandle) -> anyhow::Result<()> {
     let event_sink: SharedEventSink = Arc::new(app.clone());
 
     // Initialize managers
-    let mut config_manager = config::ConfigManager::load().await.unwrap_or_else(|e| {
-        warn!("Failed to load config, using defaults: {}", e);
-        config::ConfigManager::new(
-            config::AppConfig::default(),
-            lr_utils::paths::config_file().unwrap(),
+    let mut config_manager = config::ConfigManager::load().await.with_context(|| {
+        let file = lr_utils::paths::config_file().unwrap_or_else(|_| "settings.yaml".into());
+        format!(
+            "{} cannot be used and was not changed. Correct it, or replace it with one of the \
+             backups next to it",
+            file.display()
         )
-    });
+    })?;
+    config::migrate_secrets_file_to_keychain(&config_manager.get());
 
     // Initialize unified client manager
     // Replaces both API key manager and OAuth client manager
@@ -341,13 +343,11 @@ pub(crate) async fn bring_up(app: &AppHandle) -> anyhow::Result<()> {
 
     // Initialize OAuth manager for subscription-based providers
     info!("Initializing OAuth manager...");
-    let oauth_storage_path = lr_utils::paths::config_dir()
-        .expect("Failed to get config directory")
-        .join("oauth_credentials.json");
+    let oauth_storage_path = lr_utils::paths::config_dir()?.join("oauth_credentials.json");
     let oauth_storage = Arc::new(
-        providers::oauth::storage::OAuthStorage::new(oauth_storage_path)
+        providers::oauth::storage::OAuthStorage::new(oauth_storage_path.clone())
             .await
-            .expect("Failed to initialize OAuth storage"),
+            .with_context(|| format!("Cannot use {}", oauth_storage_path.display()))?,
     );
     let oauth_manager = Arc::new(providers::oauth::OAuthManager::new(oauth_storage));
 
