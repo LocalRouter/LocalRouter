@@ -34,6 +34,10 @@ struct Gateway {
     /// Answer 404 to requests naming [`SESSION`] (it expired) and issue
     /// [`SESSION_2`] on the next `initialize`.
     forgot: Arc<std::sync::atomic::AtomicBool>,
+    /// Delays the answer to an `initialize` after [`Self::forgot`].
+    reinitialize_delay: Arc<parking_lot::Mutex<Duration>>,
+    /// How many of those to refuse with a 503 first.
+    reinitialize_refusals: Arc<parking_lot::Mutex<usize>>,
 }
 
 impl Gateway {
@@ -141,6 +145,19 @@ async fn gateway_handler(
             if id.is_null() {
                 return StatusCode::ACCEPTED.into_response();
             }
+            if forgot && rpc == "initialize" {
+                let delay = *gw.reinitialize_delay.lock();
+                tokio::time::sleep(delay).await;
+                let refuse = {
+                    let mut refusals = gw.reinitialize_refusals.lock();
+                    let refuse = *refusals > 0;
+                    *refusals = refusals.saturating_sub(1);
+                    refuse
+                };
+                if refuse {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+            }
             match rpc {
                 "initialize" => (
                     [(
@@ -185,6 +202,8 @@ async fn start_gateway() -> (Gateway, String) {
         stream,
         gets: Default::default(),
         forgot: Default::default(),
+        reinitialize_delay: Default::default(),
+        reinitialize_refusals: Default::default(),
     };
     let app = Router::new()
         .route("/mcp", any(gateway_handler))
@@ -590,6 +609,83 @@ async fn forgotten_session_is_reinitialized_and_the_request_retried() {
         .post_for("notifications/roots/list_changed")
         .expect("notification posted");
     assert_eq!(note.headers[MCP_SESSION_ID_HEADER], SESSION_2);
+}
+
+/// The session ids of every POST but `initialize`.
+fn sessions_used(gw: &Gateway) -> Vec<Option<String>> {
+    gw.posts()
+        .iter()
+        .filter(|r| r.body.as_ref().is_some_and(|b| b["method"] != "initialize"))
+        .map(|r| {
+            r.headers
+                .get(MCP_SESSION_ID_HEADER)
+                .map(|v| v.to_str().unwrap().to_string())
+        })
+        .collect()
+}
+
+/// While the bridge starts a new session, other requests wait for it rather
+/// than run outside any session.
+#[tokio::test]
+async fn requests_during_a_recovery_are_delivered_in_the_new_session() {
+    let (gw, url) = start_gateway().await;
+    let mut h = Harness::start(&url);
+    h.initialize().await;
+    gw.wait_for_stream(1).await;
+    *gw.reinitialize_delay.lock() = Duration::from_millis(500);
+    gw.forgot.store(true, Ordering::SeqCst);
+
+    h.send(json!({"jsonrpc":"2.0","id":7,"method":"tools/list"}))
+        .await;
+    let recovering = |gw: &Gateway| {
+        gw.posts()
+            .iter()
+            .filter(|r| r.body.as_ref().is_some_and(|b| b["method"] == "initialize"))
+            .count()
+            == 2
+    };
+    while !recovering(&gw) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    h.send(json!({"jsonrpc":"2.0","id":8,"method":"tools/call"}))
+        .await;
+    for _ in 0..2 {
+        let answer = h.recv().await;
+        assert!(answer["result"].is_object(), "{answer}");
+    }
+    let sessions = sessions_used(&gw);
+    assert!(sessions.iter().all(Option::is_some), "{sessions:?}");
+    let call = gw
+        .posts()
+        .into_iter()
+        .rfind(|r| r.body.as_ref().is_some_and(|b| b["method"] == "tools/call"))
+        .unwrap();
+    assert_eq!(call.headers[MCP_SESSION_ID_HEADER], SESSION_2);
+}
+
+/// A recovery that failed is tried again by the next request.
+#[tokio::test]
+async fn a_failed_recovery_is_repeated_by_the_next_request() {
+    let (gw, url) = start_gateway().await;
+    let mut h = Harness::start(&url);
+    h.initialize().await;
+    gw.wait_for_stream(1).await;
+    *gw.reinitialize_refusals.lock() = 1;
+    gw.forgot.store(true, Ordering::SeqCst);
+
+    h.send(json!({"jsonrpc":"2.0","id":7,"method":"tools/list"}))
+        .await;
+    let refused = h.recv().await;
+    assert_eq!(refused["id"], 7);
+    assert!(refused["error"].is_object(), "{refused}");
+    h.send(json!({"jsonrpc":"2.0","id":8,"method":"tools/list"}))
+        .await;
+    let answer = h.recv().await;
+    assert_eq!(answer["id"], 8);
+    assert!(answer["result"].is_object(), "{answer}");
+    let sessions = sessions_used(&gw);
+    assert!(sessions.iter().all(Option::is_some), "{sessions:?}");
+    assert_eq!(sessions.last().unwrap().as_deref(), Some(SESSION_2));
 }
 
 /// A re-initialize ends the previous gateway session (DELETE with its id)
