@@ -69,6 +69,11 @@ const inputSchema = {
 test('an untouched tool form sends what it shows', () => {
   expect(initialFormValues(inputSchema)).toEqual({ limit: 10, recursive: false })
   expect(initialFormValues(undefined)).toEqual({})
+  // The list of choices cannot show a default that is none of them.
+  expect(initialFormValues({ type: 'object', properties: {
+    known: { type: 'integer', enum: [1, 2], default: 2 },
+    unknown: { type: 'integer', enum: [1, 2], default: 3 },
+  } })).toEqual({ known: 2 })
 })
 
 test('the tool form shows its values, not the defaults of the schema', async () => {

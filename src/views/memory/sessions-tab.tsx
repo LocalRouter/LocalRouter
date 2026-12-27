@@ -95,13 +95,14 @@ export function MemorySessionsTab({}: MemorySessionsTabProps) {
     setRuns((prev) => withRun(prev, clientId, kind, progress))
   }, [])
 
+  // Says whose run it was, unless it is the client on screen
+  const describe = useCallback((clientId: string, text: string) => {
+    const { clients, selectedClientId } = latest.current
+    return clientId === selectedClientId ? text : `${clients.find((c) => c.client_id === clientId)?.client_name ?? clientId}: ${text}`
+  }, [])
+
   // Follow the runs of all clients
   useEffect(() => {
-    // Says whose run it was, unless it is the client on screen
-    const describe = (clientId: string, text: string) => {
-      const { clients, selectedClientId } = latest.current
-      return clientId === selectedClientId ? text : `${clients.find((c) => c.client_id === clientId)?.client_name ?? clientId}: ${text}`
-    }
     const count = (n: number, noun: string) => `${n} ${noun}${n !== 1 ? "s" : ""}`
     const listenRun = <T extends { client_id: string }>(kind: MemoryRunKind, label: string, done: (result: T) => string) => [
       listenSafe<{ client_id: string; current: number; total: number }>(`memory-${kind}-progress`, ({ payload }) => {
@@ -174,7 +175,7 @@ export function MemorySessionsTab({}: MemorySessionsTabProps) {
       await invoke(command, { clientId })
     } catch (error: any) {
       updateRun(clientId, kind, null)
-      toast.error(`${label} failed: ${error.message || error}`)
+      toast.error(describe(clientId, `${label} failed: ${error.message || error}`))
     }
   }
   const handleForceCompact = () => startRun("compact", "force_compact_memory", "Compaction")

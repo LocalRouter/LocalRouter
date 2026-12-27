@@ -178,7 +178,7 @@ export function ToolsPanel({
               const parsed = JSON.parse(e.target.value)
               setFormValues({ ...formValues, [name]: parsed })
             } catch {
-              setFormValues({ ...formValues, [name]: e.target.value })
+              setFormValues({ ...formValues, [name]: e.target.value || undefined })
             }
           }}
           rows={3}

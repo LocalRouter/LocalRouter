@@ -15,7 +15,8 @@ export interface SchemaProperty {
 export function initialFormValues(schema: Tool["inputSchema"] | undefined): Record<string, unknown> {
   const values: Record<string, unknown> = {}
   for (const [name, property] of Object.entries(schema?.properties ?? {}) as [string, SchemaProperty][]) {
-    if (property.default !== undefined) values[name] = property.default
+    const isShown = !property.enum || property.enum.includes(property.default)
+    if (property.default !== undefined && isShown) values[name] = property.default
     else if (property.type === "boolean" && schema?.required?.includes(name)) values[name] = false
   }
   return values

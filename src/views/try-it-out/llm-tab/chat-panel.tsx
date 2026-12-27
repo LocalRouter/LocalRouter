@@ -324,8 +324,6 @@ export function ChatPanel({
           throw new Error("Responses API returned empty body")
         }
 
-        // A response that failed or was stopped cannot be continued.
-        let responseId: string | null = null
         for await (const data of readSseData(resp.body)) {
           if (abortController.signal.aborted) break
           let payload: Record<string, unknown>
@@ -337,9 +335,6 @@ export function ChatPanel({
           switch (payload.type) {
             case "response.created": {
               const r = payload.response as Record<string, unknown> | undefined
-              if (r && typeof r.id === "string") {
-                responseId = r.id
-              }
               if (r && typeof r.model === "string") {
                 modelUsed = r.model
               }
@@ -360,7 +355,10 @@ export function ChatPanel({
             }
             case "response.completed": {
               const r = payload.response as Record<string, unknown> | undefined
-              lastResponseIdRef.current = responseId
+              // Only a finished response can be continued.
+              if (r && typeof r.id === "string") {
+                lastResponseIdRef.current = r.id
+              }
               const usage = r?.usage as Record<string, number> | undefined
               if (usage) {
                 promptTokens = usage.input_tokens ?? 0
