@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react"
+import { useState, useEffect, useCallback, useRef } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { listenSafe } from "@/hooks/useTauriListener"
 import { toast } from "sonner"
@@ -32,13 +32,11 @@ import type {
   RagSearchResult,
   RagReadResult,
   CompactionStatsResult,
-  MemoryCompactProgress,
   MemoryCompactComplete,
-  MemoryRecompactProgress,
   MemoryRecompactComplete,
-  MemoryReindexProgress,
   MemoryReindexComplete,
 } from "@/types/tauri-commands"
+import { STARTED, withRun, type MemoryRunKind, type MemoryRunProgress, type MemoryRuns } from "./memory-runs"
 
 interface MemorySessionsTabProps {}
 
@@ -50,12 +48,9 @@ export function MemorySessionsTab({}: MemorySessionsTabProps) {
   // Compaction state
   const [compactionStats, setCompactionStats] = useState<CompactionStatsResult | null>(null)
   const [loadingStats, setLoadingStats] = useState(false)
-  const [compacting, setCompacting] = useState(false)
-  const [compactProgress, setCompactProgress] = useState<{ current: number; total: number } | null>(null)
-  const [recompacting, setRecompacting] = useState(false)
-  const [recompactProgress, setRecompactProgress] = useState<{ current: number; total: number } | null>(null)
-  const [reindexing, setReindexing] = useState(false)
-  const [reindexProgress, setReindexProgress] = useState<{ current: number; total: number } | null>(null)
+  // Runs go on when another client is selected.
+  const [runs, setRuns] = useState<MemoryRuns>({})
+  const { compact, recompact, reindex } = runs[selectedClientId ?? ""] ?? {}
 
   // Search state
   const [searchQuery, setSearchQuery] = useState("")
@@ -92,93 +87,49 @@ export function MemorySessionsTab({}: MemorySessionsTabProps) {
     }
   }, [selectedClientId])
 
-  // Listen for compact progress events
+  // Read by listeners, which outlast a selection
+  const latest = useRef({ clients, selectedClientId })
+  latest.current = { clients, selectedClientId }
+
+  const updateRun = useCallback((clientId: string, kind: MemoryRunKind, progress: MemoryRunProgress | null) => {
+    setRuns((prev) => withRun(prev, clientId, kind, progress))
+  }, [])
+
+  // Follow the runs of all clients
   useEffect(() => {
-    const compactProgressListener = listenSafe<MemoryCompactProgress>("memory-compact-progress", (e) => {
-      if (e.payload.client_id === selectedClientId) {
-        setCompactProgress({ current: e.payload.current, total: e.payload.total })
-      }
-    })
-    const compactCompleteListener = listenSafe<MemoryCompactComplete>("memory-compact-complete", (e) => {
-      if (e.payload.client_id === selectedClientId) {
-        setCompacting(false)
-        setCompactProgress(null)
-        const { archived_count, summarized_count } = e.payload
-        if (summarized_count > 0) {
-          toast.success(`Compacted ${archived_count} session${archived_count !== 1 ? "s" : ""} (${summarized_count} summarized)`)
-        } else {
-          toast.success(`Archived ${archived_count} session${archived_count !== 1 ? "s" : ""}`)
-        }
-        loadCompactionStats(e.payload.client_id)
-        loadClients()
-      }
-    })
-    const compactFailedListener = listenSafe<{ client_id: string; error: string }>("memory-compact-failed", (e) => {
-      if (e.payload.client_id === selectedClientId) {
-        setCompacting(false)
-        setCompactProgress(null)
-        toast.error(`Compaction failed: ${e.payload.error}`)
-      }
-    })
-
-    // Listen for recompact progress events
-    const recompactProgressListener = listenSafe<MemoryRecompactProgress>("memory-recompact-progress", (e) => {
-      if (e.payload.client_id === selectedClientId) {
-        setRecompactProgress({ current: e.payload.current, total: e.payload.total })
-      }
-    })
-    const recompactCompleteListener = listenSafe<MemoryRecompactComplete>("memory-recompact-complete", (e) => {
-      if (e.payload.client_id === selectedClientId) {
-        setRecompacting(false)
-        setRecompactProgress(null)
-        toast.success(`Re-compacted ${e.payload.recompacted_count} session${e.payload.recompacted_count !== 1 ? "s" : ""}`)
-        loadCompactionStats(e.payload.client_id)
-        loadClients()
-      }
-    })
-    const recompactFailedListener = listenSafe<{ client_id: string; error: string }>("memory-recompact-failed", (e) => {
-      if (e.payload.client_id === selectedClientId) {
-        setRecompacting(false)
-        setRecompactProgress(null)
-        toast.error(`Re-compaction failed: ${e.payload.error}`)
-      }
-    })
-
-    // Listen for reindex progress events
-    const reindexProgressListener = listenSafe<MemoryReindexProgress>("memory-reindex-progress", (e) => {
-      if (e.payload.client_id === selectedClientId) {
-        setReindexProgress({ current: e.payload.current, total: e.payload.total })
-      }
-    })
-    const reindexCompleteListener = listenSafe<MemoryReindexComplete>("memory-reindex-complete", (e) => {
-      if (e.payload.client_id === selectedClientId) {
-        setReindexing(false)
-        setReindexProgress(null)
-        toast.success(`Index rebuilt: ${e.payload.indexed_count} file${e.payload.indexed_count !== 1 ? "s" : ""} indexed`)
-        loadCompactionStats(e.payload.client_id)
-        loadClients()
-      }
-    })
-    const reindexFailedListener = listenSafe<{ client_id: string; error: string }>("memory-reindex-failed", (e) => {
-      if (e.payload.client_id === selectedClientId) {
-        setReindexing(false)
-        setReindexProgress(null)
-        toast.error(`Reindex failed: ${e.payload.error}`)
-      }
-    })
-
-    return () => {
-      compactProgressListener.cleanup()
-      compactCompleteListener.cleanup()
-      compactFailedListener.cleanup()
-      recompactProgressListener.cleanup()
-      recompactCompleteListener.cleanup()
-      recompactFailedListener.cleanup()
-      reindexProgressListener.cleanup()
-      reindexCompleteListener.cleanup()
-      reindexFailedListener.cleanup()
+    // Says whose run it was, unless it is the client on screen
+    const describe = (clientId: string, text: string) => {
+      const { clients, selectedClientId } = latest.current
+      return clientId === selectedClientId ? text : `${clients.find((c) => c.client_id === clientId)?.client_name ?? clientId}: ${text}`
     }
-  }, [selectedClientId])
+    const count = (n: number, noun: string) => `${n} ${noun}${n !== 1 ? "s" : ""}`
+    const listenRun = <T extends { client_id: string }>(kind: MemoryRunKind, label: string, done: (result: T) => string) => [
+      listenSafe<{ client_id: string; current: number; total: number }>(`memory-${kind}-progress`, ({ payload }) => {
+        updateRun(payload.client_id, kind, { current: payload.current, total: payload.total })
+      }),
+      listenSafe<T>(`memory-${kind}-complete`, ({ payload }) => {
+        updateRun(payload.client_id, kind, null)
+        toast.success(describe(payload.client_id, done(payload)))
+        if (payload.client_id === latest.current.selectedClientId) loadCompactionStats(payload.client_id)
+        loadClients()
+      }),
+      listenSafe<{ client_id: string; error: string }>(`memory-${kind}-failed`, ({ payload }) => {
+        updateRun(payload.client_id, kind, null)
+        toast.error(describe(payload.client_id, `${label} failed: ${payload.error}`))
+      }),
+    ]
+    const listeners = [
+      ...listenRun<MemoryCompactComplete>("compact", "Compaction", ({ archived_count, summarized_count }) =>
+        summarized_count > 0
+          ? `Compacted ${count(archived_count, "session")} (${summarized_count} summarized)`
+          : `Archived ${count(archived_count, "session")}`),
+      ...listenRun<MemoryRecompactComplete>("recompact", "Re-compaction", ({ recompacted_count }) =>
+        `Re-compacted ${count(recompacted_count, "session")}`),
+      ...listenRun<MemoryReindexComplete>("reindex", "Reindex", ({ indexed_count }) =>
+        `Index rebuilt: ${count(indexed_count, "file")} indexed`),
+    ]
+    return () => listeners.forEach((listener) => listener.cleanup())
+  }, [])
 
   const loadClients = useCallback(async () => {
     try {
@@ -196,7 +147,7 @@ export function MemorySessionsTab({}: MemorySessionsTabProps) {
     setLoadingStats(true)
     try {
       const stats = await invoke<CompactionStatsResult>("get_memory_compaction_stats", { clientId })
-      setCompactionStats(stats)
+      if (clientId === latest.current.selectedClientId) setCompactionStats(stats)
     } catch (error) {
       console.error("Failed to load compaction stats:", error)
     } finally {
@@ -215,43 +166,20 @@ export function MemorySessionsTab({}: MemorySessionsTabProps) {
     }
   }
 
-  const handleForceCompact = async () => {
-    if (!selectedClientId) return
-    setCompacting(true)
-    setCompactProgress(null)
+  const startRun = async (kind: MemoryRunKind, command: string, label: string) => {
+    const clientId = selectedClientId
+    if (!clientId) return
+    updateRun(clientId, kind, STARTED)
     try {
-      await invoke("force_compact_memory", { clientId: selectedClientId })
+      await invoke(command, { clientId })
     } catch (error: any) {
-      setCompacting(false)
-      setCompactProgress(null)
-      toast.error(`Compaction failed: ${error.message || error}`)
+      updateRun(clientId, kind, null)
+      toast.error(`${label} failed: ${error.message || error}`)
     }
   }
-
-  const handleRecompact = async () => {
-    if (!selectedClientId) return
-    setRecompacting(true)
-    setRecompactProgress(null)
-    try {
-      await invoke("recompact_memory", { clientId: selectedClientId })
-    } catch (error: any) {
-      setRecompacting(false)
-      setRecompactProgress(null)
-      toast.error(`Re-compaction failed: ${error.message || error}`)
-    }
-  }
-
-  const handleReindex = async () => {
-    if (!selectedClientId) return
-    setReindexing(true)
-    setReindexProgress(null)
-    try {
-      await invoke("reindex_client_memory", { clientId: selectedClientId })
-    } catch (error: any) {
-      setReindexing(false)
-      toast.error(`Reindex failed: ${error.message || error}`)
-    }
-  }
+  const handleForceCompact = () => startRun("compact", "force_compact_memory", "Compaction")
+  const handleRecompact = () => startRun("recompact", "recompact_memory", "Re-compaction")
+  const handleReindex = () => startRun("reindex", "reindex_client_memory", "Reindex")
 
   const handleSearch = useCallback(async () => {
     if (!selectedClientId || !searchQuery.trim()) return
@@ -470,9 +398,9 @@ export function MemorySessionsTab({}: MemorySessionsTabProps) {
                             <Button
                               variant="outline"
                               size="sm"
-                              disabled={compacting || compactionStats.pending_compaction === 0}
+                              disabled={!!compact || compactionStats.pending_compaction === 0}
                             >
-                              {compacting ? (
+                              {compact ? (
                                 <Loader2 className="h-3.5 w-3.5 animate-spin mr-1" />
                               ) : (
                                 <Archive className="h-3.5 w-3.5 mr-1" />
@@ -502,9 +430,9 @@ export function MemorySessionsTab({}: MemorySessionsTabProps) {
                             <Button
                               variant="outline"
                               size="sm"
-                              disabled={recompacting || compactionStats.archived_sessions === 0}
+                              disabled={!!recompact || compactionStats.archived_sessions === 0}
                             >
-                              {recompacting ? (
+                              {recompact ? (
                                 <Loader2 className="h-3.5 w-3.5 animate-spin mr-1" />
                               ) : (
                                 <Sparkles className="h-3.5 w-3.5 mr-1" />
@@ -534,9 +462,9 @@ export function MemorySessionsTab({}: MemorySessionsTabProps) {
                             <Button
                               variant="outline"
                               size="sm"
-                              disabled={reindexing}
+                              disabled={!!reindex}
                             >
-                              {reindexing ? (
+                              {reindex ? (
                                 <Loader2 className="h-3.5 w-3.5 animate-spin mr-1" />
                               ) : (
                                 <RotateCcw className="h-3.5 w-3.5 mr-1" />
@@ -563,38 +491,38 @@ export function MemorySessionsTab({}: MemorySessionsTabProps) {
                         </AlertDialog>
                       </div>
 
-                      {compacting && compactProgress && (
+                      {compact && compact.total > 0 && (
                         <div className="space-y-1.5">
                           <div className="flex justify-between text-xs text-muted-foreground">
                             <span>Compacting...</span>
-                            <span>{compactProgress.current}/{compactProgress.total} sessions</span>
+                            <span>{compact.current}/{compact.total} sessions</span>
                           </div>
                           <Progress
-                            value={compactProgress.total > 0 ? (compactProgress.current / compactProgress.total) * 100 : 0}
+                            value={(compact.current / compact.total) * 100}
                           />
                         </div>
                       )}
 
-                      {recompacting && recompactProgress && (
+                      {recompact && recompact.total > 0 && (
                         <div className="space-y-1.5">
                           <div className="flex justify-between text-xs text-muted-foreground">
                             <span>Re-compacting...</span>
-                            <span>{recompactProgress.current}/{recompactProgress.total} sessions</span>
+                            <span>{recompact.current}/{recompact.total} sessions</span>
                           </div>
                           <Progress
-                            value={recompactProgress.total > 0 ? (recompactProgress.current / recompactProgress.total) * 100 : 0}
+                            value={(recompact.current / recompact.total) * 100}
                           />
                         </div>
                       )}
 
-                      {reindexing && reindexProgress && (
+                      {reindex && reindex.total > 0 && (
                         <div className="space-y-1.5">
                           <div className="flex justify-between text-xs text-muted-foreground">
                             <span>Reindexing...</span>
-                            <span>{reindexProgress.current}/{reindexProgress.total} files</span>
+                            <span>{reindex.current}/{reindex.total} files</span>
                           </div>
                           <Progress
-                            value={reindexProgress.total > 0 ? (reindexProgress.current / reindexProgress.total) * 100 : 0}
+                            value={(reindex.current / reindex.total) * 100}
                           />
                         </div>
                       )}
