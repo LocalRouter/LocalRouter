@@ -118,3 +118,11 @@ Changed behaviour to know of:
   credit budget.
 - After a subscription to a server's events has closed, what was missed is
   reported as a gap and not fetched again.
+
+### Checks
+
+Run on macOS with everything merged: Clippy without warnings, 6,232 Rust tests,
+289 unit tests, 25 script tests, all browser suites except the one that drives
+the native app (`playwright.config.ts`), the website build with its browser
+checks, `cargo check` for iOS and a full Android build. Not tried on a phone
+yet: the browser sign-in.
