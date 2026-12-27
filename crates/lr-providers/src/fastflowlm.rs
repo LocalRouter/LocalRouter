@@ -113,6 +113,7 @@ type Entry = (String, Value);
 
 async fn run_cli(flm: &Path, timeout: Duration) -> Result<Vec<Entry>, String> {
     let mut cmd = tokio::process::Command::new(flm);
+    lr_utils::sandbox::use_host_environment(cmd.as_std_mut());
     cmd.args(["list", "--filter", "installed", "--json"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
