@@ -96,7 +96,8 @@ impl CohereProvider {
             .map(to_cohere_message)
             .collect::<AppResult<Vec<_>>>()?;
 
-        // Cohere refuses JSON output together with tools.
+        // Cohere refuses JSON output together with tools, also with ones the
+        // model may not call.
         let mut response_format = None;
         if let Some(output) = JsonOutput::of(request.response_format.as_ref()) {
             if offers_tools(request) {
@@ -113,7 +114,7 @@ impl CohereProvider {
         }
 
         let (tools, tool_choice) = match request.tools.as_deref() {
-            Some(tools) if !tools.is_empty() => {
+            Some(tools) if !tools.is_empty() && response_format.is_none() => {
                 let (choice, forced) = match request.tool_choice.as_ref() {
                     Some(ToolChoice::Auto(mode)) => match mode.as_str() {
                         "none" => (Some("NONE"), None),

@@ -140,6 +140,22 @@ async fn json_output_with_tools_is_asked_for_in_words() {
 }
 
 #[tokio::test]
+async fn tools_cohere_may_not_call_give_way_to_json_output() {
+    let mut request = stream_request("m");
+    request.response_format = Some(json_object());
+    request.tools = Some(vec![serde_json::from_value(json!({
+        "type": "function",
+        "function": {"name": "lookup", "parameters": {"type": "object"}},
+    }))
+    .unwrap()]);
+    request.tool_choice = Some(crate::ToolChoice::Auto("none".into()));
+    for body in bodies("cohere", &request).await {
+        assert_eq!(setting(&body), Some(&json!({"type": "json_object"})));
+        assert!(body.get("tools").is_none() && body.get("tool_choice").is_none());
+    }
+}
+
+#[tokio::test]
 async fn gpt4all_is_asked_in_words() {
     let mut request = stream_request("m");
     request.response_format = Some(json_object());

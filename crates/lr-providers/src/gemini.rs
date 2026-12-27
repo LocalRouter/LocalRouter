@@ -359,12 +359,14 @@ impl GeminiProvider {
     fn chat_request(&self, request: &CompletionRequest) -> AppResult<GeminiRequest> {
         let mut system = system_text(&request.messages, "Gemini")?;
 
-        // Before Gemini 3, JSON output cannot be set together with tools, and
-        // the API's other models do not have the setting.
+        // Before Gemini 3, JSON output cannot be set together with tools, not
+        // even with ones the model may not call, and the API's other models do
+        // not have the setting.
+        let gemini_3 = is_gemini_3_or_newer(&request.model);
         let mut output = JsonOutput::of(request.response_format.as_ref());
         if let Some(json) = output {
-            let native = is_gemini_3_or_newer(&request.model)
-                || (gemini_version(&request.model).is_some() && !offers_tools(request));
+            let native =
+                gemini_3 || (gemini_version(&request.model).is_some() && !offers_tools(request));
             if !native {
                 system = Some(with_instruction(system, &json.instruction()));
                 output = None;
@@ -374,7 +376,7 @@ impl GeminiProvider {
         let tools = request
             .tools
             .as_ref()
-            .filter(|tools| !tools.is_empty())
+            .filter(|tools| !tools.is_empty() && (gemini_3 || output.is_none()))
             .map(|tools| {
                 vec![GeminiTool {
                     function_declarations: tools
@@ -388,7 +390,9 @@ impl GeminiProvider {
                 }]
             });
 
-        let tool_config = request.tool_choice.as_ref().map(|tc| {
+        // Refused without tools.
+        let tool_choice = request.tool_choice.as_ref().filter(|_| tools.is_some());
+        let tool_config = tool_choice.map(|tc| {
             let (mode, names) = match tc {
                 super::ToolChoice::Auto(s) => match s.as_str() {
                     "none" => ("NONE".to_string(), None),
@@ -1860,6 +1864,16 @@ mod tests {
                 );
                 assert!(body.get("systemInstruction").is_none());
             }
+            // Tools the model may not call do not stand in the way.
+            let mut none = tools_2.clone();
+            none.tool_choice = Some(crate::ToolChoice::Auto("none".into()));
+            let none = body(&none);
+            assert_eq!(
+                none["generationConfig"]["responseMimeType"],
+                "application/json"
+            );
+            assert!(none.get("tools").is_none() && none.get("toolConfig").is_none());
+
             let mut gemma = plain.clone();
             gemma.model = "gemma-3-27b-it".into();
             for request in [&tools_2, &gemma] {

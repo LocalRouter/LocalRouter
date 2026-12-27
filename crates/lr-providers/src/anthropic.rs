@@ -1300,18 +1300,17 @@ fn input_schema(parameters: &serde_json::Value) -> serde_json::Value {
 }
 
 /// Map a `stop_reason` to OpenAI's `finish_reason`. An answer that did not
-/// come to match its schema is an error: Anthropic says to discard it.
+/// come to match its schema is an error: Anthropic says to discard it. It is
+/// one of the schema with this model, not an outage, so another model is
+/// asked and the provider stays in use.
 fn openai_finish_reason(stop_reason: Option<&str>, called_tools: bool) -> AppResult<&'static str> {
     let reason = match stop_reason {
         Some("max_tokens" | "model_context_window_exceeded") => "length",
         Some("refusal") => "content_filter",
         Some("schema_enforcement_failed") => {
-            return Err(AppError::ProviderUnavailable {
-                status: 502,
-                message: "Anthropic could not produce an answer that matches the JSON schema"
-                    .to_string(),
-                retry_after_secs: None,
-            });
+            return Err(AppError::UnsupportedInput(
+                "Anthropic could not produce an answer that matches the JSON schema".to_string(),
+            ));
         }
         _ => "stop",
     };
@@ -2240,7 +2239,7 @@ mod tests {
         }
         assert!(matches!(
             openai_finish_reason(Some("schema_enforcement_failed"), true),
-            Err(AppError::ProviderUnavailable { .. })
+            Err(AppError::UnsupportedInput(_))
         ));
     }
 

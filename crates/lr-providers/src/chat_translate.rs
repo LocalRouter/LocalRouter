@@ -11,7 +11,6 @@ use super::{
 use futures::stream::{Stream, StreamExt};
 use lr_types::{AppError, AppResult};
 use serde_json::Value;
-use std::future::ready;
 
 /// Where the bytes of an image are.
 #[derive(Debug, PartialEq)]
@@ -42,11 +41,17 @@ impl<'a> ImageSource<'a> {
         }
         let (head, data) = url["data:".len()..].split_once(',').ok_or_else(invalid)?;
         let mut parameters = head.split(';');
-        let media_type = parameters
+        let media_type = match parameters
             .next()
             .unwrap_or_default()
             .trim()
-            .to_ascii_lowercase();
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            // A common misspelling that most providers refuse.
+            "image/jpg" => "image/jpeg".to_string(),
+            media_type => media_type.to_string(),
+        };
         let base64 = parameters.any(|p| p.trim().eq_ignore_ascii_case("base64"));
         if !base64 || !media_type.starts_with("image/") || data.is_empty() {
             return Err(invalid());
@@ -257,7 +262,7 @@ pub(crate) trait StreamParser: Send + 'static {
 }
 
 /// The chunks `parser` makes of a stream of lines. The stream ends at the
-/// first error.
+/// first error, and lets go of the connection then.
 pub(crate) fn parse_lines<S, P>(
     lines: S,
     parser: P,
@@ -266,32 +271,34 @@ where
     S: Stream<Item = Result<Vec<String>, reqwest::Error>> + Send + 'static,
     P: StreamParser,
 {
-    lines
-        .map(Some)
-        .chain(futures::stream::once(ready(None)))
-        .scan((parser, false), |(parser, failed), item| {
-            if *failed {
-                return ready(None);
-            }
-            let mut chunks = Vec::new();
-            match item {
-                Some(Ok(lines)) => {
-                    for line in lines {
-                        chunks.extend(parser.line(&line));
-                    }
+    futures::stream::unfold(Some((Box::pin(lines), parser)), |state| async move {
+        let (mut lines, mut parser) = state?;
+        let mut chunks = Vec::new();
+        let mut open = true;
+        match lines.next().await {
+            Some(Ok(lines)) => {
+                for line in lines {
+                    chunks.extend(parser.line(&line));
                 }
-                Some(Err(e)) => chunks.push(Err(AppError::Provider(
-                    crate::http_client::format_stream_error(&e),
-                ))),
-                None => chunks.extend(parser.end().map(Err)),
             }
-            if let Some(error) = chunks.iter().position(Result::is_err) {
-                *failed = true;
-                chunks.truncate(error + 1);
+            Some(Err(e)) => chunks.push(Err(AppError::Provider(
+                crate::http_client::format_stream_error(&e),
+            ))),
+            None => {
+                open = false;
+                chunks.extend(parser.end().map(Err));
             }
-            ready(Some(futures::stream::iter(chunks)))
-        })
-        .flatten()
+        }
+        if let Some(error) = chunks.iter().position(Result::is_err) {
+            open = false;
+            chunks.truncate(error + 1);
+        }
+        Some((
+            futures::stream::iter(chunks),
+            open.then_some((lines, parser)),
+        ))
+    })
+    .flatten()
 }
 
 #[cfg(test)]
@@ -315,6 +322,13 @@ mod tests {
             ImageSource::of(&image("data:image/PNG;charset=x;base64,AAAA")).unwrap(),
             ImageSource::Inline {
                 media_type: "image/png".into(),
+                data: "AAAA"
+            }
+        );
+        assert_eq!(
+            ImageSource::of(&image("data:image/jpg;base64,AAAA")).unwrap(),
+            ImageSource::Inline {
+                media_type: "image/jpeg".into(),
                 data: "AAAA"
             }
         );
@@ -374,6 +388,33 @@ mod tests {
         add_instruction(&mut messages, "B");
         assert_eq!(messages[0].role, "system");
         assert_eq!(messages[0].content.as_text(), "B");
+    }
+
+    struct FailsOn(&'static str);
+
+    impl StreamParser for FailsOn {
+        fn line(&mut self, line: &str) -> Vec<AppResult<CompletionChunk>> {
+            if line == self.0 {
+                vec![Err(AppError::RateLimitExceeded)]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    /// An upstream may keep the connection open after it reported an error.
+    #[tokio::test]
+    async fn an_error_ends_the_stream_while_the_connection_is_open() {
+        let lines = futures::stream::iter([Ok(vec!["fine".into(), "bad".into(), "bad".into()])])
+            .chain(futures::stream::pending());
+        let items = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            parse_lines(lines, FailsOn("bad")).collect::<Vec<_>>(),
+        )
+        .await
+        .expect("the stream ends");
+        assert_eq!(items.len(), 1);
+        assert!(items[0].is_err());
     }
 
     #[test]
