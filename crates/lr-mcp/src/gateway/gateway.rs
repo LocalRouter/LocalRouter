@@ -3046,11 +3046,11 @@ impl McpGateway {
     ) -> AppResult<()> {
         if let Some(context) = lr_types::secret_context::current() {
             if let Some(result) = response.result.as_mut() {
-                lr_types::secret_context::prepare(context.as_ref(), result).await?;
+                lr_types::secret_context::prepare(&context, result).await?;
             }
             // Upstream errors can also carry tool-returned credentials.
             if let Some(error) = response.error.as_mut() {
-                protect_tool_error(context.as_ref(), error).await?;
+                protect_tool_error(&context, error).await?;
             }
         }
         Ok(())
@@ -5853,7 +5853,7 @@ fn spawn_capability_observation(
 
 /// Keep the original error envelope if masking cannot preserve its wire shape.
 async fn protect_tool_error(
-    context: &dyn lr_types::secret_context::SecretContext,
+    context: &Arc<dyn lr_types::secret_context::SecretContext>,
     error: &mut JsonRpcError,
 ) -> AppResult<()> {
     let Ok(mut value) = serde_json::to_value(&*error) else {
@@ -5890,7 +5890,8 @@ mod nonblocking_error_tests {
         }));
         let mut error = JsonRpcError::internal_error("message");
         let original = serde_json::to_value(&error).unwrap();
-        protect_tool_error(&vault, &mut error).await.unwrap();
+        let context: Arc<dyn SecretContext> = Arc::new(vault);
+        protect_tool_error(&context, &mut error).await.unwrap();
         assert_eq!(serde_json::to_value(error).unwrap(), original);
         assert!(warnings.load(std::sync::atomic::Ordering::Acquire));
     }

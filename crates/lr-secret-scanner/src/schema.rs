@@ -454,8 +454,9 @@ mod validation_boundary_tests {
         );
         vault.set_request_contract(&json!({"text":{"format":{"strict":true,"schema":{"type":"string","maxLength":5}}}})).unwrap();
         vault.register("late synthetic secret").unwrap();
-        assert!(vault
-            .prepare(&mut json!({"content":"late synthetic secret"}))
+        let context: Arc<dyn SecretContext> = Arc::new(vault);
+        let mut value = json!({"content":"late synthetic secret"});
+        assert!(lr_types::secret_context::prepare(&context, &mut value)
             .await
             .is_ok());
     }

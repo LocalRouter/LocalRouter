@@ -446,14 +446,15 @@ async fn a_secret_that_survived_masking_refuses_the_request() {
     // Redact: every new finding should have been masked.
     let (_root, state) = with_action(lr_config::SecretScanAction::Redact);
     let owner = state.config_manager.get().clients[0].id.clone();
-    let vault = Vault::new(
+    let vault = Arc::new(Vault::new(
         Arc::new(lr_api_keys::MockKeychain::new()),
         &owner,
         "s",
         true,
-    );
+    ));
     let refused =
         crate::content_scan::verify_masked(&state, &owner, &vault, &projection(&secret()))
+            .await
             .unwrap_err();
     assert_eq!(refused.status, axum::http::StatusCode::FORBIDDEN);
     assert_eq!(
@@ -463,20 +464,25 @@ async fn a_secret_that_survived_masking_refuses_the_request() {
     let mut masked = projection(&secret());
     vault.register(&secret()).unwrap();
     vault.protect(&mut masked).unwrap();
-    crate::content_scan::verify_masked(&state, &owner, &vault, &masked).unwrap();
+    crate::content_scan::verify_masked(&state, &owner, &vault, &masked)
+        .await
+        .unwrap();
     crate::content_scan::verify_masked(&state, &owner, &vault, &projection("nothing here"))
+        .await
         .unwrap();
 
     // Ask: a value the user allowed is not in the vault and passes; one the
     // vault holds but that is still present does not.
     let (_root, state) = with_action(lr_config::SecretScanAction::Ask);
-    let vault = Vault::new(
+    let vault = Arc::new(Vault::new(
         Arc::new(lr_api_keys::MockKeychain::new()),
         &owner,
         "s",
         true,
-    );
-    crate::content_scan::verify_masked(&state, &owner, &vault, &projection(&secret())).unwrap();
+    ));
+    crate::content_scan::verify_masked(&state, &owner, &vault, &projection(&secret()))
+        .await
+        .unwrap();
     let scanner = state.secret_scanner.read().clone().unwrap();
     for finding in scanner
         .scan(&[lr_secret_scanner::ExtractedText {
@@ -489,7 +495,9 @@ async fn a_secret_that_survived_masking_refuses_the_request() {
         vault.register(&finding.raw_text).unwrap();
     }
     assert!(
-        crate::content_scan::verify_masked(&state, &owner, &vault, &projection(&secret())).is_err()
+        crate::content_scan::verify_masked(&state, &owner, &vault, &projection(&secret()))
+            .await
+            .is_err()
     );
 }
 
@@ -783,4 +791,49 @@ async fn a_refused_image_edit_opens_no_secret_scan_popup() {
             );
         }
     }
+}
+
+/// The scan and the masking of a large request leave the async worker, so
+/// that they do not hold up its other requests.
+#[tokio::test]
+async fn a_large_request_is_scanned_and_masked_off_the_async_worker() {
+    use lr_types::secret_context;
+    let (_root, state) = with_action(lr_config::SecretScanAction::Redact);
+    let owner = state.config_manager.get().clients[0].id.clone();
+    let vault = Arc::new(Vault::for_client(
+        Arc::new(lr_api_keys::MockKeychain::new()),
+        &owner,
+    ));
+    let context: Arc<dyn SecretContext> = vault.clone();
+    secret_context::scope(Some(context.clone()), async {
+        for large in [false, true] {
+            let filler = if large {
+                "plain words. ".repeat(20_000)
+            } else {
+                String::new()
+            };
+            let mut body =
+                json!({"messages": [{"role": "user", "content": format!("{filler}{}", secret())}]});
+            assert_eq!(secret_context::is_large(&body), large);
+
+            let clean = json!({"messages": [{"role": "user", "content": filler}]});
+            let mut scan = Box::pin(crate::routes::pipeline::scan_request_for_secrets(
+                &state, &owner, "m", &clean,
+            ));
+            if large {
+                // An inline scan would be done after the first poll.
+                assert!(futures::poll!(&mut scan).is_pending());
+            }
+            scan.await;
+
+            crate::routes::pipeline::scan_request_for_secrets(&state, &owner, "m", &body).await;
+            let mut masking = Box::pin(secret_context::protect(&context, &mut body));
+            if large {
+                assert!(futures::poll!(&mut masking).is_pending());
+            }
+            masking.await.unwrap();
+            assert!(!body.to_string().contains(VALUE), "large={large}");
+        }
+    })
+    .await;
 }

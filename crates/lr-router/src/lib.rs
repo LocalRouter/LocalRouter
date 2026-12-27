@@ -2789,7 +2789,7 @@ impl Router {
         let mut request = request;
         if let Some(context) = lr_types::secret_context::current() {
             if let Ok(mut value) = serde_json::to_value(&request) {
-                lr_types::secret_context::prepare(context.as_ref(), &mut value).await?;
+                lr_types::secret_context::prepare(&context, &mut value).await?;
                 match serde_json::from_value(value) {
                     Ok(candidate) => request = candidate,
                     Err(_) => context.protection_diagnostic(
@@ -2930,7 +2930,7 @@ impl Router {
         let mut request = request;
         if let Some(context) = lr_types::secret_context::current() {
             if let Ok(mut value) = serde_json::to_value(&request) {
-                lr_types::secret_context::prepare(context.as_ref(), &mut value).await?;
+                lr_types::secret_context::prepare(&context, &mut value).await?;
                 match serde_json::from_value(value) {
                     Ok(candidate) => request = candidate,
                     Err(_) => context.protection_diagnostic(

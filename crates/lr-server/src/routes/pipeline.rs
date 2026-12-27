@@ -1704,7 +1704,8 @@ pub(crate) fn build_flagged_text_preview(
 
 /// Check outbound request for leaked secrets and handle based on configured action.
 ///
-/// Runs synchronously before guardrails since regex+entropy is sub-millisecond.
+/// Runs before the guardrails, so that nothing is sent to a safety model
+/// before the user has decided about it.
 /// If action=Ask, blocks the request and shows a popup for user decision.
 /// If action=Notify, allows the request but emits a notification event.
 pub(crate) async fn run_secret_scan_check(
@@ -1728,7 +1729,7 @@ pub(crate) async fn run_secret_scan_check(
     if let Some(context) = lr_types::secret_context::current() {
         crate::documents::protect_text_files(&mut original, context.as_ref())
             .map_err(ApiErrorResponse::from)?;
-        lr_types::secret_context::prepare(context.as_ref(), &mut original)
+        lr_types::secret_context::prepare(&context, &mut original)
             .await
             .map_err(ApiErrorResponse::from)?;
         match serde_json::from_value(original.clone()) {
@@ -1790,7 +1791,8 @@ pub enum SecretScanOutcome {
 /// OpenAI Responses shape) share one implementation — including the monitor
 /// events, the approval popup, and the per-client action override.
 ///
-/// Regex + entropy is sub-millisecond, so this runs synchronously inline.
+/// The scan of a large request runs on the blocking pool: it takes some
+/// milliseconds for each 100 KB of text.
 pub async fn scan_request_for_secrets(
     state: &AppState,
     client_id: &str,
@@ -1860,81 +1862,64 @@ pub async fn scan_request_for_secrets_fresh(
     let Some(policy) = stream_scan::SecretScanPolicy::resolve(state, client_id, session_id) else {
         return SecretScanOutcome::Allow;
     };
-    let effective_action = &policy.action;
+    let effective_action = policy.action.clone();
     let bypass = policy.bypass;
     let scanner = policy.scanner.clone();
 
-    // Extract text from request using guardrails text extractor. It recognizes
-    // every request shape we inspect (chat messages, Responses input,
-    // Anthropic system blocks), so no format handling is needed here.
-    let guardrail_texts = lr_guardrails::text_extractor::extract_request_text(body);
-    if guardrail_texts.is_empty() {
-        return SecretScanOutcome::Allow;
-    }
-
-    // Convert to secret scanner's ExtractedText type
-    let texts: Vec<lr_secret_scanner::ExtractedText> = guardrail_texts
-        .iter()
-        .enumerate()
-        .map(|(i, t)| lr_secret_scanner::ExtractedText {
-            label: t.label.clone(),
-            text: t.text.clone(),
-            message_index: i,
+    let inspected = if lr_types::secret_context::is_large(body) {
+        let state = state.clone();
+        let (client_id, model) = (client_id.to_owned(), model.to_owned());
+        let source_hint = source_hint.map(str::to_owned);
+        let body = body.clone();
+        lr_types::spawn_blocking_traced(move || {
+            inspect_for_secrets(
+                &state,
+                &client_id,
+                &model,
+                &body,
+                source_hint.as_deref(),
+                &policy,
+            )
         })
-        .collect();
-
-    let scan_start = std::time::Instant::now();
-    let mut result = scanner.scan(&texts);
+        .await
+    } else {
+        Ok(inspect_for_secrets(
+            state,
+            client_id,
+            model,
+            body,
+            source_hint,
+            &policy,
+        ))
+    };
+    let inspected = inspected.unwrap_or_else(|e| {
+        tracing::error!("Secret scan failed: {e}");
+        secret_scan_warning(
+            state,
+            client_id,
+            Some(session_id),
+            "Secret Scan failed on this request; content forwarded",
+        );
+        None
+    });
+    let Some(SecretInspection {
+        texts,
+        result,
+        mut popup_details,
+        mut redaction,
+        dismissed_count,
+        scan_latency,
+    }) = inspected
+    else {
+        return SecretScanOutcome::Allow;
+    };
 
     // The event store masks only secrets selected for redaction. Notify/allowed
     // findings retain their actual content for local inspection.
     let monitor_preview = texts.first().map(|t| t.text.clone()).unwrap_or_default();
 
-    // Build context before filtering remembered secrets so those values are
-    // masked too, including during sequential approvals of later findings.
-    let mut popup_details = (!result.findings.is_empty()).then(|| {
-        let mut details = secret_scan_popup_content(&result, &guardrail_texts, body);
-        let matching_providers: Vec<_> = if source_hint.is_none() && !model.contains('/') {
-            state
-                .provider_registry
-                .get_all_cached_models_instant()
-                .iter()
-                .filter(|m| m.id.eq_ignore_ascii_case(model))
-                .map(|m| m.provider.clone())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        details.llm_source = Some(secret_scan_llm_source(
-            model,
-            source_hint,
-            &state.provider_registry.list_providers(),
-            &matching_providers,
-        ));
-        details
-    });
-
-    // Remembered redactions take priority over ignored values and time bypasses.
-    let mut redaction = lr_secret_scanner::redaction::Redaction::default();
-    let mut dismissed_count = 0;
-    result.findings.retain(|finding| {
-        match policy.remembered(state, client_id, &finding.raw_text) {
-            stream_scan::Remembered::Redact => {
-                redaction.add(&finding.raw_text);
-                false
-            }
-            stream_scan::Remembered::Ignore => {
-                dismissed_count += 1;
-                false
-            }
-            stream_scan::Remembered::New => true,
-        }
-    });
-
-    let scan_latency = scan_start.elapsed().as_millis() as u64;
-
     if result.findings.is_empty()
-        || (bypass && *effective_action != lr_config::SecretScanAction::Redact)
+        || (bypass && effective_action != lr_config::SecretScanAction::Redact)
     {
         if dismissed_count > 0 {
             tracing::debug!(
@@ -1980,10 +1965,19 @@ pub async fn scan_request_for_secrets_fresh(
                 );
                 return SecretScanOutcome::Allow;
             };
-            for finding in &result.findings {
-                if context.register(&finding.raw_text).is_err() {
-                    secret_scan_warning(state, client_id, Some(session_id), "Secret mapping could not be stored; request forwarded with incomplete coverage");
-                }
+            // Writes to the system keychain.
+            let found: Vec<_> = result.findings.iter().map(|f| f.raw_text.clone()).collect();
+            let registered = lr_types::spawn_blocking_traced(move || {
+                context.register_all(&found.iter().map(String::as_str).collect::<Vec<_>>())
+            })
+            .await;
+            if !matches!(registered, Ok(Ok(()))) {
+                secret_scan_warning(
+                    state,
+                    client_id,
+                    Some(session_id),
+                    "Secret mapping could not be stored; request forwarded with incomplete coverage",
+                );
             }
             SecretScanOutcome::Allow
         }
@@ -2055,6 +2049,101 @@ pub async fn scan_request_for_secrets_fresh(
         SecretScanOutcome::Allow if !redaction.is_empty() => SecretScanOutcome::Redact(redaction),
         other => other,
     }
+}
+
+/// What a scan found in a request, before the policy's action is applied.
+struct SecretInspection {
+    texts: Vec<lr_secret_scanner::ExtractedText>,
+    /// Without the findings the client has a remembered decision for
+    result: lr_secret_scanner::ScanResult,
+    /// Present if there were findings
+    popup_details: Option<lr_mcp::gateway::firewall::SecretScanApprovalDetails>,
+    /// The remembered redactions
+    redaction: lr_secret_scanner::redaction::Redaction,
+    dismissed_count: usize,
+    scan_latency: u64,
+}
+
+/// Scan the text of `body`; `None` if it has none.
+fn inspect_for_secrets(
+    state: &AppState,
+    client_id: &str,
+    model: &str,
+    body: &serde_json::Value,
+    source_hint: Option<&str>,
+    policy: &stream_scan::SecretScanPolicy,
+) -> Option<SecretInspection> {
+    // Extract text from request using guardrails text extractor. It recognizes
+    // every request shape we inspect (chat messages, Responses input,
+    // Anthropic system blocks), so no format handling is needed here.
+    let guardrail_texts = lr_guardrails::text_extractor::extract_request_text(body);
+    if guardrail_texts.is_empty() {
+        return None;
+    }
+
+    // Convert to secret scanner's ExtractedText type
+    let texts: Vec<lr_secret_scanner::ExtractedText> = guardrail_texts
+        .iter()
+        .enumerate()
+        .map(|(i, t)| lr_secret_scanner::ExtractedText {
+            label: t.label.clone(),
+            text: t.text.clone(),
+            message_index: i,
+        })
+        .collect();
+
+    let scan_start = std::time::Instant::now();
+    let mut result = policy.scanner.scan(&texts);
+
+    // Build context before filtering remembered secrets so those values are
+    // masked too, including during sequential approvals of later findings.
+    let popup_details = (!result.findings.is_empty()).then(|| {
+        let mut details = secret_scan_popup_content(&result, &guardrail_texts, body);
+        let matching_providers: Vec<_> = if source_hint.is_none() && !model.contains('/') {
+            state
+                .provider_registry
+                .get_all_cached_models_instant()
+                .iter()
+                .filter(|m| m.id.eq_ignore_ascii_case(model))
+                .map(|m| m.provider.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        details.llm_source = Some(secret_scan_llm_source(
+            model,
+            source_hint,
+            &state.provider_registry.list_providers(),
+            &matching_providers,
+        ));
+        details
+    });
+
+    // Remembered redactions take priority over ignored values and time bypasses.
+    let mut redaction = lr_secret_scanner::redaction::Redaction::default();
+    let mut dismissed_count = 0;
+    result.findings.retain(|finding| {
+        match policy.remembered(state, client_id, &finding.raw_text) {
+            stream_scan::Remembered::Redact => {
+                redaction.add(&finding.raw_text);
+                false
+            }
+            stream_scan::Remembered::Ignore => {
+                dismissed_count += 1;
+                false
+            }
+            stream_scan::Remembered::New => true,
+        }
+    });
+
+    Some(SecretInspection {
+        texts,
+        result,
+        popup_details,
+        redaction,
+        dismissed_count,
+        scan_latency: scan_start.elapsed().as_millis() as u64,
+    })
 }
 
 fn secret_scan_llm_source(

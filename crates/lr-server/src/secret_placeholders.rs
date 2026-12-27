@@ -361,7 +361,8 @@ async fn run_scoped(
         }
         crate::documents::protect_text_files(&mut value, context.as_ref())
             .map_err(ApiErrorResponse::from)?;
-        lr_types::secret_context::protect(context.as_ref(), &mut value)
+        lr_types::secret_context::protect(&context, &mut value)
+            .await
             .map_err(ApiErrorResponse::from)?;
         if content {
             // A finding that survived masking would reach the provider.
@@ -370,7 +371,9 @@ async fn run_scoped(
                 &owner,
                 &vault,
                 &crate::content_scan::projection(&path, &value),
-            ) {
+            )
+            .await
+            {
                 crate::routes::pipeline::secret_scan_warning(
                     &state,
                     &owner,
@@ -399,7 +402,8 @@ async fn run_scoped(
             &vault,
             *action == lr_config::SecretScanAction::Redact,
             &value,
-        );
+        )
+        .await;
         // Only the protected value goes on: no original bytes remain to be
         // forwarded, and the endpoint takes the value without re-parsing.
         let request = crate::routes::gateway_json::parsed_request(parts, value);
@@ -617,7 +621,26 @@ pub fn attach_monitor(state: &AppState, vault: &Vault, owner: &str, session: Opt
     }));
 }
 
-fn install_followup_detector(
+/// The secrets `scanner` finds in `texts`; `large` texts are scanned off the
+/// async worker.
+async fn found_secrets(
+    scanner: Arc<lr_secret_scanner::SecretScanEngine>,
+    texts: Vec<lr_secret_scanner::ExtractedText>,
+    large: bool,
+) -> Vec<String> {
+    let scan = move || {
+        let findings = scanner.scan(&texts).findings;
+        findings.into_iter().map(|f| f.raw_text).collect()
+    };
+    if large {
+        lr_types::spawn_blocking_traced(scan)
+            .await
+            .unwrap_or_default()
+    } else {
+        scan()
+    }
+}
+async fn install_followup_detector(
     state: AppState,
     owner: String,
     vault: &Arc<Vault>,
@@ -627,28 +650,27 @@ fn install_followup_detector(
     let parent_session = monitor_request_session();
     let scan_state = state;
     let scan_owner = owner;
-    let allowed_plaintext = scan_state
+    // What the user let through in this request. An automatic scan asks
+    // nobody and needs no such list.
+    let scanner = scan_state
         .secret_scanner
         .read()
-        .as_ref()
-        .map(|scanner| {
-            let texts = lr_guardrails::text_extractor::extract_request_text(value)
-                .into_iter()
-                .enumerate()
-                .map(|(i, t)| lr_secret_scanner::ExtractedText {
-                    label: t.label,
-                    text: t.text,
-                    message_index: i,
-                })
-                .collect::<Vec<_>>();
-            scanner
-                .scan(&texts)
-                .findings
-                .into_iter()
-                .map(|f| f.raw_text)
-                .collect::<std::collections::HashSet<_>>()
-        })
-        .unwrap_or_default();
+        .clone()
+        .filter(|_| !automatic);
+    let mut allowed_plaintext = std::collections::HashSet::new();
+    if let Some(scanner) = scanner {
+        let texts = lr_guardrails::text_extractor::extract_request_text(value)
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| lr_secret_scanner::ExtractedText {
+                label: t.label,
+                text: t.text,
+                message_index: i,
+            })
+            .collect();
+        allowed_plaintext
+            .extend(found_secrets(scanner, texts, secret_context::is_large(value)).await);
+    }
     let allowed_plaintext = Arc::new(parking_lot::Mutex::new(allowed_plaintext));
     vault.set_async_detector(Arc::new(move |mut body| {
         let state = scan_state.clone();
@@ -696,15 +718,16 @@ fn install_followup_detector(
                 }
                 _ => {
                     if !automatic {
-                        if let Some(scanner) = state.secret_scanner.read().clone() {
-                            let result = scanner.scan(&[lr_secret_scanner::ExtractedText {
+                        let scanner = state.secret_scanner.read().clone();
+                        if let Some(scanner) = scanner {
+                            let texts = vec![lr_secret_scanner::ExtractedText {
                                 label: "tool".into(),
                                 text: strings.join("\n"),
                                 message_index: 0,
-                            }]);
-                            allowed.lock().extend(
-                                result.findings.into_iter().map(|finding| finding.raw_text),
-                            );
+                            }];
+                            let large = secret_context::is_large(&projection);
+                            let found = found_secrets(scanner, texts, large).await;
+                            allowed.lock().extend(found);
                         }
                     }
                 }
@@ -1692,7 +1715,8 @@ mod followup_approval_tests {
             &vault,
             false,
             &json!({"messages":[{"role":"user","content":"harmless"}]}),
-        );
+        )
+        .await;
         vault.mark_scanned();
         let context: Arc<dyn SecretContext> = vault;
         let allowed = matches!(action, FirewallApprovalAction::AllowOnce);
@@ -1700,8 +1724,8 @@ mod followup_approval_tests {
         let task = tokio::spawn(async move {
             secret_context::scope(Some(context.clone()),async move{
             let mut body=json!({"content":[{"type":"text","text":"aws_secret_access_key=6nmCEa00cbNmH0B4zKPSYOPP5z1oYFR26doJldQr"}]});
-            context.prepare(&mut body).await?;
-            if allowed {tokio::time::timeout(std::time::Duration::from_secs(2),context.prepare(&mut body)).await.map_err(|_|lr_types::AppError::Internal("Duplicate secret approval".into()))??;}
+            secret_context::prepare(&context,&mut body).await?;
+            if allowed {tokio::time::timeout(std::time::Duration::from_secs(2),secret_context::prepare(&context,&mut body)).await.map_err(|_|lr_types::AppError::Internal("Duplicate secret approval".into()))??;}
             Ok::<_,lr_types::AppError>(body)
         }).await
         });
@@ -1778,13 +1802,16 @@ mod followup_attachment_tests {
             "file",
             true,
         ));
-        install_followup_detector(state, owner, &vault, true, &json!({}));
+        install_followup_detector(state, owner, &vault, true, &json!({})).await;
         let context: Arc<dyn SecretContext> = vault;
         let text = "aws_secret_access_key=6nmCEa00cbNmH0B4zKPSYOPP5z1oYFR26doJldQr";
         let mut body = json!({"messages":[{"role":"tool","content":[{"type":"file","file":{"filename":"tool.env","file_data":format!("data:text/plain;base64,{}",base64::engine::general_purpose::STANDARD.encode(text))}}]}]});
-        secret_context::scope(Some(context.clone()), context.prepare(&mut body))
-            .await
-            .unwrap();
+        secret_context::scope(
+            Some(context.clone()),
+            secret_context::prepare(&context, &mut body),
+        )
+        .await
+        .unwrap();
         let (projected, _) = crate::documents::scan_projection(&body).unwrap();
         let projected = projected.to_string();
         assert!(projected.contains("localrouter-redacted"));

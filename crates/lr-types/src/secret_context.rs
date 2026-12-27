@@ -5,6 +5,17 @@ use std::{future::Future, sync::Arc};
 
 pub trait SecretContext: Send + Sync {
     fn register(&self, secret: &str) -> AppResult<()>;
+    /// Register every value of one finding pass. A value that cannot be
+    /// stored does not keep the others out; it is reported as an error.
+    fn register_all(&self, secrets: &[&str]) -> AppResult<()> {
+        let mut outcome = Ok(());
+        for secret in secrets {
+            if let Err(error) = self.register(secret) {
+                outcome = Err(error);
+            }
+        }
+        outcome
+    }
     fn protect(&self, value: &mut Value) -> AppResult<()>;
     /// Mask already-protected originals in diagnostic data without detecting
     /// new secrets or changing the outbound request's authorization.
@@ -15,12 +26,13 @@ pub trait SecretContext: Send + Sync {
     fn redact_monitor(&self, _value: &mut Value) -> AppResult<()> {
         Ok(())
     }
-    /// Scan newly introduced content, allowing asynchronous user decisions.
-    fn prepare<'a>(
+    /// Scan content whose known originals are already masked for new ones,
+    /// allowing asynchronous user decisions. See [`prepare`].
+    fn detect<'a>(
         &'a self,
-        value: &'a mut Value,
+        _value: &'a mut Value,
     ) -> std::pin::Pin<Box<dyn Future<Output = AppResult<()>> + Send + 'a>> {
-        Box::pin(async move { self.protect(value) })
+        Box::pin(async { Ok(()) })
     }
     fn restore(&self, value: &mut Value, strict: bool) -> AppResult<()>;
     fn restore_text(&self, text: &str, strict: bool) -> AppResult<String>;
@@ -65,21 +77,60 @@ pub fn sync_scope<R>(context: Option<Arc<dyn SecretContext>>, f: impl FnOnce() -
     CONTEXT.sync_scope(context, f)
 }
 
+/// Whether scanning or masking `value` takes long enough (some milliseconds
+/// for each 100 KB of text) to hold up the other requests of an async worker
+/// thread; such work belongs in [`crate::spawn_blocking_traced`].
+pub fn is_large(value: &Value) -> bool {
+    const INLINE_BYTES: usize = 64 * 1024;
+    fn exceeds(value: &Value, left: &mut usize) -> bool {
+        match value {
+            Value::String(text) => match left.checked_sub(text.len()) {
+                Some(rest) => {
+                    *left = rest;
+                    false
+                }
+                None => true,
+            },
+            Value::Array(items) => items.iter().any(|item| exceeds(item, left)),
+            Value::Object(map) => map.values().any(|item| exceeds(item, left)),
+            _ => false,
+        }
+    }
+    exceeds(value, &mut { INLINE_BYTES })
+}
+
+/// `value` as [`SecretContext::protect`] leaves it.
+async fn protected(context: &Arc<dyn SecretContext>, mut value: Value) -> AppResult<Value> {
+    if !is_large(&value) {
+        return context.protect(&mut value).map(|()| value);
+    }
+    let context = context.clone();
+    crate::spawn_blocking_traced(move || context.protect(&mut value).map(|()| value))
+        .await
+        .map_err(|e| crate::AppError::Internal(format!("Secret masking failed: {e}")))?
+}
+
 /// Transactional request adapter. Only an explicit human denial is fatal.
-pub fn protect(context: &dyn SecretContext, value: &mut Value) -> AppResult<()> {
-    let mut candidate = value.clone();
-    match context.protect(&mut candidate) {
-        Ok(()) => *value = candidate,
+pub async fn protect(context: &Arc<dyn SecretContext>, value: &mut Value) -> AppResult<()> {
+    match protected(context, value.clone()).await {
+        Ok(candidate) => *value = candidate,
         Err(crate::AppError::SecretScanDenied) => return Err(crate::AppError::SecretScanDenied),
         Err(_) => context
             .protection_diagnostic("Secret masking could not complete; original content forwarded"),
     }
     Ok(())
 }
-pub async fn prepare(context: &dyn SecretContext, value: &mut Value) -> AppResult<()> {
-    let mut candidate = value.clone();
-    match context.prepare(&mut candidate).await {
-        Ok(()) => *value = candidate,
+/// [`protect`] for content that may introduce new secrets: known originals
+/// are masked first, so that only new ones need a decision, and what the
+/// decision registered is masked after it.
+pub async fn prepare(context: &Arc<dyn SecretContext>, value: &mut Value) -> AppResult<()> {
+    let outcome = async {
+        let mut candidate = protected(context, value.clone()).await?;
+        context.detect(&mut candidate).await?;
+        protected(context, candidate).await
+    };
+    match outcome.await {
+        Ok(candidate) => *value = candidate,
         Err(crate::AppError::SecretScanDenied) => return Err(crate::AppError::SecretScanDenied),
         Err(_) => context.protection_diagnostic(
             "Secret Scan could not complete for follow-up content; original content forwarded",
@@ -117,10 +168,10 @@ mod nonblocking_tests {
     #[tokio::test]
     async fn adapters_rollback_partial_mutations_and_only_propagate_human_denial() {
         for deny in [false, true] {
-            let context = Failure(deny);
+            let context: Arc<dyn SecretContext> = Arc::new(Failure(deny));
             let mut request = serde_json::json!({"original":true});
             let original = request.clone();
-            assert_eq!(protect(&context, &mut request).is_err(), deny);
+            assert_eq!(protect(&context, &mut request).await.is_err(), deny);
             assert_eq!(request, original);
             assert_eq!(prepare(&context, &mut request).await.is_err(), deny);
             assert_eq!(request, original);

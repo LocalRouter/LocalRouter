@@ -659,7 +659,7 @@ impl lr_proxy::active::Firewall for AppFirewall {
                 other => return other,
             };
             let _ = lr_server::documents::protect_text_files(&mut body, context.as_ref());
-            let _ = lr_types::secret_context::protect(context.as_ref(), &mut body);
+            let _ = lr_types::secret_context::protect(&context, &mut body).await;
             // Hosted tools receive masked inputs. The contract checks local
             // function schemas and compatibility with declared text grammars.
             if let Err(error) = vault.set_request_contract(&body) {
@@ -1263,7 +1263,7 @@ impl AppFirewall {
 
         if let Some(context) = lr_types::secret_context::current() {
             let _ = lr_server::documents::protect_text_files(&mut body, context.as_ref());
-            let _ = lr_types::secret_context::protect(context.as_ref(), &mut body);
+            let _ = lr_types::secret_context::protect(&context, &mut body).await;
         }
 
         // GuardRails — same safety models, category actions, monitor events and
