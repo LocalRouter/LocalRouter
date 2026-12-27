@@ -102,7 +102,7 @@ tokens**. **Create token** offers **Full control**, **Read-only** (`read` and
 | Grant | Allows |
 | ----- | ------ |
 | `read` | See settings and status, without credentials or traffic. Every token has it. |
-| `monitor` | See recorded traffic, logs, metrics and usage. |
+| `monitor` | See recorded traffic, logs, metrics and usage. Deleting or saving records also needs `configuration`. |
 | `configuration` | Change clients, routing, MCP servers, skills and settings. |
 | `providers` | Change providers, their credentials and models. Credentials can be written, not read, so changing where a stored key is sent also needs `secrets`. Choosing the program of a local engine needs `manage`. |
 | `intercept` | Answer approval requests. |
@@ -111,7 +111,9 @@ tokens**. **Create token** offers **Full control**, **Read-only** (`read` and
 
 Try It Out needs `configuration` and `secrets`, because it uses the gateway
 with a client's key. Its direct mode, which uses no client, also needs
-`manage`: it may use every MCP server, skill and coding agent.
+`manage`: it may use every MCP server, skill and coding agent. The
+command that starts an app for one client may hold that client's key, so
+showing it needs `manage` and `secrets`.
 
 `configuration` with `secrets` can act as any client, including one that may
 use coding agents.

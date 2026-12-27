@@ -42,13 +42,12 @@ pub fn custom_headers_account(provider_name: &str) -> String {
 }
 
 /// Refuse a new provider name that is the account of another provider's
-/// custom headers: the keyring would then return those as its API key.
+/// custom headers: the keyring would then return those as its API key. The
+/// one of Windows does not tell upper from lower case.
 pub fn check_provider_name(name: &str) -> Result<(), String> {
-    if name.trim().ends_with(&custom_headers_account("")) {
-        return Err(format!(
-            "A provider name cannot end in '{}'",
-            custom_headers_account("")
-        ));
+    let reserved = custom_headers_account("");
+    if name.trim().to_ascii_lowercase().ends_with(&reserved) {
+        return Err(format!("A provider name cannot end in '{reserved}'"));
     }
     Ok(())
 }
@@ -156,6 +155,7 @@ mod tests {
         assert!(check_provider_name("OpenAI:custom").is_ok());
         assert!(check_provider_name(&custom_headers_account("OpenAI")).is_err());
         assert!(check_provider_name("OpenAI:custom_headers ").is_err());
+        assert!(check_provider_name("OpenAI:Custom_Headers").is_err());
     }
 
     // Note: Keyring tests may fail in automated/CI environments due to:
