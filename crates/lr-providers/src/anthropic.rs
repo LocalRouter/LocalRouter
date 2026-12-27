@@ -1463,7 +1463,12 @@ impl StreamParser for AnthropicStreamParser {
         match serde_json::from_str(data) {
             Ok(event) => self.event(event).transpose().into_iter().collect(),
             Err(e) => {
-                tracing::error!("Failed to parse Anthropic stream event: {e} - Line: {data}");
+                tracing::error!(
+                    "Failed to parse Anthropic stream event of {} bytes: {}",
+                    data.len(),
+                    lr_types::errors::json_error_place(&e)
+                );
+                tracing::trace!("Unparsed Anthropic stream event: {data}");
                 Vec::new()
             }
         }
