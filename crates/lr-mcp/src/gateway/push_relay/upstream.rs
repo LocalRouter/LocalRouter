@@ -495,6 +495,24 @@ impl UpstreamPort for RelayPort {
             .await;
     }
 
+    /// A subscription ends with its connection, so a new one is not opened
+    /// for this.
+    async fn unsubscribe_resource(&self, uri: &str) {
+        let used = self.used.load(Ordering::SeqCst);
+        let open = self.connection.slot.lock().await.clone();
+        if let Some(connection) = open.filter(|c| c.number == used) {
+            let params = json!({ "uri": uri });
+            let _ = connection
+                .transport
+                .send_request(relay_request(
+                    "resources/unsubscribe",
+                    params,
+                    connection.revision,
+                ))
+                .await;
+        }
+    }
+
     async fn connection_lost(&self) {
         let used = self.used.load(Ordering::SeqCst);
         let mut current = self.connection.current.subscribe();
@@ -592,8 +610,8 @@ enum RunEnd {
     Completed { idle: bool },
     /// The attempt failed; reconnect after the backoff.
     Failed(String),
-    /// The server answered with a JSON-RPC error; try again after the
-    /// backoff.
+    /// The server refused or ended this one subscription over a working
+    /// connection; try again after the backoff.
     Rejected(String),
 }
 
@@ -901,7 +919,7 @@ impl Runner {
                             }
                         }
                         "notifications/events/terminated" => {
-                            return RunEnd::Failed(format!(
+                            return RunEnd::Rejected(format!(
                                 "upstream terminated the stream: {}",
                                 params
                                     .pointer("/error/message")
@@ -935,7 +953,7 @@ impl Runner {
                                 && started.elapsed()
                                     < self.limits.read().upstream_stream_min_lifetime(),
                         },
-                        None => RunEnd::Failed(
+                        None => RunEnd::Rejected(
                             "upstream completed events/stream before confirming it".into(),
                         ),
                     };
@@ -1307,6 +1325,7 @@ mod tests {
         cursors: parking_lot::Mutex<Vec<Value>>,
         poll: Answer<Value>,
         stream: Option<Answer<Vec<Value>>>,
+        resets: AtomicU64,
     }
 
     impl ScriptPort {
@@ -1321,6 +1340,7 @@ mod tests {
                 cursors: Default::default(),
                 poll: Box::new(answer),
                 stream: None,
+                resets: AtomicU64::new(0),
             })
         }
 
@@ -1330,6 +1350,7 @@ mod tests {
                 cursors: Default::default(),
                 poll: Box::new(|_| Value::Null),
                 stream: Some(Box::new(answer)),
+                resets: AtomicU64::new(0),
             })
         }
 
@@ -1386,6 +1407,10 @@ mod tests {
 
         async fn supports_streams(&self) -> bool {
             self.stream.is_some()
+        }
+
+        async fn reset(&self) {
+            self.resets.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -1612,6 +1637,29 @@ mod tests {
             "{calls:?}"
         );
         assert!(!calls.contains(&"reset".to_string()), "{calls:?}");
+    }
+
+    /// The server ends one subscription; the others on the connection are
+    /// none of its business.
+    #[tokio::test]
+    async fn a_terminated_stream_does_not_reset_the_connection() {
+        let port = ScriptPort::streaming(|n| match n % 2 {
+            0 => vec![
+                active("c"),
+                json!({"method": "notifications/events/terminated",
+                    "params": {"error": {"message": "gone"}}}),
+            ],
+            // Completed without confirming
+            _ => vec![json!({"resultType": "complete"})],
+        });
+        let (runner, cancel, status, _) =
+            event_runner(port.clone(), EventDeliveryMode::Push, quick());
+        let task = tokio::spawn(runner.run());
+        until("reopened", || port.cursors().len() >= 4).await;
+        cancel.cancel();
+        task.await.unwrap();
+        assert!(status.lock().last_error.is_some());
+        assert_eq!(port.resets.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

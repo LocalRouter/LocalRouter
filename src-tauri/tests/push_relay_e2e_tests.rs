@@ -5360,7 +5360,6 @@ async fn a_session_decision_survives_changes_to_other_types() {
 
 #[tokio::test]
 async fn a_later_monitor_intercept_asks_despite_a_session_decision() {
-    use localrouter::mcp::gateway::firewall::{InterceptCategory, InterceptRule};
     let (upstream, _) = http_upstream().await;
     let h = harness(vec![http_server(upstream.uri())], fast_limits());
     h.set_client(client_with("msg", PushPermission::Ask));
@@ -5369,18 +5368,67 @@ async fn a_later_monitor_intercept_asks_despite_a_session_decision() {
     admit_msg(&h, "m1");
     decide_held(&h, PushDecisionAction::AllowSession).await;
 
-    h.gateway
-        .firewall_manager
-        .set_intercept_rule(Some(InterceptRule {
-            categories: vec![InterceptCategory::PushEvent],
-            client_ids: vec![],
-        }));
+    intercept_push_events(&h);
     admit_msg(&h, "m2");
     // A decision made under the rule answers it
     decide_held(&h, PushDecisionAction::AllowSession).await;
     admit_msg(&h, "m3");
     ids_until(&h, "http-push__msg", &start, "http-push__m3").await;
     assert!(h.relay.pending_events(None).is_empty());
+}
+
+fn intercept_push_events(h: &Harness) {
+    use localrouter::mcp::gateway::firewall::{InterceptCategory, InterceptRule};
+    h.gateway
+        .firewall_manager
+        .set_intercept_rule(Some(InterceptRule {
+            categories: vec![InterceptCategory::PushEvent],
+            client_ids: vec![],
+        }));
+}
+
+#[tokio::test]
+async fn always_allowing_under_an_intercept_answers_that_rule_only() {
+    let (upstream, _) = http_upstream().await;
+    let h = harness(vec![http_server(upstream.uri())], fast_limits());
+    h.set_client(client_with("msg", PushPermission::Allow));
+    h.initialize("s1", json!({})).await;
+    let start = cursor_of(&h, "s1", "http-push__msg").await;
+    intercept_push_events(&h);
+    admit_msg(&h, "m1");
+    decide_held(&h, PushDecisionAction::AllowAlways).await;
+    ids_until(&h, "http-push__msg", &start, "http-push__m1").await;
+    admit_msg(&h, "m2");
+    assert!(h.relay.pending_events(None).is_empty(), "answered");
+    ids_until(&h, "http-push__msg", &start, "http-push__m2").await;
+
+    intercept_push_events(&h);
+    admit_msg(&h, "m3");
+    assert_eq!(h.relay.pending_events(None).len(), 1, "another rule asks");
+}
+
+#[tokio::test]
+async fn denying_a_type_for_the_session_ends_its_consumers() {
+    let (upstream, _) = http_upstream().await;
+    let h = harness(vec![http_server(upstream.uri())], fast_limits());
+    let (receiver, deliveries, _) = webhook_receiver(0).await;
+    let url = format!("{}/hook", receiver.uri());
+    let mut c = client_with("msg", PushPermission::Ask);
+    c.push_webhook_urls = vec![url.clone()];
+    h.set_client(c);
+    h.initialize("s1", json!({})).await;
+    subscribe_webhook(&h, "s1", "http-push__msg", &url, 1)
+        .await
+        .result
+        .unwrap();
+    admit_msg(&h, "m1");
+    decide_held(&h, PushDecisionAction::DenySession).await;
+    wait_until("webhook ended", || {
+        h.relay.webhook_subscriptions(Some(CLIENT)).is_empty()
+            && h.relay.active_subscriptions().is_empty()
+    })
+    .await;
+    assert!(deliveries.lock().is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -5417,6 +5465,11 @@ async fn event_wait(h: &Harness, session: &str, name: &str) -> (String, String) 
     let text = h
         .call_tool(session, "EventWait", json!({"events": [name]}))
         .await;
+    watch_url(&text)
+}
+
+/// The token and cursor of the URL in an `EventWait` answer.
+fn watch_url(text: &str) -> (String, String) {
     let start = text.find("http://127.0.0.1:3625/events/watch?").unwrap();
     let url = &text[start..start + text[start..].find('"').unwrap()];
     let parsed = reqwest::Url::parse(url).unwrap();
@@ -5583,6 +5636,111 @@ async fn a_watch_and_a_webhook_move_to_a_live_session() {
         .collect();
     assert_eq!(bodies[1]["type"], "gap");
     assert_eq!(bodies[2]["data"]["pid"], first);
+    let _ = std::fs::remove_file(&log);
+}
+
+/// Sessions with their own server process running. As STDIO bridge sessions
+/// they subscribe to every event type.
+async fn proc_sessions(h: &Harness, sessions: &[&str], bridges: bool) {
+    for session in sessions {
+        h.gateway.set_stdio_bridge_session(session, bridges);
+        h.initialize(session, json!({})).await;
+        h.tool_names(session).await;
+    }
+}
+
+async fn wait_connected(h: &Harness, count: usize) {
+    wait_until("connected", || {
+        let subscriptions = h.relay.active_subscriptions();
+        subscriptions.len() == count && subscriptions.iter().all(|s| s.status.connected)
+    })
+    .await;
+}
+
+/// The session a watch moves to was listening already, so no subscription
+/// ended for it: what it received before belonged to that session alone.
+#[tokio::test]
+async fn a_watch_is_told_when_it_moves_to_a_session_that_was_listening() {
+    let log = temp_log("pr_proc_move");
+    let h = harness(vec![proc_server(&log)], fast_limits());
+    proc_sessions(&h, &["s1", "s2"], true).await;
+    wait_connected(&h, 2).await;
+    let (token, cursor) = event_wait(&h, "s2", PROC_EVENT).await;
+    let mut watch = h.relay.open_watch(&token, Some(&cursor)).unwrap();
+    let second = emit(&h, "s2").await;
+    assert_eq!(next_line(&mut watch).await["data"]["pid"], second);
+
+    h.gateway.terminate_session("s2").await.unwrap();
+    let first = emit(&h, "s1").await;
+    let gap = next_line(&mut watch).await;
+    assert_eq!(gap["type"], "gap", "{gap}");
+    assert_eq!(next_line(&mut watch).await["data"]["pid"], first);
+    let _ = std::fs::remove_file(&log);
+}
+
+#[tokio::test]
+async fn a_watch_without_a_live_session_attaches_to_the_next_one() {
+    let log = temp_log("pr_proc_next");
+    let h = harness(vec![proc_server(&log)], fast_limits());
+    proc_sessions(&h, &["s1"], false).await;
+    let (token, cursor) = event_wait(&h, "s1", PROC_EVENT).await;
+    let mut watch = h.relay.open_watch(&token, Some(&cursor)).unwrap();
+    wait_connected(&h, 1).await;
+    h.gateway.terminate_session("s1").await.unwrap();
+    assert!(h.relay.active_subscriptions().is_empty());
+
+    proc_sessions(&h, &["s3"], false).await;
+    // Done by the sweep, too
+    h.relay.notify_clients_changed();
+    wait_connected(&h, 1).await;
+    let pid = emit(&h, "s3").await;
+    assert_eq!(next_line(&mut watch).await["type"], "gap");
+    loop {
+        let line = next_line(&mut watch).await;
+        if line["type"] != "gap" {
+            assert_eq!(line["data"]["pid"], pid);
+            break;
+        }
+    }
+    let _ = std::fs::remove_file(&log);
+}
+
+#[tokio::test]
+async fn a_webhook_follows_the_session_that_renews_it_and_ignores_the_end_of_others() {
+    let log = temp_log("pr_proc_renew");
+    let h = harness(vec![proc_server(&log)], fast_limits());
+    let (receiver, deliveries, _) = webhook_receiver(0).await;
+    let url = format!("{}/hook", receiver.uri());
+    let mut c = client(CLIENT);
+    c.push_webhook_urls = vec![url.clone()];
+    h.set_client(c);
+    proc_sessions(&h, &["s1", "s2"], false).await;
+    let second = emit(&h, "s2").await;
+    let subscribe = |session: &'static str| subscribe_webhook(&h, session, PROC_EVENT, &url, 1);
+    subscribe("s1").await.result.unwrap();
+    wait_connected(&h, 1).await;
+    subscribe("s2").await.result.unwrap();
+    wait_until("stream of the second session", || {
+        log_lines(&log, &format!("stream {second}")) == 1
+    })
+    .await;
+    wait_connected(&h, 1).await;
+
+    // Another session with demand of its own comes and goes
+    proc_sessions(&h, &["s3"], true).await;
+    wait_connected(&h, 2).await;
+    wait_until("told of the move", || deliveries.lock().len() == 1).await;
+    h.gateway.terminate_session("s3").await.unwrap();
+    wait_connected(&h, 1).await;
+    emit(&h, "s2").await;
+    wait_until("delivery", || deliveries.lock().len() >= 2).await;
+    let bodies: Vec<Value> = deliveries
+        .lock()
+        .iter()
+        .map(|(_, body)| serde_json::from_slice(body).unwrap())
+        .collect();
+    assert_eq!(bodies[0]["type"], "gap");
+    assert_eq!(bodies[1]["data"]["pid"], second, "{bodies:?}");
     let _ = std::fs::remove_file(&log);
 }
 
@@ -6068,5 +6226,51 @@ async fn consumers_arriving_together_all_get_their_subscription() {
             poll.unwrap();
         }
         assert_eq!(h.relay.active_subscriptions().len(), round * 8);
+    }
+}
+
+/// A reader that ends hands its demand over to its lease in one step, so
+/// that nothing closes the subscription in between.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn readers_that_end_never_interrupt_their_subscription() {
+    let (upstream, _) = http_upstream().await;
+    let limits = PushRelayLimits {
+        demand_lease_ms: 0,
+        ..fast_limits()
+    };
+    let h = harness(vec![http_server(upstream.uri())], limits);
+    h.initialize("s1", json!({})).await;
+    // One subscription each, which no lease holds open yet
+    let mut waits = Vec::new();
+    for n in 0..60 {
+        let filter = json!({"events": ["http-push__msg"], "filter": {"n": n}});
+        let text = h.call_tool("s1", "EventWait", filter.clone()).await;
+        waits.push((filter, watch_url(&text)));
+    }
+    h.relay.set_limits(fast_limits());
+
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let busy: Vec<_> = (0..2)
+        .map(|_| {
+            let (relay, done) = (h.relay.clone(), done.clone());
+            tokio::spawn(async move {
+                while !done.load(Ordering::SeqCst) {
+                    relay.notify_clients_changed();
+                    tokio::task::yield_now().await;
+                }
+            })
+        })
+        .collect();
+    for (_, (token, cursor)) in &waits {
+        drop(h.relay.open_watch(token, Some(cursor)).unwrap());
+    }
+    done.store(true, Ordering::SeqCst);
+    for task in busy {
+        task.await.unwrap();
+    }
+    for (mut arguments, (_, cursor)) in waits {
+        arguments["cursor"] = json!(cursor);
+        let text = h.call_tool("s1", "EventPoll", arguments).await;
+        assert!(!text.contains("dropped"), "{text}");
     }
 }

@@ -1405,6 +1405,40 @@ impl PushRelay {
         }
     }
 
+    /// Bring `sessions` up to date with those an unattached consumer listens
+    /// to. Between two sessions it still belongs to the last one. Returns
+    /// whether it moved: it may have missed what came in between.
+    fn follow_sessions(&self, holder_id: &str, sessions: &mut HashSet<String>) -> bool {
+        let holders = self.holders.lock();
+        let Some(holder) = holders.get(holder_id).filter(|h| !h.sessions.is_empty()) else {
+            return false;
+        };
+        let moved = !sessions.is_subset(&holder.sessions);
+        sessions.clone_from(&holder.sessions);
+        moved
+    }
+
+    /// Make `session_key` the session an unattached consumer prefers.
+    fn prefer_session(&self, holder_id: &str, session_key: &str) {
+        {
+            let mut holders = self.holders.lock();
+            let Some(holder) = holders.get_mut(holder_id) else {
+                return;
+            };
+            match &holder.unattached {
+                Some(wanted) if wanted.preferred.as_deref() != Some(session_key) => {
+                    holder.unattached = Some(Arc::new(Unattached {
+                        entries: wanted.entries.clone(),
+                        arguments: wanted.arguments.clone(),
+                        preferred: Some(session_key.to_string()),
+                    }));
+                }
+                _ => return,
+            }
+        }
+        self.reconcile();
+    }
+
     fn set_holder(&self, id: String, holder: Holder) {
         self.holders.lock().insert(id, holder);
         self.reconcile();
@@ -1413,31 +1447,45 @@ impl PushRelay {
     /// Keep a demand for the lease time. A session (or, for watches, a
     /// client) has a bounded number of leases; the one that would end first
     /// gives way to a new one.
-    fn lease_holder(&self, id: String, mut holder: Holder) {
+    fn lease_holder(&self, id: String, holder: Holder) {
+        self.insert_lease(&mut self.holders.lock(), id, holder);
+        self.reconcile();
+    }
+
+    /// Turn the demand `id` into a lease, unless it is gone already. Both
+    /// happen under one lock: demand that is missing for a moment closes its
+    /// upstream subscriptions.
+    fn holder_to_lease(&self, id: &str, lease_id: String, kind: HolderKind) {
+        {
+            let mut holders = self.holders.lock();
+            let Some(mut holder) = holders.remove(id) else {
+                return;
+            };
+            holder.kind = kind;
+            self.insert_lease(&mut holders, lease_id, holder);
+        }
+        self.reconcile();
+    }
+
+    fn insert_lease(&self, holders: &mut HashMap<String, Holder>, id: String, mut holder: Holder) {
         let (lease, max) = {
             let limits = self.limits.read();
             (limits.demand_lease(), limits.max_leases_per_session.max(1))
         };
         holder.expires = Some(Instant::now() + lease);
         holder.holds.clear();
-        {
-            let mut holders = self.holders.lock();
-            holders.remove(&id);
-            let mut leases: Vec<(Instant, String)> = holders
-                .iter()
-                .filter(|(_, h)| {
-                    h.client_id == holder.client_id && h.session_key == holder.session_key
-                })
-                .filter_map(|(id, h)| Some((h.expires?, id.clone())))
-                .collect();
-            leases.sort();
-            let excess = (leases.len() + 1).saturating_sub(max);
-            for (_, oldest) in leases.into_iter().take(excess) {
-                holders.remove(&oldest);
-            }
-            holders.insert(id, holder);
+        holders.remove(&id);
+        let mut leases: Vec<(Instant, String)> = holders
+            .iter()
+            .filter(|(_, h)| h.client_id == holder.client_id && h.session_key == holder.session_key)
+            .filter_map(|(id, h)| Some((h.expires?, id.clone())))
+            .collect();
+        leases.sort();
+        let excess = (leases.len() + 1).saturating_sub(max);
+        for (_, oldest) in leases.into_iter().take(excess) {
+            holders.remove(&oldest);
         }
-        self.reconcile();
+        holders.insert(id, holder);
     }
 
     fn remove_holder(&self, id: &str) {
@@ -2457,13 +2505,13 @@ impl PushRelay {
                 server_id.clone(),
                 event_name.clone(),
             );
+            let intercept = self
+                .gateway
+                .firewall_manager
+                .matching_intercept(&held.client_id, InterceptCategory::PushEvent);
             if let Some(client) = self.client(&held.client_id) {
                 let configured =
                     configured_permission(&client, &self.config.read(), server_id, event_name);
-                let intercept = self
-                    .gateway
-                    .firewall_manager
-                    .matching_intercept(&client.id, InterceptCategory::PushEvent);
                 self.overrides.insert(
                     key.clone(),
                     SessionOverride {
@@ -2484,12 +2532,28 @@ impl PushRelay {
                 )
                 .await;
                 // Once it is configured the setting decides, as for any
-                // other. It stands for this run if it could not be saved.
-                let saved = self.client(&held.client_id).is_some_and(|client| {
-                    client.push_permission(&self.config.read(), server_id, event_name) == permission
+                // other, except that it also answers the intercept rule it
+                // was made under. It stands for this run if it could not be
+                // saved.
+                let configured = self.client(&held.client_id).map(|client| {
+                    configured_permission(&client, &self.config.read(), server_id, event_name)
                 });
-                if saved {
-                    self.overrides.remove(&key);
+                if configured.is_some_and(|(_, saved)| saved == permission) {
+                    match (intercept, configured) {
+                        (Some(_), Some(configured)) => {
+                            self.overrides.insert(
+                                key,
+                                SessionOverride {
+                                    permission,
+                                    configured,
+                                    intercept,
+                                },
+                            );
+                        }
+                        _ => {
+                            self.overrides.remove(&key);
+                        }
+                    }
                 }
             }
             // The rest of the queue follows the type-wide decision
@@ -2502,7 +2566,8 @@ impl PushRelay {
                 .lock()
                 .queues
                 .decide_all(&held.client_id, &occurrence.name, &follow);
-            self.check_list_changed();
+            // A denied type is Off now: its consumers end like for a setting
+            self.refresh();
         }
         if decision.action.allows() {
             let data = decision
@@ -3552,6 +3617,9 @@ impl PushRelay {
                 }
             };
             *existing.expires_at.lock() = expires_at;
+            // The session that asks now is the one in use; the one that
+            // asked before may be abandoned, and only this kept it alive
+            self.prefer_session(&format!("webhook:{sub_id}"), &ctx.session_key);
             if resume {
                 self.spawn_webhook_worker(existing.clone());
             }
@@ -3606,7 +3674,10 @@ impl PushRelay {
             last_error: Mutex::new(None),
             cancel: CancellationToken::new(),
         });
-        self.webhooks.insert(sub_id.clone(), subscription.clone());
+        // Of two requests for the same subscription at once the last one counts
+        if let Some(other) = self.webhooks.insert(sub_id.clone(), subscription.clone()) {
+            other.cancel.cancel();
+        }
         self.set_holder(
             format!("webhook:{sub_id}"),
             Holder {
@@ -3753,16 +3824,25 @@ impl PushRelay {
             return;
         }
         let names = vec![subscription.entry.qualified_name.clone()];
-        let read_scope = Self::read_scope(&names, &subscription.arguments, None);
+        let holder_id = format!("webhook:{}", subscription.id);
+        // Events of every session are delivered, so there are no `others`.
+        // Only a gap of the sessions it listens to is one for the receiver.
+        let mut reader = ReaderSessions::default();
         let cursor_scope = CursorScope::new(&names, &subscription.arguments);
         let journal = self.journal(&subscription.client_id);
         let mut changed = journal.lock().subscribe();
         loop {
             changed.borrow_and_update();
+            let moved = self.follow_sessions(&holder_id, &mut reader.own);
+            let read_scope =
+                Self::read_scope(&names, &subscription.arguments, Some(reader.clone()));
             let position = subscription.position.load(Ordering::SeqCst);
             let batch = journal.lock().read(position, &read_scope, 50);
-            if batch.truncated {
-                if !self.ensure_webhook_approved(&subscription).await {
+            if batch.truncated || moved {
+                // Its own end is a gap in the journal, too
+                if subscription.cancel.is_cancelled()
+                    || !self.ensure_webhook_approved(&subscription).await
+                {
                     return;
                 }
                 let cursor =
@@ -4711,19 +4791,11 @@ impl PushRelay {
                     yield json!({"type": "terminated", "reason": "off"});
                     break;
                 }
-                // Between two sessions it still belongs to the last one
-                if let Some(attached) = relay
-                    .holders
-                    .lock()
-                    .get(&holder_id)
-                    .filter(|h| !h.sessions.is_empty())
-                {
-                    sessions = attached.sessions.clone();
-                }
+                let moved = relay.follow_sessions(&holder_id, &mut sessions);
                 let reader = relay.reader_sessions(&client_id, sessions.clone());
                 let read_scope = Self::read_scope(&permitted, &filter, Some(reader));
                 let batch = journal.lock().read(position, &read_scope, 100);
-                if batch.truncated {
+                if batch.truncated || moved {
                     yield json!({"type": "gap", "truncated": true,
                         "cursor": relay.cursor_key.issue(&client_id, &scope, batch.start)});
                 }
@@ -4824,13 +4896,11 @@ struct HolderGuard {
 
 impl Drop for HolderGuard {
     fn drop(&mut self) {
-        // Gone already when its session ended
-        let holder = self.relay.holders.lock().remove(&self.id);
-        if let Some(mut holder) = holder {
-            holder.kind = self.lease_kind;
-            self.relay
-                .lease_holder(std::mem::take(&mut self.lease_id), holder);
-        }
+        self.relay.holder_to_lease(
+            &self.id,
+            std::mem::take(&mut self.lease_id),
+            self.lease_kind,
+        );
     }
 }
 
