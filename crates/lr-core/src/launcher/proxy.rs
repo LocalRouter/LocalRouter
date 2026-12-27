@@ -342,13 +342,8 @@ impl lr_proxy::active::Firewall for AppFirewall {
             let has_time_bypass =
                 self.model_approvals
                     .has_valid_approval(&client.id, &req.provider, model);
-            let has_explicit_allow = matches!(
-                strategy
-                    .model_permissions
-                    .models
-                    .get(&format!("{}__{model}", req.provider)),
-                Some(PermissionState::Allow)
-            );
+            let has_explicit_allow = strategy.model_permissions.model_entry(&req.provider, model)
+                == Some(PermissionState::Allow);
             // The body is too large to edit in the popup: it shows the
             // beginning read-only. The client's upload is held meanwhile.
             if !has_time_bypass && !has_explicit_allow {
@@ -1301,13 +1296,7 @@ impl AppFirewall {
                 .has_valid_approval(&client.id, &req.provider, m)
         });
         let has_explicit_allow = req.model.as_deref().is_some_and(|m| {
-            matches!(
-                strategy
-                    .model_permissions
-                    .models
-                    .get(&format!("{}__{m}", req.provider)),
-                Some(PermissionState::Allow)
-            )
+            strategy.model_permissions.model_entry(&req.provider, m) == Some(PermissionState::Allow)
         });
         if permission == PermissionState::Ask
             && !has_time_bypass

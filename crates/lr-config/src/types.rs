@@ -2215,15 +2215,38 @@ impl ModelPermissions {
             .unwrap_or(self.global.clone())
     }
 
+    /// The entry for a model, under whichever spelling the client uses.
+    ///
+    /// Providers accept a model id in any letter case, and Ollama also
+    /// without its `:latest` tag. The entry with the exact spelling counts
+    /// first; of several other spellings, the most restrictive one.
+    pub fn model_entry(&self, provider_name: &str, model_id: &str) -> Option<PermissionState> {
+        fn untagged(id: &str) -> &str {
+            const LATEST: &str = ":latest";
+            match id.len().checked_sub(LATEST.len()) {
+                Some(end) if id.is_char_boundary(end) && id[end..].eq_ignore_ascii_case(LATEST) => {
+                    &id[..end]
+                }
+                _ => id,
+            }
+        }
+        let model_key = format!("{}__{}", provider_name, model_id);
+        if let Some(state) = self.models.get(&model_key) {
+            return Some(state.clone());
+        }
+        self.models
+            .iter()
+            .filter(|(key, _)| untagged(key).eq_ignore_ascii_case(untagged(&model_key)))
+            .map(|(_, state)| state.clone())
+            .reduce(|a, b| a.min(&b))
+    }
+
     /// Resolve the effective permission for a model
     ///
     /// Resolution order: model -> provider -> global
     pub fn resolve_model(&self, provider_name: &str, model_id: &str) -> PermissionState {
-        let model_key = format!("{}__{}", provider_name, model_id);
-        if let Some(state) = self.models.get(&model_key) {
-            return state.clone();
-        }
-        self.resolve_provider(provider_name)
+        self.model_entry(provider_name, model_id)
+            .unwrap_or_else(|| self.resolve_provider(provider_name))
     }
 
     /// Check if a provider has any enabled permissions (provider-level or model-level)

@@ -712,9 +712,8 @@ pub(crate) async fn check_model_firewall_for(
         // ("Allow 1 Minute"/"Allow 1 Hour"). Without this carve-out those
         // popup buttons would be no-ops and every request would re-ask.
         let has_explicit_model_allow = strategy_model_permissions
-            .models
-            .get(&format!("{provider}__{model_id}"))
-            .is_some_and(|s| matches!(s, lr_config::PermissionState::Allow));
+            .model_entry(&provider, &model_id)
+            == Some(lr_config::PermissionState::Allow);
         if r == FirewallCheckResult::Allow && !has_explicit_model_allow && !has_time_based_approval
         {
             if let Some(ref sp) = strategy_permission {
