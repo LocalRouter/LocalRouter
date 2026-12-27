@@ -6,13 +6,13 @@ LocalRouter is distributed as a desktop application for macOS, Windows, and Linu
 
 Download the `.dmg` file from the releases page. Open the disk image and drag LocalRouter to your Applications folder. On first launch, macOS may show a security prompt — right-click the app and select "Open" to bypass Gatekeeper.
 
-Configuration is stored in `~/Library/Application Support/LocalRouter/` and secrets in the macOS Keychain under the `LocalRouter-Clients` service.
+Configuration is stored in `~/.localrouter/` and secrets in the macOS Keychain under the `LocalRouter-Clients` service.
 
 <!-- @entry install-windows -->
 
-Download the `.msi` installer from the releases page and run it. LocalRouter installs to the standard Program Files directory.
+Download the `.exe` installer from the releases page and run it. There is also an `.msi` package, for administrators who roll out programs with one. LocalRouter can install its updates by itself only when it was installed with the `.exe`.
 
-Configuration is stored in `%APPDATA%\LocalRouter\` and secrets are managed via the Windows Credential Manager.
+Configuration is stored in `%USERPROFILE%\.localrouter\` and secrets are managed via the Windows Credential Manager.
 
 <!-- @entry install-linux -->
 
