@@ -101,6 +101,9 @@ pub struct ConfigManager {
     event_sink: Option<SharedEventSink>,
     /// Optional callback to sync clients to ClientManager when config changes
     client_sync_callback: Option<ClientSyncCallback>,
+    /// Held while the callback takes a client list, so that the newest list
+    /// is the last one it gets.
+    client_sync: Arc<parking_lot::Mutex<()>>,
     /// Mutex to serialize disk writes, preventing concurrent save races.
     /// Reloads from disk hold it too, so a reload never sees the file from
     /// one side of a save and `reload_gate` from the other.
@@ -135,6 +138,7 @@ impl Clone for ConfigManager {
             config_path: self.config_path.clone(),
             event_sink: self.event_sink.clone(),
             client_sync_callback: self.client_sync_callback.clone(),
+            client_sync: self.client_sync.clone(),
             save_mutex: self.save_mutex.clone(),
             reload_gate: self.reload_gate.clone(),
             synced: self.synced.clone(),
@@ -151,6 +155,7 @@ impl ConfigManager {
             config_path,
             event_sink: None,
             client_sync_callback: None,
+            client_sync: Arc::default(),
             save_mutex: Arc::new(AsyncMutex::new(())),
             reload_gate: Arc::new(parking_lot::Mutex::new(ReloadGate::default())),
         }
@@ -194,6 +199,7 @@ impl ConfigManager {
     ///
     /// This callback is invoked whenever clients are modified in the config,
     /// allowing the ClientManager to stay in sync automatically.
+    /// It must not change the config.
     pub fn set_client_sync_callback(&mut self, callback: ClientSyncCallback) {
         self.client_sync_callback = Some(callback);
     }
@@ -201,6 +207,7 @@ impl ConfigManager {
     /// Sync clients to the registered callback (if any)
     fn sync_clients(&self) {
         if let Some(ref callback) = self.client_sync_callback {
+            let _in_order = self.client_sync.lock();
             let clients = self.config.read().clients.clone();
             callback(clients);
         }

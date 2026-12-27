@@ -617,3 +617,48 @@ async fn an_applied_outside_edit_emits_changed_then_reloaded() {
         serde_json::json!({ "applied": true })
     );
 }
+
+#[test]
+fn the_newest_client_list_is_delivered_last() {
+    let mut manager = ConfigManager::new(AppConfig::default(), PathBuf::from("unused"));
+    let (client, _) = manager
+        .create_client_with_strategy("Agent".to_string())
+        .unwrap();
+    let delivered = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let (entered, has_entered) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let first = parking_lot::Mutex::new(Some(released));
+    let lists = delivered.clone();
+    manager.set_client_sync_callback(Arc::new(move |clients: Vec<Client>| {
+        let waits = first.lock().take();
+        if let Some(released) = waits {
+            entered.send(()).unwrap();
+            released.recv().unwrap();
+        }
+        lists.lock().push(clients[0].enabled);
+    }));
+
+    std::thread::scope(|scope| {
+        // Delivers a list in which the client is enabled, slowly.
+        let other = scope.spawn(|| manager.update(|c| c.server.port = 4001).unwrap());
+        has_entered.recv().unwrap();
+        let disable = scope.spawn(|| {
+            manager
+                .update(|c| {
+                    c.clients.iter_mut().for_each(|known| {
+                        known.enabled = known.id != client.id;
+                    })
+                })
+                .unwrap()
+        });
+        while manager.get().clients[0].enabled {
+            std::thread::yield_now();
+        }
+        // Long enough to deliver its list first, if nothing kept it waiting.
+        std::thread::sleep(Duration::from_millis(100));
+        release.send(()).unwrap();
+        other.join().unwrap();
+        disable.join().unwrap();
+    });
+    assert_eq!(*delivered.lock(), [true, false]);
+}
