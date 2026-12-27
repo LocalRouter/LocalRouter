@@ -76,6 +76,7 @@ fn fast_limits() -> PushRelayLimits {
         upstream_poll_min_interval_ms: 50,
         upstream_reconnect_backoff_min_ms: 50,
         upstream_reconnect_backoff_max_ms: 200,
+        upstream_stream_min_lifetime_ms: 200,
         ..PushRelayLimits::default()
     }
 }
@@ -232,7 +233,15 @@ fn harness(servers: Vec<McpServerConfig>, limits: PushRelayLimits) -> Harness {
     relay.set_limits(limits);
     let persisted = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let seen = persisted.clone();
+    let configured = clients.clone();
+    let weak = Arc::downgrade(&relay);
     relay.set_persister(Arc::new(move |client_id, change| {
+        if let Some(client) = configured.write().get_mut(&client_id) {
+            lr_server::state::apply_push_config_change(client, &change);
+        }
+        if let Some(relay) = weak.upgrade() {
+            relay.notify_clients_changed();
+        }
         seen.lock().push((client_id, change));
         Box::pin(async { Ok(()) })
     }));
@@ -3195,6 +3204,8 @@ struct VocalcordLike {
     stream_lifetime: Duration,
     /// Answer every stream the way a server that cannot serve it would.
     refuse_streams: bool,
+    /// Refuse the next request that has a cursor, as after a restart.
+    forget_cursors: std::sync::atomic::AtomicBool,
     /// `delivery` of the event in `events/list` (the gateway refreshes the
     /// remembered snapshot from it).
     delivery: Value,
@@ -3213,6 +3224,7 @@ impl VocalcordLike {
             polls: AtomicUsize::new(0),
             stream_lifetime,
             refuse_streams,
+            forget_cursors: Default::default(),
             delivery: json!(delivery),
         })
     }
@@ -3286,6 +3298,9 @@ impl VocalcordLike {
         let head = self.events.lock().len();
         match params.get("cursor") {
             None | Some(Value::Null) => Ok(head),
+            Some(Value::String(_)) if self.forget_cursors.swap(false, Ordering::SeqCst) => {
+                Err("Invalid cursor".into())
+            }
             Some(Value::String(cursor)) => {
                 let (scope, sequence) = cursor.rsplit_once('|').ok_or("Invalid cursor")?;
                 if scope != format!("vc1|{name}|{arguments}") {
@@ -4090,7 +4105,11 @@ async fn resource_updates_obey_ask_and_off() {
 #[tokio::test]
 async fn a_resource_event_consumer_opens_the_upstream_subscription_on_demand() {
     let log = temp_log("pr_res_demand");
-    let mut h = harness(vec![resource_server(&log)], fast_limits());
+    let limits = PushRelayLimits {
+        demand_lease_ms: 0,
+        ..fast_limits()
+    };
+    let mut h = harness(vec![resource_server(&log)], limits);
     h.initialize("s1", json!({})).await;
     let key = localrouter::mcp::gateway::types::session_server_notification_key("s1", RES_ID);
 
@@ -5143,14 +5162,9 @@ async fn events_stream_route_delivers_resumes_authenticates_and_cleans_up() {
         .unwrap()
         .starts_with("lr1."));
 
-    // The client goes away: the stream's slot, its sink and its upstream
-    // subscription are released
+    // The client goes away: the stream's slot and its sink are released
     drop(msg);
     drop(fifth);
-    wait_until("upstream subscription closed", || {
-        relay.active_subscriptions().is_empty()
-    })
-    .await;
 
     // A cursor that is not LocalRouter's is refused as invalid params
     let mut bad = server
@@ -5181,6 +5195,11 @@ async fn events_stream_route_delivers_resumes_authenticates_and_cleans_up() {
     let live = resumed.next_method("notifications/events/event").await;
     assert_eq!(live["params"]["eventId"], "http-push__m3");
 
+    // Without a lease the upstream subscription closes with its last reader
+    relay.set_limits(PushRelayLimits {
+        demand_lease_ms: 0,
+        ..relay.limits()
+    });
     drop(resumed);
     drop(channel);
     drop(resource);
@@ -5198,5 +5217,856 @@ async fn events_stream_route_delivers_resumes_authenticates_and_cleans_up() {
         let active = stream.next(Duration::from_secs(10)).await.unwrap();
         assert_eq!(active["method"], "notifications/events/active", "{active}");
         reopened.push(stream);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Decisions against settings
+// ---------------------------------------------------------------------------
+
+/// The default client with one event type of the HTTP upstream set.
+fn client_with(event: &str, permission: PushPermission) -> lr_config::Client {
+    let mut c = client(CLIENT);
+    c.push_permissions
+        .events
+        .insert(PushPermissions::event_key(HTTP_ID, event), permission);
+    c
+}
+
+fn admit_msg(h: &Harness, id: &str) {
+    h.relay.admit(
+        CLIENT,
+        occurrence(HTTP_ID, "http-push", "msg", id, json!({})),
+    );
+}
+
+async fn cursor_of(h: &Harness, session: &str, name: &str) -> String {
+    h.poll(session, name, None).await["cursor"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn event_ids(batch: &Value) -> Vec<String> {
+    batch["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["eventId"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// Wait until an event is readable and return the ids of everything read.
+async fn ids_until(h: &Harness, name: &str, cursor: &str, last: &str) -> Vec<String> {
+    let batch = h
+        .poll_until("s1", name, cursor, |b| {
+            event_ids(b).iter().any(|id| id == last)
+        })
+        .await;
+    event_ids(&batch)
+}
+
+/// Answer the oldest held event once it is up for approval.
+async fn decide_held(h: &Harness, action: PushDecisionAction) {
+    wait_until("held", || !h.relay.pending_events(Some(CLIENT)).is_empty()).await;
+    let hold = h.relay.pending_events(Some(CLIENT))[0].hold_id.clone();
+    wait_until("popup", || {
+        h.gateway
+            .firewall_manager
+            .push_request_for_hold(&hold)
+            .is_some()
+    })
+    .await;
+    h.relay.decide(&hold, PushDecision::new(action)).unwrap();
+    wait_until("decided", || {
+        !h.relay
+            .pending_events(Some(CLIENT))
+            .iter()
+            .any(|e| e.hold_id == hold)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_changed_setting_overrides_an_earlier_decision() {
+    for action in [
+        PushDecisionAction::AllowAlways,
+        PushDecisionAction::AllowSession,
+    ] {
+        let (upstream, _) = http_upstream().await;
+        let h = harness(vec![http_server(upstream.uri())], fast_limits());
+        h.set_client(client_with("msg", PushPermission::Ask));
+        h.initialize("s1", json!({})).await;
+        let start = cursor_of(&h, "s1", "http-push__msg").await;
+        admit_msg(&h, "m1");
+        decide_held(&h, action).await;
+        admit_msg(&h, "m2");
+        assert_eq!(
+            ids_until(&h, "http-push__msg", &start, "http-push__m2").await,
+            vec!["http-push__m1", "http-push__m2"]
+        );
+
+        h.set_client(client_with("msg", PushPermission::Off));
+        admit_msg(&h, "off");
+        // Back to what it was when the decision was made: it asks again
+        h.set_client(client_with("msg", PushPermission::Ask));
+        admit_msg(&h, "m3");
+        decide_held(&h, PushDecisionAction::Allow).await;
+        assert_eq!(
+            ids_until(&h, "http-push__msg", &start, "http-push__m3").await,
+            vec!["http-push__m1", "http-push__m2", "http-push__m3"],
+            "{action:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn allowing_a_type_ends_an_earlier_permanent_denial() {
+    let (upstream, _) = http_upstream().await;
+    let h = harness(vec![http_server(upstream.uri())], fast_limits());
+    h.set_client(client_with("msg", PushPermission::Ask));
+    h.initialize("s1", json!({})).await;
+    let start = cursor_of(&h, "s1", "http-push__msg").await;
+    admit_msg(&h, "m1");
+    decide_held(&h, PushDecisionAction::DenyAlways).await;
+    wait_until("persisted", || !h.persisted.lock().is_empty()).await;
+    h.set_client(client_with("msg", PushPermission::Allow));
+    admit_msg(&h, "m2");
+    assert_eq!(
+        ids_until(&h, "http-push__msg", &start, "http-push__m2").await,
+        vec!["http-push__m2"]
+    );
+}
+
+#[tokio::test]
+async fn a_session_decision_survives_changes_to_other_types() {
+    let (upstream, _) = http_upstream().await;
+    let h = harness(vec![http_server(upstream.uri())], fast_limits());
+    h.set_client(client_with("msg", PushPermission::Ask));
+    h.initialize("s1", json!({})).await;
+    let start = cursor_of(&h, "s1", "http-push__msg").await;
+    admit_msg(&h, "m1");
+    decide_held(&h, PushDecisionAction::AllowSession).await;
+    let mut changed = client_with("msg", PushPermission::Ask);
+    changed.push_permissions.events.insert(
+        PushPermissions::event_key(HTTP_ID, "alert"),
+        PushPermission::Off,
+    );
+    h.set_client(changed);
+    admit_msg(&h, "m2");
+    ids_until(&h, "http-push__msg", &start, "http-push__m2").await;
+    assert!(h.relay.pending_events(None).is_empty());
+}
+
+#[tokio::test]
+async fn a_later_monitor_intercept_asks_despite_a_session_decision() {
+    use localrouter::mcp::gateway::firewall::{InterceptCategory, InterceptRule};
+    let (upstream, _) = http_upstream().await;
+    let h = harness(vec![http_server(upstream.uri())], fast_limits());
+    h.set_client(client_with("msg", PushPermission::Ask));
+    h.initialize("s1", json!({})).await;
+    let start = cursor_of(&h, "s1", "http-push__msg").await;
+    admit_msg(&h, "m1");
+    decide_held(&h, PushDecisionAction::AllowSession).await;
+
+    h.gateway
+        .firewall_manager
+        .set_intercept_rule(Some(InterceptRule {
+            categories: vec![InterceptCategory::PushEvent],
+            client_ids: vec![],
+        }));
+    admit_msg(&h, "m2");
+    // A decision made under the rule answers it
+    decide_held(&h, PushDecisionAction::AllowSession).await;
+    admit_msg(&h, "m3");
+    ids_until(&h, "http-push__msg", &start, "http-push__m3").await;
+    assert!(h.relay.pending_events(None).is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Events between two reads
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_cursor_from_before_the_upstream_closed_reads_as_truncated_once() {
+    let (upstream, _) = http_upstream().await;
+    let limits = PushRelayLimits {
+        demand_lease_ms: 100,
+        ..fast_limits()
+    };
+    let h = harness(vec![http_server(upstream.uri())], limits);
+    h.initialize("s1", json!({})).await;
+    let start = cursor_of(&h, "s1", "http-push__msg").await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    h.relay.notify_clients_changed();
+    assert!(h.relay.active_subscriptions().is_empty(), "lease over");
+
+    h.relay.set_limits(fast_limits());
+    let batch = h.poll("s1", "http-push__msg", Some(&start)).await;
+    assert_eq!(batch["truncated"], true, "{batch}");
+    let next = batch["cursor"].as_str().unwrap().to_string();
+    let batch = h.poll("s1", "http-push__msg", Some(&next)).await;
+    assert_eq!(batch["truncated"], false, "{batch}");
+    // A first read has nothing to miss
+    let batch = h.poll("s1", "http-push__msg", None).await;
+    assert_eq!(batch["truncated"], false, "{batch}");
+}
+
+/// The URL of an `EventWait` command, as its token and cursor.
+async fn event_wait(h: &Harness, session: &str, name: &str) -> (String, String) {
+    let text = h
+        .call_tool(session, "EventWait", json!({"events": [name]}))
+        .await;
+    let start = text.find("http://127.0.0.1:3625/events/watch?").unwrap();
+    let url = &text[start..start + text[start..].find('"').unwrap()];
+    let parsed = reqwest::Url::parse(url).unwrap();
+    let query: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+    (query["token"].clone(), query["cursor"].clone())
+}
+
+async fn next_line(watch: &mut futures_util::stream::BoxStream<'static, Value>) -> Value {
+    tokio::time::timeout(Duration::from_secs(10), watch.next())
+        .await
+        .expect("a watch line")
+        .expect("the watch is open")
+}
+
+#[tokio::test]
+async fn what_arrives_after_a_watch_ends_is_there_for_the_next_poll() {
+    let (upstream, calls, release) = http_upstream_with(false).await;
+    let limits = PushRelayLimits {
+        demand_lease_ms: 0,
+        ..fast_limits()
+    };
+    let h = harness(vec![http_server(upstream.uri())], limits);
+    h.initialize("s1", json!({})).await;
+    let (token, cursor) = event_wait(&h, "s1", "http-push__msg").await;
+    assert!(h.relay.active_subscriptions().is_empty(), "no lease");
+    let watch = h.relay.open_watch(&token, Some(&cursor)).unwrap();
+    wait_until("upstream poll", || calls.load(Ordering::SeqCst) >= 1).await;
+
+    h.relay.set_limits(fast_limits());
+    drop(watch);
+    release.store(true, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let text = h
+            .call_tool(
+                "s1",
+                "EventPoll",
+                json!({"events": ["http-push__msg"], "cursor": cursor}),
+            )
+            .await;
+        if text.contains("http-push__m1") {
+            assert!(!text.contains("dropped"), "{text}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "the event was lost: {text}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Servers with one process per session
+// ---------------------------------------------------------------------------
+
+const PROC_ID: &str = "proc-srv";
+const PROC_EVENT: &str = "proc-srv__tick";
+const PROC_CHANNEL: &str = "proc-srv__channel.message";
+
+/// A stdio upstream that says which process it is. Its tool `emit` answers
+/// with the process id and sends a channel message and, on the open
+/// `events/stream`, an event, both carrying that id. Each stream opened is
+/// logged to `$PROC_LOG`.
+const PROC_UPSTREAM: &str = r#"n=0; stream=""
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  sid=$(printf '%s' "$line" | sed -n 's/.*"id":\("[^"]*"\).*/\1/p')
+  [ -z "$id" ] && id="$sid"
+  case "$line" in
+    *'"method":"server/discover"'*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"no"}}\n' "$id" ;;
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{},"events":{},"experimental":{"claude/channel":{}}},"serverInfo":{"name":"proc","version":"1"}}}\n' "$id" ;;
+    *'"method":"events/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"events":[{"name":"tick","delivery":["push"]}]}}\n' "$id" ;;
+    *'"method":"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"emit","inputSchema":{"type":"object","properties":{}}}]}}\n' "$id" ;;
+    *'"method":"events/stream"'*) stream="$id"; printf 'stream %s\n' "$$" >> "$PROC_LOG"; printf '{"jsonrpc":"2.0","method":"notifications/events/active","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":%s}}}\n' "$id" ;;
+    *'"method":"tools/call"'*) n=$((n+1)); printf '{"jsonrpc":"2.0","method":"notifications/claude/channel","params":{"content":"process %s","meta":{}}}\n' "$$"
+      [ -n "$stream" ] && printf '{"jsonrpc":"2.0","method":"notifications/events/event","params":{"eventId":"%s-%s","name":"tick","timestamp":"2026-10-30T00:00:00Z","data":{"pid":"%s"},"_meta":{"io.modelcontextprotocol/subscriptionId":%s}}}\n' "$$" "$n" "$$" "$stream"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"%s"}]}}\n' "$id" "$$" ;;
+    *'"method":"notifications/'*) ;;
+    *) if [ -n "$id" ]; then printf '{"jsonrpc":"2.0","id":%s,"result":{"prompts":[],"resources":[]}}\n' "$id"; fi ;;
+  esac
+done"#;
+
+fn proc_server(log: &std::path::Path) -> McpServerConfig {
+    let mut server = scripted_stdio_server(
+        PROC_ID,
+        "Proc Srv",
+        PROC_UPSTREAM,
+        ("PROC_LOG", log),
+        json!({"tools": {}, "events": {}}),
+        true,
+        false,
+    );
+    server.capability_snapshot = Some(snapshot(
+        &server,
+        &[("tick", &[EventDeliveryMode::Push])],
+        true,
+    ));
+    server
+}
+
+/// Make the session's own process send its events; returns its id.
+async fn emit(h: &Harness, session: &str) -> String {
+    h.call_tool(session, "proc-srv__emit", json!({})).await
+}
+
+#[tokio::test]
+async fn a_watch_and_a_webhook_move_to_a_live_session() {
+    let log = temp_log("pr_proc");
+    let h = harness(vec![proc_server(&log)], fast_limits());
+    let (receiver, deliveries, _) = webhook_receiver(0).await;
+    let url = format!("{}/hook", receiver.uri());
+    let mut c = client(CLIENT);
+    c.push_webhook_urls = vec![url.clone()];
+    h.set_client(c);
+    h.initialize("s1", json!({})).await;
+    h.initialize("s2", json!({})).await;
+    h.tool_names("s1").await;
+    h.tool_names("s2").await;
+    let first = emit(&h, "s1").await;
+    let second = emit(&h, "s2").await;
+    assert_ne!(first, second);
+
+    // Bound to the session that asked, although another one is live
+    let (token, cursor) = event_wait(&h, "s2", PROC_EVENT).await;
+    let mut watch = h.relay.open_watch(&token, Some(&cursor)).unwrap();
+    subscribe_webhook(&h, "s2", PROC_EVENT, &url, 1)
+        .await
+        .result
+        .unwrap();
+    wait_until("stream of the second session", || {
+        log_lines(&log, &format!("stream {second}")) == 1
+    })
+    .await;
+    assert_eq!(log_lines(&log, &format!("stream {first}")), 0);
+    // The stream may not be known as active yet when the first event comes
+    wait_until("listening", || {
+        h.relay
+            .active_subscriptions()
+            .iter()
+            .any(|s| s.status.connected)
+    })
+    .await;
+    emit(&h, "s2").await;
+    assert_eq!(next_line(&mut watch).await["data"]["pid"], second);
+    wait_until("delivery", || deliveries.lock().len() == 1).await;
+
+    h.gateway.terminate_session("s2").await.unwrap();
+    wait_until("stream of the first session", || {
+        log_lines(&log, &format!("stream {first}")) == 1
+            && h.relay
+                .active_subscriptions()
+                .iter()
+                .any(|s| s.status.connected)
+    })
+    .await;
+    emit(&h, "s1").await;
+    // Nobody listened in between, and the reader is told
+    let gap = next_line(&mut watch).await;
+    assert_eq!(gap["type"], "gap", "{gap}");
+    assert_eq!(next_line(&mut watch).await["data"]["pid"], first);
+    wait_until("gap and delivery", || deliveries.lock().len() == 3).await;
+    let bodies: Vec<Value> = deliveries
+        .lock()
+        .iter()
+        .map(|(_, body)| serde_json::from_slice(body).unwrap())
+        .collect();
+    assert_eq!(bodies[1]["type"], "gap");
+    assert_eq!(bodies[2]["data"]["pid"], first);
+    let _ = std::fs::remove_file(&log);
+}
+
+#[tokio::test]
+async fn events_of_a_session_process_stay_with_their_session() {
+    let log = temp_log("pr_proc_own");
+    let mut h = harness(vec![proc_server(&log)], fast_limits());
+    for session in ["s1", "s2"] {
+        h.gateway.set_stdio_bridge_session(session, true);
+        h.initialize(session, json!({})).await;
+        h.tool_names(session).await;
+    }
+    // The channel message and the event wake the session of their process only
+    emit(&h, "s1").await;
+    let mut woken = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !woken.contains(&session_notification_key("s1")) {
+        let (key, n) = tokio::time::timeout_at(deadline, h.rx.recv())
+            .await
+            .expect("channel message")
+            .unwrap();
+        if n.method == "notifications/claude/channel" {
+            woken.push(key);
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    while let Ok((key, n)) = h.rx.try_recv() {
+        if n.method == "notifications/claude/channel" {
+            woken.push(key);
+        }
+    }
+    assert!(
+        woken.iter().all(|k| *k == session_notification_key("s1")),
+        "{woken:?}"
+    );
+
+    let cursor = cursor_of(&h, "s2", PROC_CHANNEL).await;
+    let own = cursor_of(&h, "s1", PROC_CHANNEL).await;
+    let pid = emit(&h, "s1").await;
+    let batch = h
+        .poll_until("s1", PROC_CHANNEL, &own, |b| {
+            !b["events"].as_array().unwrap().is_empty()
+        })
+        .await;
+    assert_eq!(
+        batch["events"][0]["data"]["content"],
+        format!("process {pid}")
+    );
+    assert_eq!(
+        h.poll("s2", PROC_CHANNEL, Some(&cursor)).await["events"],
+        json!([])
+    );
+
+    // What an ended session left unread is there for the others
+    h.gateway.terminate_session("s1").await.unwrap();
+    let batch = h
+        .poll_until("s2", PROC_CHANNEL, &cursor, |b| {
+            !b["events"].as_array().unwrap().is_empty()
+        })
+        .await;
+    assert_eq!(
+        batch["events"][0]["data"]["content"],
+        format!("process {pid}")
+    );
+    let _ = std::fs::remove_file(&log);
+}
+
+// ---------------------------------------------------------------------------
+// Webhook secrets, suspension and revoked approvals
+// ---------------------------------------------------------------------------
+
+/// A webhook receiver that answers the first `fail` deliveries with an error.
+async fn webhook_receiver(fail: usize) -> (MockServer, Deliveries, Arc<AtomicUsize>) {
+    let receiver = MockServer::start().await;
+    let deliveries: Deliveries = Arc::default();
+    let fail_first = Arc::new(AtomicUsize::new(fail));
+    Mock::given(http_method("POST"))
+        .respond_with(Receiver {
+            deliveries: deliveries.clone(),
+            fail_first: fail_first.clone(),
+        })
+        .mount(&receiver)
+        .await;
+    (receiver, deliveries, fail_first)
+}
+
+fn webhook_secret(seed: u8) -> String {
+    use base64::Engine;
+    format!(
+        "whsec_{}",
+        base64::engine::general_purpose::STANDARD.encode([seed; 32])
+    )
+}
+
+async fn subscribe_webhook(
+    h: &Harness,
+    session: &str,
+    name: &str,
+    url: &str,
+    seed: u8,
+) -> JsonRpcResponse {
+    h.send(
+        session,
+        "events/subscribe",
+        Some(json!({"name": name, "delivery":
+            {"mode": "webhook", "url": url, "secret": webhook_secret(seed)}})),
+    )
+    .await
+}
+
+/// Whether a delivery carries the signature of the secret made from `seed`.
+fn signed_with(delivery: &(HashMap<String, String>, Vec<u8>), seed: u8) -> bool {
+    let (headers, body) = delivery;
+    let key = webhook::decode_secret(&webhook_secret(seed)).unwrap();
+    let timestamp: i64 = headers["webhook-timestamp"].parse().unwrap();
+    let expected = webhook::signed_headers(
+        body,
+        &headers["webhook-id"],
+        &headers["x-mcp-subscription-id"],
+        &key,
+        timestamp,
+    );
+    let expected = &expected
+        .iter()
+        .find(|(n, _)| *n == "webhook-signature")
+        .unwrap()
+        .1;
+    headers["webhook-signature"]
+        .split(' ')
+        .any(|signature| signature == expected)
+}
+
+async fn decide_webhook(h: &Harness, subscription: &str, action: PushDecisionAction) {
+    let hold = format!("webhook:{subscription}");
+    wait_until("url approval", || {
+        h.gateway
+            .firewall_manager
+            .push_request_for_hold(&hold)
+            .is_some()
+    })
+    .await;
+    h.relay.decide(&hold, PushDecision::new(action)).unwrap();
+}
+
+#[tokio::test]
+async fn subscribing_a_webhook_again_replaces_its_secret_and_resumes_it() {
+    let (upstream, _) = http_upstream().await;
+    let limits = PushRelayLimits {
+        webhook_retry_delays_secs: vec![0],
+        ..fast_limits()
+    };
+    let h = harness(vec![http_server(upstream.uri())], limits);
+    let (receiver, deliveries, fail_first) = webhook_receiver(0).await;
+    let url = format!("{}/hook", receiver.uri());
+    let mut c = client(CLIENT);
+    c.push_webhook_urls = vec![url.clone()];
+    h.set_client(c);
+    h.initialize("s1", json!({})).await;
+
+    let id = |response: JsonRpcResponse| response.result.unwrap()["id"].clone();
+    let subscription = id(subscribe_webhook(&h, "s1", "http-push__msg", &url, 1).await);
+    admit_msg(&h, "m1");
+    wait_until("first delivery", || deliveries.lock().len() == 1).await;
+    assert!(signed_with(&deliveries.lock()[0], 1));
+
+    assert_eq!(
+        id(subscribe_webhook(&h, "s1", "http-push__msg", &url, 2).await),
+        subscription
+    );
+    admit_msg(&h, "m2");
+    wait_until("second delivery", || deliveries.lock().len() == 2).await;
+    assert!(signed_with(&deliveries.lock()[1], 2));
+
+    fail_first.store(100, Ordering::SeqCst);
+    admit_msg(&h, "m3");
+    wait_until("suspended", || {
+        h.relay.webhook_subscriptions(Some(CLIENT))[0].state == "suspended"
+    })
+    .await;
+    fail_first.store(0, Ordering::SeqCst);
+    id(subscribe_webhook(&h, "s1", "http-push__msg", &url, 3).await);
+    admit_msg(&h, "m4");
+    wait_until("delivery after resuming", || {
+        deliveries
+            .lock()
+            .iter()
+            .any(|(headers, _)| headers["webhook-id"] == "http-push__m4")
+    })
+    .await;
+    assert!(signed_with(deliveries.lock().last().unwrap(), 3));
+}
+
+#[tokio::test]
+async fn a_denied_webhook_is_not_answered_as_active() {
+    let (upstream, _) = http_upstream().await;
+    let h = harness(vec![http_server(upstream.uri())], fast_limits());
+    h.initialize("s1", json!({})).await;
+    let (receiver, deliveries, _) = webhook_receiver(0).await;
+    let url = format!("{}/hook", receiver.uri());
+    let subscribed = subscribe_webhook(&h, "s1", "http-push__msg", &url, 1).await;
+    let id = subscribed.result.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    decide_webhook(&h, &id, PushDecisionAction::Deny).await;
+    wait_until("denied", || {
+        h.relay.webhook_subscriptions(Some(CLIENT))[0].state == "denied"
+    })
+    .await;
+    let again = subscribe_webhook(&h, "s1", "http-push__msg", &url, 2).await;
+    assert_eq!(again.error.unwrap().code, -32024);
+    assert_eq!(
+        h.relay.webhook_subscriptions(Some(CLIENT))[0].state,
+        "denied"
+    );
+    assert!(deliveries.lock().is_empty());
+}
+
+#[tokio::test]
+async fn a_removed_webhook_url_asks_again_and_off_ends_every_consumer() {
+    let (upstream, _) = http_upstream().await;
+    let h = harness(vec![http_server(upstream.uri())], fast_limits());
+    let (receiver, deliveries, _) = webhook_receiver(0).await;
+    let url = format!("{}/hook", receiver.uri());
+    h.initialize("s1", json!({})).await;
+    let subscribed = subscribe_webhook(&h, "s1", "http-push__msg", &url, 1).await;
+    let id = subscribed.result.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    decide_webhook(&h, &id, PushDecisionAction::AllowAlways).await;
+    admit_msg(&h, "m1");
+    wait_until("delivery", || deliveries.lock().len() == 1).await;
+    assert_eq!(h.clients.read()[CLIENT].push_webhook_urls, vec![url]);
+
+    // The user removes the URL
+    h.set_client(client(CLIENT));
+    admit_msg(&h, "m2");
+    wait_until("asked again", || {
+        h.gateway
+            .firewall_manager
+            .push_request_for_hold(&format!("webhook:{id}"))
+            .is_some()
+    })
+    .await;
+    assert_eq!(deliveries.lock().len(), 1);
+    // Allowed for this run: other settings do not take that back
+    decide_webhook(&h, &id, PushDecisionAction::Allow).await;
+    wait_until("delivery", || deliveries.lock().len() == 2).await;
+    h.set_client(client_with("alert", PushPermission::Off));
+    admit_msg(&h, "m3");
+    wait_until("delivery without asking", || deliveries.lock().len() == 3).await;
+
+    // Off ends the webhook, an open watch and the upstream subscription
+    let (token, cursor) = event_wait(&h, "s1", "http-push__msg").await;
+    let mut watch = h.relay.open_watch(&token, Some(&cursor)).unwrap();
+    assert!(!h.relay.active_subscriptions().is_empty());
+    h.set_client(client_with("msg", PushPermission::Off));
+    assert!(h.relay.webhook_subscriptions(Some(CLIENT)).is_empty());
+    assert!(h.relay.active_subscriptions().is_empty());
+    assert_eq!(
+        next_line(&mut watch).await,
+        json!({"type": "terminated", "reason": "off"})
+    );
+    assert!(watch.next().await.is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Upstream refusals and limits
+// ---------------------------------------------------------------------------
+
+/// Answers `resources/subscribe`, refusing every URI that contains `bad`.
+struct PickyResources {
+    accepted: Arc<AtomicUsize>,
+    refused: Arc<AtomicUsize>,
+}
+
+impl Respond for PickyResources {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+        let answer = if body["params"]["uri"].as_str().unwrap().contains("bad") {
+            self.refused.fetch_add(1, Ordering::SeqCst);
+            json!({"jsonrpc": "2.0", "id": body["id"],
+                "error": {"code": -32002, "message": "Resource not found"}})
+        } else {
+            self.accepted.fetch_add(1, Ordering::SeqCst);
+            json!({"jsonrpc": "2.0", "id": body["id"], "result": {}})
+        };
+        ResponseTemplate::new(200).set_body_json(answer)
+    }
+}
+
+#[tokio::test]
+async fn a_refused_subscription_leaves_the_shared_connection_open() {
+    let upstream = MockServer::start().await;
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let refused = Arc::new(AtomicUsize::new(0));
+    Mock::given(http_method("POST"))
+        .and(JsonRpcMethod("initialize"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-11-25",
+                "capabilities": {"tools": {}, "resources": {"subscribe": true}},
+                "serverInfo": {"name": "picky", "version": "1"}}}),
+        ))
+        .mount(&upstream)
+        .await;
+    Mock::given(http_method("POST"))
+        .and(JsonRpcMethod("resources/subscribe"))
+        .respond_with(PickyResources {
+            accepted: accepted.clone(),
+            refused: refused.clone(),
+        })
+        .mount(&upstream)
+        .await;
+    Mock::given(http_method("POST"))
+        .respond_with(ResponseTemplate::new(202))
+        .mount(&upstream)
+        .await;
+    let mut server = http_server(upstream.uri());
+    server.capability_snapshot = Some(UpstreamCapabilitySnapshot {
+        fingerprint: lr_config::fingerprint_for(&server),
+        protocol_version: "2025-11-25".into(),
+        capabilities: json!({"tools": {}, "resources": {"subscribe": true}}),
+        push: UpstreamPushSummary {
+            events_modes: BTreeMap::new(),
+            channels: false,
+            resource_subscribe: true,
+        },
+        event_catalogue: Vec::new(),
+        observed_at: Utc::now(),
+    });
+    let h = harness(vec![server], fast_limits());
+    h.initialize("s1", json!({})).await;
+    let poll = |uri: &'static str| {
+        let h = &h;
+        async move {
+            h.send(
+                "s1",
+                "events/poll",
+                Some(json!({"name": "http-push__resource.updated", "arguments": {"uri": uri}})),
+            )
+            .await
+            .result
+            .unwrap()
+        }
+    };
+    poll("https://example.test/good").await;
+    wait_until("accepted", || accepted.load(Ordering::SeqCst) == 1).await;
+    wait_until("connected", || {
+        h.relay.active_subscriptions()[0].status.connected
+    })
+    .await;
+    poll("https://example.test/bad").await;
+    wait_until("refused repeatedly", || refused.load(Ordering::SeqCst) >= 4).await;
+    // A new connection would have been subscribed to again
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_refused_upstream_cursor_is_dropped_and_readers_are_told() {
+    let vocalcord = VocalcordLike::new(Duration::from_millis(400), false, &["push"]);
+    let url = vocalcord_like_upstream(vocalcord.clone()).await;
+    let h = harness(
+        vec![vocalcord_server(url, &[EventDeliveryMode::Push])],
+        fast_limits(),
+    );
+    h.initialize("s1", json!({})).await;
+    let name = format!("vocalcord__{VC_EVENT}");
+    let start = cursor_of(&h, "s1", &name).await;
+    wait_until("streaming", || !vocalcord.stream_cursors.lock().is_empty()).await;
+    vocalcord.store("v1", "one");
+    let batch = h
+        .poll_until("s1", &name, &start, |b| event_ids(b).len() == 1)
+        .await;
+    assert_eq!(batch["truncated"], false, "{batch}");
+    let read = batch["cursor"].as_str().unwrap().to_string();
+
+    vocalcord.forget_cursors.store(true, Ordering::SeqCst);
+    wait_until("another stream without a cursor", || {
+        let cursors = vocalcord.stream_cursors.lock();
+        cursors.iter().filter(|c| c.is_none()).count() == 2
+    })
+    .await;
+    vocalcord.store("v2", "two");
+    let batch = h
+        .poll_until("s1", &name, &read, |b| event_ids(b).len() == 1)
+        .await;
+    assert_eq!(event_ids(&batch), vec!["vocalcord__v2"]);
+    assert_eq!(batch["truncated"], true, "{batch}");
+}
+
+#[tokio::test]
+async fn different_filters_share_a_bounded_number_of_upstream_subscriptions() {
+    let (upstream, _) = http_upstream().await;
+    let limits = PushRelayLimits {
+        max_leases_per_session: 4,
+        ..fast_limits()
+    };
+    let h = harness(vec![http_server(upstream.uri())], limits);
+    h.initialize("s1", json!({})).await;
+    let poll = |n: usize| {
+        let h = &h;
+        async move {
+            h.send(
+                "s1",
+                "events/poll",
+                Some(json!({"name": "http-push__msg", "arguments": {"n": n}})),
+            )
+            .await
+            .result
+            .unwrap()
+        }
+    };
+    let open = || {
+        let mut open: Vec<u64> = h
+            .relay
+            .active_subscriptions()
+            .iter()
+            .map(|s| s.arguments["n"].as_u64().unwrap())
+            .collect();
+        open.sort_unstable();
+        open
+    };
+    for n in 0..20 {
+        poll(n).await;
+        assert!(open().len() <= 4);
+    }
+    assert_eq!(open(), vec![16, 17, 18, 19]);
+    // A repeated filter renews its own lease and ends no other
+    poll(16).await;
+    assert_eq!(open(), vec![16, 17, 18, 19]);
+    poll(20).await;
+    assert_eq!(open(), vec![16, 18, 19, 20]);
+}
+
+#[tokio::test]
+async fn a_client_has_a_bounded_number_of_watches() {
+    use localrouter::mcp::gateway::push_relay::relay::WatchError;
+    let (upstream, _) = http_upstream().await;
+    let limits = PushRelayLimits {
+        max_watches_per_client: 2,
+        ..fast_limits()
+    };
+    let h = harness(vec![http_server(upstream.uri())], limits);
+    h.initialize("s1", json!({})).await;
+    let (token, _) = event_wait(&h, "s1", "http-push__msg").await;
+    let first = h.relay.open_watch(&token, None).unwrap();
+    let _second = h.relay.open_watch(&token, None).unwrap();
+    assert!(matches!(
+        h.relay.open_watch(&token, None),
+        Err(WatchError::TooMany(2))
+    ));
+    drop(first);
+    assert!(h.relay.open_watch(&token, None).is_ok());
+}
+
+/// Consumers that come at the same moment all get their subscription, and
+/// none of them closes another's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn consumers_arriving_together_all_get_their_subscription() {
+    let (upstream, _) = http_upstream().await;
+    let limits = PushRelayLimits {
+        max_leases_per_session: 1000,
+        ..fast_limits()
+    };
+    let h = Arc::new(harness(vec![http_server(upstream.uri())], limits));
+    h.initialize("s1", json!({})).await;
+    for round in 1..=8usize {
+        let polls = (0..8).map(|n| {
+            let h = h.clone();
+            tokio::spawn(async move {
+                h.send(
+                    "s1",
+                    "events/poll",
+                    Some(json!({"name": "http-push__msg", "arguments": {"n": round * 100 + n}})),
+                )
+                .await
+                .result
+                .unwrap()
+            })
+        });
+        for poll in futures_util::future::join_all(polls).await {
+            poll.unwrap();
+        }
+        assert_eq!(h.relay.active_subscriptions().len(), round * 8);
     }
 }
