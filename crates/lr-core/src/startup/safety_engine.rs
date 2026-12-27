@@ -231,13 +231,22 @@ mod tests {
         }
         // Its key must not go to whatever listens on a guessed port.
         assert_eq!(address(ProviderType::Custom, json!({})), "");
-        let engine = build(&config(
-            ProviderType::Custom,
-            json!({"api_key": "k"}),
-            json!([model("a", "llama_guard", true)]),
-        ));
-        assert!(!engine.has_models());
-        assert_eq!(engine.load_errors().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn without_an_address_checks_fail_instead_of_passing() {
+        for model_type in ["llama_guard", "openai_moderation"] {
+            let engine = build(&config(
+                ProviderType::Custom,
+                json!({"api_key": "k"}),
+                json!([model("a", model_type, true)]),
+            ));
+            assert_eq!(engine.load_errors().len(), 1);
+            let request = json!({"messages": [{"role": "user", "content": "hello"}]});
+            let result = engine.check_input(&request).await;
+            assert_eq!(result.actions_required.len(), 1, "{result:?}");
+            assert_eq!(result.errors.len(), 1, "{result:?}");
+        }
     }
 
     #[tokio::test]

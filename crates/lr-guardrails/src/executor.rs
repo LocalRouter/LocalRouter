@@ -153,6 +153,9 @@ impl ProviderExecutor {
         request: CompletionRequest,
     ) -> Result<CompletionResponse, String> {
         let base = self.base_url.trim_end_matches('/');
+        if base.is_empty() {
+            return Err("The provider has no address".to_string());
+        }
         // Some providers include /v1 in base_url, some don't
         let url = if base.ends_with("/v1") {
             format!("{}/completions", base)

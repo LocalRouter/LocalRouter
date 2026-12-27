@@ -17,7 +17,7 @@ use crate::text_extractor;
 /// Provider info needed to build executors for safety models
 pub struct ProviderInfo {
     pub name: String,
-    /// Empty when it is not known; models of the provider are then not loaded.
+    /// Empty when it is not known. Checks then fail without sending anything.
     pub base_url: String,
     pub api_key: Option<String>,
     /// e.g. "ollama", "openai", "lmstudio"
@@ -92,10 +92,11 @@ impl SafetyEngine {
             {
                 if let Some(provider) = provider_lookup.get(provider_id) {
                     if provider.base_url.is_empty() {
+                        // Still loaded: a model that cannot run flags what it
+                        // should have checked.
                         let error = format!("Provider '{provider_id}' has no address");
-                        warn!("Safety model '{}': {error}, skipping", model_cfg.id);
+                        warn!("Safety model '{}': {error}", model_cfg.id);
                         load_errors.push((model_cfg.id.clone(), error));
-                        continue;
                     }
                     match provider.provider_type.as_str() {
                         "ollama" => Arc::new(ModelExecutor::Provider(ProviderExecutor::new(
