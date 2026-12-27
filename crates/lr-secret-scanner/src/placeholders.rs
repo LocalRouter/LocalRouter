@@ -1,5 +1,6 @@
 //! Self-describing secret references and scoped native credential storage.
 //! Originals use OS credentials in release builds and explicit development storage in debug builds.
+use aho_corasick::{AhoCorasick, AhoCorasickKind};
 use lr_api_keys::KeychainStorage;
 use lr_types::{secret_context::SecretContext, AppError, AppResult};
 use ring::{
@@ -22,6 +23,12 @@ pub const RETENTION_SECS: u64 = 14 * 24 * 60 * 60;
 pub const MAX_TAG_BYTES: usize = 16 * 1024 * 1024; // The existing gateway request/response body budget.
 const SERVICE: &str = "LocalRouter-Redacted-Secrets-v1";
 const OWNERS: &str = "owner-index-v1";
+/// How exactly the last activity of a client is recorded. Requests in between
+/// write nothing: macOS rewrites the whole keychain each time.
+const ACTIVITY_SECS: u64 = 10 * 60;
+/// One for all clients, and requests wait for it on the threads that serve
+/// everything. Hold it for reading and changing records, not while going
+/// through the content of a request.
 static STORE_LOCK: Mutex<()> = Mutex::new(());
 static ACTIVE: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
 fn now() -> u64 {
@@ -605,6 +612,49 @@ fn reference_counts(text: &str) -> BTreeMap<String, usize> {
     counts
 }
 
+type Originals = BTreeMap<String, Zeroizing<String>>;
+
+/// Finds all originals in one pass, however many there are.
+struct Finder(Option<AhoCorasick>);
+impl Finder {
+    fn new<'a>(originals: impl Iterator<Item = &'a str>) -> AppResult<Self> {
+        let originals: Vec<_> = originals.collect();
+        if originals.iter().all(|original| original.is_empty()) {
+            return Ok(Self(None));
+        }
+        AhoCorasick::builder()
+            // The faster kind takes far more memory for long originals.
+            .kind(Some(AhoCorasickKind::ContiguousNFA))
+            .build(originals)
+            .map(|finder| Self(Some(finder)))
+            .map_err(|_| AppError::Internal("Too many secrets to search for".into()))
+    }
+    fn found_in(&self, text: &str) -> bool {
+        self.0.as_ref().is_some_and(|finder| {
+            let mut found = finder.find_overlapping_iter(text);
+            found.any(|m| !m.is_empty())
+        })
+    }
+    /// Start, end and number of every original in the text. They may overlap.
+    fn all(&self, text: &str) -> Vec<(usize, usize, usize)> {
+        let found = self.0.iter();
+        let found = found.flat_map(|finder| finder.find_overlapping_iter(text));
+        found
+            .map(|m| (m.start(), m.end(), m.pattern().as_usize()))
+            .filter(|(start, end, _)| start < end)
+            .collect()
+    }
+}
+
+/// What the content of a request is masked with.
+struct Masking {
+    /// As they were read, to see what was added.
+    entries: Originals,
+    /// Without those the user exempted, and with those added since.
+    masking: Originals,
+    finder: Finder,
+}
+
 struct RestoredText {
     value: String,
     counts: BTreeMap<String, usize>,
@@ -859,9 +909,11 @@ impl Vault {
                 unresolved: false,
             });
         }
-        let _lock = STORE_LOCK.lock().map_err(|_| storage_error())?;
-        let entries = self.load()?;
-        let allowed = self.allowed.lock().map_err(|_| storage_error())?;
+        let entries = {
+            let _lock = STORE_LOCK.lock().map_err(|_| storage_error())?;
+            self.load()?
+        };
+        let allowed = self.allowed.lock().map_err(|_| storage_error())?.clone();
         let mut counts = BTreeMap::new();
         let mut unresolved = false;
         let value = restore_text(text, strict, |id| {
@@ -950,6 +1002,22 @@ impl Vault {
         let _lock = STORE_LOCK.lock().map_err(|_| storage_error())?;
         Ok(self.load()?.values().any(|s| s.as_str() == secret))
     }
+    fn activity_due(&self, index: &Value) -> bool {
+        let recorded = index["scopes"][&self.account].as_u64();
+        recorded.is_none_or(|at| now().abs_diff(at) >= ACTIVITY_SECS)
+    }
+    /// Keep the references from expiring.
+    fn record_activity(&self) -> AppResult<()> {
+        let _lock = STORE_LOCK.lock().map_err(|_| storage_error())?;
+        let mut index = self.index()?;
+        let revoked = index["revoked"] == true || index["revoked_scopes"][&self.account] == true;
+        // They may have been purged during the request.
+        if revoked || self.check_epoch(&index).is_err() || !self.activity_due(&index) {
+            return Ok(());
+        }
+        index["scopes"][&self.account] = Value::from(now());
+        self.save_index(&index)
+    }
     fn index_key(&self) -> String {
         format!("index-{}", key(&self.owner, ""))
     }
@@ -993,6 +1061,10 @@ impl Vault {
             .map_err(|_| storage_error())
     }
     pub fn bind_opaque(&self, value: &Value) -> AppResult<()> {
+        // Every request of the client may use all of its references anyway.
+        if self.client_scoped() {
+            return Ok(());
+        }
         let values = opaque_values(value);
         if values.is_empty() || !self.active() {
             return Ok(());
@@ -1019,6 +1091,9 @@ impl Vault {
         self.save_index(&index)
     }
     pub fn bind_response(&self, id: &str) -> AppResult<()> {
+        if self.client_scoped() {
+            return Ok(());
+        }
         let _lock = STORE_LOCK.lock().map_err(|_| storage_error())?;
         let entries = self.load()?;
         self.save(&entries)?;
@@ -1216,8 +1291,14 @@ impl Vault {
         if entries.is_empty() {
             return Ok(None);
         }
-        index["scopes"][&vault.account] = Value::from(now());
-        vault.save_index(&index)?;
+        if vault.activity_due(&index) {
+            index["scopes"][&vault.account] = Value::from(now());
+            // Written for each response by earlier versions, and never read.
+            for name in ["responses", "opaque"] {
+                index[name] = serde_json::json!({});
+            }
+            vault.save_index(&index)?;
+        }
         vault
             .allowed
             .lock()
@@ -1584,11 +1665,13 @@ impl Vault {
         Ok(())
     }
     fn load(&self) -> AppResult<BTreeMap<String, Zeroizing<String>>> {
-        let index = self.index()?;
+        self.load_with(&self.index()?)
+    }
+    fn load_with(&self, index: &Value) -> AppResult<Originals> {
         if index["revoked"] == true || index["revoked_scopes"][&self.account] == true {
             return Err(error());
         }
-        self.check_epoch(&index)?;
+        self.check_epoch(index)?;
         let mut entries = self.load_record(&self.account)?;
         entries.retain(|id, _| index["revoked_ids"][id] != true);
         Ok(entries)
@@ -1689,18 +1772,14 @@ impl Vault {
         }
         self.save_index(&index)
     }
-    fn transform(
-        &self,
-        text: &str,
-        entries: &mut BTreeMap<String, Zeroizing<String>>,
-    ) -> AppResult<String> {
+    fn transform(&self, text: &str, entries: &mut Originals, finder: &Finder) -> AppResult<String> {
         if entries.is_empty() {
             return Ok(text.into());
         }
         let (masked, limited) = crate::encoding::rewrite_mask(
             text,
             entries.values().map(|s| s.len()).max().unwrap_or(0),
-            &mut |source| self.transform_plain(source, entries),
+            &mut |source| self.transform_plain(source, entries, finder),
         )?;
         if limited {
             self.protection_limited.store(true, Ordering::Release);
@@ -1710,8 +1789,14 @@ impl Vault {
     fn transform_plain(
         &self,
         text: &str,
-        entries: &mut BTreeMap<String, Zeroizing<String>>,
+        entries: &mut Originals,
+        finder: &Finder,
     ) -> AppResult<Vec<crate::encoding::Edit>> {
+        // Those added since the finder was made consist of ones it knows.
+        let mut spans = finder.all(text);
+        if spans.is_empty() {
+            return Ok(Vec::new());
+        }
         let preserved: Vec<_> = text
             .match_indices('<')
             .filter_map(|(start, _)| {
@@ -1720,26 +1805,10 @@ impl Vault {
                     .map(|(end, _)| (start, end))
             })
             .collect();
-        let mut spans = Vec::new();
-        for value in entries.values() {
-            let mut offset = 0;
-            while let Some(found) = text[offset..].find(value.as_str()) {
-                let start = offset + found;
-                let end = start + value.len();
-                if !preserved.iter().any(|(a, b)| start < *b && end > *a) {
-                    spans.push((start, end));
-                }
-                offset = start
-                    + text[start..]
-                        .chars()
-                        .next()
-                        .expect("nonempty match")
-                        .len_utf8();
-            }
-        }
+        spans.retain(|(start, end, _)| !preserved.iter().any(|(a, b)| start < b && end > a));
         spans.sort_unstable();
         let mut merged: Vec<(usize, usize)> = Vec::new();
-        for (a, b) in spans {
+        for (a, b, _) in spans {
             if let Some(last) = merged.last_mut().filter(|last| a < last.1) {
                 last.1 = last.1.max(b);
             } else {
@@ -1791,8 +1860,7 @@ impl Vault {
     fn mask_request_text(
         &self,
         text: &str,
-        entries: &BTreeMap<String, Zeroizing<String>>,
-        masking_entries: &mut BTreeMap<String, Zeroizing<String>>,
+        known: &mut Masking,
         redacted: &mut BTreeMap<String, usize>,
         redacted_excerpts: &mut BTreeMap<String, String>,
     ) -> AppResult<String> {
@@ -1800,7 +1868,7 @@ impl Vault {
         // for this request, too. Never authorize references from another record.
         if crate::encoding::has_marker_name(text) {
             restore_text(text, false, |id| {
-                if entries.contains_key(id) {
+                if known.entries.contains_key(id) {
                     self.allowed
                         .lock()
                         .map_err(|_| storage_error())?
@@ -1809,7 +1877,7 @@ impl Vault {
                 Ok(None)
             })?;
         }
-        let masked = self.transform(text, masking_entries)?;
+        let masked = self.transform(text, &mut known.masking, &known.finder)?;
         if masked != text {
             let before = reference_counts(text);
             let mut excerpts = reference_excerpts(&masked);
@@ -1825,6 +1893,57 @@ impl Vault {
         }
         Ok(masked)
     }
+    /// Read what to mask, and authorize the references that provider state in
+    /// the request stands for.
+    fn masking(&self, opaque: Vec<&str>) -> AppResult<Masking> {
+        let entries = {
+            let _lock = STORE_LOCK.lock().map_err(|_| storage_error())?;
+            let index = self.index()?;
+            let entries = self.load_with(&index)?;
+            let mut allowed = self.allowed.lock().map_err(|_| storage_error())?;
+            for opaque in opaque {
+                let binding = &index["opaque"][key("opaque", opaque)];
+                if binding["account"].as_str() != Some(&self.account) {
+                    continue;
+                }
+                let ids = binding["ids"].as_array().into_iter().flatten();
+                let ids = ids.filter_map(Value::as_str);
+                allowed.extend(
+                    ids.filter(|id| entries.contains_key(*id))
+                        .map(str::to_owned),
+                );
+            }
+            entries
+        };
+        let exempt = self.exemption_ids(&entries);
+        let masking: Originals = entries
+            .iter()
+            .filter(|(id, _)| !exempt.contains(*id))
+            .map(|(id, value)| (id.clone(), value.clone()))
+            .collect();
+        let finder = Finder::new(masking.values().map(|value| value.as_str()))?;
+        Ok(Masking {
+            entries,
+            masking,
+            finder,
+        })
+    }
+    /// Save the originals that were added while masking.
+    fn save_added(&self, known: Masking) -> AppResult<()> {
+        let mut added = known.masking;
+        added.retain(|id, _| !known.entries.contains_key(id));
+        if added.is_empty() {
+            return Ok(());
+        }
+        let _lock = STORE_LOCK.lock().map_err(|_| storage_error())?;
+        // Others may have changed them meanwhile.
+        let mut entries = self.load()?;
+        for (id, original) in added {
+            self.check_original(&original)?;
+            entries.insert(id, original);
+        }
+        self.save(&entries)
+    }
     fn protect_inner(&self, value: &mut Value) -> AppResult<()> {
         if self.restore_only.load(Ordering::Acquire) {
             return Ok(());
@@ -1836,57 +1955,27 @@ impl Vault {
                 self.register(&secret)?;
             }
         }
-        let _lock = STORE_LOCK.lock().map_err(|_| storage_error())?;
-        let mut entries = self.load()?;
-        let index = self.index()?;
-        for opaque in opaque_values(value) {
-            let binding = &index["opaque"][key("opaque", opaque)];
-            if binding["account"].as_str() == Some(&self.account) {
-                if let Some(ids) = binding["ids"].as_array() {
-                    self.allowed.lock().map_err(|_| storage_error())?.extend(
-                        ids.iter()
-                            .filter_map(Value::as_str)
-                            .filter(|id| entries.contains_key(*id))
-                            .map(str::to_owned),
-                    );
-                }
-            }
-        }
-        let count = entries.len();
-        let exempt = self.exemption_ids(&entries);
-        let mut masking_entries: BTreeMap<_, _> = entries
-            .iter()
-            .filter(|(id, _)| !exempt.contains(*id))
-            .map(|(id, value)| (id.clone(), value.clone()))
-            .collect();
+        let mut known = self.masking(opaque_values(value))?;
         let mut redacted = BTreeMap::new();
         let mut redacted_excerpts = BTreeMap::new();
-        if signed_secret(value, &masking_entries) {
+        if signed_secret(value, &known.finder) {
             self.signed_unmasked.store(true, Ordering::Release);
         }
-        if identity_contains_original(value, &masking_entries, true) {
+        if identity_contains_original(value, &known.finder, true) {
             self.identity_unmasked.store(true, Ordering::Release);
         }
         visit_with_mode(
             value,
             &mut |text, _| {
-                self.mask_request_text(
-                    text,
-                    &entries,
-                    &mut masking_entries,
-                    &mut redacted,
-                    &mut redacted_excerpts,
-                )
+                self.mask_request_text(text, &mut known, &mut redacted, &mut redacted_excerpts)
             },
             false,
             true,
         )?;
-        entries.extend(masking_entries);
-        if !entries.is_empty() && (entries.len() != count || self.active()) {
-            self.save(&entries)?;
+        self.save_added(known)?;
+        if self.active() {
+            self.record_activity()?;
         }
-        drop(entries);
-        drop(_lock);
         self.notify_operations_with("redact", "Outbound request", redacted, redacted_excerpts);
         Ok(())
     }
@@ -1938,43 +2027,19 @@ impl Vault {
         if self.restore_only.load(Ordering::Acquire) || units.is_empty() {
             return Ok(());
         }
-        let _lock = STORE_LOCK.lock().map_err(|_| storage_error())?;
-        let mut entries = self.load()?;
-        let index = self.index()?;
-        for (_, value) in units.iter() {
-            for opaque in opaque_values(value) {
-                let binding = &index["opaque"][key("opaque", opaque)];
-                if binding["account"].as_str() == Some(&self.account) {
-                    if let Some(ids) = binding["ids"].as_array() {
-                        self.allowed.lock().map_err(|_| storage_error())?.extend(
-                            ids.iter()
-                                .filter_map(Value::as_str)
-                                .filter(|id| entries.contains_key(*id))
-                                .map(str::to_owned),
-                        );
-                    }
-                }
-            }
-        }
-        let count = entries.len();
-        let exempt = self.exemption_ids(&entries);
-        let mut masking_entries: BTreeMap<_, _> = entries
-            .iter()
-            .filter(|(id, _)| !exempt.contains(*id))
-            .map(|(id, value)| (id.clone(), value.clone()))
-            .collect();
+        let opaque = units.iter().flat_map(|(_, value)| opaque_values(value));
+        let mut known = self.masking(opaque.collect())?;
         for (scope, value) in units.iter_mut() {
             match scope {
                 StreamUnitScope::Element => {
-                    state.signed |= signed_secret(value, &masking_entries);
-                    state.identity |= identity_contains_original(value, &masking_entries, true);
+                    state.signed |= signed_secret(value, &known.finder);
+                    state.identity |= identity_contains_original(value, &known.finder, true);
                     visit_with_mode(
                         value,
                         &mut |text, _| {
                             self.mask_request_text(
                                 text,
-                                &entries,
-                                &mut masking_entries,
+                                &mut known,
                                 &mut state.redacted,
                                 &mut state.excerpts,
                             )
@@ -1986,11 +2051,7 @@ impl Vault {
                 StreamUnitScope::RootMember(name) => {
                     // The root's own members, as `signed_secret` and
                     // `identity_contains_original` judge them on the root.
-                    let contains = |text: &str| {
-                        masking_entries
-                            .values()
-                            .any(|secret| text.contains(secret.as_str()))
-                    };
+                    let contains = |text: &str| known.finder.found_in(text);
                     state.signed |=
                         if matches!(name.as_str(), "encrypted_content" | "encrypted_output") {
                             signed_secret(
@@ -1998,16 +2059,16 @@ impl Vault {
                                     name.clone(),
                                     (*value).clone(),
                                 )])),
-                                &masking_entries,
+                                &known.finder,
                             )
                         } else {
-                            signed_secret(value, &masking_entries)
+                            signed_secret(value, &known.finder)
                         };
                     state.identity |= contains(name)
                         || (is_protocol_identity(name) && value.as_str().is_some_and(contains))
                         || identity_contains_original(
                             value,
-                            &masking_entries,
+                            &known.finder,
                             !matches!(name.as_str(), "arguments" | "partial_json"),
                         );
                     visit_member(
@@ -2016,8 +2077,7 @@ impl Vault {
                         &mut |text, _| {
                             self.mask_request_text(
                                 text,
-                                &entries,
-                                &mut masking_entries,
+                                &mut known,
                                 &mut state.redacted,
                                 &mut state.excerpts,
                             )
@@ -2027,11 +2087,7 @@ impl Vault {
                 }
             }
         }
-        entries.extend(masking_entries);
-        if entries.len() != count {
-            self.save(&entries)?;
-        }
-        Ok(())
+        self.save_added(known)
     }
 
     /// Close a streamed protection: report what was masked and the same
@@ -2040,18 +2096,7 @@ impl Vault {
         if self.active() && !self.restore_only.load(Ordering::Acquire) {
             // As the whole-document path does for a request that used
             // references: record the scope as active.
-            let saved = STORE_LOCK
-                .lock()
-                .map_err(|_| storage_error())
-                .and_then(|_lock| {
-                    let entries = self.load()?;
-                    if entries.is_empty() {
-                        Ok(())
-                    } else {
-                        self.save(&entries)
-                    }
-                });
-            if saved.is_err() {
+            if self.record_activity().is_err() {
                 self.protection_diagnostic(
                     "Secret references could not be refreshed; they may expire early",
                 );
@@ -2122,8 +2167,10 @@ impl SecretContext for Vault {
         if self.restore_only.load(Ordering::Acquire) {
             return Ok(());
         }
-        let _lock = STORE_LOCK.lock().map_err(|_| storage_error())?;
-        let entries = self.load()?;
+        let entries = {
+            let _lock = STORE_LOCK.lock().map_err(|_| storage_error())?;
+            self.load()?
+        };
         let exempt = self.exemption_ids(&entries);
         let mut replacements = Vec::new();
         for (id, secret) in &entries {
@@ -2144,7 +2191,16 @@ impl SecretContext for Vault {
         }
         replacements.sort_by_key(|(secret, _)| std::cmp::Reverse(secret.len()));
         let ids: HashSet<_> = entries.keys().cloned().collect();
-        fn mask(text: &str, replacements: &[(String, String)], ids: &HashSet<String>) -> String {
+        let finder = Finder::new(replacements.iter().map(|(original, _)| original.as_str()))?;
+        fn mask(
+            text: &str,
+            finder: &Finder,
+            replacements: &[(String, String)],
+            ids: &HashSet<String>,
+        ) -> String {
+            if !finder.found_in(text) {
+                return text.to_owned();
+            }
             let preserved: Vec<_> = text
                 .match_indices('<')
                 .filter_map(|(start, _)| {
@@ -2153,53 +2209,44 @@ impl SecretContext for Vault {
                         .map(|(end, _, _)| (start, end))
                 })
                 .collect();
+            let mut found = finder.all(text);
+            found.retain(|(start, end, _)| !preserved.iter().any(|(a, b)| start < b && end > a));
+            // The first one counts, and the longest of those that start there.
+            found.sort_unstable_by_key(|(start, end, at)| (*start, std::cmp::Reverse(*end), *at));
             let mut masked = String::new();
             let mut offset = 0;
-            loop {
-                let next = replacements
-                    .iter()
-                    .filter_map(|(secret, tag)| {
-                        text[offset..]
-                            .match_indices(secret)
-                            .map(|(found, _)| offset + found)
-                            .find(|start| {
-                                !preserved
-                                    .iter()
-                                    .any(|(a, b)| *start < *b && *start + secret.len() > *a)
-                            })
-                            .map(|start| (start, secret, tag))
-                    })
-                    .min_by_key(|(start, secret, _)| (*start, std::cmp::Reverse(secret.len())));
-                let Some((start, secret, tag)) = next else {
-                    break;
-                };
+            for (start, end, at) in found {
+                if start < offset {
+                    continue;
+                }
                 masked.push_str(&text[offset..start]);
-                masked.push_str(tag);
-                offset = start + secret.len();
+                masked.push_str(&replacements[at].1);
+                offset = end;
             }
             masked.push_str(&text[offset..]);
             masked
         }
         fn walk(
             value: &mut Value,
+            finder: &Finder,
             replacements: &[(String, String)],
             ids: &HashSet<String>,
             root: bool,
         ) {
             match value {
-                Value::String(text) => *text = mask(text, replacements, ids),
+                Value::String(text) => *text = mask(text, finder, replacements, ids),
                 Value::Array(items) => items
                     .iter_mut()
-                    .for_each(|v| walk(v, replacements, ids, false)),
+                    .for_each(|v| walk(v, finder, replacements, ids, false)),
                 Value::Object(map) => {
                     let entries = std::mem::take(map);
                     for (key, mut value) in entries {
-                        walk(&mut value, replacements, ids, false);
+                        walk(&mut value, finder, replacements, ids, false);
                         map.insert(
                             if root {
                                 key
                             } else {
-                                mask(&key, replacements, ids)
+                                mask(&key, finder, replacements, ids)
                             },
                             value,
                         );
@@ -2208,7 +2255,7 @@ impl SecretContext for Vault {
                 _ => {}
             }
         }
-        walk(value, &replacements, &ids, true);
+        walk(value, &finder, &replacements, &ids, true);
         Ok(())
     }
     fn register(&self, secret: &str) -> AppResult<()> {
@@ -2386,14 +2433,12 @@ impl SecretContext for Vault {
     }
 }
 
-fn signed_secret(value: &Value, entries: &BTreeMap<String, Zeroizing<String>>) -> bool {
-    fn contains(value: &Value, entries: &BTreeMap<String, Zeroizing<String>>) -> bool {
+fn signed_secret(value: &Value, finder: &Finder) -> bool {
+    fn contains(value: &Value, finder: &Finder) -> bool {
         match value {
-            Value::String(text) => entries
-                .values()
-                .any(|secret| text.contains(secret.as_str())),
-            Value::Object(map) => map.values().any(|v| contains(v, entries)),
-            Value::Array(values) => values.iter().any(|v| contains(v, entries)),
+            Value::String(text) => finder.found_in(text),
+            Value::Object(map) => map.values().any(|v| contains(v, finder)),
+            Value::Array(values) => values.iter().any(|v| contains(v, finder)),
             _ => false,
         }
     }
@@ -2404,23 +2449,19 @@ fn signed_secret(value: &Value, entries: &BTreeMap<String, Zeroizing<String>>) -
                     .and_then(Value::as_str)
                     .is_some_and(|s| !s.is_empty())
             }) {
-                contains(value, entries)
+                contains(value, finder)
             } else {
                 ["encrypted_content", "encrypted_output"]
                     .iter()
-                    .any(|key| map.get(*key).is_some_and(|v| contains(v, entries)))
-                    || map.values().any(|v| signed_secret(v, entries))
+                    .any(|key| map.get(*key).is_some_and(|v| contains(v, finder)))
+                    || map.values().any(|v| signed_secret(v, finder))
             }
         }
-        Value::Array(values) => values.iter().any(|v| signed_secret(v, entries)),
+        Value::Array(values) => values.iter().any(|v| signed_secret(v, finder)),
         _ => false,
     }
 }
-fn identity_contains_original(
-    value: &Value,
-    entries: &BTreeMap<String, Zeroizing<String>>,
-    opaque: bool,
-) -> bool {
+fn identity_contains_original(value: &Value, finder: &Finder, opaque: bool) -> bool {
     if !opaque {
         return false;
     }
@@ -2430,18 +2471,14 @@ fn identity_contains_original(
                 || map.get("type").and_then(Value::as_str) == Some("response.create");
             (is_protocol_object(map)
                 && map.iter().any(|(key, value)| {
-                    entries.values().any(|secret| key.contains(secret.as_str()))
+                    finder.found_in(key)
                         || (is_protocol_identity(key)
-                            && value.as_str().is_some_and(|value| {
-                                entries
-                                    .values()
-                                    .any(|secret| value.contains(secret.as_str()))
-                            }))
+                            && value.as_str().is_some_and(|value| finder.found_in(value)))
                 }))
                 || map.iter().any(|(key, value)| {
                     identity_contains_original(
                         value,
-                        entries,
+                        finder,
                         !matches!(key.as_str(), "arguments" | "partial_json")
                             && (key != "input" || request_input),
                     )
@@ -2449,7 +2486,7 @@ fn identity_contains_original(
         }
         Value::Array(values) => values
             .iter()
-            .any(|value| identity_contains_original(value, entries, true)),
+            .any(|value| identity_contains_original(value, finder, true)),
         _ => false,
     }
 }
@@ -3895,6 +3932,10 @@ mod corrupt_storage_availability_tests {
                 "not valid record JSON".into()
             };
             durable.store(SERVICE, &vault.account, &bad).unwrap();
+            // Found when it is first read after a restart.
+            let storage: Arc<dyn KeychainStorage> = Arc::new(
+                lr_api_keys::keychain_trait::ResilientSecretStorage::new(durable.clone()),
+            );
             let fresh = Vault::find_client(storage.clone(), owner, RETENTION_SECS)
                 .unwrap()
                 .unwrap_or_else(|| Vault::for_client(storage.clone(), owner));
@@ -3913,5 +3954,152 @@ mod corrupt_storage_availability_tests {
             assert_eq!(fresh.restore_text(foreign_tag, true).unwrap(), foreign_tag);
             assert_eq!(durable.get(SERVICE, &vault.account).unwrap().unwrap(), bad);
         }
+    }
+}
+
+#[cfg(test)]
+mod load_tests {
+    use super::*;
+    use lr_api_keys::MockKeychain;
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Default)]
+    struct Counting {
+        inner: MockKeychain,
+        writes: AtomicUsize,
+    }
+    impl KeychainStorage for Counting {
+        fn store(&self, s: &str, a: &str, v: &str) -> AppResult<()> {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            self.inner.store(s, a, v)
+        }
+        fn get(&self, s: &str, a: &str) -> AppResult<Option<String>> {
+            self.inner.get(s, a)
+        }
+        fn delete(&self, s: &str, a: &str) -> AppResult<()> {
+            self.inner.delete(s, a)
+        }
+    }
+
+    fn request(storage: &Arc<Counting>, text: &str) -> Value {
+        let vault = Vault::find_client(storage.clone(), "client", RETENTION_SECS)
+            .unwrap()
+            .expect("the client has a map");
+        let mut body = serde_json::json!({"model":"m","input":[{"role":"user","content":text}]});
+        vault.protect(&mut body).unwrap();
+        vault
+            .bind_opaque(&serde_json::json!({"encrypted_content":text}))
+            .unwrap();
+        vault.bind_response("resp").unwrap();
+        vault
+            .restore_text(body["input"][0]["content"].as_str().unwrap(), true)
+            .unwrap();
+        body
+    }
+
+    #[test]
+    fn requests_write_nothing_unless_something_changed() {
+        let storage = Arc::new(Counting::default());
+        let vault = Vault::for_client(storage.clone(), "client");
+        vault.register("original-one").unwrap();
+        // Gives existing records of earlier versions their final form.
+        request(&storage, "first");
+        let writes = || storage.writes.swap(0, Ordering::Relaxed);
+        writes();
+        for _ in 0..5 {
+            let body = request(&storage, "say original-one twice: original-one");
+            assert!(!body.to_string().contains("original-one"));
+        }
+        assert_eq!(writes(), 0);
+
+        // The time of the last activity is kept, but not to the second.
+        let mut index = vault.index().unwrap();
+        index["scopes"][&vault.account] = (now() - ACTIVITY_SECS).into();
+        index["responses"]["resp_old"] = vault.account.clone().into();
+        index["opaque"]["old"] = serde_json::json!({"account":vault.account,"ids":[]});
+        vault.save_index(&index).unwrap();
+        writes();
+        request(&storage, "again");
+        request(&storage, "and again");
+        assert_eq!(writes(), 1);
+        let index = vault.index().unwrap();
+        assert!(now() - index["scopes"][&vault.account].as_u64().unwrap() < 60);
+        assert_eq!(index["responses"], serde_json::json!({}));
+        assert_eq!(index["opaque"], serde_json::json!({}));
+
+        vault.register("original-two").unwrap();
+        assert_eq!(writes(), 2);
+    }
+
+    #[test]
+    fn other_requests_go_on_while_one_is_masked() {
+        let storage: Arc<dyn KeychainStorage> = Arc::new(MockKeychain::new());
+        let vault = Vault::for_client(storage.clone(), "client");
+        vault.register("original-one").unwrap();
+        // Runs between reading the originals and masking the content.
+        let meanwhile = storage.clone();
+        vault.set_mask_exemptions(Arc::new(move |values: &[&str]| {
+            let other = Vault::for_client(meanwhile.clone(), "other");
+            other.register("original-two").unwrap();
+            // Also a purge, which the request must not undo.
+            Vault::purge_client(meanwhile.clone(), "client", None).unwrap();
+            vec![false; values.len()]
+        }));
+        let mut body = serde_json::json!({"content":"original-one"});
+        vault.protect(&mut body).unwrap();
+        assert!(!body.to_string().contains("original-one"));
+        assert!(Vault::list_client(storage.clone(), "client")
+            .unwrap()
+            .is_empty());
+        assert_eq!(Vault::list_client(storage, "other").unwrap().len(), 1);
+    }
+
+    /// What `Finder` replaces: looking for one original after the other.
+    fn one_by_one(text: &str, originals: &[&str]) -> Vec<(usize, usize, usize)> {
+        let mut found = Vec::new();
+        for (at, original) in originals.iter().enumerate() {
+            for start in (0..text.len()).filter(|start| text.is_char_boundary(*start)) {
+                if !original.is_empty() && text[start..].starts_with(original) {
+                    found.push((start, start + original.len(), at));
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn all_originals_are_found_in_one_pass() {
+        let random = SystemRandom::new();
+        for _ in 0..500 {
+            let mut bytes = [0u8; 80];
+            random.fill(&mut bytes).unwrap();
+            // Few different characters, so they overlap and contain each other.
+            let text: String = bytes
+                .iter()
+                .map(|b| ['a', 'b', 'é', '<'][usize::from(b % 4)])
+                .collect();
+            let chars: Vec<char> = text.chars().collect();
+            let originals: Vec<String> = (0..12)
+                .map(|i| {
+                    chars[i * 6..i * 6 + 1 + usize::from(bytes[i] % 5)]
+                        .iter()
+                        .collect()
+                })
+                .chain([String::new()])
+                .collect();
+            let originals: Vec<&str> = originals.iter().map(String::as_str).collect();
+            let finder = Finder::new(originals.iter().copied()).unwrap();
+            let mut found = finder.all(&text);
+            let mut expected = one_by_one(&text, &originals);
+            found.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(found, expected, "{text} {originals:?}");
+            assert_eq!(
+                finder.found_in("aé"),
+                !one_by_one("aé", &originals).is_empty()
+            );
+        }
+        let nothing = Finder::new(std::iter::empty()).unwrap();
+        assert!(!nothing.found_in("text") && nothing.all("text").is_empty());
     }
 }

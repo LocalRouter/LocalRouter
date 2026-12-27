@@ -395,6 +395,11 @@ impl KeychainStorage for ResilientSecretStorage {
                 .as_ref()
                 .map(|v| v.to_string()));
         }
+        // Nothing else writes these entries while this process runs.
+        let known = state.entries.get(&key);
+        if let Some(entry) = known.filter(|e| e.baseline.is_some() && !e.quarantined && !e.probe) {
+            return Ok(entry.value.as_ref().map(|v| v.to_string()));
+        }
         match self.backend.get(service, account) {
             Ok(value) => {
                 state.entries.insert(
@@ -703,7 +708,7 @@ mod tests {
         assert_eq!(state.events.len(), 1);
     }
     #[test]
-    fn cached_read_failures_require_a_successful_probe_and_not_a_write() {
+    fn read_failures_require_a_successful_probe_and_not_a_write() {
         struct ReadOnly {
             data: crate::MockKeychain,
             fail: AtomicBool,
@@ -734,6 +739,13 @@ mod tests {
         let storage = ResilientSecretStorage::new(backend.clone());
         storage.get("s", "a").unwrap();
         backend.fail.store(true, Ordering::SeqCst);
+        // Known records are not read again.
+        assert_eq!(
+            storage.get("s", "a").unwrap().as_deref(),
+            Some("cached original")
+        );
+        assert!(!storage.persistence_warning());
+        assert_eq!(storage.get("s", "unread").unwrap(), None);
         assert_eq!(
             storage.get("s", "a").unwrap().as_deref(),
             Some("cached original")

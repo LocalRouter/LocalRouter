@@ -241,3 +241,13 @@ codegen-units = 1
 panic = "abort"
 # Use "debuginfo" instead of true to preserve __TAURI_BUNDLE_TYPE symbol for updater
 strip = "debuginfo"
+
+# They go through the content of every request, which can be megabytes.
+[profile.release.package.lr-secret-scanner]
+opt-level = 3
+[profile.release.package.aho-corasick]
+opt-level = 3
+[profile.release.package.regex-automata]
+opt-level = 3
+[profile.release.package.memchr]
+opt-level = 3

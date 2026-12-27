@@ -175,7 +175,7 @@ impl View {
         self.text.push(ch);
         self.spans
             .push((at as u32, self.text.len() as u32, start as u32, end as u32));
-        if raw != ch.to_string() {
+        if raw != &*ch.encode_utf8(&mut [0; 4]) {
             self.escaped.entry(ch).or_insert_with(|| raw.into());
         }
     }
@@ -269,6 +269,12 @@ fn edits(
     }
     let mut pos = 0;
     while pos < text.len() {
+        // Nothing else starts anything below.
+        let special = |b: &u8| matches!(b, b'`' | b'<' | b'\'' | b'"');
+        let Some(next) = text.as_bytes()[pos..].iter().position(special) else {
+            break;
+        };
+        pos += next;
         // Markdown fences are containers, not JavaScript template strings.
         // Their inner JSON/code has its own quoting; applying template escapes
         // to the whole fence would corrupt characters such as `$` in JSON.
