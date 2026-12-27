@@ -12,8 +12,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::{debug, error, info, warn};
 
-/// Default flow timeout in seconds (5 minutes)
-const FLOW_TIMEOUT_SECS: i64 = 300;
+/// How long the user has to complete a sign-in.
+const FLOW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// OAuth flow manager
 ///
@@ -31,16 +31,25 @@ pub struct OAuthFlowManager {
 
     /// Keychain for token storage
     keychain: CachedKeychain,
+
+    /// How long a flow waits for its callback
+    timeout: std::time::Duration,
 }
 
 impl OAuthFlowManager {
     /// Create a new OAuth flow manager
     pub fn new(keychain: CachedKeychain) -> Self {
+        Self::with_timeout(keychain, FLOW_TIMEOUT)
+    }
+
+    /// Create a flow manager whose flows wait `timeout` for the user.
+    pub fn with_timeout(keychain: CachedKeychain, timeout: std::time::Duration) -> Self {
         Self {
             flows: Arc::new(RwLock::new(HashMap::new())),
             callback_manager: Arc::new(CallbackServerManager::new()),
             token_exchanger: Arc::new(TokenExchanger::new()),
             keychain,
+            timeout,
         }
     }
 
@@ -105,6 +114,7 @@ impl OAuthFlowManager {
         let callback_manager = Arc::clone(&self.callback_manager);
         let token_exchanger = Arc::clone(&self.token_exchanger);
         let keychain = self.keychain.clone();
+        let timeout = self.timeout;
 
         tokio::spawn(async move {
             Self::handle_callback(
@@ -114,6 +124,7 @@ impl OAuthFlowManager {
                 callback_manager,
                 token_exchanger,
                 keychain,
+                timeout,
             )
             .await;
         });
@@ -135,8 +146,17 @@ impl OAuthFlowManager {
         code_challenge: &str,
         state: &str,
     ) -> AppResult<String> {
+        // The endpoint may have a query of its own, which must be kept
+        // (RFC 6749, section 3.1)
+        let separator = if config.auth_url.ends_with(['?', '&']) {
+            ""
+        } else if config.auth_url.contains('?') {
+            "&"
+        } else {
+            "?"
+        };
         let mut url = format!(
-            "{}?client_id={}&response_type=code&redirect_uri={}&code_challenge={}&code_challenge_method=S256&state={}",
+            "{}{separator}client_id={}&response_type=code&redirect_uri={}&code_challenge={}&code_challenge_method=S256&state={}",
             config.auth_url,
             urlencoding::encode(&config.client_id),
             urlencoding::encode(&config.redirect_uri),
@@ -185,10 +205,10 @@ impl OAuthFlowManager {
         callback_manager: Arc<CallbackServerManager>,
         token_exchanger: Arc<TokenExchanger>,
         keychain: CachedKeychain,
+        timeout: std::time::Duration,
     ) {
         // Wait for callback with timeout
-        let timeout_duration = tokio::time::Duration::from_secs(FLOW_TIMEOUT_SECS as u64);
-        let callback_result = tokio::time::timeout(timeout_duration, callback_rx).await;
+        let callback_result = tokio::time::timeout(timeout, callback_rx).await;
 
         // Get flow config before we update status
         let (config, code_verifier) = {
@@ -260,10 +280,7 @@ impl OAuthFlowManager {
             }
             Err(_) => {
                 // Timeout
-                warn!(
-                    "Flow {} timed out after {} seconds",
-                    flow_id, FLOW_TIMEOUT_SECS
-                );
+                warn!("Flow {} timed out after {:?}", flow_id, timeout);
                 let mut flows = flows.write();
                 if let Some(flow) = flows.get_mut(&flow_id) {
                     flow.status = FlowStatus::Timeout;
@@ -292,7 +309,7 @@ impl OAuthFlowManager {
         let elapsed = Utc::now()
             .signed_duration_since(flow.started_at)
             .num_seconds();
-        let time_remaining = Some(FLOW_TIMEOUT_SECS - elapsed).filter(|&t| t > 0);
+        let time_remaining = Some(self.timeout.as_secs() as i64 - elapsed).filter(|&t| t > 0);
 
         let result = match &flow.status {
             FlowStatus::Pending => OAuthFlowResult::Pending { time_remaining },
@@ -401,6 +418,28 @@ mod tests {
         assert!(url.contains("code_challenge_method=S256"));
         assert!(url.contains("state=test_state"));
         assert!(url.contains("scope=read%20write"));
+    }
+
+    #[test]
+    fn authorization_endpoint_keeps_its_own_query() {
+        let manager = OAuthFlowManager::new(CachedKeychain::system());
+        let mut config = create_test_config();
+        for (auth_url, own) in [
+            ("https://example.com/authorize?p=x", Some("x")),
+            ("https://example.com/authorize?p=x&", Some("x")),
+            ("https://example.com/authorize?", None),
+            ("https://example.com/authorize", None),
+        ] {
+            config.auth_url = auth_url.into();
+            let url = manager
+                .build_authorization_url(&config, "challenge", "state")
+                .unwrap();
+            let url = reqwest::Url::parse(&url).unwrap();
+            let params: HashMap<_, _> = url.query_pairs().collect();
+            assert_eq!(params.get("p").map(|v| v.as_ref()), own, "{url}");
+            assert_eq!(params["client_id"], "test_client", "{url}");
+            assert_eq!(params["response_type"], "code", "{url}");
+        }
     }
 
     #[test]
