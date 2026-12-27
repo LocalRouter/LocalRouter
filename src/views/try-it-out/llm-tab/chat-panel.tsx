@@ -9,32 +9,8 @@ import { Input } from "@/components/ui/Input"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { cn } from "@/lib/utils"
 import type OpenAI from "openai"
+import { endedAnswer, toApiMessages, type ImageAttachment, type Message } from "./chat-messages"
 import type { ApiPathSupport, GetApiPathSupportParams, SupportLevel } from "@/types/tauri-commands"
-
-interface MessageMetadata {
-  model?: string
-  promptTokens?: number
-  completionTokens?: number
-  reasoningTokens?: number
-  totalTokens?: number
-  latencyMs?: number
-}
-
-interface ImageAttachment {
-  id: string
-  dataUrl: string
-  name: string
-}
-
-interface Message {
-  id: string
-  role: "user" | "assistant"
-  content: string
-  images?: ImageAttachment[]
-  timestamp: Date
-  metadata?: MessageMetadata
-  isError?: boolean
-}
 
 export interface ModelParameters {
   temperature: number | null
@@ -193,22 +169,6 @@ export function ChatPanel({
     if (!input.trim() && attachedImages.length === 0) return
     if (isLoading || abortControllerRef.current || !openaiClient || !selectedModel?.trim()) return
 
-    // Build message content
-    const userMessageContent: OpenAI.ChatCompletionContentPart[] = []
-
-    // Add images first
-    for (const img of attachedImages) {
-      userMessageContent.push({
-        type: "image_url",
-        image_url: { url: img.dataUrl },
-      })
-    }
-
-    // Add text
-    if (input.trim()) {
-      userMessageContent.push({ type: "text", text: input.trim() })
-    }
-
     const userMessage: Message = {
       id: crypto.randomUUID(),
       role: "user",
@@ -237,32 +197,7 @@ export function ChatPanel({
     ])
 
     try {
-      // Build messages array for API
-      const apiMessages: OpenAI.ChatCompletionMessageParam[] = []
-
-      for (const msg of [...messages, userMessage]) {
-        if (msg.role === "user") {
-          if (msg.images && msg.images.length > 0) {
-            // Message with images
-            const content: OpenAI.ChatCompletionContentPart[] = []
-            for (const img of msg.images) {
-              content.push({
-                type: "image_url",
-                image_url: { url: img.dataUrl },
-              })
-            }
-            if (msg.content) {
-              content.push({ type: "text", text: msg.content })
-            }
-            apiMessages.push({ role: "user", content })
-          } else {
-            // Text-only message
-            apiMessages.push({ role: "user", content: msg.content })
-          }
-        } else {
-          apiMessages.push({ role: "assistant", content: msg.content })
-        }
-      }
+      const apiMessages = toApiMessages([...messages, userMessage])
 
       // Use OpenAI SDK for streaming chat completion
       // Build optional parameters - only include when set
@@ -389,6 +324,8 @@ export function ChatPanel({
           throw new Error("Responses API returned empty body")
         }
 
+        // A response that failed or was stopped cannot be continued.
+        let responseId: string | null = null
         for await (const data of readSseData(resp.body)) {
           if (abortController.signal.aborted) break
           let payload: Record<string, unknown>
@@ -401,7 +338,7 @@ export function ChatPanel({
             case "response.created": {
               const r = payload.response as Record<string, unknown> | undefined
               if (r && typeof r.id === "string") {
-                lastResponseIdRef.current = r.id
+                responseId = r.id
               }
               if (r && typeof r.model === "string") {
                 modelUsed = r.model
@@ -423,6 +360,7 @@ export function ChatPanel({
             }
             case "response.completed": {
               const r = payload.response as Record<string, unknown> | undefined
+              lastResponseIdRef.current = responseId
               const usage = r?.usage as Record<string, number> | undefined
               if (usage) {
                 promptTokens = usage.input_tokens ?? 0
@@ -477,6 +415,9 @@ export function ChatPanel({
         }
       }
 
+      // A stream that is stopped ends like a complete one.
+      if (abortController.signal.aborted) throw new Error("Stopped")
+
       // Update with metadata
       const latencyMs = Math.round(performance.now() - startTime)
       setMessages((prev) =>
@@ -497,28 +438,10 @@ export function ChatPanel({
         )
       )
     } catch (error) {
-      if (error instanceof Error && error.name === "AbortError") {
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.id === assistantId && m.content === ""
-              ? { ...m, content: "[Generation stopped]" }
-              : m
-          )
-        )
-      } else {
-        console.error("Failed to send message:", error)
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.id === assistantId
-              ? {
-                  ...m,
-                  content: error instanceof Error ? error.message : "Failed to get response",
-                  isError: true,
-                }
-              : m
-          )
-        )
-      }
+      // The error does not tell: the SDK's own for an abort has no name.
+      const stopped = abortController.signal.aborted
+      if (!stopped) console.error("Failed to send message:", error)
+      setMessages((prev) => prev.map((m) => (m.id === assistantId ? endedAnswer(m, error, stopped) : m)))
     } finally {
       if (abortControllerRef.current === abortController) {
         abortControllerRef.current = null
@@ -642,9 +565,13 @@ export function ChatPanel({
                         {message.content}
                         {message.role === "assistant" &&
                           isLoading &&
+                          !message.stopped &&
                           message.content === "" && (
                             <span className="inline-block w-2 h-4 bg-foreground/50 animate-pulse" />
                           )}
+                        {message.stopped && (
+                          <span className="text-muted-foreground">{message.content && " "}[Generation stopped]</span>
+                        )}
                       </p>
                     </div>
                     {message.role === "user" && (

@@ -15,6 +15,7 @@ import {
 } from "@/components/ui/Select"
 import { cn } from "@/lib/utils"
 import type OpenAI from "openai"
+import { getSizesForModel, imageResponseFormat } from "./model-formats"
 
 interface GeneratedImage {
   id: string
@@ -53,21 +54,6 @@ type ImageStyle = "vivid" | "natural"
 /** Keep the source image's size (the server's default for edits). */
 const SAME_AS_INPUT = "same"
 
-// Size options by model type
-const SIZE_OPTIONS: Record<string, string[]> = {
-  "dall-e-2": ["256x256", "512x512", "1024x1024"],
-  "dall-e-3": ["1024x1024", "1024x1792", "1792x1024"],
-  default: ["512x512", "768x768", "1024x1024", "1024x768", "768x1024", "1536x1024", "1024x1536"],
-}
-
-// Get available sizes for a model
-function getSizesForModel(modelId: string): string[] {
-  const lowerModel = modelId.toLowerCase()
-  if (lowerModel.includes("dall-e-2")) return SIZE_OPTIONS["dall-e-2"]
-  if (lowerModel.includes("dall-e-3")) return SIZE_OPTIONS["dall-e-3"]
-  return SIZE_OPTIONS["default"]
-}
-
 // Check if model supports quality/style options (DALL-E 3 specific)
 function supportsQualityAndStyle(modelId: string): boolean {
   return modelId.toLowerCase().includes("dall-e-3")
@@ -88,8 +74,8 @@ function b64ToFile(b64: string, name: string): File {
 export function ImagesPanel({ openaiClient, isReady, selectedModel, supportsEdits }: ImagesPanelProps) {
   const [mode, setMode] = useState<Mode>("generate")
   const [prompt, setPrompt] = useState("")
-  const [size, setSize] = useState<string>("1024x1024")
-  const [editSize, setEditSize] = useState<string>(SAME_AS_INPUT)
+  const [chosenSize, setSize] = useState<string>("1024x1024")
+  const [chosenEditSize, setEditSize] = useState<string>(SAME_AS_INPUT)
   const [count, setCount] = useState(1)
   const [quality, setQuality] = useState<ImageQuality>("standard")
   const [style, setStyle] = useState<ImageStyle>("vivid")
@@ -101,6 +87,11 @@ export function ImagesPanel({ openaiClient, isReady, selectedModel, supportsEdit
   const [dragging, setDragging] = useState(false)
   const fileRef = useRef<HTMLInputElement>(null)
   const maskRef = useRef<HTMLInputElement>(null)
+
+  // A size chosen for another model counts only while this one has it.
+  const availableSizes = getSizesForModel(selectedModel)
+  const size = availableSizes.includes(chosenSize) ? chosenSize : "1024x1024"
+  const editSize = availableSizes.includes(chosenEditSize) ? chosenEditSize : SAME_AS_INPUT
 
   const editsUnavailable = supportsEdits === false
 
@@ -175,7 +166,7 @@ export function ImagesPanel({ openaiClient, isReady, selectedModel, supportsEdit
               size: size as OpenAI.Images.ImageGenerateParams["size"],
               quality: hasQualityStyle ? quality : undefined,
               style: hasQualityStyle ? style : undefined,
-              response_format: "b64_json",
+              response_format: imageResponseFormat(selectedModel),
             })
           : await openaiClient.images.edit({
               model: selectedModel,
@@ -187,7 +178,7 @@ export function ImagesPanel({ openaiClient, isReady, selectedModel, supportsEdit
                 editSize === SAME_AS_INPUT
                   ? undefined
                   : (editSize as OpenAI.Images.ImageEditParams["size"]),
-              response_format: "b64_json",
+              response_format: imageResponseFormat(selectedModel),
             })
 
       if (!response.data || response.data.length === 0) {
@@ -223,7 +214,6 @@ export function ImagesPanel({ openaiClient, isReady, selectedModel, supportsEdit
     link.click()
   }
 
-  const availableSizes = getSizesForModel(selectedModel)
   const showQualityStyle = mode === "generate" && supportsQualityAndStyle(selectedModel)
   const canRun =
     isReady && !!prompt.trim() && !!selectedModel && !isGenerating && (mode === "generate" || inputs.length > 0)
