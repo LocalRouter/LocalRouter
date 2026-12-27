@@ -211,7 +211,7 @@ impl ModelProvider for MockProvider {
             parameter_count: None,
             context_window: 4096,
             supports_streaming: true,
-            capabilities: vec![Capability::Chat],
+            capabilities: vec![Capability::Chat, Capability::Embedding],
             detailed_capabilities: None,
         }])
     }
@@ -267,6 +267,10 @@ impl ModelProvider for MockProvider {
         };
         Ok(Box::pin(futures::stream::iter(items)))
     }
+    fn supports_embeddings(&self) -> bool {
+        true
+    }
+
     async fn embed(
         &self,
         _request: lr_providers::EmbeddingRequest,
@@ -1849,6 +1853,30 @@ async fn paid_fallback_for_one_model_is_admitted_against_strategy_limits() {
     gate.add_permits(1);
     first.await.unwrap().unwrap();
     assert_eq!(h.strategy_in_flight(), 0);
+}
+
+#[tokio::test]
+async fn embeddings_pass_a_rate_limit_on_when_no_model_is_left() {
+    let h = harness(vec![ok("a")]).await;
+    // Auto asks only models that are listed as embedding models.
+    h.router.provider_registry.list_all_models().await.unwrap();
+    h.router
+        .free_tier_manager
+        .record_rate_limit_error("a", "m", 429, Some(30), None, false);
+    let mut request = embedding(lr_providers::EmbeddingInput::Single("text".into()));
+    request.model = AUTO.into();
+
+    let error = h.router.embed(&h.client_id, request).await.unwrap_err();
+
+    assert!(
+        matches!(
+            error,
+            AppError::RateLimitWithRetryAfter {
+                retry_after_secs: 1..=30
+            }
+        ),
+        "{error:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

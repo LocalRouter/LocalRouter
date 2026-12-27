@@ -2506,6 +2506,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_rate_limit_is_passed_on_when_no_model_is_left() {
+        let h = harness(
+            &[("laya", Kind::Native), ("chat", Kind::ChatJson)],
+            &[("laya", "m1"), ("chat", "m1")],
+            |_| {},
+        )
+        .await;
+        for (provider, wait) in [("laya", 90), ("chat", 30)] {
+            h.router.free_tier_manager.record_rate_limit_error(
+                provider,
+                "m1",
+                429,
+                Some(wait),
+                None,
+                false,
+            );
+        }
+        let error = h
+            .router
+            .systemone(&h.client_id, request(Some("localrouter/auto")))
+            .await
+            .unwrap_err();
+        let AppError::RoutingFailure { error, explanation } = error else {
+            panic!("{error:?}")
+        };
+        assert!(
+            matches!(
+                *error,
+                AppError::RateLimitWithRetryAfter {
+                    retry_after_secs: 1..=30
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(explanation["attempts"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
     async fn total_deadline_stops_native_fallback_and_retains_explanation() {
         let h = harness(
             &[("slow", Kind::SlowNative), ("fast", Kind::Native)],
