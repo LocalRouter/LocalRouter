@@ -165,7 +165,6 @@ mod tool_injection_tests {
     fn a_refresh_keeps_everything_but_the_servers_tools() {
         let prompts = [McpPrompt {
             name: "library__greet".to_string(),
-            description: None,
             arguments: vec![],
         }];
         let mut request = make_request(vec![]);
@@ -1665,7 +1664,7 @@ mod session_matching_manager_tests {
     fn chat_history_is_found_by_the_joined_text_the_client_got() {
         use crate::session::{reconstruct_history, SessionHistory};
         let mut history = SessionHistory::new();
-        let full = vec![
+        let full = [
             msg("user", "Read it"),
             msg("assistant", "Let me look."),
             msg("tool", "42"),
