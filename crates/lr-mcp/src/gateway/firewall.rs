@@ -367,6 +367,15 @@ pub struct InterceptRule {
 /// Reserved server name for explicit, one-shot administrative confirmations.
 pub const ADMIN_MCP_SERVER_ID: &str = "_localrouter_admin";
 
+/// Reserved server name for the tools a supervised coding agent wants to use.
+pub const CODING_AGENT_TOOLS_ID: &str = "_coding_agent_tools";
+
+/// Whether approvals under this server name answer one request and nothing
+/// else: no edits, no remembered decisions, no client permission behind them.
+pub fn is_one_shot(server_name: &str) -> bool {
+    matches!(server_name, ADMIN_MCP_SERVER_ID | CODING_AGENT_TOOLS_ID)
+}
+
 #[derive(Clone)]
 struct ActiveIntercept {
     rule: InterceptRule,
@@ -400,7 +409,7 @@ impl ActiveIntercept {
             || session.is_push_event_request
             || session.is_free_tier_fallback
             || session.is_auto_router_request
-            || session.server_name == ADMIN_MCP_SERVER_ID
+            || is_one_shot(&session.server_name)
             || !self.rule.client_ids.contains(&session.client_id)
         {
             return false;

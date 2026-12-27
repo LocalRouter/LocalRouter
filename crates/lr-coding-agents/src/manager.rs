@@ -3,6 +3,7 @@
 //! Uses BloopAI/vibe-kanban's `executors` crate for robust process management
 //! (kill_on_drop, graduated signal escalation, Claude Code control protocol).
 
+use crate::approval::{AgentApprovals, ToolApprover};
 use crate::types::*;
 use dashmap::DashMap;
 use executors::approvals::ExecutorApprovalService;
@@ -15,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 use tokio::sync::{broadcast, Mutex};
 use tracing::{debug, info, warn};
 
@@ -27,6 +28,13 @@ use tracing::{debug, info, warn};
 pub type ApprovalServiceFactory =
     Arc<dyn Fn(&SessionId) -> Arc<dyn ExecutorApprovalService> + Send + Sync>;
 
+/// Finished sessions kept for `say`, `status` and `list`. The ones without
+/// activity for the longest time go first.
+const MAX_FINISHED_SESSIONS: usize = 50;
+
+/// How often a running agent is checked for having ended.
+const EXIT_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Manages all coding agent sessions
 pub struct CodingAgentManager {
     /// All sessions, keyed by session ID
@@ -36,13 +44,18 @@ pub struct CodingAgentManager {
     config: CodingAgentsConfig,
     /// Max concurrent sessions (atomic so it can be updated without &mut self)
     max_concurrent_sessions: AtomicUsize,
+    /// Held while a session is checked against the limit and claims its place.
+    admission: Mutex<()>,
+    /// Sessions being started that are not in `sessions` yet.
+    starting: Arc<AtomicUsize>,
     /// Broadcast channel for session change notifications
     change_tx: broadcast::Sender<()>,
+    /// Asks the user about the tools of supervised sessions.
+    tool_approver: std::sync::RwLock<Option<Arc<dyn ToolApprover>>>,
     /// Optional factory for a custom [`ExecutorApprovalService`]. When
     /// set, the manager calls it for every spawned session and installs
     /// the returned service via [`StandardCodingAgentExecutor::use_approvals`]
-    /// — overriding whatever the default approval flow (popup / noop)
-    /// would otherwise install. Direktor uses this to route approval
+    /// instead of the default approval flow through `tool_approver`. Direktor uses this to route approval
     /// requests onto its EventBus instead of LocalRouter's popup UI.
     ///
     /// Held behind a `RwLock` so callers that already hold an
@@ -60,7 +73,10 @@ impl CodingAgentManager {
             sessions: DashMap::new(),
             config,
             max_concurrent_sessions: AtomicUsize::new(max),
+            admission: Mutex::new(()),
+            starting: Arc::default(),
             change_tx,
+            tool_approver: std::sync::RwLock::new(None),
             approval_service_factory: std::sync::RwLock::new(None),
         }
     }
@@ -71,8 +87,7 @@ impl CodingAgentManager {
     /// When set, the factory is invoked once per spawned session
     /// (initial start *and* every resume / follow-up) and the returned
     /// service is attached via the executor's `use_approvals` hook —
-    /// taking precedence over the popup / noop default the
-    /// `CodingAgentApprovalMode` config would otherwise pick.
+    /// taking precedence over the [`ToolApprover`].
     ///
     /// Builder-style; returns `Self` so it composes with
     /// [`CodingAgentManager::new`]. For runtime install on an
@@ -104,6 +119,112 @@ impl CodingAgentManager {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .is_some()
+    }
+
+    /// Set who is asked about the tools of supervised sessions. Without an
+    /// approver, and unless the approval mode is `Allow`, supervised sessions
+    /// of agents that ask do not start.
+    pub fn set_tool_approver(&self, approver: Arc<dyn ToolApprover>) {
+        *self
+            .tool_approver
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some(approver);
+    }
+
+    /// The approval service for one spawn of a session.
+    fn approvals_for(
+        &self,
+        session_id: &SessionId,
+        client_id: &str,
+        agent_type: CodingAgentType,
+        permission_mode: CodingPermissionMode,
+    ) -> Approvals {
+        let factory = self
+            .approval_service_factory
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(factory) = factory.as_ref() {
+            return Approvals {
+                service: Some(factory(session_id)),
+                answers_questions: true,
+            };
+        }
+
+        // With a service, Claude Code asks about every tool that changes
+        // something, also in its own auto mode.
+        let runs_without_asking = agent_type == CodingAgentType::ClaudeCode
+            && permission_mode == CodingPermissionMode::Auto;
+        let approver = self
+            .tool_approver
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .filter(|_| !runs_without_asking);
+        Approvals {
+            service: approver.map(|approver| {
+                Arc::new(AgentApprovals::new(
+                    approver,
+                    client_id.to_string(),
+                    agent_type,
+                )) as Arc<dyn ExecutorApprovalService>
+            }),
+            answers_questions: false,
+        }
+    }
+
+    /// Fail if as many sessions run as may run. Call with `admission` held.
+    async fn check_limit(&self) -> Result<(), CodingAgentError> {
+        let max = self.max_concurrent_sessions.load(Ordering::Relaxed);
+        if max == 0 {
+            return Ok(());
+        }
+        // Read before the sessions: a start enters the map before it leaves
+        // this counter.
+        let mut running = self.starting.load(Ordering::SeqCst);
+        for session in self.all_sessions() {
+            running += usize::from(session.lock().await.status == SessionStatus::Active);
+        }
+        if running >= max {
+            return Err(CodingAgentError::TooManySessions { max });
+        }
+        Ok(())
+    }
+
+    /// All sessions, without holding on to the map.
+    fn all_sessions(&self) -> Vec<Arc<Mutex<CodingSession>>> {
+        self.sessions
+            .iter()
+            .map(|entry| entry.value().1.clone())
+            .collect()
+    }
+
+    /// Remove the finished sessions beyond [`MAX_FINISHED_SESSIONS`].
+    async fn drop_old_sessions(&self) {
+        let mut finished = Vec::new();
+        for session in self.all_sessions() {
+            let s = session.lock().await;
+            if s.status != SessionStatus::Active {
+                finished.push((s.last_activity, s.id.clone()));
+            }
+        }
+        finished.sort();
+        let excess = finished.len().saturating_sub(MAX_FINISHED_SESSIONS);
+        for (_, session_id) in finished.into_iter().take(excess) {
+            let Some(session) = self
+                .sessions
+                .get(&session_id)
+                .map(|entry| entry.value().1.clone())
+            else {
+                continue;
+            };
+            let mut session = session.lock().await;
+            if session.status == SessionStatus::Active {
+                continue;
+            }
+            stop_process(&mut session);
+            self.sessions.remove(&session_id);
+            debug!(session_id = %session_id, "Dropped old coding agent session");
+        }
     }
 
     /// Subscribe to session change notifications
@@ -211,19 +332,45 @@ impl CodingAgentManager {
         model: Option<String>,
         permission_mode: Option<CodingPermissionMode>,
     ) -> Result<StartResponse, CodingAgentError> {
-        // Check concurrent session limit (0 = unlimited)
-        let max = self.max_concurrent_sessions.load(Ordering::Relaxed);
-        if max > 0 && self.sessions.len() >= max {
-            return Err(CodingAgentError::TooManySessions { max });
-        }
+        let (working_directory, scratch_dir) = session_directory(working_directory)?;
+        self.launch(
+            agent_type,
+            client_id,
+            prompt,
+            working_directory,
+            scratch_dir,
+            model,
+            permission_mode,
+            None,
+        )
+        .await
+    }
 
-        let work_dir = working_directory.unwrap_or_else(std::env::temp_dir);
-        let perm_mode = permission_mode.unwrap_or_default();
+    /// Start a session's first process and add the session to the map.
+    ///
+    /// `agent_session_id` continues a conversation the agent already has.
+    #[allow(clippy::too_many_arguments)]
+    async fn launch(
+        &self,
+        agent_type: CodingAgentType,
+        client_id: &str,
+        prompt: &str,
+        working_directory: PathBuf,
+        scratch_dir: Option<tempfile::TempDir>,
+        model: Option<String>,
+        permission_mode: Option<CodingPermissionMode>,
+        agent_session_id: Option<String>,
+    ) -> Result<StartResponse, CodingAgentError> {
+        let _starting = {
+            let _admission = self.admission.lock().await;
+            self.check_limit().await?;
+            Starting::new(&self.starting)
+        };
 
         let session_id = uuid::Uuid::new_v4().to_string();
         let config = SessionConfig {
             model,
-            permission_mode: perm_mode,
+            permission_mode: permission_mode.unwrap_or_default(),
             env: Default::default(),
         };
 
@@ -231,45 +378,26 @@ impl CodingAgentManager {
             session_id.clone(),
             agent_type,
             client_id.to_string(),
-            work_dir.clone(),
+            working_directory.clone(),
             config.clone(),
             prompt.to_string(),
             self.config.output_buffer_size,
         );
+        session.scratch_dir = scratch_dir;
+        session.agent_session_id = agent_session_id.clone();
 
-        // Spawn via executors crate (robust process management).
-        // Materialise the approval service before the await so the
-        // RwLockReadGuard isn't held across the .await boundary
-        // (it's !Send).
-        let approval_override = {
-            let guard = self
-                .approval_service_factory
-                .read()
-                .unwrap_or_else(|p| p.into_inner());
-            guard.as_ref().map(|factory| factory(&session_id))
-        };
         let spawned = spawn_via_executor(
             agent_type,
             prompt,
-            &work_dir,
+            &working_directory,
             &config,
             self.config.approval_mode,
-            None, // no session_id for initial spawn
-            approval_override,
+            agent_session_id.as_deref(),
+            self.approvals_for(&session_id, client_id, agent_type, config.permission_mode),
             self.configured_binary_path(agent_type),
         )
         .await?;
-
-        let cancel = spawned
-            .cancel
-            .unwrap_or_else(tokio_util::sync::CancellationToken::new);
-
-        session.process = Some(AgentProcess {
-            child: spawned.child,
-            stdin: None, // stdin is managed by the executor's ProtocolPeer
-            cancel,
-            reader_cancel: tokio_util::sync::CancellationToken::new(),
-        });
+        session.process = Some(agent_process(spawned));
 
         let session_arc = Arc::new(Mutex::new(session));
         self.sessions.insert(
@@ -277,12 +405,13 @@ impl CodingAgentManager {
             (client_id.to_string(), session_arc.clone()),
         );
 
-        // Start background stdout reader
         spawn_output_reader(session_arc, self.change_tx.clone());
+        self.drop_old_sessions().await;
 
         info!(
             agent = %agent_type,
             session_id = %session_id,
+            agent_session_id = agent_session_id.as_deref(),
             "Started coding agent session"
         );
 
@@ -474,17 +603,24 @@ impl CodingAgentManager {
             .map(|r| r.value().1.clone())
             .ok_or_else(|| CodingAgentError::SessionNotFound(session_id.to_string()))?;
 
-        // Cancel the old output reader before spawning a new process.
-        // This prevents two concurrent readers from racing on the buffer.
-        {
-            let session = session_arc.lock().await;
+        // Claim the session before spawning: it counts against the limit, and
+        // a second message cannot start another process.
+        let (client_id, previous_status) = {
+            let _admission = self.admission.lock().await;
+            self.check_limit().await?;
+            let mut session = session_arc.lock().await;
+            if session.status == SessionStatus::Active {
+                return Err(CodingAgentError::IoError(
+                    "Session is already running".to_string(),
+                ));
+            }
+            // Two readers must not append to the same buffer.
             if let Some(ref process) = session.process {
                 process.reader_cancel.cancel();
             }
-        }
-
-        // Brief yield to let the old reader task notice cancellation
-        tokio::task::yield_now().await;
+            let previous = std::mem::replace(&mut session.status, SessionStatus::Active);
+            (session.client_id.clone(), previous)
+        };
 
         let spawned = spawn_via_executor(
             agent_type,
@@ -493,32 +629,26 @@ impl CodingAgentManager {
             config,
             self.config.approval_mode,
             agent_session_id,
-            {
-                let guard = self
-                    .approval_service_factory
-                    .read()
-                    .unwrap_or_else(|p| p.into_inner());
-                guard
-                    .as_ref()
-                    .map(|factory| factory(&session_id.to_string()))
-            },
+            self.approvals_for(
+                &session_id.to_string(),
+                &client_id,
+                agent_type,
+                config.permission_mode,
+            ),
             self.configured_binary_path(agent_type),
         )
-        .await?;
-
-        let cancel = spawned
-            .cancel
-            .unwrap_or_else(tokio_util::sync::CancellationToken::new);
+        .await;
 
         {
             let mut session = session_arc.lock().await;
-            session.process = Some(AgentProcess {
-                child: spawned.child,
-                stdin: None,
-                cancel,
-                reader_cancel: tokio_util::sync::CancellationToken::new(),
-            });
-            session.status = SessionStatus::Active;
+            let spawned = match spawned {
+                Ok(spawned) => spawned,
+                Err(e) => {
+                    session.status = previous_status;
+                    return Err(e);
+                }
+            };
+            session.process = Some(agent_process(spawned));
             session.last_activity = chrono::Utc::now();
             session.exit_code = None;
             session.error = None;
@@ -726,13 +856,7 @@ impl CodingAgentManager {
 
         {
             let mut session = session_arc.lock().await;
-            if let Some(ref process) = session.process {
-                process.reader_cancel.cancel();
-                process.cancel.cancel();
-            }
-            if let Some(ref mut process) = session.process {
-                let _ = process.child.start_kill();
-            }
+            stop_process(&mut session);
         }
 
         // Now remove from the map
@@ -854,83 +978,17 @@ impl CodingAgentManager {
         permission_mode: Option<CodingPermissionMode>,
         agent_session_id: String,
     ) -> Result<StartResponse, CodingAgentError> {
-        let max = self.max_concurrent_sessions.load(Ordering::Relaxed);
-        if max > 0 && self.sessions.len() >= max {
-            return Err(CodingAgentError::TooManySessions { max });
-        }
-
-        let perm_mode = permission_mode.unwrap_or_default();
-        let session_id = uuid::Uuid::new_v4().to_string();
-        let config = SessionConfig {
-            model,
-            permission_mode: perm_mode,
-            env: Default::default(),
-        };
-
-        let mut session = CodingSession::new(
-            session_id.clone(),
+        self.launch(
             agent_type,
-            client_id.to_string(),
-            working_directory.clone(),
-            config.clone(),
-            prompt.to_string(),
-            self.config.output_buffer_size,
-        );
-        // Pre-record the agent's own id so the resume path threads
-        // `--resume <agent_session_id>` immediately.
-        session.agent_session_id = Some(agent_session_id.clone());
-
-        let approval_override = {
-            let guard = self
-                .approval_service_factory
-                .read()
-                .unwrap_or_else(|p| p.into_inner());
-            guard.as_ref().map(|factory| factory(&session_id))
-        };
-        let spawned = spawn_via_executor(
-            agent_type,
+            client_id,
             prompt,
-            &working_directory,
-            &config,
-            self.config.approval_mode,
-            Some(&agent_session_id),
-            approval_override,
-            self.configured_binary_path(agent_type),
+            working_directory,
+            None,
+            model,
+            permission_mode,
+            Some(agent_session_id),
         )
-        .await?;
-
-        let cancel = spawned
-            .cancel
-            .unwrap_or_else(tokio_util::sync::CancellationToken::new);
-
-        session.process = Some(AgentProcess {
-            child: spawned.child,
-            stdin: None,
-            cancel,
-            reader_cancel: tokio_util::sync::CancellationToken::new(),
-        });
-
-        let session_arc = Arc::new(Mutex::new(session));
-        self.sessions.insert(
-            session_id.clone(),
-            (client_id.to_string(), session_arc.clone()),
-        );
-
-        spawn_output_reader(session_arc, self.change_tx.clone());
-
-        info!(
-            agent = %agent_type,
-            session_id = %session_id,
-            agent_session_id = %agent_session_id,
-            "Attached to existing coding-agent session"
-        );
-
-        self.notify_changed();
-
-        Ok(StartResponse {
-            session_id,
-            status: SessionStatus::Active,
-        })
+        .await
     }
 
     /// Get a session, validating client ownership.
@@ -953,13 +1011,91 @@ impl CodingAgentManager {
     }
 }
 
+/// Counts a session that is being started until it is dropped.
+struct Starting(Arc<AtomicUsize>);
+
+impl Starting {
+    fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count.clone())
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The directory a session works in: the given one, or a new private one
+/// that is deleted together with the session.
+fn session_directory(
+    given: Option<PathBuf>,
+) -> Result<(PathBuf, Option<tempfile::TempDir>), CodingAgentError> {
+    if let Some(given) = given {
+        return Ok((given, None));
+    }
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("localrouter-agent-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let dir = builder.tempdir().map_err(|e| {
+        CodingAgentError::IoError(format!("could not create a temporary directory: {e}"))
+    })?;
+    Ok((dir.path().to_path_buf(), Some(dir)))
+}
+
+/// Track a spawned process. The executor keeps its stdin.
+fn agent_process(spawned: SpawnedChild) -> AgentProcess {
+    AgentProcess {
+        child: spawned.child,
+        stdin: None,
+        cancel: spawned.cancel.unwrap_or_default(),
+        reader_cancel: tokio_util::sync::CancellationToken::new(),
+    }
+}
+
+/// Stop a session's process, its output reader and its open approvals.
+fn stop_process(session: &mut CodingSession) {
+    if let Some(process) = session.process.as_mut() {
+        process.reader_cancel.cancel();
+        process.cancel.cancel();
+        let _ = process.child.start_kill();
+    }
+}
+
 // ── Executor-based process spawning ──
+
+/// How a spawned agent gets its approvals.
+struct Approvals {
+    service: Option<Arc<dyn ExecutorApprovalService>>,
+    /// Whether the service can answer an agent's questions.
+    answers_questions: bool,
+}
+
+/// Agents that ask an approval service before they use a tool, and run every
+/// tool when they have none. All others decide by the flags they start with.
+fn asks_approval_service(agent_type: CodingAgentType) -> bool {
+    matches!(
+        agent_type,
+        CodingAgentType::ClaudeCode
+            | CodingAgentType::Codex
+            | CodingAgentType::Opencode
+            | CodingAgentType::GeminiCli
+            | CodingAgentType::QwenCode
+            | CodingAgentType::Copilot
+    )
+}
 
 /// Create an executor instance and spawn the agent process.
 ///
 /// For agents with control protocol support (Claude Code), the executor handles
 /// stdin/stdout JSON messaging, approval routing, and graceful interrupts.
 /// For all agents, the executor provides kill_on_drop and proper process group management.
+#[allow(clippy::too_many_arguments)]
 async fn spawn_via_executor(
     agent_type: CodingAgentType,
     prompt: &str,
@@ -967,7 +1103,7 @@ async fn spawn_via_executor(
     config: &SessionConfig,
     approval_mode: CodingAgentApprovalMode,
     resume_session_id: Option<&str>,
-    approval_override: Option<Arc<dyn ExecutorApprovalService>>,
+    approvals: Approvals,
     configured_binary: Option<PathBuf>,
 ) -> Result<SpawnedChild, CodingAgentError> {
     let mut env = ExecutionEnv::new(
@@ -994,13 +1130,24 @@ async fn spawn_via_executor(
         return spawn_direct(agent_type, &args, work_dir, &env, configured_binary).await;
     }
 
-    let mut executor = build_executor(agent_type, config, approval_mode, configured_binary)?;
-    if let Some(svc) = approval_override {
-        // Plug an externally supplied approval service into whichever
-        // executor variant `build_executor` produced. The default impl
-        // on `StandardCodingAgentExecutor` is a no-op, so calling this
-        // for agents that don't implement approvals is harmless.
-        executor.use_approvals(svc);
+    let mut executor = build_executor(
+        agent_type,
+        config,
+        approvals.answers_questions,
+        configured_binary,
+    )?;
+    match approvals.service {
+        Some(service) => executor.use_approvals(service),
+        None if approval_mode != CodingAgentApprovalMode::Allow
+            && config.permission_mode != CodingPermissionMode::Auto
+            && asks_approval_service(agent_type) =>
+        {
+            return Err(CodingAgentError::SpawnFailed {
+                agent: agent_type.display_name().to_string(),
+                reason: "nobody can approve its tools".to_string(),
+            });
+        }
+        None => {}
     }
 
     let spawned = if let Some(sid) = resume_session_id {
@@ -1165,8 +1312,9 @@ async fn spawn_direct(
     if let Some(stderr) = child.inner().stderr.take() {
         let agent = agent_type.display_name().to_string();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut stderr = BufReader::new(stderr);
+            let mut partial = Vec::new();
+            while let Ok(Some(line)) = next_line(&mut stderr, &mut partial).await {
                 if !line.trim().is_empty() {
                     warn!(agent = %agent, "stderr: {line}");
                 }
@@ -1196,9 +1344,10 @@ async fn spawn_direct(
 ///   argparse "last flag wins" overrides the bypass with auto, while
 ///   the prompt-tool stays wired so bubble-ups reach the host.
 /// - **Codex**: `--full-auto` semantics —
-///   `ask_for_approval=OnRequest` + `sandbox=workspace_write`. Lets
+///   `ask_for_approval=on-request` + `sandbox=workspace-write`. Lets
 ///   Codex run freely inside the workspace and bubble up sandbox
-///   escapes.
+///   escapes. Other modes ask before every command that is not known
+///   to only read (`unless-trusted`).
 /// - **Gemini CLI**: `--yolo` (set via `yolo: true`).
 /// - **Opencode**: `auto_approve: true` (executors flag).
 /// - **Cursor**: `force: true` ("Force allow commands unless
@@ -1206,37 +1355,22 @@ async fn spawn_direct(
 /// - **Amp**: `dangerously_allow_all: true`.
 /// - **Copilot**: `allow_all_tools: true`.
 /// - **QwenCode**: `yolo: true`.
-/// - **Droid**: `autonomy: "high"`.
+/// - **Droid**: `autonomy: "high"`. Other modes get `"normal"`, which only
+///   reads: Droid cannot ask, and its executor skips all permissions when
+///   no autonomy is given.
 /// - **Aider**: appends `--yes` to the Amp-override `additional_params`.
 fn build_executor(
     agent_type: CodingAgentType,
     config: &SessionConfig,
-    approval_mode: CodingAgentApprovalMode,
+    answers_questions: bool,
     configured_binary: Option<PathBuf>,
 ) -> Result<CodingAgent, CodingAgentError> {
     // Every arm below funnels through `deser_executor`, so applying the
     // user's binary_path override there covers all of them at once rather
     // than needing the same line repeated per agent.
     let configured_binary = configured_binary.as_deref();
-    // `is_auto` must reflect the **session's** declared `permission_mode`,
-    // not the server-wide `approval_mode`. The doc comment block above
-    // (Claude Code, Gemini CLI, …) describes per-session intent —
-    // "session wants its agent free-running" — but the historical check
-    // looked at the global `approval_mode` (which defaults to Ask/Elicit
-    // and is rarely set to `Allow`). Result: callers like Direktor that
-    // pass `config.permission_mode = Auto` saw the auto wiring silently
-    // skipped (no `--permission-mode=auto` for Claude Code, no `--yolo`
-    // for Gemini, …) and then `say()`'s runtime mode-flip got rejected
-    // by Claude Code with `"Cannot set permission mode to
-    // bypassPermissions because the session was not launched with
-    // --dangerously-skip-permissions"`. The session ended up running in
-    // whatever Claude Code's local default happened to be.
-    //
-    // The previous parameter is intentionally still accepted (some
-    // callers may want a global-policy gate later); for now, prefer the
-    // session value, which matches every other branch in this function
-    // (`is_plan`, `is_supervised`, …).
-    let _ = approval_mode;
+    // `is_auto` is the choice of the session. The server-wide approval mode
+    // is applied by the approval service, which reads it when a tool asks.
     let is_auto = matches!(config.permission_mode, CodingPermissionMode::Auto);
 
     match agent_type {
@@ -1255,10 +1389,15 @@ fn build_executor(
                 "approvals": approvals_on,
                 "dangerously_skip_permissions": false,
             });
+            let mut params = Vec::new();
             if is_auto {
-                json["cmd"] = serde_json::json!({
-                    "additional_params": ["--permission-mode=auto"],
-                });
+                params.push("--permission-mode=auto");
+            }
+            if !answers_questions {
+                params.push("--disallowedTools=AskUserQuestion");
+            }
+            if !params.is_empty() {
+                json["cmd"] = serde_json::json!({ "additional_params": params });
             }
 
             if let Some(ref model) = config.model {
@@ -1282,8 +1421,10 @@ fn build_executor(
                 // `--full-auto` semantics: workspace-write sandbox,
                 // ask-for-approval on-request (so out-of-sandbox
                 // operations still bubble up).
-                json["sandbox"] = serde_json::Value::String("workspace_write".into());
-                json["ask_for_approval"] = serde_json::Value::String("on_request".into());
+                json["sandbox"] = serde_json::Value::String("workspace-write".into());
+                json["ask_for_approval"] = serde_json::Value::String("on-request".into());
+            } else {
+                json["ask_for_approval"] = serde_json::Value::String("unless-trusted".into());
             }
             let executor = deser_executor(json, "Codex", configured_binary)?;
             Ok(CodingAgent::Codex(executor))
@@ -1334,11 +1475,7 @@ fn build_executor(
             Ok(CodingAgent::Copilot(executor))
         }
         CodingAgentType::Droid => {
-            let json = if is_auto {
-                serde_json::json!({ "autonomy": "high" })
-            } else {
-                serde_json::json!({})
-            };
+            let json = serde_json::json!({ "autonomy": if is_auto { "high" } else { "normal" } });
             let executor = deser_executor(json, "Droid", configured_binary)?;
             Ok(CodingAgent::Droid(executor))
         }
@@ -1413,6 +1550,27 @@ fn quote_base_command(path: &Path) -> String {
     }
 }
 
+/// Read a line without its line ending. Bytes that are not UTF-8 are replaced.
+///
+/// `partial` keeps what was read of a line when the future is dropped; pass
+/// the same buffer again to go on.
+async fn next_line(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    partial: &mut Vec<u8>,
+) -> std::io::Result<Option<String>> {
+    if reader.read_until(b'\n', partial).await? == 0 && partial.is_empty() {
+        return Ok(None);
+    }
+    let mut line = std::mem::take(partial);
+    if line.last() == Some(&b'\n') {
+        line.pop();
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+    }
+    Ok(Some(String::from_utf8_lossy(&line).into_owned()))
+}
+
 /// Spawn a background task that reads stdout and appends to the session buffer.
 /// Also parses Claude Code's session ID from stream-json output.
 ///
@@ -1439,8 +1597,11 @@ fn spawn_output_reader(session: Arc<Mutex<CodingSession>>, change_tx: broadcast:
             return;
         };
 
-        let reader = BufReader::new(stdout);
-        let mut lines = reader.lines();
+        let mut stdout = BufReader::new(stdout);
+        let mut partial = Vec::new();
+        let mut exit_check = tokio::time::interval(EXIT_CHECK_INTERVAL);
+        // The process gives its exit status only once.
+        let mut exit_status = None;
 
         loop {
             tokio::select! {
@@ -1449,7 +1610,21 @@ fn spawn_output_reader(session: Arc<Mutex<CodingSession>>, change_tx: broadcast:
                     debug!("Output reader cancelled (session being resumed)");
                     break;
                 }
-                line_result = lines.next_line() => {
+                // While an executor waits for an approval it does not notice
+                // that its agent is gone, and the output stays open.
+                _ = exit_check.tick(), if exit_status.is_none() => {
+                    let mut s = session.lock().await;
+                    if reader_cancel.is_cancelled() {
+                        break;
+                    }
+                    if let Some(process) = s.process.as_mut() {
+                        if let Ok(Some(status)) = process.child.try_wait() {
+                            exit_status = Some(status);
+                            process.cancel.cancel();
+                        }
+                    }
+                }
+                line_result = next_line(&mut stdout, &mut partial) => {
                     match line_result {
                         Ok(Some(line)) => {
                             let mut s = session.lock().await;
@@ -1464,12 +1639,16 @@ fn spawn_output_reader(session: Arc<Mutex<CodingSession>>, change_tx: broadcast:
                         Ok(None) => {
                             // EOF — process exited. Only update status if we haven't been cancelled
                             // (if cancelled, resume_session handles the status transition).
+                            let mut s = session.lock().await;
                             if reader_cancel.is_cancelled() {
                                 break;
                             }
-                            let mut s = session.lock().await;
                             if let Some(ref mut process) = s.process {
-                                match process.child.try_wait() {
+                                process.cancel.cancel();
+                                match exit_status.map_or_else(
+                                    || process.child.try_wait(),
+                                    |status| Ok(Some(status)),
+                                ) {
                                     Ok(Some(status)) => {
                                         s.exit_code = status.code();
                                         if status.success() {
@@ -1858,7 +2037,7 @@ mod direct_cli_tests {
         let executor = build_executor(
             agent,
             &cfg(CodingPermissionMode::Supervised, None),
-            CodingAgentApprovalMode::default(),
+            false,
             binary.map(PathBuf::from),
         )
         .unwrap_or_else(|e| panic!("{agent} executor should build: {e}"));
@@ -1900,6 +2079,39 @@ mod direct_cli_tests {
                 "{agent} dropped the configured binary_path: {overridden}"
             );
         }
+    }
+
+    fn permission_json(agent: CodingAgentType, mode: CodingPermissionMode) -> serde_json::Value {
+        let executor = build_executor(agent, &cfg(mode, None), false, None)
+            .unwrap_or_else(|e| panic!("{agent} executor should build for {mode:?}: {e}"));
+        let value = serde_json::to_value(&executor).unwrap();
+        value.as_object().unwrap().values().next().unwrap().clone()
+    }
+
+    #[test]
+    fn executors_build_for_every_mode() {
+        for agent in CodingAgentType::all() {
+            if matches!(agent, CodingAgentType::Antigravity | CodingAgentType::Aider) {
+                continue;
+            }
+            for mode in [
+                CodingPermissionMode::Auto,
+                CodingPermissionMode::Supervised,
+                CodingPermissionMode::Plan,
+            ] {
+                permission_json(*agent, mode);
+            }
+        }
+    }
+
+    #[test]
+    fn supervised_executors_ask_or_only_read() {
+        let supervised = CodingPermissionMode::Supervised;
+        let codex = permission_json(CodingAgentType::Codex, supervised);
+        assert_eq!(codex["ask_for_approval"], "unless-trusted");
+        // Without an autonomy, Droid's executor skips all permissions.
+        let droid = permission_json(CodingAgentType::Droid, supervised);
+        assert_eq!(droid["autonomy"], "normal");
     }
 
     #[test]
@@ -2050,5 +2262,272 @@ mod tests {
             "a long ..."
         );
         assert_eq!(truncate_prompt("line1\nline2", 20), "line1");
+    }
+}
+
+/// Sessions of real processes: shell scripts in place of the agents.
+#[cfg(all(test, unix))]
+mod session_tests {
+    use super::*;
+    use crate::approval::tests::approver;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct Fixture {
+        manager: CodingAgentManager,
+        dir: tempfile::TempDir,
+    }
+
+    /// A manager whose Claude Code is `script`.
+    fn fixture(script: &str, max: usize, approval_mode: CodingAgentApprovalMode) -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("claude");
+        std::fs::write(&binary, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let manager = CodingAgentManager::new(CodingAgentsConfig {
+            agents: vec![lr_config::CodingAgentConfig {
+                agent_type: CodingAgentType::ClaudeCode,
+                working_directory: None,
+                model_id: None,
+                permission_mode: CodingPermissionMode::Supervised,
+                env: Default::default(),
+                binary_path: Some(binary.display().to_string()),
+            }],
+            max_concurrent_sessions: max,
+            approval_mode,
+            ..Default::default()
+        });
+        // Without the script, the real agent would be downloaded and started.
+        assert_eq!(
+            manager.configured_binary_path(CodingAgentType::ClaudeCode),
+            Some(binary)
+        );
+        Fixture { manager, dir }
+    }
+
+    impl Fixture {
+        async fn start(&self, mode: CodingPermissionMode) -> Result<String, CodingAgentError> {
+            let agent = CodingAgentType::ClaudeCode;
+            self.manager
+                .start_session(agent, "client", "hello", None, None, Some(mode))
+                .await
+                .map(|started| started.session_id)
+        }
+
+        async fn finished(&self, session_id: &str) -> StatusResponse {
+            self.manager
+                .wait_for_non_active(session_id, "client", Duration::from_secs(20), None)
+                .await
+                .unwrap()
+        }
+
+        async fn status(&self, session_id: &str) -> SessionStatus {
+            let status = self.manager.status(session_id, "client", None).await;
+            status.unwrap().status
+        }
+
+        /// Put a session without a process into the map.
+        async fn insert(&self, id: &str, status: SessionStatus) -> Arc<Mutex<CodingSession>> {
+            let mut session = CodingSession::new(
+                id.to_string(),
+                CodingAgentType::ClaudeCode,
+                "client".to_string(),
+                std::env::temp_dir(),
+                SessionConfig {
+                    model: None,
+                    permission_mode: CodingPermissionMode::Auto,
+                    env: Default::default(),
+                },
+                "test".to_string(),
+                10,
+            );
+            session.status = status;
+            let session = Arc::new(Mutex::new(session));
+            self.manager
+                .sessions
+                .insert(id.to_string(), ("client".to_string(), session.clone()));
+            session
+        }
+    }
+
+    /// Asks to run a command, prints the answer and exits.
+    const ASKS_FOR_BASH: &str = r#"
+echo '{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"},"tool_use_id":"tool-1"}}'
+while read -r line; do
+  case "$line" in *req-1*) echo "answer: $line"; exit 0;; esac
+done"#;
+
+    #[tokio::test]
+    async fn a_supervised_agent_waits_for_the_user() {
+        for allow in [true, false] {
+            let f = fixture(ASKS_FOR_BASH, 0, CodingAgentApprovalMode::Elicitation);
+            let (approver, mut questions) = approver(CodingAgentApprovalMode::Elicitation);
+            f.manager.set_tool_approver(approver);
+            let id = f.start(CodingPermissionMode::Supervised).await.unwrap();
+
+            let (asked, answer) = questions.recv().await.unwrap();
+            assert_eq!(asked.client_id, "client");
+            assert_eq!(asked.tool_input.unwrap()["command"], "ls");
+            assert_eq!(f.status(&id).await, SessionStatus::Active);
+            answer.send(allow).unwrap();
+
+            let output = f.finished(&id).await.recent_output.join("\n");
+            let behavior = if allow { "allow" } else { "deny" };
+            assert!(
+                output.contains(&format!(r#""behavior":"{behavior}""#)),
+                "{output}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_question_goes_away_when_the_agent_ends() {
+        let script = ASKS_FOR_BASH.split("while").next().unwrap();
+        let f = fixture(
+            &format!("{script}\nsleep 1"),
+            0,
+            CodingAgentApprovalMode::Ask,
+        );
+        let (approver, mut questions) = approver(CodingAgentApprovalMode::Ask);
+        f.manager.set_tool_approver(approver);
+        f.start(CodingPermissionMode::Supervised).await.unwrap();
+        let (_, mut answer) = questions.recv().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), answer.closed())
+            .await
+            .expect("the question should be withdrawn");
+    }
+
+    #[tokio::test]
+    async fn a_failing_agent_ends_with_its_exit_code() {
+        // Its helper keeps the output open past the check for its exit.
+        let f = fixture("sleep 2 & exit 3", 0, CodingAgentApprovalMode::Allow);
+        let id = f.start(CodingPermissionMode::Auto).await.unwrap();
+        assert_eq!(f.finished(&id).await.status, SessionStatus::Error);
+        let detail = f.manager.get_session_detail(&id).await.unwrap();
+        assert_eq!(detail.exit_code, Some(3));
+    }
+
+    #[tokio::test]
+    async fn supervised_agents_do_not_start_when_nobody_can_be_asked() {
+        let f = fixture("exit 0", 0, CodingAgentApprovalMode::Ask);
+        for mode in [CodingPermissionMode::Supervised, CodingPermissionMode::Plan] {
+            let error = f.start(mode).await.unwrap_err();
+            assert!(matches!(error, CodingAgentError::SpawnFailed { .. }));
+        }
+        f.start(CodingPermissionMode::Auto).await.unwrap();
+
+        let f = fixture("exit 0", 0, CodingAgentApprovalMode::Allow);
+        f.start(CodingPermissionMode::Supervised).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_running_sessions_count_against_the_limit() {
+        let f = fixture("exit 0", 1, CodingAgentApprovalMode::Allow);
+        let first = f.start(CodingPermissionMode::Auto).await.unwrap();
+        assert_eq!(f.finished(&first).await.status, SessionStatus::Done);
+        let second = f.start(CodingPermissionMode::Auto).await.unwrap();
+        f.finished(&second).await;
+
+        let running = f.insert("running", SessionStatus::Active).await;
+        assert!(matches!(
+            f.start(CodingPermissionMode::Auto).await,
+            Err(CodingAgentError::TooManySessions { max: 1 })
+        ));
+        // Continuing a finished session starts a process, too.
+        let say = f.manager.say(&first, "client", Some("more"), false, None);
+        assert!(matches!(
+            say.await,
+            Err(CodingAgentError::TooManySessions { max: 1 })
+        ));
+        assert_eq!(f.status(&first).await, SessionStatus::Done);
+
+        running.lock().await.status = SessionStatus::Interrupted;
+        f.manager
+            .say(&first, "client", Some("more"), false, None)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn parallel_starts_stay_within_the_limit() {
+        let f = fixture("exec sleep 30", 2, CodingAgentApprovalMode::Allow);
+        let starts = (0..6).map(|_| f.start(CodingPermissionMode::Auto));
+        let started = futures::future::join_all(starts).await;
+        assert_eq!(started.iter().filter(|s| s.is_ok()).count(), 2);
+        for id in started.into_iter().flatten() {
+            f.manager.end_session(&id).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_continuation_leaves_the_session_finished() {
+        let f = fixture("exit 0", 1, CodingAgentApprovalMode::Ask);
+        let session = f.insert("done", SessionStatus::Done).await;
+        session.lock().await.config.permission_mode = CodingPermissionMode::Supervised;
+        let say = f.manager.say("done", "client", Some("more"), false, None);
+        assert!(matches!(
+            say.await,
+            Err(CodingAgentError::SpawnFailed { .. })
+        ));
+        assert_eq!(f.status("done").await, SessionStatus::Done);
+    }
+
+    #[tokio::test]
+    async fn the_oldest_finished_sessions_are_dropped() {
+        let f = fixture("exit 0", 0, CodingAgentApprovalMode::Allow);
+        for index in 0..MAX_FINISHED_SESSIONS + 5 {
+            let status = if index == 0 {
+                SessionStatus::Active
+            } else {
+                SessionStatus::Done
+            };
+            let session = f.insert(&format!("session-{index}"), status).await;
+            session.lock().await.last_activity =
+                chrono::DateTime::from_timestamp(1000 + index as i64, 0).unwrap();
+        }
+        f.manager.drop_old_sessions().await;
+
+        assert_eq!(f.manager.sessions.len(), MAX_FINISHED_SESSIONS + 1);
+        assert!(f.manager.sessions.contains_key("session-0"));
+        assert!(!f.manager.sessions.contains_key("session-4"));
+        assert!(f.manager.sessions.contains_key("session-5"));
+    }
+
+    #[tokio::test]
+    async fn a_session_without_a_directory_gets_its_own() {
+        let f = fixture("pwd -P", 0, CodingAgentApprovalMode::Allow);
+        let mut directories = Vec::new();
+        for _ in 0..2 {
+            let id = f.start(CodingPermissionMode::Auto).await.unwrap();
+            let output = f.finished(&id).await.recent_output;
+            let session = f.manager.sessions.get(&id).unwrap().value().1.clone();
+            let directory = session.lock().await.working_directory.clone();
+            assert_eq!(
+                output,
+                [directory.canonicalize().unwrap().display().to_string()]
+            );
+            assert_ne!(directory, std::env::temp_dir());
+            let mode = std::fs::metadata(&directory).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+            drop(session);
+            directories.push((id, directory));
+        }
+        assert_ne!(directories[0].1, directories[1].1);
+
+        for (id, directory) in directories {
+            f.manager.end_session(&id).await.unwrap();
+            assert!(!directory.exists());
+        }
+        let given = f.dir.path().to_path_buf();
+        assert_eq!(session_directory(Some(given.clone())).unwrap().0, given);
+    }
+
+    #[tokio::test]
+    async fn output_that_is_not_utf8_does_not_end_the_reader() {
+        let mut input: &[u8] = b"one\xff\r\n\ntwo";
+        let mut partial = Vec::new();
+        for expected in [Some("one\u{fffd}"), Some(""), Some("two"), None] {
+            let line = next_line(&mut input, &mut partial).await.unwrap();
+            assert_eq!(line.as_deref(), expected);
+        }
     }
 }

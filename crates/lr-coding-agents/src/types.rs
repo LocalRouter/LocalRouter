@@ -29,6 +29,9 @@ pub struct CodingSession {
 
     /// Process handle (None when session is done/not yet started)
     pub process: Option<AgentProcess>,
+    /// The working directory, if it was created for this session. Deleted
+    /// together with the session.
+    pub scratch_dir: Option<tempfile::TempDir>,
 
     /// Output ring buffer
     pub output_buffer: VecDeque<String>,
@@ -75,6 +78,7 @@ impl CodingSession {
             working_directory,
             config,
             process: None,
+            scratch_dir: None,
             output_buffer: VecDeque::with_capacity(output_buffer_max.min(1000)),
             output_buffer_max,
             initial_prompt,

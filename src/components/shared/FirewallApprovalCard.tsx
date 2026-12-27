@@ -142,6 +142,8 @@ export interface FirewallApprovalCardProps {
   argumentsPreview?: string
   /** Decisions apply to the current request only. */
   oneShotOnly?: boolean
+  /** What a coding agent passes to the tool, as JSON; shown in full. */
+  codingAgentInput?: string
   isModelRequest?: boolean
   isGuardrailRequest?: boolean
   isFreeTierFallback?: boolean
@@ -219,6 +221,7 @@ export function FirewallApprovalCard({
   serverName,
   argumentsPreview,
   oneShotOnly,
+  codingAgentInput,
   isModelRequest,
   isGuardrailRequest,
   isFreeTierFallback,
@@ -271,6 +274,7 @@ export function FirewallApprovalCard({
       serverName={serverName}
       argumentsPreview={argumentsPreview}
       oneShotOnly={oneShotOnly}
+      codingAgentInput={codingAgentInput}
       isModelRequest={isModelRequest}
       isGuardrailRequest={isGuardrailRequest}
       isFreeTierFallback={isFreeTierFallback}
@@ -508,6 +512,7 @@ function StandardApprovalCard({
   serverName,
   argumentsPreview,
   oneShotOnly,
+  codingAgentInput,
   isModelRequest,
   isGuardrailRequest,
   isFreeTierFallback,
@@ -591,7 +596,8 @@ function StandardApprovalCard({
     }
   }
 
-  const requestType = getRequestType({
+  const isCodingAgentTool = codingAgentInput !== undefined
+  const requestType = isCodingAgentTool ? "tool" : getRequestType({
     server_name: serverName,
     tool_name: toolName,
     is_model_request: isModelRequest,
@@ -600,7 +606,8 @@ function StandardApprovalCard({
     is_auto_router_request: isAutoRouterRequest,
     is_secret_scan_request: isSecretScanRequest,
   })
-  const parsedArgs = parseArguments(argumentsPreview || "")
+  const parsedArgs = isCodingAgentTool ? [] : parseArguments(argumentsPreview || "")
+  const parsedInput = parseArguments(codingAgentInput || "")
   // One-shot approvals, and requests shown as a read-only preview (too large to edit here),
   // cannot be modified.
   const canEdit = !oneShotOnly && !requestPreview && requestType !== "marketplace" && requestType !== "guardrail" && requestType !== "free_tier_fallback" && requestType !== "secret_scan"
@@ -704,11 +711,15 @@ function StandardApprovalCard({
           ) : (
             <>
               <span className="text-muted-foreground">Tool:</span>
-              <code className="font-mono bg-muted px-1 py-0.5 rounded truncate">
+              <code className={`font-mono bg-muted px-1 py-0.5 rounded ${isCodingAgentTool ? "break-words min-w-0" : "truncate"}`}>
                 {toolName}
               </code>
-              <span className="text-muted-foreground">Server:</span>
-              <span className="truncate">{serverName}</span>
+              {!isCodingAgentTool && (
+                <>
+                  <span className="text-muted-foreground">Server:</span>
+                  <span className="truncate">{serverName}</span>
+                </>
+              )}
             </>
           )}
 
@@ -736,6 +747,21 @@ function StandardApprovalCard({
             </span>
           )}</PagedItems>}
         </div>
+
+        {/* Everything the agent wants to do: nothing of it may be cut off */}
+        {isCodingAgentTool && (
+          <div className="mt-2 space-y-2 text-xs" data-testid="coding-agent-input">
+            {parsedInput.length === 0 && codingAgentInput && (
+              <SectionedText label="Input" className="max-h-40 bg-muted/50 rounded px-2 py-1.5 text-[11px]" text={codingAgentInput} />
+            )}
+            <PagedItems items={parsedInput} label="Arguments">{({ key, value }) => (
+              <div key={key}>
+                <span className="text-muted-foreground">{key}:</span>
+                <SectionedText label={key} className="mt-0.5 max-h-40 bg-muted/50 rounded px-2 py-1.5 text-[11px]" text={value} />
+              </div>
+            )}</PagedItems>
+          </div>
+        )}
 
         {/* Read-only preview of a request too large to edit */}
         {requestType === "model" && requestPreview && (

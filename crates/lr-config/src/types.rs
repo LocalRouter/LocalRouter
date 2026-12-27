@@ -2396,7 +2396,8 @@ pub enum CodingAgentApprovalMode {
     Allow,
     /// Show approval popup in LocalRouter UI
     Ask,
-    /// Forward via MCP elicitation to the client (falls back to Ask if unsupported)
+    /// Forward via MCP elicitation to the client. Not available for the tools
+    /// of a session, which runs on after the client's call: those use Ask.
     #[default]
     Elicitation,
 }

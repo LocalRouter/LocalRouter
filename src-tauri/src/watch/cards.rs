@@ -302,6 +302,9 @@ impl State {
 
     /// The name of the MCP server `id`, which may also be a name already.
     fn mcp_name<'a>(&'a self, id: &'a str) -> &'a str {
+        if id == lr_mcp::gateway::firewall::CODING_AGENT_TOOLS_ID {
+            return "Coding agent";
+        }
         let known = self.health.as_ref().and_then(|h| h.mcp_servers.get(id));
         known.map_or(id, |item| &item.name)
     }

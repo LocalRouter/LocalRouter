@@ -112,7 +112,7 @@ pub fn build_tools_for_agent(agent_type: CodingAgentType, prefix: &str) -> Vec<M
                     },
                     "workingDirectory": {
                         "type": "string",
-                        "description": "Working directory for the session. If omitted, a temporary directory is created."
+                        "description": "Working directory for the session. If omitted, a temporary directory is created; it is deleted together with the session."
                     },
                     "model": {
                         "type": "string",
