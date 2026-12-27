@@ -103,7 +103,13 @@ impl AdminMcp {
         let name = tool.name;
         validate_args(tool, &args)?;
         if tool.confirm || self.grant(actor).is_some_and(|grant| grant.ask) {
-            let review = summarize_operation(name, &args);
+            // Refused before it is shown anywhere: it may hold credentials.
+            match (name, args["url"].as_str()) {
+                ("lr_providers_create", _) => validate_provider_settings(&args)?,
+                ("lr_mcp_servers_manage", Some(url)) => validate_provider_url(url)?,
+                _ => {}
+            }
+            let review = summarize_operation(tool, &args);
             let approval = state
                 .mcp_gateway
                 .firewall_manager
@@ -313,20 +319,7 @@ impl AdminMcp {
                     {
                         return Err("Monitor access changed".into());
                     }
-                    if let Some(event) = state
-                        .monitor_store
-                        .list(0, 100, Some(&filter))
-                        .events
-                        .into_iter()
-                        .take_while(|event| event.sequence > cursor)
-                        .find(|event| {
-                            event.client_id.as_deref() != Some(actor)
-                                || event.event_type != lr_monitor::MonitorEventType::McpToolCall
-                                || state.monitor_store.get(&event.id).is_some_and(|event| {
-                                    !matches!(event.data, lr_monitor::MonitorEventData::McpToolCall { server_id, .. } if server_id == ID)
-                                })
-                        })
-                    {
+                    if let Some(event) = next_event(&state.monitor_store, &filter, cursor, actor) {
                         return Ok(
                             json!({"event_id": event.id, "sequence": event.sequence, "available": true}),
                         );
@@ -415,6 +408,7 @@ impl AdminMcp {
                     self.app.state(),
                     self.app.state(),
                     self.app.state(),
+                    self.app.state(),
                     self.app.clone(),
                 )
                 .await?;
@@ -469,19 +463,7 @@ impl AdminMcp {
                     .find(|p| p.provider_type == provider_type)
                     .ok_or("Unknown provider type")?;
                 let fields = json!(provider.setup_parameters);
-                for key in settings.keys() {
-                    if !matches!(
-                        key.as_str(),
-                        "base_url" | "endpoint" | "timeout" | "timeout_seconds"
-                    ) {
-                        return Err("Supply only a provider URL or timeout here. Use the desktop provider dialog for other setup fields and credentials.".into());
-                    }
-                }
-                for key in ["base_url", "endpoint"] {
-                    if let Some(url) = settings.get(key) {
-                        validate_provider_url(url)?;
-                    }
-                }
+                validate_provider_settings(&args)?;
                 commands_providers::create_provider_instance(
                     self.app.state(), self.app.state(), self.app.clone(), instance.clone(), provider_type, settings,
                 ).await.map_err(|_| format!("Provider setup requires attention in Resources → Providers. Supported setup fields: {fields}"))?;
@@ -1091,42 +1073,48 @@ fn validate_args(tool: &Tool, args: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn summarize_operation(name: &str, args: &Value) -> Value {
-    let mut review = json!({"operation": name});
-    for field in [
-        "name",
-        "client_id",
-        "client_ids",
-        "provider",
-        "provider_type",
-        "model",
-        "strategy_id",
-        "server_id",
-        "section",
-        "request_id",
-        "rule_id",
-        "action",
-        "categories",
-        "seconds",
-        "enabled",
-        "profile_id",
-        "account_id",
-        "path",
-        "repo",
-        "files",
-        "id",
-        "url",
-    ] {
-        if let Some(value) = args.get(field) {
-            review[field] = value.clone();
+/// What the user is asked to approve: every argument with its value. Nested
+/// settings are listed one by one, so none is buried in another.
+fn summarize_operation(tool: &Tool, args: &Value) -> Value {
+    let mut review = serde_json::Map::new();
+    review.insert("operation".into(), json!(tool.name));
+    for field in tool.arguments.split_whitespace() {
+        let (name, _) = field.split_once(':').expect("argument descriptor");
+        // Of an operation on previewed settings it is only a checksum.
+        if name == "revision" && args.get("changes").is_some() {
+            continue;
+        }
+        if let Some(value) = args.get(name) {
+            list_values(name.to_string(), value, &mut review);
         }
     }
-    for field in ["changes", "settings"] {
-        if let Some(values) = args[field].as_object() {
-            review[format!("{field}_keys")] = json!(values.keys().collect::<Vec<_>>());
+    Value::Object(review)
+}
+
+fn list_values(name: String, value: &Value, into: &mut serde_json::Map<String, Value>) {
+    match value {
+        Value::Object(fields) if !fields.is_empty() => {
+            for (key, value) in fields {
+                // Any other key could be read as the path to another value.
+                let plain = !key.is_empty()
+                    && key
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+                let name = if plain {
+                    format!("{name}.{key}")
+                } else {
+                    format!("{name}[{}]", json!(key))
+                };
+                list_values(name, value, into);
+            }
+        }
+        Value::Null => {
+            into.insert(name, json!("null (reset)"));
+        }
+        value => {
+            into.insert(name, value.clone());
         }
     }
-    review
 }
 
 fn find_client<'a>(config: &'a AppConfig, id: &str) -> Result<&'a Client, String> {
@@ -1405,6 +1393,53 @@ fn monitor_list(state: &AppState, args: &Value) -> Result<Value, String> {
     Ok(json!({"events": page, "before_sequence": next}))
 }
 
+/// The oldest event after `cursor`, so that following the returned sequence
+/// skips none. The actor's own administration calls do not count.
+fn next_event(
+    store: &lr_monitor::MonitorEventStore,
+    filter: &lr_monitor::MonitorEventFilter,
+    cursor: u64,
+    actor: &str,
+) -> Option<lr_monitor::MonitorEventSummary> {
+    const PAGE: usize = 100;
+    let own_call = |event: &lr_monitor::MonitorEventSummary| {
+        event.client_id.as_deref() == Some(actor)
+            && event.event_type == lr_monitor::MonitorEventType::McpToolCall
+            && store.get(&event.id).is_none_or(|event| {
+                matches!(event.data, lr_monitor::MonitorEventData::McpToolCall { server_id, .. } if server_id == ID)
+            })
+    };
+    let mut oldest: Option<lr_monitor::MonitorEventSummary> = None;
+    for offset in (0..).step_by(PAGE) {
+        // Newest first. Events that arrive meanwhile only repeat some.
+        let page = store.list(offset, PAGE, Some(filter)).events;
+        let last = page.len() < PAGE || page.iter().any(|event| event.sequence <= cursor);
+        let newer = page
+            .into_iter()
+            .filter(|event| event.sequence > cursor && !own_call(event));
+        oldest = oldest
+            .into_iter()
+            .chain(newer)
+            .min_by_key(|event| event.sequence);
+        if last {
+            break;
+        }
+    }
+    oldest
+}
+
+fn validate_provider_settings(args: &Value) -> Result<(), String> {
+    let settings: HashMap<String, String> = optional(args, "settings")?.unwrap_or_default();
+    for (key, value) in &settings {
+        match key.as_str() {
+            "base_url" | "endpoint" => validate_provider_url(value)?,
+            "timeout" | "timeout_seconds" => {}
+            _ => return Err("Supply only a provider URL or timeout here. Use the desktop provider dialog for other setup fields and credentials.".into()),
+        }
+    }
+    Ok(())
+}
+
 fn validate_provider_url(value: &str) -> Result<(), String> {
     let url = reqwest::Url::parse(value).map_err(|_| "Invalid provider URL")?;
     if !matches!(url.scheme(), "http" | "https")
@@ -1444,6 +1479,119 @@ async fn test_model(state: &AppState, args: &Value) -> Result<Value, String> {
         json!({"provider": instance, "model": completion.model, "ok": !completion.choices.is_empty(),
         "latency_ms": started.elapsed().as_millis(), "usage": completion.usage, "estimated_cost_usd": pricing.cost(&completion.usage)}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn summary(name: &str, args: Value) -> Value {
+        let tool = super::super::TOOLS.iter().find(|tool| tool.name == name);
+        summarize_operation(tool.unwrap(), &args)
+    }
+
+    #[test]
+    fn an_approval_shows_what_would_change() {
+        let grant = |state: &str| {
+            let changes = json!({ "mcp_permissions": { "global": state, "servers": null } });
+            summary(
+                "lr_firewall_apply",
+                json!({ "client_id": "c", "changes": changes, "revision": "r" }),
+            )
+        };
+        assert_eq!(
+            grant("allow"),
+            json!({
+                "operation": "lr_firewall_apply", "client_id": "c",
+                "changes.mcp_permissions.global": "allow",
+                "changes.mcp_permissions.servers": "null (reset)",
+            })
+        );
+        assert_ne!(grant("allow"), grant("off"));
+
+        let server = json!({ "section": "server", "changes": { "host": "0.0.0.0" } });
+        assert_eq!(
+            summary("lr_config_apply", server)["changes.host"],
+            "0.0.0.0"
+        );
+        let provider = json!({ "provider": "p", "settings": { "base_url": "http://a" } });
+        assert_eq!(
+            summary("lr_providers_create", provider)["settings.base_url"],
+            "http://a"
+        );
+        let client = json!({ "name": "c", "llm_mode": "gateway" });
+        assert_eq!(summary("lr_clients_create", client)["llm_mode"], "gateway");
+    }
+
+    #[test]
+    fn a_value_cannot_be_shown_as_another() {
+        let changes = json!({ "servers": { "x": "allow" }, "servers.x": "off" });
+        let review = summary("lr_firewall_apply", json!({ "changes": changes }));
+        assert_eq!(review["changes.servers.x"], "allow");
+        assert_eq!(review["changes[\"servers.x\"]"], "off");
+    }
+
+    #[test]
+    fn an_approval_shows_every_argument() {
+        for tool in super::super::TOOLS {
+            let names = tool.arguments.split_whitespace();
+            let names: Vec<_> = names
+                .map(|field| field.split(':').next().unwrap())
+                .collect();
+            let args = names.iter().map(|name| (name.to_string(), json!("v")));
+            let review = summarize_operation(tool, &Value::Object(args.collect()));
+            for name in &names {
+                let checksum = *name == "revision" && names.contains(&"changes");
+                assert_eq!(
+                    review.get(name).is_some(),
+                    !checksum,
+                    "{} {name}",
+                    tool.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn following_the_monitor_skips_nothing() {
+        use lr_monitor::{EventStatus, MonitorEventData, MonitorEventStore, MonitorEventType};
+
+        let store = MonitorEventStore::new(1000);
+        let call = |client: &str, server: &str| {
+            store.push(
+                MonitorEventType::McpToolCall,
+                Some(client.into()),
+                None,
+                None,
+                tool_call(server),
+                EventStatus::Complete,
+                None,
+            )
+        };
+        let follow = |mut cursor: u64| {
+            let mut seen = Vec::new();
+            while let Some(event) = next_event(&store, &Default::default(), cursor, "admin") {
+                cursor = event.sequence;
+                seen.push(event.id);
+            }
+            seen
+        };
+        let first = call("app", "s");
+        let start = store.get(&first).unwrap().sequence;
+        let mut expected: Vec<_> = (0..150).map(|_| call("app", "s")).collect();
+        call("admin", ID);
+        expected.push(call("admin", "s"));
+        expected.extend((0..70).map(|_| call("app", "s")));
+        assert_eq!(follow(start), expected);
+
+        fn tool_call(server: &str) -> MonitorEventData {
+            serde_json::from_value(json!({
+                "type": "mcp_tool_call", "tool_name": "t", "server_id": server,
+                "arguments": {}, "firewall_action": null,
+            }))
+            .unwrap()
+        }
+    }
 }
 
 /// The configuration manifest: every application setting is reachable
