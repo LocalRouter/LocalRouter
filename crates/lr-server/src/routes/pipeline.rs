@@ -1816,7 +1816,8 @@ pub(crate) async fn run_secret_scan_check(
         return Ok(());
     };
     if let Some(context) = lr_types::secret_context::current() {
-        crate::documents::protect_text_files(&mut original, context.as_ref())
+        crate::documents::protect_text_files_async(&mut original, &context)
+            .await
             .map_err(ApiErrorResponse::from)?;
         lr_types::secret_context::prepare(&context, &mut original)
             .await

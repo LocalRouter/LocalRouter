@@ -359,7 +359,8 @@ async fn run_scoped(
             }
             _ => {}
         }
-        crate::documents::protect_text_files(&mut value, context.as_ref())
+        crate::documents::protect_text_files_async(&mut value, &context)
+            .await
             .map_err(ApiErrorResponse::from)?;
         lr_types::secret_context::protect(&context, &mut value)
             .await
@@ -733,7 +734,7 @@ async fn install_followup_detector(
                 }
             }
             if let Some(context) = secret_context::current() {
-                crate::documents::protect_text_files(&mut body, context.as_ref())?;
+                crate::documents::protect_text_files_async(&mut body, &context).await?;
             }
             Ok(body)
         })

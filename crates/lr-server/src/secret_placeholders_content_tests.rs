@@ -833,6 +833,31 @@ async fn a_large_request_is_scanned_and_masked_off_the_async_worker() {
             }
             masking.await.unwrap();
             assert!(!body.to_string().contains(VALUE), "large={large}");
+
+            // The text of an attachment
+            use base64::Engine;
+            let engine = base64::engine::general_purpose::STANDARD;
+            let data = engine.encode(format!("{filler}{}", secret()));
+            let mut body = json!({"messages": [{"role": "user", "content": [
+                {"type": "file", "file": {
+                    "filename": "notes.txt",
+                    "file_data": format!("data:text/plain;base64,{data}")
+                }}
+            ]}]});
+            let mut masking = Box::pin(crate::documents::protect_text_files_async(
+                &mut body, &context,
+            ));
+            if large {
+                assert!(futures::poll!(&mut masking).is_pending());
+            }
+            masking.await.unwrap();
+            let file = body["messages"][0]["content"][0]["file"]["file_data"]
+                .as_str()
+                .unwrap();
+            let masked = engine.decode(file.rsplit_once(',').unwrap().1).unwrap();
+            let masked = String::from_utf8(masked).unwrap();
+            assert!(masked.contains("localrouter-redacted"), "large={large}");
+            assert!(!masked.contains(VALUE), "large={large}");
         }
     })
     .await;
