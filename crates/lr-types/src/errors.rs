@@ -63,6 +63,12 @@ pub enum AppError {
     #[error("Invalid parameters: {0}")]
     InvalidParams(String),
 
+    /// The request is valid, but this provider or model cannot take a part
+    /// of it (an image by URL where only image data is accepted). Another
+    /// model may, so routing moves on.
+    #[error("{0}")]
+    UnsupportedInput(String),
+
     #[error("Authentication failed")]
     Unauthorized,
 

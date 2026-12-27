@@ -305,15 +305,10 @@ impl ModelProvider for JanProvider {
         let response = req
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Jan request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("Jan request failed", e))?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "Jan API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("Jan", response).await);
         }
 
         let jan_response: JanChatResponse = response
@@ -388,15 +383,10 @@ impl ModelProvider for JanProvider {
         let response = req
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Jan streaming request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("Jan streaming request failed", e))?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "Jan streaming API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("Jan", response).await);
         }
 
         Ok(stream_usage::usage_once_at_end(parse_stream(

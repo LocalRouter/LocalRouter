@@ -1304,6 +1304,20 @@ impl ProviderRegistry {
             .map(|i| i.provider_type.clone())
     }
 
+    /// Whether an instance is a server on the user's machine, or an engine
+    /// LocalRouter runs.
+    pub fn is_local_provider(&self, instance_name: &str) -> bool {
+        self.get_provider_type_for_instance(instance_name)
+            .and_then(|provider_type| self.get_factory(&provider_type))
+            .is_some_and(|factory| {
+                matches!(
+                    factory.category(),
+                    crate::factory::ProviderCategory::Local
+                        | crate::factory::ProviderCategory::Embedded
+                )
+            })
+    }
+
     /// Look up a model's capabilities from cached model list, falling back to catalog.
     /// Returns None if model not found anywhere (treat as unknown = try everything).
     pub fn get_model_capabilities(

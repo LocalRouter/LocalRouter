@@ -246,15 +246,10 @@ impl ModelProvider for XAIProvider {
             .json(&request)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("xAI request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("xAI request failed", e))?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "xAI API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("xAI", response).await);
         }
 
         let xai_response: OpenAIChatResponse = response
@@ -301,15 +296,10 @@ impl ModelProvider for XAIProvider {
             .json(&request)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("xAI streaming request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("xAI streaming request failed", e))?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "xAI streaming API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("xAI", response).await);
         }
 
         let stream = crate::sse_lines::line_batches(response.bytes_stream());

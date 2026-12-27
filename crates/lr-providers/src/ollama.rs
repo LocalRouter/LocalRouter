@@ -644,25 +644,11 @@ impl ModelProvider for OllamaProvider {
             .json(&ollama_request)
             .send()
             .await
-            .map_err(|e| {
-                error!(
-                    "Ollama request failed - URL: {} - Model: {} - Error: {}",
-                    url, request.model, e
-                );
-                AppError::Provider(format!("Ollama request failed: {}", e))
-            })?;
+            .map_err(|e| crate::http_client::transport_error("Ollama request failed", e))
+            .inspect_err(|e| error!("{} - URL: {} - Model: {}", e, url, request.model))?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            error!(
-                "Ollama completion failed: {} - Model: {} - Error: {}",
-                status, request.model, error_text
-            );
-            return Err(AppError::Provider(format!(
-                "Ollama API error: {} - {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("Ollama", response).await);
         }
 
         let ollama_response: OllamaChatResponse = response
@@ -779,28 +765,11 @@ impl ModelProvider for OllamaProvider {
             .json(&ollama_request)
             .send()
             .await
-            .map_err(|e| {
-                error!(
-                    "Ollama streaming request failed - URL: {} - Model: {} - Error: {}",
-                    url, request.model, e
-                );
-                AppError::Provider(format!("Ollama streaming request failed: {}", e))
-            })?;
+            .map_err(|e| crate::http_client::transport_error("Ollama streaming request failed", e))
+            .inspect_err(|e| error!("{} - URL: {} - Model: {}", e, url, request.model))?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_body = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unable to read error body".to_string());
-            error!(
-                "Ollama streaming request failed: {} - Model: {} - Error: {}",
-                status, request.model, error_body
-            );
-            return Err(AppError::Provider(format!(
-                "Ollama streaming API error: {} - {}",
-                status, error_body
-            )));
+            return Err(crate::http_client::provider_error("Ollama", response).await);
         }
 
         let model = request.model.clone();
@@ -1034,15 +1003,10 @@ impl ModelProvider for OllamaProvider {
             .json(&ollama_request)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Ollama embed request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("Ollama embed request failed", e))?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "Ollama embed API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("Ollama", response).await);
         }
 
         let ollama_response: OllamaEmbedResponse = response.json().await.map_err(|e| {
@@ -1103,15 +1067,10 @@ impl ModelProvider for OllamaProvider {
             .json(&body)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Ollama image request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("Ollama image request failed", e))?;
 
-        let status = response.status();
-        if !status.is_success() {
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "Ollama image API error {}: {}",
-                status, error_text
-            )));
+        if !response.status().is_success() {
+            return Err(crate::http_client::provider_error("Ollama", response).await);
         }
 
         let api_response: serde_json::Value = response.json().await.map_err(|e| {

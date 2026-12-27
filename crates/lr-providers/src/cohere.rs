@@ -73,15 +73,10 @@ impl CohereProvider {
             .json(&cohere_request)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Cohere request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("Cohere request failed", e))?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "Cohere API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("Cohere", response).await);
         }
 
         Ok(response)
@@ -1042,15 +1037,10 @@ impl ModelProvider for CohereProvider {
             .json(&cohere_request)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Cohere embed request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("Cohere embed request failed", e))?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "Cohere embed API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("Cohere", response).await);
         }
 
         let cohere_response: CohereEmbedResponse = response.json().await.map_err(|e| {
@@ -1323,10 +1313,9 @@ mod tests {
             .await
         {
             Ok(_) => panic!("expected an error"),
-            Err(e) => e.to_string(),
+            Err(e) => e,
         };
-        assert!(err.contains("429"), "{err}");
-        assert!(err.contains("slow down"), "{err}");
+        assert!(matches!(err, AppError::RateLimitExceeded), "{err:?}");
     }
 
     #[test]

@@ -305,15 +305,10 @@ impl ModelProvider for GPT4AllProvider {
         let response = req
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("GPT4All request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("GPT4All request failed", e))?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "GPT4All API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("GPT4All", response).await);
         }
 
         let gpt4all_response: GPT4AllChatResponse = response
@@ -385,18 +380,12 @@ impl ModelProvider for GPT4AllProvider {
             req = req.header("Authorization", auth);
         }
 
-        let response = req
-            .send()
-            .await
-            .map_err(|e| AppError::Provider(format!("GPT4All streaming request failed: {}", e)))?;
+        let response = req.send().await.map_err(|e| {
+            crate::http_client::transport_error("GPT4All streaming request failed", e)
+        })?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "GPT4All streaming API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("GPT4All", response).await);
         }
 
         Ok(stream_usage::usage_once_at_end(parse_stream(

@@ -67,7 +67,7 @@ pub async fn create_response_raw(
         .json(&request)
         .send()
         .await
-        .map_err(|e| AppError::Provider(format!("Responses API request failed: {}", e)))?;
+        .map_err(|e| crate::http_client::transport_error("Responses API request failed", e))?;
 
     let status = response.status();
     if !status.is_success() {
@@ -108,7 +108,9 @@ pub async fn stream_response(
         .json(&request)
         .send()
         .await
-        .map_err(|e| AppError::Provider(format!("Responses API stream request failed: {}", e)))?;
+        .map_err(|e| {
+            crate::http_client::transport_error("Responses API stream request failed", e)
+        })?;
 
     let status = response.status();
     if !status.is_success() {

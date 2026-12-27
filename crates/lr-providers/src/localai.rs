@@ -452,15 +452,10 @@ impl ModelProvider for LocalAIProvider {
         let response = req
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("LocalAI request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("LocalAI request failed", e))?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "LocalAI API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("LocalAI", response).await);
         }
 
         let localai_response: LocalAIChatResponse = response
@@ -532,18 +527,12 @@ impl ModelProvider for LocalAIProvider {
             req = req.header("Authorization", auth);
         }
 
-        let response = req
-            .send()
-            .await
-            .map_err(|e| AppError::Provider(format!("LocalAI streaming request failed: {}", e)))?;
+        let response = req.send().await.map_err(|e| {
+            crate::http_client::transport_error("LocalAI streaming request failed", e)
+        })?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "LocalAI streaming API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("LocalAI", response).await);
         }
 
         Ok(stream_usage::usage_once_at_end(parse_stream(

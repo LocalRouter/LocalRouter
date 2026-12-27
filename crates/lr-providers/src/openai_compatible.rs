@@ -954,7 +954,7 @@ impl ModelProvider for OpenAICompatibleProvider {
         let response = req
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("Request failed", e))?;
 
         let status = response.status();
         if !status.is_success() {
@@ -1103,7 +1103,7 @@ impl ModelProvider for OpenAICompatibleProvider {
         let response = req
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("Request failed", e))?;
 
         let status = response.status();
         if !status.is_success() {
@@ -1273,7 +1273,7 @@ impl ModelProvider for OpenAICompatibleProvider {
         let response = http_request
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("Request failed", e))?;
 
         let status = response.status();
         if !status.is_success() {

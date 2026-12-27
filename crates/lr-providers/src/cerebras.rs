@@ -246,15 +246,10 @@ impl ModelProvider for CerebrasProvider {
             .json(&request)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Cerebras request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("Cerebras request failed", e))?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "Cerebras API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("Cerebras", response).await);
         }
 
         let cerebras_response: OpenAIChatResponse = response
@@ -301,15 +296,12 @@ impl ModelProvider for CerebrasProvider {
             .json(&request)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Cerebras streaming request failed: {}", e)))?;
+            .map_err(|e| {
+                crate::http_client::transport_error("Cerebras streaming request failed", e)
+            })?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "Cerebras streaming API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("Cerebras", response).await);
         }
 
         let stream = crate::sse_lines::line_batches(response.bytes_stream());

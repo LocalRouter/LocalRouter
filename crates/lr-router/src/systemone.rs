@@ -1078,13 +1078,7 @@ impl Router {
                         "Auto-routing System One attempt failed: {}",
                         router_error.to_log_string()
                     );
-                    if matches!(router_error, RouterError::EndpointNotSupported { .. }) {
-                        self.endpoint_cache.record_unsupported(
-                            provider,
-                            model,
-                            EndpointType::SystemOne,
-                        );
-                    }
+                    self.remember_unsupported(&router_error, EndpointType::SystemOne);
                     let retry = router_error.should_retry() || Self::is_emulation_parse_error(&e);
                     last_error = Some(router_error);
                     if !retry {

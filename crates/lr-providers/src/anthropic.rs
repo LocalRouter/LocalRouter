@@ -667,8 +667,8 @@ impl ModelProvider for AnthropicProvider {
             .json(&body)
             .send()
             .await
-            .map_err(|error| {
-                AppError::Provider(format!("Native Messages request failed: {error}"))
+            .map_err(|e| {
+                crate::http_client::transport_error("Native Messages request failed", e)
             })?;
         Ok(response)
     }
@@ -685,18 +685,10 @@ impl ModelProvider for AnthropicProvider {
             .json(&anthropic_request)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("Anthropic request failed", e))?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            return Err(AppError::Provider(format!(
-                "API error ({}): {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("Anthropic", response).await);
         }
 
         let anthropic_response: AnthropicResponse = response
@@ -807,18 +799,10 @@ impl ModelProvider for AnthropicProvider {
             .json(&anthropic_request)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("Anthropic request failed", e))?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            return Err(AppError::Provider(format!(
-                "API error ({}): {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("Anthropic", response).await);
         }
 
         let model = anthropic_request.model;

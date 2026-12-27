@@ -166,6 +166,8 @@ pub mod server_tools;
 pub(crate) mod sse_lines;
 pub mod systemone;
 pub mod togetherai;
+#[cfg(test)]
+mod upstream_error_tests;
 pub mod videos;
 pub mod xai;
 

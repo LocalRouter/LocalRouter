@@ -338,15 +338,10 @@ impl ModelProvider for LMStudioProvider {
         let response = req
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("LM Studio request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("LM Studio request failed", e))?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "LM Studio API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("LM Studio", response).await);
         }
 
         let lmstudio_response: LMStudioChatResponse = response.json().await.map_err(|e| {
@@ -547,16 +542,11 @@ impl ModelProvider for LMStudioProvider {
         }
 
         let response = req.send().await.map_err(|e| {
-            AppError::Provider(format!("LM Studio streaming request failed: {}", e))
+            crate::http_client::transport_error("LM Studio streaming request failed", e)
         })?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "LM Studio streaming API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("LM Studio", response).await);
         }
 
         Ok(stream_usage::usage_once_at_end(parse_stream(

@@ -210,9 +210,13 @@ pub fn native_client() -> AppResult<ClientWithMiddleware> {
 /// This helper walks the source chain so the log/error message
 /// includes the real reason (timeout, connection reset, etc.).
 pub fn format_stream_error(e: &reqwest::Error) -> String {
-    use std::error::Error;
-    let mut msg = format!("Stream error: {}", e);
-    let mut source = e.source();
+    format!("Stream error: {}", error_chain(e))
+}
+
+/// An error's text followed by that of every underlying cause.
+fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut msg = error.to_string();
+    let mut source = error.source();
     while let Some(cause) = source {
         msg.push_str(&format!(": {}", cause));
         source = cause.source();
@@ -296,15 +300,76 @@ pub(crate) fn retry_after(
             .min(86_400),
     )
 }
+
+/// Turn a request that got no answer into an `AppError`.
+///
+/// A connection that could not be made, broke, or timed out is
+/// [`AppError::ProviderUnavailable`], so routing moves on to the next model.
+/// The message has the whole cause chain and never the URL, which can carry
+/// credentials.
+pub(crate) fn transport_error(context: &str, error: reqwest_middleware::Error) -> AppError {
+    let error = match error {
+        reqwest_middleware::Error::Reqwest(error) => error.without_url(),
+        reqwest_middleware::Error::Middleware(error) => {
+            return AppError::Provider(format!("{context}: {error}"))
+        }
+    };
+    let message = format!("{context}: {}", error_chain(&error));
+    if error.is_connect() || error.is_timeout() || error.is_request() {
+        AppError::ProviderUnavailable {
+            status: 503,
+            message,
+            retry_after_secs: None,
+        }
+    } else {
+        AppError::Provider(message)
+    }
+}
+
+/// [`response_error`] with the provider named in the message, including for
+/// a rejected key: a bare 401 would read as if LocalRouter had refused the
+/// caller.
+pub(crate) async fn provider_error(provider: &str, response: reqwest::Response) -> AppError {
+    let (error, body) = classified_response(response).await;
+    match error {
+        AppError::Unauthorized => AppError::ProviderStatus {
+            status: 401,
+            message: format!("{provider} rejected the API key: {body}"),
+        },
+        AppError::ProviderStatus { status, message } => AppError::ProviderStatus {
+            status,
+            message: format!("{provider} {message}"),
+        },
+        AppError::ProviderUnavailable {
+            status,
+            message,
+            retry_after_secs,
+        } => AppError::ProviderUnavailable {
+            status,
+            message: format!("{provider} {message}"),
+            retry_after_secs,
+        },
+        AppError::Provider(message) => AppError::Provider(format!("{provider} {message}")),
+        error => error,
+    }
+}
+
 /// Capture headers before consuming an error body; native transports share this path.
 pub async fn response_error(response: reqwest::Response) -> AppError {
+    classified_response(response).await.0
+}
+
+async fn classified_response(response: reqwest::Response) -> (AppError, String) {
     let status = response.status();
     let delay = retry_after(response.headers(), std::time::SystemTime::now());
     let body = response
         .text()
         .await
         .unwrap_or_else(|_| "Unknown error".into());
-    with_retry_after(classify_openai_error(status, &body), delay)
+    (
+        with_retry_after(classify_openai_error(status, &body), delay),
+        body,
+    )
 }
 pub(crate) fn with_retry_after(error: AppError, delay: Option<u64>) -> AppError {
     match error {
@@ -333,7 +398,12 @@ fn try_classify_openai_error(status: reqwest::StatusCode, body: &str) -> Option<
         .get("type")
         .and_then(|c| c.as_str())
         .map(str::to_ascii_lowercase);
-    let message = err.get("message").and_then(|m| m.as_str()).unwrap_or("");
+    // Ollama sends the text as `error` itself.
+    let message = err
+        .get("message")
+        .and_then(|m| m.as_str())
+        .or_else(|| err.as_str())
+        .unwrap_or("");
 
     let is = |s: &str| code.as_deref() == Some(s) || etype.as_deref() == Some(s);
 
@@ -342,8 +412,8 @@ fn try_classify_openai_error(status: reqwest::StatusCode, body: &str) -> Option<
         return Some(AppError::ContextLengthExceeded { max, requested });
     }
     if is("model_not_found") || status == reqwest::StatusCode::NOT_FOUND {
-        // Try to pull the model id out of the message; fall back to empty.
-        let model = extract_model_name(message).unwrap_or_default();
+        // The model id out of the message, else the whole message.
+        let model = extract_model_name(message).unwrap_or_else(|| message.to_string());
         return Some(AppError::ModelNotFound { model });
     }
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS || is("rate_limit_exceeded") {
@@ -381,16 +451,19 @@ fn find_number_after(haystack: &str, needle: &str) -> Option<u64> {
 }
 
 /// Best-effort extraction of a model id from `"The model `foo-bar` does not
-/// exist..."`. Returns the string inside backticks, or the token after
-/// `"model "` if no backticks are present.
+/// exist..."` or `"model 'foo-bar' not found"`: the quoted string after the
+/// word "model", or anything in backticks.
 fn extract_model_name(message: &str) -> Option<String> {
-    if let Some(start) = message.find('`') {
-        let tail = &message[start + 1..];
-        if let Some(end) = tail.find('`') {
-            return Some(tail[..end].to_string());
-        }
-    }
-    None
+    let quoted = |text: &str, quote: char| {
+        let (_, tail) = text.split_once(quote)?;
+        let (name, _) = tail.split_once(quote)?;
+        (!name.is_empty()).then(|| name.to_string())
+    };
+    quoted(message, '`').or_else(|| {
+        let after = message.split_once("model ")?.1;
+        let quote = after.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+        quoted(after, quote)
+    })
 }
 
 #[cfg(test)]

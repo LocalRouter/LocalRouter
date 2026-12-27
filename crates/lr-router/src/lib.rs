@@ -43,6 +43,10 @@ pub use rate_limit::{
     hand_off, AdmissionHandoff, AdmissionReservation, RateLimiterManager, UsageInfo,
 };
 
+/// `RouterError::EndpointNotSupported::endpoint` when the provider does not
+/// know the model at all.
+const MODEL_NOT_FOUND: &str = "model_not_found";
+
 /// Router error classification for auto-routing fallback decisions
 #[derive(Debug, Clone)]
 pub enum RouterError {
@@ -76,6 +80,13 @@ pub enum RouterError {
         model: String,
         endpoint: String,
     },
+    /// The model cannot take a part of the request, e.g. an image given by
+    /// URL - should retry with different model
+    InputNotSupported {
+        provider: String,
+        model: String,
+        reason: String,
+    },
     /// Other error - should not retry
     Other {
         provider: String,
@@ -94,6 +105,7 @@ impl RouterError {
                 | RouterError::ContextLengthExceeded { .. }
                 | RouterError::PolicyViolation { .. }
                 | RouterError::EndpointNotSupported { .. }
+                | RouterError::InputNotSupported { .. }
         )
     }
 
@@ -119,7 +131,7 @@ impl RouterError {
             AppError::ModelNotFound { .. } => RouterError::EndpointNotSupported {
                 provider: provider.to_string(),
                 model: model.to_string(),
-                endpoint: "model_not_found".to_string(),
+                endpoint: MODEL_NOT_FOUND.to_string(),
             },
             AppError::RateLimitWithRetryAfter { retry_after_secs }
             | AppError::StrategyRateLimited {
@@ -138,21 +150,27 @@ impl RouterError {
                 model: model.to_string(),
                 retry_after_secs: 60,
             },
-            AppError::Provider(msg) if msg.contains("policy") || msg.contains("content_policy") => {
+            AppError::UnsupportedInput(reason) => RouterError::InputNotSupported {
+                provider: provider.to_string(),
+                model: model.to_string(),
+                reason: reason.clone(),
+            },
+            // Upstream 4xx answers keep their own text, which is the only
+            // place where most providers say what was wrong.
+            AppError::Provider(msg) | AppError::ProviderStatus { message: msg, .. }
+                if msg.contains("policy") =>
+            {
                 RouterError::PolicyViolation {
                     provider: provider.to_string(),
                     model: model.to_string(),
                     reason: msg.clone(),
                 }
             }
-            // Backward-compat substring fallback: tightened to full phrases
-            // rather than individual words so unrelated errors mentioning
-            // "token" or "length" (e.g. "Bearer token invalid",
+            // Full phrases rather than individual words, so unrelated errors
+            // mentioning "token" or "length" (e.g. "Bearer token invalid",
             // "Content-Length") don't get mis-classified as context-length.
-            AppError::Provider(msg)
-                if msg.contains("maximum context length")
-                    || msg.contains("context_length_exceeded")
-                    || msg.contains("context length exceeded") =>
+            AppError::Provider(msg) | AppError::ProviderStatus { message: msg, .. }
+                if is_context_length_message(msg) =>
             {
                 RouterError::ContextLengthExceeded {
                     provider: provider.to_string(),
@@ -207,6 +225,7 @@ impl RouterError {
             RouterError::ContextLengthExceeded { .. } => "context_length",
             RouterError::Unreachable { .. } => "unreachable",
             RouterError::EndpointNotSupported { .. } => "endpoint_not_supported",
+            RouterError::InputNotSupported { .. } => "input_not_supported",
             RouterError::Other { .. } => "error",
         }
     }
@@ -262,6 +281,13 @@ impl RouterError {
                     provider, model, endpoint
                 )
             }
+            RouterError::InputNotSupported {
+                provider,
+                model,
+                reason,
+            } => {
+                format!("INPUT_NOT_SUPPORTED: {}/{} - {}", provider, model, reason)
+            }
             RouterError::Other {
                 provider,
                 model,
@@ -270,6 +296,57 @@ impl RouterError {
                 format!("ERROR: {}/{} - {}", provider, model, error)
             }
         }
+    }
+}
+
+/// Whether an upstream error text says the prompt does not fit the model.
+fn is_context_length_message(message: &str) -> bool {
+    [
+        // OpenAI and most compatible servers, Mistral
+        "maximum context length",
+        "context_length_exceeded",
+        "context length exceeded",
+        // Anthropic
+        "prompt is too long",
+        // Gemini
+        "exceeds the maximum number of tokens",
+        // llama.cpp
+        "exceeds the available context size",
+        "exceed_context_size_error",
+    ]
+    .iter()
+    .any(|phrase| message.contains(phrase))
+}
+
+/// An upstream answer about the request itself (too long, a refused input)
+/// that the caller can act on.
+fn is_request_error(error: &AppError) -> bool {
+    matches!(
+        error,
+        AppError::ProviderStatus { .. }
+            | AppError::ContextLengthExceeded { .. }
+            | AppError::UnsupportedInput(_)
+    )
+}
+
+/// The error of an auto-routed request no model answered. When the last
+/// answer was about the request itself, the caller gets it as it came, status
+/// and text included; otherwise a summary without upstream details.
+fn exhausted_error(
+    request_error: Option<AppError>,
+    message: String,
+    explanation: serde_json::Value,
+) -> AppError {
+    let explanation = Box::new(explanation);
+    match request_error {
+        Some(error) => AppError::RoutingFailure {
+            error: Box::new(error),
+            explanation,
+        },
+        None => AppError::RoutingExhausted {
+            message,
+            explanation,
+        },
     }
 }
 
@@ -769,6 +846,25 @@ impl Router {
     /// Get the free tier manager
     pub fn free_tier_manager(&self) -> &Arc<FreeTierManager> {
         &self.free_tier_manager
+    }
+
+    /// Remember that a model does not answer an endpoint, so later requests
+    /// skip it. A model missing on a local server is not remembered: it can be
+    /// installed at any moment.
+    fn remember_unsupported(&self, error: &RouterError, endpoint_type: lr_providers::EndpointType) {
+        let RouterError::EndpointNotSupported {
+            provider,
+            model,
+            endpoint,
+        } = error
+        else {
+            return;
+        };
+        if endpoint == MODEL_NOT_FOUND && self.provider_registry.is_local_provider(provider) {
+            return;
+        }
+        self.endpoint_cache
+            .record_unsupported(provider, model, endpoint_type);
     }
 
     /// Check if a model should be skipped for a given endpoint type.
@@ -2062,6 +2158,7 @@ impl Router {
         initial_metadata["explanation"]["routes"][0]["candidates"] =
             serde_json::json!(scored_candidates);
         let mut last_error = None;
+        let mut last_request_error = None;
         let mut min_retry_after: u64 = u64::MAX;
         let candidate_models: Vec<String> = selected_models
             .iter()
@@ -2221,13 +2318,7 @@ impl Router {
                     );
 
                     // Cache endpoint incompatibility for future requests
-                    if matches!(router_error, RouterError::EndpointNotSupported { .. }) {
-                        self.endpoint_cache.record_unsupported(
-                            provider,
-                            model,
-                            request.endpoint_type(),
-                        );
-                    }
+                    self.remember_unsupported(&router_error, request.endpoint_type());
 
                     // Record backoff for rate-limited errors
                     if router_error.should_retry() {
@@ -2276,6 +2367,7 @@ impl Router {
                             explanation: Box::new(metadata),
                         });
                     }
+                    last_request_error = is_request_error(&e).then_some(e);
                 }
             }
         }
@@ -2332,10 +2424,11 @@ impl Router {
                 explanation: Box::new(metadata),
             });
         }
-        Err(AppError::RoutingExhausted {
-            message: format!("All auto-routing models failed. Last error: {detail}"),
-            explanation: Box::new(metadata),
-        })
+        Err(exhausted_error(
+            last_request_error,
+            format!("All auto-routing models failed. Last error: {detail}"),
+            metadata,
+        ))
     }
 
     /// Stream complete with auto-routing (localrouter/auto virtual model for streaming)
@@ -2415,6 +2508,7 @@ impl Router {
         initial_metadata["explanation"]["routes"][0]["candidates"] =
             serde_json::json!(scored_candidates);
         let mut last_error = None;
+        let mut last_request_error = None;
         let candidate_models: Vec<String> = selected_models
             .iter()
             .map(|(p, m)| format!("{}/{}", p, m))
@@ -2656,13 +2750,7 @@ impl Router {
                     }
 
                     // Cache endpoint incompatibility for future requests
-                    if matches!(router_error, RouterError::EndpointNotSupported { .. }) {
-                        self.endpoint_cache.record_unsupported(
-                            provider,
-                            model,
-                            request.endpoint_type(),
-                        );
-                    }
+                    self.remember_unsupported(&router_error, request.endpoint_type());
 
                     // Record backoff for rate-limited errors
                     if router_error.should_retry() {
@@ -2711,6 +2799,7 @@ impl Router {
                             explanation: Box::new(metadata),
                         });
                     }
+                    last_request_error = is_request_error(&e).then_some(e);
                 }
             }
         }
@@ -2766,10 +2855,11 @@ impl Router {
                 explanation: Box::new(metadata),
             });
         }
-        Err(AppError::RoutingExhausted {
-            message: format!("All auto-routing streaming models failed. Last error: {detail}"),
-            explanation: Box::new(metadata),
-        })
+        Err(exhausted_error(
+            last_request_error,
+            format!("All auto-routing streaming models failed. Last error: {detail}"),
+            metadata,
+        ))
     }
 
     /// Route a completion request based on client configuration
@@ -3442,13 +3532,7 @@ impl Router {
                     );
 
                     // Cache endpoint incompatibility for future requests
-                    if matches!(router_error, RouterError::EndpointNotSupported { .. }) {
-                        self.endpoint_cache.record_unsupported(
-                            provider,
-                            model,
-                            lr_providers::EndpointType::Embedding,
-                        );
-                    }
+                    self.remember_unsupported(&router_error, lr_providers::EndpointType::Embedding);
 
                     last_error = Some(router_error.clone());
 

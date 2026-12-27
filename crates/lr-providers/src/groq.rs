@@ -269,15 +269,10 @@ impl ModelProvider for GroqProvider {
             .json(&request)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Groq request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("Groq request failed", e))?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "Groq API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("Groq", response).await);
         }
 
         let groq_response: OpenAIChatResponse = response
@@ -324,15 +319,10 @@ impl ModelProvider for GroqProvider {
             .json(&stream_usage::streaming_body(&request, "groq")?)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Groq streaming request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("Groq streaming request failed", e))?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "Groq streaming API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("Groq", response).await);
         }
 
         let stream = crate::sse_lines::line_batches(response.bytes_stream());
@@ -443,23 +433,12 @@ impl ModelProvider for GroqProvider {
             .multipart(form)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Groq transcription request failed: {}", e)))?;
+            .map_err(|e| {
+                crate::http_client::transport_error("Groq transcription request failed", e)
+            })?;
 
-        let status = response.status();
-        if !status.is_success() {
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-
-            return Err(match status {
-                reqwest::StatusCode::UNAUTHORIZED => AppError::Unauthorized,
-                reqwest::StatusCode::TOO_MANY_REQUESTS => AppError::RateLimitExceeded,
-                _ => AppError::Provider(format!(
-                    "Groq transcription API error ({}): {}",
-                    status, error_text
-                )),
-            });
+        if !response.status().is_success() {
+            return Err(crate::http_client::provider_error("Groq", response).await);
         }
 
         let transcription: super::AudioTranscriptionResponse =
@@ -508,24 +487,11 @@ impl ModelProvider for GroqProvider {
             .send()
             .await
             .map_err(|e| {
-                AppError::Provider(format!("Groq audio translation request failed: {}", e))
+                crate::http_client::transport_error("Groq audio translation request failed", e)
             })?;
 
-        let status = response.status();
-        if !status.is_success() {
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-
-            return Err(match status {
-                reqwest::StatusCode::UNAUTHORIZED => AppError::Unauthorized,
-                reqwest::StatusCode::TOO_MANY_REQUESTS => AppError::RateLimitExceeded,
-                _ => AppError::Provider(format!(
-                    "Groq audio translation API error ({}): {}",
-                    status, error_text
-                )),
-            });
+        if !response.status().is_success() {
+            return Err(crate::http_client::provider_error("Groq", response).await);
         }
 
         let translation: super::AudioTranslationResponse = response.json().await.map_err(|e| {
@@ -547,23 +513,10 @@ impl ModelProvider for GroqProvider {
             .json(&request)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Groq speech request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("Groq speech request failed", e))?;
 
-        let status = response.status();
-        if !status.is_success() {
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-
-            return Err(match status {
-                reqwest::StatusCode::UNAUTHORIZED => AppError::Unauthorized,
-                reqwest::StatusCode::TOO_MANY_REQUESTS => AppError::RateLimitExceeded,
-                _ => AppError::Provider(format!(
-                    "Groq speech API error ({}): {}",
-                    status, error_text
-                )),
-            });
+        if !response.status().is_success() {
+            return Err(crate::http_client::provider_error("Groq", response).await);
         }
 
         // Determine content type from response headers or requested format

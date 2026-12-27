@@ -1100,7 +1100,7 @@ impl ModelProvider for OpenAIProvider {
             .json(&openai_request)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("Request failed", e))?;
 
         let status = response.status();
         if !status.is_success() {
@@ -1216,7 +1216,7 @@ impl ModelProvider for OpenAIProvider {
             .json(&stream_usage::streaming_body(&openai_request, "openai")?)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("Request failed", e))?;
 
         let status = response.status();
         if !status.is_success() {
@@ -1335,7 +1335,7 @@ impl ModelProvider for OpenAIProvider {
             .json(&openai_request)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("Request failed", e))?;
 
         let status = response.status();
         if !status.is_success() {
@@ -1402,7 +1402,7 @@ impl ModelProvider for OpenAIProvider {
             .json(&body)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("Request failed", e))?;
 
         let status = response.status();
         if !status.is_success() {
@@ -1476,7 +1476,7 @@ impl ModelProvider for OpenAIProvider {
             .multipart(form)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("Request failed", e))?;
 
         let status = response.status();
         if !status.is_success() {
@@ -1526,7 +1526,7 @@ impl ModelProvider for OpenAIProvider {
             .multipart(form)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("Request failed", e))?;
 
         let status = response.status();
         if !status.is_success() {
@@ -1550,7 +1550,7 @@ impl ModelProvider for OpenAIProvider {
             .json(&request)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("Request failed", e))?;
 
         let status = response.status();
         if !status.is_success() {

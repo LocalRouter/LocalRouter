@@ -387,7 +387,9 @@ impl ModelProvider for OpenRouterProvider {
             .json(&body)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Failed to send completion request: {}", e)))?;
+            .map_err(|e| {
+                crate::http_client::transport_error("Failed to send completion request", e)
+            })?;
 
         if !response.status().is_success() {
             return Err(crate::http_client::response_error(response).await);
@@ -481,10 +483,10 @@ impl ModelProvider for OpenRouterProvider {
             .send()
             .await
             .map_err(|e| {
-                AppError::Provider(format!(
-                    "Failed to send streaming completion request: {}",
-                    e
-                ))
+                crate::http_client::transport_error(
+                    "Failed to send streaming completion request",
+                    e,
+                )
             })?;
 
         if !response.status().is_success() {
@@ -621,7 +623,7 @@ impl ModelProvider for OpenRouterProvider {
             .json(&embed_request)
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("Request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("Request failed", e))?;
 
         let status = response.status();
         if !status.is_success() {

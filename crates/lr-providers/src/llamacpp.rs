@@ -327,15 +327,10 @@ impl ModelProvider for LlamaCppProvider {
         let response = req
             .send()
             .await
-            .map_err(|e| AppError::Provider(format!("llama.cpp request failed: {}", e)))?;
+            .map_err(|e| crate::http_client::transport_error("llama.cpp request failed", e))?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "llama.cpp API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("llama.cpp", response).await);
         }
 
         let llamacpp_response: LlamaCppChatResponse = response.json().await.map_err(|e| {
@@ -415,16 +410,11 @@ impl ModelProvider for LlamaCppProvider {
         }
 
         let response = req.send().await.map_err(|e| {
-            AppError::Provider(format!("llama.cpp streaming request failed: {}", e))
+            crate::http_client::transport_error("llama.cpp streaming request failed", e)
         })?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "llama.cpp streaming API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("llama.cpp", response).await);
         }
 
         Ok(stream_usage::usage_once_at_end(parse_stream(

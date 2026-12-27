@@ -266,6 +266,7 @@ impl From<AppError> for ApiErrorResponse {
             AppError::InvalidParams(msg) => {
                 ApiErrorResponse::bad_request(format!("Invalid parameters: {}", msg))
             }
+            AppError::UnsupportedInput(msg) => ApiErrorResponse::bad_request(msg),
             // Typed provider errors surface as 400/404 so clients can react
             // to them distinctly from generic upstream failures.
             AppError::ContextLengthExceeded { .. } => {

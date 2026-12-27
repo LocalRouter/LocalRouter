@@ -30,5 +30,8 @@ anyhow = { workspace = true }
 tempfile = "3.8"
 uuid = { workspace = true }
 
+[dev-dependencies]
+wiremock = "0.6"
+
 [lints]
 workspace = true

@@ -72,23 +72,10 @@ impl GeminiProvider {
             .json(body)
             .send()
             .await
-            .map_err(|e| {
-                AppError::Provider(format!(
-                    "Gemini request failed: {}",
-                    transport_error_message(e)
-                ))
-            })?;
+            .map_err(|e| crate::http_client::transport_error("Gemini request failed", e))?;
 
-        let status = response.status();
-        if !status.is_success() {
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            return Err(AppError::Provider(format!(
-                "Gemini API error ({}): {}",
-                status, error_text
-            )));
+        if !response.status().is_success() {
+            return Err(crate::http_client::provider_error("Gemini", response).await);
         }
 
         response
@@ -554,20 +541,10 @@ impl ModelProvider for GeminiProvider {
             .json(&gemini_request)
             .send()
             .await
-            .map_err(|e| {
-                AppError::Provider(format!(
-                    "Gemini request failed: {}",
-                    transport_error_message(e)
-                ))
-            })?;
+            .map_err(|e| crate::http_client::transport_error("Gemini request failed", e))?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "Gemini API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("Gemini", response).await);
         }
 
         let gemini_response: GeminiResponse = response
@@ -748,19 +725,11 @@ impl ModelProvider for GeminiProvider {
             .send()
             .await
             .map_err(|e| {
-                AppError::Provider(format!(
-                    "Gemini streaming request failed: {}",
-                    transport_error_message(e)
-                ))
+                crate::http_client::transport_error("Gemini streaming request failed", e)
             })?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(AppError::Provider(format!(
-                "Gemini streaming API error {}: {}",
-                status, error_text
-            )));
+            return Err(crate::http_client::provider_error("Gemini", response).await);
         }
 
         let model = request.model.clone();
@@ -1098,24 +1067,10 @@ impl ModelProvider for GeminiProvider {
             .json(&gemini_request)
             .send()
             .await
-            .map_err(|e| {
-                AppError::Provider(format!("Request failed: {}", transport_error_message(e)))
-            })?;
+            .map_err(|e| crate::http_client::transport_error("Gemini request failed", e))?;
 
-        let status = response.status();
-        if !status.is_success() {
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            error!(
-                "Gemini image generation failed: {} - {}",
-                status, error_text
-            );
-            return Err(AppError::Provider(format!(
-                "API error ({}): {}",
-                status, error_text
-            )));
+        if !response.status().is_success() {
+            return Err(crate::http_client::provider_error("Gemini", response).await);
         }
 
         let api_response: serde_json::Value = response

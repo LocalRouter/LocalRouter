@@ -35,6 +35,8 @@ enum Fail {
     ContextLength,
     /// The provider does not know the model: retryable.
     ModelNotFound,
+    /// The upstream says so in the text of its 400: retryable.
+    PromptTooLong,
     /// The upstream rejected the request itself (400): not retryable.
     BadRequest,
     /// LocalRouter rejected the request's parameters: not retryable.
@@ -57,6 +59,10 @@ impl Fail {
                 requested: Some(9),
             },
             Fail::ModelNotFound => AppError::ModelNotFound { model: "m".into() },
+            Fail::PromptTooLong => AppError::ProviderStatus {
+                status: 400,
+                message: "prompt is too long: 9 tokens > 8 maximum".into(),
+            },
             Fail::BadRequest => AppError::ProviderStatus {
                 status: 400,
                 message: "malformed request".into(),
@@ -561,6 +567,164 @@ async fn retryable_failures_fail_over_in_priority_order() {
     assert_eq!(
         metadata["candidate_models"],
         serde_json::json!(["a/m", "b/m", "c/m", "d/m", "e/m", "f/m"])
+    );
+}
+
+/// Makes one ready provider, to put a real one next to the scripted ones.
+struct ReadyFactory(Arc<dyn ModelProvider>);
+
+impl ProviderFactory for ReadyFactory {
+    fn provider_type(&self) -> &str {
+        "ready"
+    }
+    fn display_name(&self) -> &str {
+        "ready"
+    }
+    fn category(&self) -> ProviderCategory {
+        ProviderCategory::Local
+    }
+    fn description(&self) -> &str {
+        "a real provider"
+    }
+    fn setup_parameters(&self) -> Vec<SetupParameter> {
+        Vec::new()
+    }
+    fn create(
+        &self,
+        _instance_name: String,
+        _config: HashMap<String, String>,
+    ) -> AppResult<Arc<dyn ModelProvider>> {
+        Ok(self.0.clone())
+    }
+    fn validate_config(&self, _config: &HashMap<String, String>) -> AppResult<()> {
+        Ok(())
+    }
+}
+
+/// A harness whose first model, `real/m`, is served by `provider`, followed
+/// by the scripted `b/m`.
+async fn harness_behind(provider: Arc<dyn ModelProvider>) -> Harness {
+    let h = harness_with(vec![ok("b")], |strategy| {
+        let auto = strategy.auto_config.as_mut().unwrap();
+        auto.prioritized_models
+            .insert(0, ("real".into(), "m".into()));
+    })
+    .await;
+    let registry = &h.router.provider_registry;
+    registry.register_factory(Arc::new(ReadyFactory(provider)));
+    registry
+        .create_provider("real".into(), "ready".into(), HashMap::new())
+        .await
+        .unwrap();
+    h
+}
+
+#[tokio::test]
+async fn real_providers_that_fail_upstream_are_failed_over() {
+    use lr_providers::{anthropic::AnthropicProvider, ollama::OllamaProvider};
+    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+
+    let busy = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "5"))
+        .mount(&busy)
+        .await;
+    let closed = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", listener.local_addr().unwrap())
+    };
+
+    for (base, outcome) in [(busy.uri(), "rate_limited"), (closed, "unreachable")] {
+        let providers: [Arc<dyn ModelProvider>; 2] = [
+            Arc::new(AnthropicProvider::with_base_url("key".into(), base.clone()).unwrap()),
+            Arc::new(OllamaProvider::with_base_url(base)),
+        ];
+        for provider in providers {
+            let h = harness_behind(provider.clone()).await;
+            let (response, metadata) = h.complete(AUTO).await.unwrap();
+            assert_eq!(response.provider, "b");
+            assert_eq!(
+                attempts(&metadata.unwrap()),
+                pairs(&[("real", outcome), ("b", "success")])
+            );
+
+            let h = harness_behind(provider).await;
+            let (stream, _) = h
+                .router
+                .stream_complete(&h.client_id, request(AUTO))
+                .await
+                .unwrap();
+            assert!(!collect(stream).await.is_empty());
+            assert_eq!(h.order(), ["b"]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_model_missing_on_a_local_server_is_tried_again() {
+    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(404)
+                .set_body_json(serde_json::json!({"error": "model 'm' not found"})),
+        )
+        .mount(&server)
+        .await;
+    let h = harness_behind(Arc::new(
+        lr_providers::ollama::OllamaProvider::with_base_url(server.uri()),
+    ))
+    .await;
+
+    for _ in 0..2 {
+        let (response, _) = h.complete(AUTO).await.unwrap();
+        assert_eq!(response.provider, "b");
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
+#[test]
+fn upstream_answers_about_the_request_are_classified_by_their_text() {
+    let status = |message: &str| {
+        let error = AppError::ProviderStatus {
+            status: 400,
+            message: message.into(),
+        };
+        RouterError::classify(&error, "p", "m").outcome_str()
+    };
+    for message in [
+        "Anthropic API error (400): prompt is too long: 210000 tokens > 200000 maximum",
+        "Gemini API error (400): The input token count (9) exceeds the maximum number of tokens allowed (8).",
+        "llama.cpp API error (400): the request exceeds the available context size",
+        "This model's maximum context length is 8192 tokens",
+    ] {
+        assert_eq!(status(message), "context_length", "{message}");
+    }
+    assert_eq!(status("violates our usage policy"), "policy_violation");
+    assert_eq!(status("temperature must be at most 1"), "error");
+}
+
+#[tokio::test]
+async fn an_exhausted_request_keeps_the_upstream_answer_about_itself() {
+    let h = harness(vec![
+        failing("a", Fail::Unavailable),
+        failing("b", Fail::PromptTooLong),
+    ])
+    .await;
+
+    let AppError::RoutingFailure { error, explanation } = h.complete(AUTO).await.unwrap_err()
+    else {
+        panic!("expected the upstream's own error");
+    };
+    assert!(
+        matches!(&*error, AppError::ProviderStatus { status: 400, message }
+            if message.contains("prompt is too long")),
+        "{error:?}"
+    );
+    assert_eq!(
+        attempts(&explanation),
+        pairs(&[("a", "unreachable"), ("b", "context_length")])
     );
 }
 
