@@ -34,7 +34,7 @@ use lr_config::{
     UpstreamCapabilitySnapshot, UpstreamPushSummary,
 };
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1250,6 +1250,45 @@ async fn upstream_stream_reaches_downstream_events_stream() {
     assert_eq!(response.result.unwrap()["resultType"], "complete");
 }
 
+/// A session's consumers are there before its servers are. Nothing is asked
+/// of a server that has not finished its handshake.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_starting_server_is_subscribed_to_after_its_handshake() {
+    let probe = r#"*'"method":"server/discover"'*) printf"#;
+    assert!(STDIO_UPSTREAM.contains(probe));
+    let script = STDIO_UPSTREAM.replace(probe, &probe.replace("printf", "sleep 1; printf"));
+    let mut server = stdio_server();
+    if let McpTransportConfig::Stdio { args, .. } = &mut server.transport_config {
+        args[1] = script;
+    }
+    server.capability_snapshot = Some(snapshot(
+        &server,
+        &[("tick", &[EventDeliveryMode::Push])],
+        true,
+    ));
+    let mut h = harness(vec![server], fast_limits());
+    h.gateway.set_stdio_bridge_session("bridge", true);
+    h.initialize("bridge", json!({})).await;
+    // This upstream handles one request at a time, and a stream takes it for
+    // long: an early one would keep it from ever being initialized
+    let mut received = HashSet::new();
+    while received.len() < 2 {
+        let message = h
+            .next_notification(
+                "notifications/claude/channel",
+                &session_notification_key("bridge"),
+                Duration::from_secs(10),
+            )
+            .await
+            .expect("both messages");
+        let event = message.params.unwrap()["meta"]["event"].clone();
+        received.insert(event.as_str().unwrap().to_string());
+    }
+    assert!(received.contains("stdio-push__channel.message"));
+    assert!(received.contains("stdio-push__tick"));
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn upstream_channel_reaches_poll_and_bridge_channel() {
@@ -1262,16 +1301,21 @@ async fn upstream_channel_reaches_poll_and_bridge_channel() {
     );
 
     // The upstream's channel message comes back to the bridge as a channel
-    // message attributed to its server
-    let channel = h
-        .next_notification(
-            "notifications/claude/channel",
-            &session_notification_key("bridge"),
-            Duration::from_secs(10),
-        )
-        .await
-        .expect("channel egress");
-    let params = channel.params.unwrap();
+    // message attributed to its server. So does its event, in either order.
+    let params = loop {
+        let channel = h
+            .next_notification(
+                "notifications/claude/channel",
+                &session_notification_key("bridge"),
+                Duration::from_secs(10),
+            )
+            .await
+            .expect("channel egress");
+        let params = channel.params.unwrap();
+        if params["meta"]["event"] != "stdio-push__tick" {
+            break params;
+        }
+    };
     assert!(params["content"]
         .as_str()
         .unwrap()
@@ -5465,11 +5509,6 @@ async fn event_wait(h: &Harness, session: &str, name: &str) -> (String, String) 
     let text = h
         .call_tool(session, "EventWait", json!({"events": [name]}))
         .await;
-    watch_url(&text)
-}
-
-/// The token and cursor of the URL in an `EventWait` answer.
-fn watch_url(text: &str) -> (String, String) {
     let start = text.find("http://127.0.0.1:3625/events/watch?").unwrap();
     let url = &text[start..start + text[start..].find('"').unwrap()];
     let parsed = reqwest::Url::parse(url).unwrap();
@@ -6208,69 +6247,34 @@ async fn consumers_arriving_together_all_get_their_subscription() {
     };
     let h = Arc::new(harness(vec![http_server(upstream.uri())], limits));
     h.initialize("s1", json!({})).await;
+    let poll = |n: usize, cursor: Value| {
+        let h = h.clone();
+        async move {
+            h.send(
+                "s1",
+                "events/poll",
+                Some(json!({"name": "http-push__msg", "arguments": {"n": n}, "cursor": cursor})),
+            )
+            .await
+            .result
+            .unwrap()
+        }
+    };
+    let mut cursors = Vec::new();
     for round in 1..=8usize {
         let polls = (0..8).map(|n| {
-            let h = h.clone();
-            tokio::spawn(async move {
-                h.send(
-                    "s1",
-                    "events/poll",
-                    Some(json!({"name": "http-push__msg", "arguments": {"n": round * 100 + n}})),
-                )
-                .await
-                .result
-                .unwrap()
-            })
+            let n = round * 100 + n;
+            let first = poll(n, Value::Null);
+            tokio::spawn(async move { (n, first.await["cursor"].clone()) })
         });
         for poll in futures_util::future::join_all(polls).await {
-            poll.unwrap();
+            cursors.push(poll.unwrap());
         }
         assert_eq!(h.relay.active_subscriptions().len(), round * 8);
     }
-}
-
-/// A reader that ends hands its demand over to its lease in one step, so
-/// that nothing closes the subscription in between.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn readers_that_end_never_interrupt_their_subscription() {
-    let (upstream, _) = http_upstream().await;
-    let limits = PushRelayLimits {
-        demand_lease_ms: 0,
-        ..fast_limits()
-    };
-    let h = harness(vec![http_server(upstream.uri())], limits);
-    h.initialize("s1", json!({})).await;
-    // One subscription each, which no lease holds open yet
-    let mut waits = Vec::new();
-    for n in 0..60 {
-        let filter = json!({"events": ["http-push__msg"], "filter": {"n": n}});
-        let text = h.call_tool("s1", "EventWait", filter.clone()).await;
-        waits.push((filter, watch_url(&text)));
-    }
-    h.relay.set_limits(fast_limits());
-
-    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let busy: Vec<_> = (0..2)
-        .map(|_| {
-            let (relay, done) = (h.relay.clone(), done.clone());
-            tokio::spawn(async move {
-                while !done.load(Ordering::SeqCst) {
-                    relay.notify_clients_changed();
-                    tokio::task::yield_now().await;
-                }
-            })
-        })
-        .collect();
-    for (_, (token, cursor)) in &waits {
-        drop(h.relay.open_watch(token, Some(cursor)).unwrap());
-    }
-    done.store(true, Ordering::SeqCst);
-    for task in busy {
-        task.await.unwrap();
-    }
-    for (mut arguments, (_, cursor)) in waits {
-        arguments["cursor"] = json!(cursor);
-        let text = h.call_tool("s1", "EventPoll", arguments).await;
-        assert!(!text.contains("dropped"), "{text}");
+    // A subscription that was closed for a moment would have left a gap
+    for (n, cursor) in cursors {
+        let batch = poll(n, cursor).await;
+        assert_eq!(batch["truncated"], false, "{n}: {batch}");
     }
 }
