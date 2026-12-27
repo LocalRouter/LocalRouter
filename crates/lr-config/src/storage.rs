@@ -228,6 +228,9 @@ pub(crate) fn parse_config_bytes(bytes: &[u8]) -> AppResult<AppConfig> {
     // Plus from the UI errors out with "Duplicate provider name".
     heal_stale_chatgpt_plus(&mut config);
 
+    // Self-heal: MCP servers whose tools would have the same names
+    heal_shared_mcp_slugs(&mut config);
+
     // Validate configuration
     validation::validate_config(&config)?;
 
@@ -242,6 +245,32 @@ pub(crate) fn parse_config_bytes(bytes: &[u8]) -> AppResult<AppConfig> {
 pub(crate) fn after_load(config: &AppConfig) {
     #[cfg(not(debug_assertions))]
     migrate_secrets_file_to_keychain(config);
+}
+
+/// Number each MCP server whose slug an earlier one has already
+/// ([`super::unique_mcp_server_name`]). The first keeps its name and with it
+/// the names of its tools.
+fn heal_shared_mcp_slugs(config: &mut AppConfig) {
+    let servers = &mut config.mcp_servers;
+    for i in 1..servers.len() {
+        let slug = super::mcp_server_slug(&servers[i].name);
+        if !servers[..i]
+            .iter()
+            .any(|earlier| super::mcp_server_slug(&earlier.name) == slug)
+        {
+            continue;
+        }
+        let others = servers.iter().enumerate().filter(|(j, _)| *j != i);
+        let name = super::unique_mcp_server_name(
+            &servers[i].name,
+            others.map(|(_, server)| server.name.as_str()),
+        );
+        warn!(
+            "MCP server '{}' is now '{}': another server has the same tool prefix",
+            servers[i].name, name
+        );
+        servers[i].name = name;
+    }
 }
 
 /// Load and parse configuration from a specific file
@@ -691,6 +720,47 @@ mod tests {
     use super::*;
     use crate::{LogLevel, LoggingConfig, ServerConfig};
     use tempfile::TempDir;
+
+    #[test]
+    fn loaded_mcp_servers_have_tool_prefixes_of_their_own() {
+        let server = |name: &str| {
+            crate::McpServerConfig::new(
+                name.to_string(),
+                crate::McpTransportType::Stdio,
+                crate::McpTransportConfig::Stdio {
+                    command: "true".to_string(),
+                    args: vec![],
+                    env: Default::default(),
+                    cwd: None,
+                },
+            )
+        };
+        let names = ["Gmail", "gmail", "Gmail (2)", "猫", "犬", "Files"];
+        let config = AppConfig {
+            mcp_servers: names.map(server).to_vec(),
+            ..Default::default()
+        };
+        let load = |config: &AppConfig| {
+            let yaml = serde_yaml::to_string(config).unwrap();
+            parse_config_bytes(yaml.as_bytes()).unwrap()
+        };
+        let names = |config: &AppConfig| -> Vec<String> {
+            config.mcp_servers.iter().map(|s| s.name.clone()).collect()
+        };
+        let loaded = load(&config);
+        assert_eq!(
+            names(&loaded),
+            [
+                "Gmail",
+                "gmail (3)",
+                "Gmail (2)",
+                "猫",
+                "犬 (mcp-1)",
+                "Files"
+            ]
+        );
+        assert_eq!(names(&load(&loaded)), names(&loaded), "once");
+    }
 
     #[tokio::test]
     async fn saves_within_one_second_keep_each_others_backups() {

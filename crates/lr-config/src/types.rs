@@ -77,6 +77,59 @@ pub fn unique_memory_folder(name: &str, existing: &[String]) -> String {
     }
 }
 
+/// The prefix the gateway gives an MCP server's tools, from the server's name.
+///
+/// - "My MCP Server" → "my-mcp-server"
+/// - "GitHub  API" → "github-api"
+///
+/// Only ASCII letters and digits count: LLM APIs take no others in tool names.
+pub fn mcp_server_slug(name: &str) -> String {
+    let mut slug = String::with_capacity(name.len());
+    let mut last_was_separator = true; // avoid leading dash
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_was_separator = false;
+        } else if !last_was_separator {
+            slug.push('-');
+            last_was_separator = true;
+        }
+    }
+    // trim trailing dash
+    if slug.ends_with('-') {
+        slug.pop();
+    }
+    slug
+}
+
+/// `name`, or `name` with a number if its [`mcp_server_slug`] is empty or that
+/// of one of `others`: servers with the same slug would offer their tools
+/// under the same names, and only one of them would get the calls.
+pub fn unique_mcp_server_name<'a>(name: &str, others: impl IntoIterator<Item = &'a str>) -> String {
+    let taken: Vec<String> = others.into_iter().map(mcp_server_slug).collect();
+    let is_free = |name: &String| {
+        let slug = mcp_server_slug(name);
+        !slug.is_empty() && !taken.contains(&slug)
+    };
+    let name = name.trim().to_string();
+    if is_free(&name) {
+        return name;
+    }
+    let nothing_left = mcp_server_slug(&name).is_empty();
+    let numbered = |n: usize| {
+        if nothing_left {
+            format!("{name} (mcp-{n})")
+        } else {
+            format!("{name} ({n})")
+        }
+    };
+    let first = if nothing_left { 1 } else { 2 };
+    (first..)
+        .map(numbered)
+        .find(is_free)
+        .expect("some number is free")
+}
+
 /// Time window for rate limits
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

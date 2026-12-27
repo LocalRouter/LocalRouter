@@ -4387,3 +4387,49 @@ async fn resources_and_prompts_ask_where_the_server_is_set_to_ask() {
     .await;
     assert!(free.error.is_none());
 }
+
+/// Two accounts of one service: each server's tools have names of their own,
+/// and a call reaches the server it names.
+#[tokio::test]
+async fn servers_named_alike_keep_their_tools_apart() {
+    let manager = Arc::new(McpServerManager::new_for_test());
+    let names = ["Gmail", "gmail", "猫", "犬"];
+    let mut added: Vec<String> = Vec::new();
+    let mut servers = Vec::new();
+    for (i, name) in names.into_iter().enumerate() {
+        let server = MockServer::start().await;
+        recovery_backend(&server).await;
+        let name = lr_config::unique_mcp_server_name(name, added.iter().map(String::as_str));
+        manager.add_config(http_server(&format!("id-{i}"), &name, server.uri(), true));
+        added.push(name);
+        servers.push(server);
+    }
+    let gateway = McpGateway::new(manager, GatewayConfig::default(), test_router());
+    let ids = ["id-0", "id-1", "id-2", "id-3"];
+    initialize(&gateway, "alike", &ids, &allow_all(), None).await;
+    let tools = [
+        "gmail__write",
+        "gmail-2__write",
+        "mcp-1__write",
+        "mcp-2__write",
+    ];
+    for (i, tool) in tools.into_iter().enumerate() {
+        let answer = send(
+            &gateway,
+            "alike",
+            &ids,
+            &allow_all(),
+            None,
+            "tools/call",
+            Some(json!({"name": tool, "arguments": {}})),
+        )
+        .await;
+        assert!(answer.error.is_none(), "{tool}: {:?}", answer.error);
+        for (j, server) in servers.iter().enumerate() {
+            assert_eq!(
+                method_count(server, "tools/call").await,
+                usize::from(j <= i)
+            );
+        }
+    }
+}

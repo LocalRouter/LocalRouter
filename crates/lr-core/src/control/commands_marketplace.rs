@@ -386,7 +386,16 @@ pub async fn marketplace_install_mcp_server_direct(
     };
 
     // Create the server config
-    let server_config = create_mcp_server_config(&listing, &config).map_err(|e| e.to_string())?;
+    let mut server_config =
+        create_mcp_server_config(&listing, &config).map_err(|e| e.to_string())?;
+    server_config.name = lr_config::unique_mcp_server_name(
+        &server_config.name,
+        config_manager
+            .get()
+            .mcp_servers
+            .iter()
+            .map(|s| s.name.as_str()),
+    );
     let server_id = server_config.id.clone();
     let server_name = server_config.name.clone();
 

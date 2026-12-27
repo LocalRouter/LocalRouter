@@ -415,6 +415,12 @@ pub async fn create_mcp_server(
     let parsed_config: McpTransportConfig = serde_json::from_value(transport_config)
         .map_err(|e| format!("Invalid transport config: {}", e))?;
 
+    let name = {
+        let config = config_manager.get();
+        let others = config.mcp_servers.iter().map(|s| s.name.as_str());
+        lr_config::unique_mcp_server_name(&name, others)
+    };
+
     // Create server config (need ID for auth processing)
     let mut config = McpServerConfig::new(name, transport_type, parsed_config);
 
@@ -557,6 +563,7 @@ pub async fn clone_mcp_server(
     // Generate clone name
     let existing_names: Vec<&str> = config.mcp_servers.iter().map(|s| s.name.as_str()).collect();
     let clone_name = generate_clone_name(&source.name, &existing_names);
+    let clone_name = lr_config::unique_mcp_server_name(&clone_name, existing_names);
 
     let new_id = uuid::Uuid::new_v4().to_string();
 
@@ -957,10 +964,14 @@ pub async fn update_mcp_server(
     // Update in config file
     config_manager
         .update(|cfg| {
+            let name = name_update.map(|name| {
+                let others = cfg.mcp_servers.iter().filter(|s| s.id != server_id);
+                lr_config::unique_mcp_server_name(name, others.map(|s| s.name.as_str()))
+            });
             if let Some(server) = cfg.mcp_servers.iter_mut().find(|s| s.id == server_id) {
                 // Update name if provided
-                if let Some(name) = name_update {
-                    server.name = name.to_string();
+                if let Some(name) = name {
+                    server.name = name;
                 }
                 // Update transport config if provided
                 if let Some(ref tc) = parsed_transport_config {
