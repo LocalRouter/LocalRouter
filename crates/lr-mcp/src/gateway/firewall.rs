@@ -15,6 +15,7 @@ use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+use super::pending_guard::PendingGuard;
 use crate::protocol::JsonRpcNotification;
 use lr_types::{AppError, AppResult};
 
@@ -452,34 +453,20 @@ pub struct FirewallManager {
     intercept_rule: parking_lot::RwLock<Option<ActiveIntercept>>,
 }
 
-/// Cancelling an awaiting request must also discard its approval session.
-/// Notify-only sessions have a separate UI-managed lifetime.
-struct PendingRequestGuard {
-    pending: Arc<DashMap<String, FirewallApprovalSession>>,
-    id: String,
-    notification_broadcast:
-        Option<Arc<tokio::sync::broadcast::Sender<(String, JsonRpcNotification)>>>,
-}
-impl Drop for PendingRequestGuard {
-    fn drop(&mut self) {
-        self.pending.remove(&self.id);
-        // Also runs when the awaiting HTTP request is dropped. Tell the popup
-        // to stop offering blocking actions, preserving it as information until
-        // the user dismisses it even if no response was submitted.
-        if let Some(broadcast) = &self.notification_broadcast {
-            let _ = broadcast.send((
-                "_firewall".to_string(),
-                JsonRpcNotification {
-                    jsonrpc: "2.0".to_string(),
-                    method: "firewall/approvalResolved".to_string(),
-                    params: Some(json!({ "request_id": self.id })),
-                },
-            ));
+impl FirewallManager {
+    /// Cancelling an awaiting request must also discard its approval session.
+    /// The popup then stops offering blocking actions and stays as information
+    /// until the user dismisses it. Notify-only sessions have a separate
+    /// UI-managed lifetime.
+    fn guard(&self, request_id: &str) -> PendingGuard<FirewallApprovalSession> {
+        PendingGuard {
+            pending: self.pending.clone(),
+            id: request_id.to_string(),
+            broadcast: self.notification_broadcast.clone(),
+            resolved: ("_firewall", "firewall/approvalResolved"),
         }
     }
-}
 
-impl FirewallManager {
     /// Create a new firewall manager
     pub fn new(default_timeout_secs: u64) -> Self {
         Self {
@@ -583,11 +570,7 @@ impl FirewallManager {
             request_preview: None,
         };
         self.pending.insert(request_id.clone(), session);
-        let _pending_guard = PendingRequestGuard {
-            pending: self.pending.clone(),
-            id: request_id.clone(),
-            notification_broadcast: self.notification_broadcast.clone(),
-        };
+        let _pending_guard = self.guard(&request_id);
         if let Some(broadcast) = &self.notification_broadcast {
             let notification = JsonRpcNotification {
                 jsonrpc: "2.0".to_string(),
@@ -1020,11 +1003,7 @@ impl FirewallManager {
 
         // Store session
         self.pending.insert(request_id.clone(), session);
-        let _pending_guard = PendingRequestGuard {
-            pending: self.pending.clone(),
-            id: request_id.clone(),
-            notification_broadcast: self.notification_broadcast.clone(),
-        };
+        let _pending_guard = self.guard(&request_id);
 
         info!(
             "Firewall approval request {} created: client={}, tool={}",

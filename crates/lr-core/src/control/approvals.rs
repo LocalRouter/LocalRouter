@@ -109,21 +109,23 @@ fn forward(app: &AppHandle, channel: &str, notification: &JsonRpcNotification) {
         warn!("{kind:?} approval notification is missing its request_id");
         return;
     };
-    if kind == ApprovalKind::Firewall {
-        match notification.method.as_str() {
-            // Unexpectedly invalidated approvals stay visible: the popup
-            // becomes informational, keeping its context until dismissed.
-            "firewall/approvalResolved" => {
-                if let Err(e) = app.emit(FIREWALL_APPROVAL_ENDED, request_id) {
-                    error!("Failed to announce a resolved approval: {e}");
-                }
-                return;
+    match notification.method.as_str() {
+        // Unexpectedly invalidated approvals stay visible: the popup
+        // becomes informational, keeping its context until dismissed.
+        "firewall/approvalResolved" => {
+            if let Err(e) = app.emit(FIREWALL_APPROVAL_ENDED, request_id) {
+                error!("Failed to announce a resolved approval: {e}");
             }
-            // Even an obsolete queued request opens: its popup explains that
-            // the approval is no longer active instead of discarding it.
-            "firewall/approvalRequired" => {}
-            _ => return,
+            return;
         }
+        "sampling/approvalResolved" | "elicitation/resolved" => {
+            closed(app, kind, request_id);
+            return;
+        }
+        // Even an obsolete queued request opens: its popup explains that
+        // the approval is no longer active instead of discarding it.
+        "firewall/approvalRequired" | "sampling/approvalRequired" | "elicitation/requestInput" => {}
+        _ => return,
     }
     request(
         app,
@@ -169,4 +171,55 @@ pub async fn list_pending_approvals(
                 .map(other(ApprovalKind::Elicitation)),
         )
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use lr_events::RecordingSink;
+    use serde_json::json;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn requests_open_popups_and_their_end_closes_them() {
+        for (channel, asked, ended, kind) in [
+            (
+                "_sampling_approval",
+                "sampling/approvalRequired",
+                "sampling/approvalResolved",
+                "sampling",
+            ),
+            (
+                "_elicitation",
+                "elicitation/requestInput",
+                "elicitation/resolved",
+                "elicitation",
+            ),
+        ] {
+            let app = AppHandle::new(tokio::runtime::Handle::current());
+            let sink = RecordingSink::new();
+            app.attach_sink(sink.clone());
+            let tell = |method: &str| {
+                let notification = JsonRpcNotification {
+                    jsonrpc: "2.0".into(),
+                    method: method.into(),
+                    params: Some(json!({ "request_id": "1" })),
+                };
+                forward(&app, channel, &notification);
+            };
+
+            tell(asked);
+            assert_eq!(sink.named(APPROVAL_REQUESTED).len(), 1);
+            assert!(sink.named(APPROVAL_CLOSED).is_empty());
+            tell(ended);
+            tell("something/else");
+            assert_eq!(sink.named(APPROVAL_REQUESTED).len(), 1);
+            let closed = sink.named(APPROVAL_CLOSED);
+            assert_eq!(closed.len(), 1);
+            assert_eq!(
+                closed[0].payload(),
+                json!({ "kind": kind, "request_id": "1" })
+            );
+        }
+    }
 }

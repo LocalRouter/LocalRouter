@@ -319,6 +319,17 @@ export function FirewallApproval() {
     }
   }, [details, inactive])
 
+  // Closing a waiting request's window only hides it, so that the tray can
+  // bring it back. Once the request ended there is nothing to come back to:
+  // with a listener that does not object, Tauri destroys the window.
+  useEffect(() => {
+    if (!inactive) return
+    const unlistenPromise = approvalWindow.onCloseRequested(() => {})
+    return () => {
+      unlistenPromise.then(fn => { try { fn() } catch {} }).catch(() => {})
+    }
+  }, [inactive])
+
   // Start button delay when the window gains focus (not on mount)
   // This prevents accidental clicks when popups appear suddenly.
   // Also handles the case where the window spawns already focused.
