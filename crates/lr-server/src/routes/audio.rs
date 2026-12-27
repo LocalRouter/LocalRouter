@@ -327,6 +327,25 @@ pub async fn audio_transcriptions(
             .map_err(|e| llm_guard.capture_err(e))?;
     }
 
+    super::pipeline::approve_native_request(
+        &state,
+        &auth,
+        client_auth.as_ref(),
+        &session_id,
+        &model,
+        serde_json::json!({
+            "model": &model,
+            "file": {"file_name": &file_name, "bytes": file_data.len()},
+            "language": &language,
+            "prompt": &prompt,
+            "response_format": &response_format,
+            "temperature": temperature,
+        }),
+        "/v1/audio/transcriptions",
+        &mut llm_guard,
+    )
+    .await?;
+
     let request_id = format!("audio-{}", Uuid::new_v4());
     let created_at = Utc::now();
     let started_at = Instant::now();
@@ -757,6 +776,24 @@ pub async fn audio_translations(
             .map_err(|e| llm_guard.capture_err(e))?;
     }
 
+    super::pipeline::approve_native_request(
+        &state,
+        &auth,
+        client_auth.as_ref(),
+        &session_id,
+        &model,
+        serde_json::json!({
+            "model": &model,
+            "file": {"file_name": &file_name, "bytes": file_data.len()},
+            "prompt": &prompt,
+            "response_format": &response_format,
+            "temperature": temperature,
+        }),
+        "/v1/audio/translations",
+        &mut llm_guard,
+    )
+    .await?;
+
     let request_id = format!("audio-{}", Uuid::new_v4());
     let created_at = Utc::now();
     let started_at = Instant::now();
@@ -980,6 +1017,18 @@ pub async fn audio_speech(
     // Strategy-level model access checks
     access::strategy_model_access(&state, &auth.api_key_id, &request.model)
         .map_err(|e| llm_guard.capture_err(e))?;
+
+    super::pipeline::approve_native_request(
+        &state,
+        &auth,
+        client_auth.as_ref(),
+        &session_id,
+        &request.model,
+        serde_json::to_value(&request).unwrap_or_default(),
+        "/v1/audio/speech",
+        &mut llm_guard,
+    )
+    .await?;
 
     let request_id = format!("tts-{}", Uuid::new_v4());
     let created_at = Utc::now();

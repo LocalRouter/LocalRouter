@@ -104,6 +104,18 @@ pub async fn embeddings(
         return Err(llm_guard.capture_err(e));
     }
 
+    super::pipeline::approve_native_request(
+        &state,
+        &auth,
+        client_auth.as_ref(),
+        &session_id,
+        &request.model,
+        request_json,
+        "/v1/embeddings",
+        &mut llm_guard,
+    )
+    .await?;
+
     // Log request summary
     {
         let client_id_short = &auth.api_key_id[..8.min(auth.api_key_id.len())];

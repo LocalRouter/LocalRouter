@@ -595,6 +595,220 @@ async fn counting_tokens_asks_for_the_model_of_every_client() {
     }
 }
 
+const EMBEDDINGS: &str = "/v1/embeddings";
+const IMAGES: &str = "/v1/images/generations";
+const IMAGE_EDITS: &str = "/v1/images/edits";
+const TRANSCRIPTIONS: &str = "/v1/audio/transcriptions";
+const TRANSLATIONS: &str = "/v1/audio/translations";
+const SPEECH: &str = "/v1/audio/speech";
+const NATIVE: [&str; 6] = [
+    EMBEDDINGS,
+    IMAGES,
+    IMAGE_EDITS,
+    TRANSCRIPTIONS,
+    TRANSLATIONS,
+    SPEECH,
+];
+
+/// Call an endpoint that takes no chat turn, with the text "Hi" and, for
+/// uploads, a file holding "FILEBYTES".
+async fn send_native(
+    state: AppState,
+    client_id: String,
+    path: &str,
+    model: &str,
+) -> (StatusCode, String) {
+    use crate::routes::{audio, embeddings, gateway_json::TypedJson, images};
+    use axum::extract::{FromRequest, Multipart};
+
+    let auth = Extension(AuthContext {
+        api_key_id: client_id.clone(),
+        credential_scope: None,
+        model_selection: None,
+    });
+    let client = Some(Extension(ClientAuthContext { client_id }));
+    let state = State(state);
+    let form = |file: &str| {
+        let body = format!(
+            "--x\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n\
+             --x\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nHi\r\n\
+             --x\r\nContent-Disposition: form-data; name=\"{file}\"; filename=\"a.png\"\r\n\
+             Content-Type: image/png\r\n\r\nFILEBYTES\r\n--x--\r\n"
+        );
+        let request = axum::http::Request::post("/")
+            .header("content-type", "multipart/form-data; boundary=x")
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        async move { Multipart::from_request(request, &()).await.unwrap() }
+    };
+    let result = match path {
+        EMBEDDINGS => {
+            let body = json!({"model": model, "input": "Hi"});
+            let body = TypedJson(serde_json::from_value(body).unwrap());
+            embeddings::embeddings(state, auth, client, body).await
+        }
+        IMAGES => {
+            let body = json!({"model": model, "prompt": "Hi"});
+            let body = TypedJson(serde_json::from_value(body).unwrap());
+            images::image_generations(state, auth, client, body).await
+        }
+        IMAGE_EDITS => images::image_edits(state, auth, client, form("image").await).await,
+        TRANSCRIPTIONS => {
+            audio::audio_transcriptions(state, auth, client, form("file").await).await
+        }
+        TRANSLATIONS => audio::audio_translations(state, auth, client, form("file").await).await,
+        SPEECH => {
+            let body = json!({"model": model, "input": "Hi", "voice": "alloy"});
+            let body = TypedJson(serde_json::from_value(body).unwrap());
+            audio::audio_speech(state, auth, client, body).await
+        }
+        other => panic!("{other}"),
+    };
+    read(result.unwrap_or_else(IntoResponse::into_response)).await
+}
+
+impl Harness {
+    /// Send the request in the background; how it ends, with a time limit.
+    fn spawn_native(
+        &self,
+        path: &'static str,
+        model: &'static str,
+    ) -> tokio::task::JoinHandle<(StatusCode, String)> {
+        let (state, client_id) = (self.state.clone(), self.client_id.clone());
+        tokio::spawn(async move {
+            let answer = send_native(state, client_id, path, model);
+            tokio::time::timeout(Duration::from_secs(10), answer)
+                .await
+                .unwrap_or_else(|_| panic!("{path} answers"))
+        })
+    }
+
+    fn native_calls(&self) -> Vec<(String, String)> {
+        self.provider.native_calls.lock().clone()
+    }
+}
+
+/// Images, embeddings and audio wait for the same approval as a chat: for a
+/// model set to Ask, and for a client whose every request is to be asked.
+#[tokio::test]
+async fn a_model_set_to_ask_raises_a_popup_for_images_embeddings_and_audio() {
+    for path in NATIVE {
+        for client_wide in [false, true] {
+            for allow in [false, true] {
+                let case = format!("{path} client_wide={client_wide} allow={allow}");
+                let h = harness(false, vec![], |strategy| {
+                    if client_wide {
+                        strategy.auto_config = Some(ask_auto_config());
+                    } else {
+                        strategy.model_permissions.global = PermissionState::Ask;
+                    }
+                })
+                .await;
+                let request = h.spawn_native(path, MODEL);
+                let pending = h.popup().await;
+                assert!(pending.is_model_request, "{case}");
+                assert!(h.native_calls().is_empty(), "{case}");
+                let shown = pending.full_arguments.clone().unwrap();
+                assert!(shown.contains("\"Hi\""), "{case}: {shown}");
+                assert!(!shown.contains("FILEBYTES"), "{case}: {shown}");
+                h.decide(
+                    &pending,
+                    if allow {
+                        FirewallApprovalAction::AllowOnce
+                    } else {
+                        FirewallApprovalAction::Deny
+                    },
+                );
+                let (status, body) = request.await.unwrap();
+                if allow {
+                    assert_eq!(status, StatusCode::OK, "{case}: {body}");
+                    assert_eq!(h.native_calls().len(), 1, "{case}");
+                } else {
+                    assert_eq!(status, StatusCode::FORBIDDEN, "{case}: {body}");
+                    assert!(h.native_calls().is_empty(), "{case}");
+                    assert_eq!(h.recorded().await.0, lr_monitor::EventStatus::Error);
+                }
+            }
+        }
+    }
+}
+
+fn ask_auto_config() -> lr_config::AutoModelConfig {
+    lr_config::AutoModelConfig {
+        permission: PermissionState::Ask,
+        prioritized_models: vec![("mock".into(), "test-model".into())],
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn an_allowed_model_raises_no_popup_for_images_embeddings_and_audio() {
+    for path in NATIVE {
+        let h = harness(false, vec![], |_| {}).await;
+        let (status, body) = h.spawn_native(path, MODEL).await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        assert_eq!(h.native_calls().len(), 1, "{path}");
+    }
+}
+
+/// Auto-routed embeddings and audio wait for the auto-router popup.
+#[tokio::test]
+async fn auto_routing_set_to_ask_raises_a_popup_for_embeddings_and_audio() {
+    for path in [EMBEDDINGS, TRANSCRIPTIONS, SPEECH] {
+        let h = harness(false, vec![], |strategy| {
+            strategy.auto_config = Some(ask_auto_config());
+        })
+        .await;
+        let request = h.spawn_native(path, "localrouter/auto");
+        let pending = h.popup().await;
+        assert!(pending.is_auto_router_request, "{path}");
+        h.decide(&pending, FirewallApprovalAction::Deny);
+        let (status, body) = request.await.unwrap();
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
+        assert!(h.native_calls().is_empty(), "{path}");
+    }
+}
+
+/// These routes send a request as it came or not at all.
+#[tokio::test]
+async fn a_request_edited_in_the_popup_is_not_sent_unedited() {
+    for path in NATIVE {
+        for changed in [false, true] {
+            let case = format!("{path} changed={changed}");
+            let h = harness(false, vec![], |strategy| {
+                strategy.model_permissions.global = PermissionState::Ask;
+            })
+            .await;
+            let request = h.spawn_native(path, MODEL);
+            let pending = h.popup().await;
+            // The editor sends all fields it offers, those of a chat included.
+            let shown = pending.full_arguments.as_deref().unwrap();
+            let mut edits: Value = serde_json::from_str(shown).unwrap();
+            edits["max_tokens"] = Value::Null;
+            edits["messages"] = json!([]);
+            if changed {
+                edits["model"] = json!("mock/another-model");
+            }
+            h.state
+                .mcp_gateway
+                .firewall_manager
+                .submit_response(
+                    &pending.request_id,
+                    FirewallApprovalAction::AllowOnce,
+                    Some(edits),
+                )
+                .unwrap();
+            let (status, body) = request.await.unwrap();
+            if changed {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{case}: {body}");
+                assert!(h.native_calls().is_empty(), "{case}");
+            } else {
+                assert_eq!(status, StatusCode::OK, "{case}: {body}");
+            }
+        }
+    }
+}
+
 // ── Prompt compression ─────────────────────────────────────────────────────
 
 /// A client's own setting wins over the default, in both directions.

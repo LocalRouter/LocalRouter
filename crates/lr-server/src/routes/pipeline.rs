@@ -497,6 +497,97 @@ pub(crate) async fn request_auto_router_popup(
     }
 }
 
+/// The approvals of a request that is no chat turn (images, embeddings,
+/// audio): the auto-router popup for `localrouter/auto`, else the model's own.
+///
+/// `request` is what the popup shows: metadata and text, no file contents.
+/// These routes cannot apply edits made there, so an edited request is
+/// refused instead of being sent as it was.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn approve_native_request(
+    state: &AppState,
+    auth: &AuthContext,
+    client_auth: Option<&Extension<ClientAuthContext>>,
+    session_id: &str,
+    model: &str,
+    request: serde_json::Value,
+    endpoint: &str,
+    llm_guard: &mut super::monitor_helpers::LlmCallGuard,
+) -> ApiResult<()> {
+    if lr_types::is_duplicate_hop() {
+        return Ok(());
+    }
+    let (client, strategy) =
+        get_client_with_strategy(state, &auth.api_key_id).map_err(|e| llm_guard.capture_err(e))?;
+    let edits = if model == "localrouter/auto" {
+        let Some(auto_config) = strategy.auto_config.as_ref().filter(|auto| {
+            auto.permission.is_enabled()
+                && (auto.permission.requires_approval()
+                    || state.mcp_gateway.firewall_manager.should_intercept(
+                        &client.id,
+                        lr_mcp::gateway::firewall::InterceptCategory::Llm,
+                    ))
+        }) else {
+            return Ok(());
+        };
+        request_auto_router_popup(
+            state,
+            auth,
+            client_auth,
+            session_id,
+            &client,
+            auto_config,
+            request.clone(),
+            false,
+            endpoint,
+            llm_guard,
+        )
+        .await?
+    } else {
+        check_model_firewall_for(
+            state,
+            client_auth.map(|e| &e.0),
+            model,
+            || request.clone(),
+            false,
+            strategy
+                .auto_config
+                .as_ref()
+                .map(|ac| ac.permission.clone()),
+            session_id,
+        )
+        .await
+        .map_err(|e| llm_guard.capture_err(e))?
+    };
+    if edits.is_some_and(|edits| changes_request(&request, &edits)) {
+        return Err(llm_guard.capture_err(ApiErrorResponse::bad_request(format!(
+            "The request was edited in the approval popup, which {endpoint} does not support: \
+             send it again with the changes"
+        ))));
+    }
+    Ok(())
+}
+
+/// Whether the popup's `edits` ask for anything other than `request`. The
+/// editor also sends the chat fields it offers, empty when the request has
+/// none, and writes `1.0` as `1`.
+fn changes_request(request: &serde_json::Value, edits: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    let Some(edits) = edits.as_object() else {
+        return !edits.is_null();
+    };
+    edits
+        .iter()
+        .any(|(field, edited)| match (request.get(field), edited) {
+            (None | Some(Value::Null), Value::Null) => false,
+            (None, Value::Array(items)) => !items.is_empty(),
+            (Some(Value::Number(before)), Value::Number(after)) => {
+                before.as_f64() != after.as_f64()
+            }
+            (before, after) => before != Some(after),
+        })
+}
+
 /// Check model firewall permission for LLM access
 ///
 /// This enforces the model_permissions firewall for clients. When a model
@@ -711,8 +802,7 @@ pub(crate) async fn check_model_firewall_for(
         // ("Allow Permanent") or a still-valid time-based approval
         // ("Allow 1 Minute"/"Allow 1 Hour"). Without this carve-out those
         // popup buttons would be no-ops and every request would re-ask.
-        let has_explicit_model_allow = strategy_model_permissions
-            .model_entry(&provider, &model_id)
+        let has_explicit_model_allow = strategy_model_permissions.model_entry(&provider, &model_id)
             == Some(lr_config::PermissionState::Allow);
         if r == FirewallCheckResult::Allow && !has_explicit_model_allow && !has_time_based_approval
         {
@@ -3609,6 +3699,31 @@ mod tests {
     }
 
     // === prompt compression ===
+
+    #[test]
+    fn empty_chat_fields_of_the_popup_editor_are_no_change() {
+        use serde_json::json;
+        let request = json!({"model": "a/b", "input": "Hi", "speed": 1.0, "size": null});
+        for same in [
+            json!(null),
+            json!({}),
+            request.clone(),
+            json!({"model": "a/b", "speed": 1, "size": null}),
+            json!({"model": "a/b", "messages": [], "max_tokens": null}),
+        ] {
+            assert!(!changes_request(&request, &same), "{same}");
+        }
+        for changed in [
+            json!({"model": "a/c"}),
+            json!({"input": null}),
+            json!({"speed": 1.5}),
+            json!({"size": "1024x1024"}),
+            json!({"max_tokens": 5}),
+            json!("text"),
+        ] {
+            assert!(changes_request(&request, &changed), "{changed}");
+        }
+    }
 
     /// Only plain text that got shorter is replaced; everything else of the
     /// conversation reaches the provider as the client sent it.

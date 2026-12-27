@@ -83,8 +83,6 @@ pub async fn image_generations(
         return Err(llm_guard.capture_err(e));
     }
 
-    let started_at = Instant::now();
-
     // Normalize auto model name for rejection
     if request.model != "localrouter/auto" {
         if let Ok((_, ref strategy)) = get_client_with_strategy(&state, &auth.api_key_id) {
@@ -169,6 +167,19 @@ pub async fn image_generations(
         user: request.user.clone(),
     };
 
+    super::pipeline::approve_native_request(
+        &state,
+        &auth,
+        client_auth.as_ref(),
+        &session_id,
+        &format!("{provider_name}/{}", provider_request.model),
+        request_json,
+        "/v1/images/generations",
+        &mut llm_guard,
+    )
+    .await?;
+
+    let started_at = Instant::now();
     // Client and strategy rate limits, reserved until the request is done.
     let admission = admit(&state, &auth)
         .await
@@ -603,6 +614,18 @@ pub async fn image_edits(
             .with_param("model"),
         ));
     }
+
+    super::pipeline::approve_native_request(
+        &state,
+        &auth,
+        client_auth.as_ref(),
+        &session_id,
+        &model,
+        request_json(Some(&prompt)),
+        ENDPOINT,
+        &mut llm_guard,
+    )
+    .await?;
 
     let admission = admit(&state, &auth)
         .await

@@ -64,6 +64,8 @@ struct ScriptedProvider {
     refuses: Mutex<Option<fn() -> AppError>>,
     responses: Mutex<VecDeque<CompletionResponse>>,
     requests: Mutex<Vec<CompletionRequest>>,
+    /// The model and text of each image, embedding and audio call.
+    native_calls: Mutex<Vec<(String, String)>>,
     /// Streams end with a usage-only chunk carrying the response's usage
     /// (as OpenAI does with `include_usage`), under the same chunk id as
     /// every other chunk of every stream.
@@ -249,6 +251,88 @@ impl ModelProvider for ScriptedProvider {
             chunks.push(usage);
         }
         Ok(Box::pin(futures::stream::iter(chunks.into_iter().map(Ok))))
+    }
+
+    async fn embed(
+        &self,
+        request: lr_providers::EmbeddingRequest,
+    ) -> AppResult<lr_providers::EmbeddingResponse> {
+        let text = serde_json::to_string(&request.input).unwrap();
+        self.native_calls.lock().push((request.model.clone(), text));
+        Ok(lr_providers::EmbeddingResponse {
+            object: "list".into(),
+            data: vec![],
+            model: request.model,
+            usage: lr_providers::EmbeddingUsage {
+                prompt_tokens: 1,
+                total_tokens: 1,
+            },
+        })
+    }
+
+    async fn generate_image(
+        &self,
+        request: lr_providers::ImageGenerationRequest,
+    ) -> AppResult<lr_providers::ImageGenerationResponse> {
+        self.native_calls
+            .lock()
+            .push((request.model, request.prompt));
+        Ok(lr_providers::ImageGenerationResponse {
+            created: 0,
+            data: vec![],
+        })
+    }
+
+    fn supports_image_edits(&self) -> bool {
+        true
+    }
+
+    async fn edit_image(
+        &self,
+        request: lr_providers::ImageEditRequest,
+    ) -> AppResult<lr_providers::ImageGenerationResponse> {
+        self.native_calls
+            .lock()
+            .push((request.model, request.prompt));
+        Ok(lr_providers::ImageGenerationResponse {
+            created: 0,
+            data: vec![],
+        })
+    }
+
+    fn supports_transcription(&self) -> bool {
+        true
+    }
+
+    async fn transcribe(
+        &self,
+        request: lr_providers::AudioTranscriptionRequest,
+    ) -> AppResult<lr_providers::AudioTranscriptionResponse> {
+        let prompt = request.prompt.unwrap_or_default();
+        self.native_calls.lock().push((request.model, prompt));
+        Ok(serde_json::from_value(json!({"text": "Hello"})).unwrap())
+    }
+
+    async fn translate_audio(
+        &self,
+        request: lr_providers::AudioTranslationRequest,
+    ) -> AppResult<lr_providers::AudioTranslationResponse> {
+        let prompt = request.prompt.unwrap_or_default();
+        self.native_calls.lock().push((request.model, prompt));
+        Ok(serde_json::from_value(json!({"text": "Hello"})).unwrap())
+    }
+
+    async fn speech(
+        &self,
+        request: lr_providers::SpeechRequest,
+    ) -> AppResult<lr_providers::SpeechResponse> {
+        self.native_calls
+            .lock()
+            .push((request.model, request.input));
+        Ok(lr_providers::SpeechResponse {
+            audio_data: vec![1],
+            content_type: "audio/mpeg".into(),
+        })
     }
 }
 
@@ -484,6 +568,7 @@ async fn harness(
         refuses: Default::default(),
         responses: Mutex::new(script.into()),
         requests: Mutex::new(Vec::new()),
+        native_calls: Default::default(),
         stream_usage: Default::default(),
         usage_in_extensions: Default::default(),
     });
