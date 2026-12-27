@@ -1291,6 +1291,46 @@ impl AppState {
         }
     }
 
+    /// Keep a prompt compression service while the default or any client has
+    /// compression on, for the configured model. The model itself loads with
+    /// the first text to compress. Call at startup and after any
+    /// configuration write; idempotent.
+    pub async fn sync_compression_service(&self) {
+        let replaced = {
+            let mut service = self.compression_service.write();
+            // Read under the lock, so that the last writer has the last
+            // configuration.
+            let config = self.config_manager.get();
+            let settings = &config.prompt_compression;
+            let wanted = settings.enabled
+                || config
+                    .clients
+                    .iter()
+                    .any(|client| client.prompt_compression.enabled == Some(true));
+            let current = service
+                .as_ref()
+                .is_some_and(|service| service.config().model_size == settings.model_size);
+            if wanted && current {
+                return;
+            }
+            let next = if wanted {
+                match lr_compression::CompressionService::new(settings.clone()) {
+                    Ok(service) => Some(Arc::new(service)),
+                    Err(e) => {
+                        tracing::warn!("Prompt compression is unavailable: {}", e);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            std::mem::replace(&mut *service, next)
+        };
+        if let Some(replaced) = replaced {
+            replaced.unload().await;
+        }
+    }
+
     /// Get the internal test secret for UI testing
     /// Only accessible via Tauri IPC, not exposed over HTTP
     pub fn get_internal_test_secret(&self) -> String {

@@ -53,6 +53,14 @@ fn a_core_restarts_in_the_same_process_and_keeps_its_directory_exclusive() {
     assert_eq!(presentation["template"], true);
     drop(watch);
 
+    let mut compression = call(&core, "get_compression_config", json!({}));
+    compression["enabled"] = json!(true);
+    call(
+        &core,
+        "update_compression_config",
+        json!({ "configJson": compression.to_string() }),
+    );
+
     // The directory belongs to this core.
     let started = Instant::now();
     assert!(matches!(
@@ -70,6 +78,11 @@ fn a_core_restarts_in_the_same_process_and_keeps_its_directory_exclusive() {
     assert!(health(gateway));
     let clients = call(&core, "list_clients", json!({}));
     assert_eq!(clients[0]["name"], "Lifecycle");
+    let state = core.handle().state::<Arc<lr_server::state::AppState>>();
+    assert!(
+        state.compression_service.read().is_some(),
+        "prompt compression is on again"
+    );
     assert!(lr_usage::global().is_some_and(|tracker| Arc::ptr_eq(
         &tracker,
         &core.handle().state::<Arc<lr_usage::UsageTracker>>()

@@ -909,6 +909,10 @@ pub(crate) async fn bring_up(app: &AppHandle) -> anyhow::Result<()> {
             *app_state.safety_engine.write() = Some(Arc::new(engine));
         }
 
+        // Prompt compression, if the default or a client has it on. The
+        // model loads with the first text to compress.
+        app_state.sync_compression_service().await;
+
         // The secret scanner is built in AppState::new, before the
         // server accepts requests.
 
@@ -954,18 +958,19 @@ pub(crate) async fn bring_up(app: &AppHandle) -> anyhow::Result<()> {
             });
         }
 
-        // Push Relay settings take effect as soon as they are written.
+        // Push Relay and prompt compression settings take effect as soon as
+        // they are written.
         // Every settings write goes through `ConfigManager::update`
         // (which emits config-changed after syncing the client
         // manager the relay reads clients from); client edits also
-        // emit clients-changed. Both reach the relay through
-        // `sync_push_relay_settings`, which is idempotent.
+        // emit clients-changed. Both sync functions are idempotent.
         for event in ["config-changed", "clients-changed"] {
             let app_state = app_state.clone();
             app.listen(event, move |_event| {
                 let app_state = app_state.clone();
                 tokio::spawn(async move {
                     app_state.sync_push_relay_settings();
+                    app_state.sync_compression_service().await;
                 });
             });
         }

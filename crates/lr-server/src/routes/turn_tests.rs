@@ -625,6 +625,37 @@ async fn the_clients_compression_setting_overrides_the_default() {
     }
 }
 
+/// The service exists exactly while the default or a client wants it, for
+/// the configured model.
+#[tokio::test]
+async fn the_compression_service_follows_the_settings() {
+    let h = harness(false, vec![], |_| {}).await;
+    let configure = |default: bool, client: Option<bool>, size: &'static str| {
+        h.state
+            .config_manager
+            .update(|config| {
+                config.prompt_compression.enabled = default;
+                config.prompt_compression.model_size = size.into();
+                config.clients[0].prompt_compression.enabled = client;
+            })
+            .unwrap();
+        h.state.sync_compression_service()
+    };
+    let service = || h.state.compression_service.read().clone();
+
+    configure(false, None, "bert").await;
+    assert!(service().is_none());
+    configure(false, Some(true), "bert").await;
+    let for_client = service().expect("a client has it on");
+    configure(true, Some(false), "bert").await;
+    let by_default = service().expect("it is on by default");
+    assert!(Arc::ptr_eq(&for_client, &by_default), "kept, model loaded");
+    configure(true, None, "xlm-roberta").await;
+    assert_eq!(service().unwrap().config().model_size, "xlm-roberta");
+    configure(false, None, "xlm-roberta").await;
+    assert!(service().is_none());
+}
+
 // ── Moderations ────────────────────────────────────────────────────────────
 
 impl Harness {
