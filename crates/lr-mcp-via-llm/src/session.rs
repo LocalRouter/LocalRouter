@@ -400,6 +400,11 @@ impl McpViaLlmSession {
         }
     }
 
+    /// Id and request hashes for an execution that stops in this session.
+    pub fn pending_origin(&self) -> (String, Vec<u64>) {
+        (self.id.clone(), self.client_message_hashes.clone())
+    }
+
     pub fn touch(&mut self) {
         self.last_activity = Instant::now();
     }

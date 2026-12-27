@@ -710,6 +710,11 @@ mod manager_tests {
         session.write().last_activity =
             std::time::Instant::now() - std::time::Duration::from_secs(10);
 
+        // A turn still runs on it: its tool takes longer than the TTL.
+        mgr.cleanup_expired_sessions();
+        assert_eq!(mgr.sessions_by_client.get("c1").unwrap().len(), 1);
+
+        drop(session);
         mgr.cleanup_expired_sessions();
 
         // Should be cleaned up
@@ -721,8 +726,8 @@ mod manager_tests {
     /// not only as long as a tool loop may run.
     #[test]
     fn an_unanswered_call_waits_until_the_session_would_expire() {
-        let mgr = McpViaLlmManager::new(cfg());
         for (waited, kept) in [(400, 1), (3700, 0)] {
+            let mgr = McpViaLlmManager::new(cfg());
             let mut pending = make_pending(&["tc-1"]);
             pending.waiting_since =
                 std::time::Instant::now() - std::time::Duration::from_secs(waited);
@@ -784,8 +789,9 @@ mod manager_tests {
         let mut first = pending_of("s1", "tc-1", "a");
         first.mcp_handles.push(call);
         mgr.pending_executions.insert("c1", first);
-        mgr.pending_executions
-            .insert("c1", pending_of("s1", "tc-2", "a"));
+        let mut second = pending_of("s1", "tc-2", "a");
+        second.client_message_hashes.push(1);
+        mgr.pending_executions.insert("c1", second);
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while !running.is_finished() {
                 tokio::task::yield_now().await;
@@ -809,6 +815,158 @@ mod manager_tests {
             .take_pending_if_matching("c1", &request, &TurnOptions::default())
             .unwrap();
         assert_eq!(pending.session_id, "s1");
+    }
+
+    /// Agents started with one prompt share a session; each has calls of its own.
+    #[test]
+    fn two_calls_of_the_same_request_both_wait() {
+        let mgr = McpViaLlmManager::new(cfg());
+        for call in ["tc-1", "tc-2"] {
+            mgr.pending_executions
+                .insert("c1", pending_of("s1", call, "a"));
+        }
+        for call in ["tc-1", "tc-2"] {
+            assert!(mgr
+                .take_pending_if_matching("c1", &make_request(&[call]), &TurnOptions::default())
+                .is_some());
+        }
+    }
+
+    fn assistant_calls(calls: &[(&str, &str, &str)]) -> ChatMessage {
+        let mut message = user_message("");
+        message.role = "assistant".into();
+        message.tool_calls = Some(
+            calls
+                .iter()
+                .map(|(id, name, arguments)| lr_providers::ToolCall {
+                    id: id.to_string(),
+                    tool_type: "function".into(),
+                    function: lr_providers::FunctionCall {
+                        name: name.to_string(),
+                        arguments: arguments.to_string(),
+                    },
+                })
+                .collect(),
+        );
+        message
+    }
+
+    fn result_of(id: &str, text: &str) -> ChatMessage {
+        let mut message = user_message(text);
+        message.role = "tool".into();
+        message.tool_call_id = Some(id.into());
+        message
+    }
+
+    fn reply(text: &str) -> ChatMessage {
+        let mut message = user_message(text);
+        message.role = "assistant".into();
+        message
+    }
+
+    /// A provider that numbers its calls anew in every answer gives calls of
+    /// different conversations the same id.
+    #[test]
+    fn a_reused_call_id_does_not_resume_another_conversation() {
+        let oslo = |arguments| assistant_calls(&[("call_0", "weather", arguments)]);
+        let result = || result_of("call_0", "sunny");
+        for (case, messages, resumes) in [
+            (
+                "its answer",
+                vec![user_message("news"), oslo(r#"{"city":"Oslo"}"#), result()],
+                true,
+            ),
+            (
+                "its answer, with the arguments written anew",
+                vec![
+                    user_message("news"),
+                    oslo(r#"{"city": "Oslo", "days": 1}"#),
+                    result(),
+                ],
+                true,
+            ),
+            (
+                "its answer, with the conversation before it changed",
+                vec![
+                    user_message("other"),
+                    oslo(r#"{ "city": "Oslo" }"#),
+                    result(),
+                ],
+                true,
+            ),
+            (
+                "its answer, with the beginning of the reply",
+                vec![oslo(r#"{"city":"Oslo"}"#), result(), reply("It is")],
+                true,
+            ),
+            (
+                "an answer given in an earlier turn",
+                vec![
+                    user_message("weather"),
+                    oslo(r#"{"city":"Oslo"}"#),
+                    result(),
+                    reply("Sunny"),
+                    user_message("thanks"),
+                ],
+                false,
+            ),
+            (
+                "the answer to another tool",
+                vec![
+                    user_message("weather"),
+                    assistant_calls(&[("call_0", "search", r#"{"city":"Oslo"}"#)]),
+                    result(),
+                ],
+                false,
+            ),
+            (
+                "the answer to another call of the tool",
+                vec![
+                    user_message("weather"),
+                    oslo(r#"{"city":"Rome"}"#),
+                    result(),
+                ],
+                false,
+            ),
+        ] {
+            let mgr = McpViaLlmManager::new(cfg());
+            let mut pending = pending_of("s1", "call_0", "news");
+            pending.full_assistant_message = assistant_calls(&[
+                ("call_1", "fs__read", "{}"),
+                ("call_0", "weather", r#"{"city":"Oslo"}"#),
+            ]);
+            mgr.pending_executions.insert("c1", pending);
+            let mut request = make_request(&[]);
+            request.messages = messages;
+            let taken = mgr.take_pending_if_matching("c1", &request, &TurnOptions::default());
+            assert_eq!(taken.is_some(), resumes, "{case}");
+        }
+    }
+
+    /// Responses clients send each call as an item of its own, and may put its
+    /// result right after it.
+    #[test]
+    fn results_between_the_calls_all_count() {
+        use crate::pending::{client_tool_results, messages_beside_results};
+        let ids = ["c0".to_string(), "c1".to_string()];
+        let call = |id| assistant_calls(&[(id, "weather", "{}")]);
+        let texts = |messages: Vec<ChatMessage>| -> Vec<String> {
+            messages.iter().map(|m| m.content.as_text()).collect()
+        };
+        for order in [[0, 1, 2, 3], [0, 2, 1, 3]] {
+            let answer = [
+                call("c0"),
+                call("c1"),
+                result_of("c0", "one"),
+                result_of("c1", "two"),
+            ];
+            // An earlier turn had a call with the same id.
+            let mut messages = vec![call("c0"), result_of("c0", "old"), user_message("Again")];
+            messages.extend(order.map(|i| answer[i].clone()));
+            messages.push(user_message("Hurry"));
+            assert_eq!(texts(client_tool_results(&messages, &ids)), ["one", "two"]);
+            assert_eq!(texts(messages_beside_results(&messages, &ids)), ["Hurry"]);
+        }
     }
 
     #[test]

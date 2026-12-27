@@ -342,6 +342,13 @@ async fn streaming_loop(
     // message (every iteration's text, joined).
     let mut reply = JoinedReply::new(!options.separate_assistant_messages);
     let request_anchor = session.read().client_message_hashes.last().copied();
+    if orchestrator::ends_with_gateway_results(&request.messages, &mcp_tool_names) {
+        orchestrator::release_satisfied_tool_choice(
+            &mut request,
+            &mcp_tool_names,
+            client_tool_names,
+        );
+    }
     loop {
         // Check max iterations
         let max_iter = max_iterations.max(1);
@@ -812,6 +819,7 @@ async fn streaming_loop(
                         &mcp_tools_called,
                         &usage_entries,
                     );
+                    let (session_id, client_message_hashes) = session.read().pending_origin();
                     let mut pending = PendingMixedExecution {
                         full_assistant_message,
                         mcp_handles,
@@ -819,8 +827,8 @@ async fn streaming_loop(
                         messages_before_mixed: request.messages.clone(),
                         waiting_since: Instant::now(),
                         prior: turn.clone(),
-                        session_id: session.read().id.clone(),
-                        client_message_hashes: session.read().client_message_hashes.clone(),
+                        session_id,
+                        client_message_hashes,
                     };
 
                     if let Some(persist) = &options.persist_pending {
@@ -1713,15 +1721,12 @@ pub(crate) async fn execute_resource_read_background(
         };
 
     // Try exact read first
-    let response = match tokio::time::timeout(
-        orchestrator::read_timeout(permissions)?,
+    let response = orchestrator::until_deadline(
+        permissions,
         read_resource(name.to_string(), allowed_servers.clone(), roots.clone()),
     )
-    .await
-    {
-        Ok(result) => result.map_err(|e| format!("resources/read '{}' failed: {}", name, e))?,
-        Err(_) => return Err(format!("resources/read '{}' timed out", name)),
-    };
+    .await?
+    .map_err(|e| format!("resources/read '{}' failed: {}", name, e))?;
 
     let Some(failure) = response.error else {
         let result = response.result.unwrap_or(json!({}));
@@ -1749,8 +1754,8 @@ pub(crate) async fn execute_resource_read_background(
         params: Some(json!({})),
     };
 
-    let list_response = match tokio::time::timeout(
-        orchestrator::read_timeout(permissions)?,
+    let list_response = orchestrator::until_deadline(
+        permissions,
         gateway.handle_request_with_skills(
             client_id,
             Some(&permissions.session_key),
@@ -1773,11 +1778,8 @@ pub(crate) async fn execute_resource_read_background(
             None,
         ),
     )
-    .await
-    {
-        Ok(result) => result.map_err(|e| format!("resources/list failed: {}", e))?,
-        Err(_) => return Err(format!("Resource '{}' not found.", name)),
-    };
+    .await?
+    .map_err(|e| format!("resources/list failed: {}", e))?;
 
     let resource_names: Vec<String> = list_response
         .result
@@ -1807,17 +1809,12 @@ pub(crate) async fn execute_resource_read_background(
                     name, failure.message
                 ));
             }
-            let retry_response = match tokio::time::timeout(
-                orchestrator::read_timeout(permissions)?,
+            let retry_response = orchestrator::until_deadline(
+                permissions,
                 read_resource(resolved.clone(), allowed_servers, roots),
             )
-            .await
-            {
-                Ok(result) => {
-                    result.map_err(|e| format!("resources/read '{}' failed: {}", resolved, e))?
-                }
-                Err(_) => return Err(format!("resources/read '{}' timed out", resolved)),
-            };
+            .await?
+            .map_err(|e| format!("resources/read '{}' failed: {}", resolved, e))?;
 
             if let Some(error) = retry_response.error {
                 return Err(format!(
@@ -2016,9 +2013,8 @@ async fn execute_prompt_get_background(
         })),
     };
 
-    let timeout = orchestrator::read_timeout(permissions)?;
-    let response = match tokio::time::timeout(
-        timeout,
+    let response = orchestrator::until_deadline(
+        permissions,
         gateway.handle_request_with_skills(
             client_id,
             Some(&permissions.session_key),
@@ -2041,11 +2037,8 @@ async fn execute_prompt_get_background(
             None, // monitor_session_id
         ),
     )
-    .await
-    {
-        Ok(result) => result.map_err(|e| format!("prompts/get '{}' failed: {}", prompt_name, e))?,
-        Err(_) => return Err(format!("prompts/get '{}' timed out", prompt_name)),
-    };
+    .await?
+    .map_err(|e| format!("prompts/get '{}' failed: {}", prompt_name, e))?;
 
     if let Some(error) = response.error {
         return Err(format!(

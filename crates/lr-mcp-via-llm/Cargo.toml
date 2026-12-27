@@ -29,7 +29,7 @@ tokio-stream = { workspace = true }
 unicode-normalization = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "test-util"] }
 async-trait = { workspace = true }
 chrono = { workspace = true }
 lr-monitoring = { workspace = true }

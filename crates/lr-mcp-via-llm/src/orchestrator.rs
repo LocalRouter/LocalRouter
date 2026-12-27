@@ -451,6 +451,9 @@ async fn run_agentic_loop_inner(
     // continuation, but aggregate gateway costs only for this request's calls.
     let mut gateway_costs: Vec<Option<f64>> = Vec::new();
     let request_anchor = session.read().client_message_hashes.last().copied();
+    if ends_with_gateway_results(&request.messages, &mcp_tool_names) {
+        release_satisfied_tool_choice(&mut request, &mcp_tool_names, &client_tool_names);
+    }
 
     let mut iteration: u32 = 0;
     loop {
@@ -715,6 +718,7 @@ async fn run_agentic_loop_inner(
                         &mut mcp_tools_called,
                     );
 
+                    let (session_id, client_message_hashes) = session.read().pending_origin();
                     let pending = PendingMixedExecution {
                         full_assistant_message,
                         mcp_handles,
@@ -728,8 +732,8 @@ async fn run_agentic_loop_inner(
                             &mcp_tools_called,
                             &usage_entries,
                         ),
-                        session_id: session.read().id.clone(),
-                        client_message_hashes: session.read().client_message_hashes.clone(),
+                        session_id,
+                        client_message_hashes,
                     };
 
                     // Build response with only client tool calls: the
@@ -1137,6 +1141,7 @@ pub async fn resume_after_mixed(
     allowed_servers: Vec<String>,
     guardrail_gate: Option<crate::manager::GuardrailGate>,
     context_management_config: &lr_config::ContextManagementConfig,
+    memory_service: Option<Arc<lr_memory::MemoryService>>,
     monitor: TurnMonitor,
     separate_assistant_messages: bool,
 ) -> Result<OrchestratorResult, McpViaLlmError> {
@@ -1321,7 +1326,7 @@ pub async fn resume_after_mixed(
         allowed_servers,
         guardrail_gate,
         prior,
-        None, // memory_service not passed through resume path
+        memory_service,
         None, // no transformed request callback on resume
         monitor,
         separate_assistant_messages,
@@ -1385,6 +1390,24 @@ pub(crate) fn release_satisfied_tool_choice(
     if satisfied {
         request.tool_choice = None;
     }
+}
+
+/// Whether the conversation stands at the results of gateway tools, as it does
+/// when a turn that failed after running them is sent again.
+pub(crate) fn ends_with_gateway_results(
+    messages: &[ChatMessage],
+    mcp_tool_names: &HashSet<String>,
+) -> bool {
+    messages.last().is_some_and(|last| last.role == "tool")
+        && messages
+            .iter()
+            .rfind(|m| m.role == "assistant")
+            .and_then(|m| m.tool_calls.as_ref())
+            .is_some_and(|calls| {
+                calls
+                    .iter()
+                    .any(|call| mcp_tool_names.contains(&call.function.name))
+            })
 }
 
 /// Record the turn's exchange in the client's memory, in the background.
@@ -1503,15 +1526,10 @@ pub(crate) fn spawn_gateway_calls(
         .collect()
 }
 
-/// Limit for reading a resource or a prompt in the background (120 seconds)
-pub(crate) const READ_TIMEOUT_SECS: u64 = 120;
-
 /// Execute an MCP tool call in the background via the gateway.
 ///
 /// Uses `handle_request_with_skills` so virtual servers (skills, coding agents,
 /// marketplace, context-mode) are properly dispatched and firewall popups work.
-/// Only the routing deadline, when there is one, cuts the call short: a tool may
-/// run long, and may wait for the user's approval. The gateway has its own limits.
 pub async fn execute_mcp_tool_background(
     gateway: &McpGateway,
     client_id: &str,
@@ -1533,7 +1551,6 @@ pub async fn execute_mcp_tool_background(
         })),
     };
 
-    let remaining = time_to_deadline(permissions)?;
     let call = gateway.handle_request_with_skills(
         client_id,
         Some(&permissions.session_key),
@@ -1555,13 +1572,9 @@ pub async fn execute_mcp_tool_background(
         request,
         None, // monitor_session_id
     );
-    let response = match remaining {
-        Some(remaining) => tokio::time::timeout(remaining, call)
-            .await
-            .map_err(|_| format!("tools/call '{}' ran into the routing deadline", tool_name))?,
-        None => call.await,
-    }
-    .map_err(|e| format!("tools/call '{}' failed: {}", tool_name, e))?;
+    let response = until_deadline(permissions, call)
+        .await?
+        .map_err(|e| format!("tools/call '{}' failed: {}", tool_name, e))?;
 
     if let Some(error) = response.error {
         return Err(format!(
@@ -2230,12 +2243,19 @@ fn time_to_deadline(
         .ok_or_else(|| "Routing deadline exceeded before tool execution".into())
 }
 
-/// The limit for reading a resource or a prompt.
-pub(crate) fn read_timeout(
+/// Wait for a gateway request of the tool loop. Only the routing deadline, when
+/// there is one, cuts it short: a tool may run long, and a call or a read may
+/// wait for the user's approval. The gateway has its own limits.
+pub(crate) async fn until_deadline<F: std::future::Future>(
     permissions: &GatewayPermissions,
-) -> Result<std::time::Duration, String> {
-    let ordinary = std::time::Duration::from_secs(READ_TIMEOUT_SECS);
-    Ok(time_to_deadline(permissions)?.map_or(ordinary, |remaining| remaining.min(ordinary)))
+    call: F,
+) -> Result<F::Output, String> {
+    match time_to_deadline(permissions)? {
+        Some(remaining) => tokio::time::timeout(remaining, call)
+            .await
+            .map_err(|_| "Routing deadline exceeded during tool execution".into()),
+        None => Ok(call.await),
+    }
 }
 
 #[cfg(test)]
@@ -2278,19 +2298,21 @@ mod turn_budget_tests {
             GatewayPermissions::from_client_and_session(&client, "session".into())
         })
         .await;
-        assert!(read_timeout(&permissions).is_err());
-        assert!(time_to_deadline(&permissions).is_err());
-        let mut ordinary = permissions;
-        ordinary.deadline = None;
-        assert_eq!(
-            read_timeout(&ordinary).unwrap(),
-            std::time::Duration::from_secs(READ_TIMEOUT_SECS)
-        );
-        assert_eq!(
-            time_to_deadline(&ordinary).unwrap(),
-            None,
-            "a tool may run as long as the gateway lets it"
-        );
+        let expired = until_deadline(&permissions, async { panic!("expired turn ran a tool") });
+        assert!(expired.await.is_err());
+
+        tokio::time::pause();
+        let mut limited = permissions;
+        limited.deadline =
+            Some(tokio::time::Instant::now() + std::time::Duration::from_millis(100));
+        assert!(until_deadline(&limited, std::future::pending::<()>())
+            .await
+            .is_err());
+        limited.deadline = None;
+        let hours = std::time::Duration::from_secs(3 * 60 * 60);
+        until_deadline(&limited, tokio::time::sleep(hours))
+            .await
+            .expect("without a deadline it runs as long as the gateway lets it");
     }
 
     fn usage(prompt: u32, cached: Option<u32>, reasoning: Option<u32>) -> lr_providers::TokenUsage {

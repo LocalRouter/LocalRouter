@@ -41,6 +41,12 @@ enum PreparedTurn {
     },
 }
 
+/// Whether a session was idle for `ttl`. One with a running turn is not idle,
+/// however long its tool runs or waits for the user's approval.
+fn is_unused(session: &Arc<RwLock<McpViaLlmSession>>, ttl: Duration) -> bool {
+    Arc::strong_count(session) == 1 && session.read().is_expired(ttl)
+}
+
 /// The turn succeeded: from now on the session holds the history of the
 /// response named by `options.session_key`.
 fn stamp_session_key(session: &Arc<RwLock<McpViaLlmSession>>, options: &TurnOptions) {
@@ -189,7 +195,7 @@ impl McpViaLlmManager {
             .or_default();
 
         // Clean expired sessions
-        sessions.retain(|s| !s.read().is_expired(ttl));
+        sessions.retain(|s| !is_unused(s, ttl));
 
         // If no messages provided (preview) or empty, return first available or create new
         let incoming_messages = match incoming_messages {
@@ -294,7 +300,7 @@ impl McpViaLlmManager {
             .sessions_by_client
             .entry(client_id.to_string())
             .or_default();
-        sessions.retain(|s| !s.read().is_expired(ttl));
+        sessions.retain(|s| !is_unused(s, ttl));
 
         let parent = resume_key.and_then(|key| {
             sessions
@@ -568,6 +574,7 @@ impl McpViaLlmManager {
                     allowed_servers,
                     guardrail_gate,
                     &cm_config,
+                    self.memory_service(),
                     monitor,
                     options.separate_assistant_messages,
                 )
@@ -774,6 +781,7 @@ impl McpViaLlmManager {
         };
         let memory_folder = client.memory_folder_name();
         let Ok(client_dir) = svc.ensure_client_dir(memory_folder) else {
+            session.write().transcript_path = None;
             return;
         };
         let active_dir = client_dir.join("active");
@@ -888,6 +896,7 @@ impl McpViaLlmManager {
                     allowed_servers.clone(),
                     guardrail_gate,
                     &cm_config,
+                    self.memory_service(),
                     monitor,
                     options.separate_assistant_messages,
                 )
@@ -929,7 +938,7 @@ impl McpViaLlmManager {
     pub fn cleanup_expired_sessions(&self) {
         let ttl = Duration::from_secs(self.config.read().session_ttl_seconds);
         self.sessions_by_client.retain(|_, sessions| {
-            sessions.retain(|s| !s.read().is_expired(ttl));
+            sessions.retain(|s| !is_unused(s, ttl));
             !sessions.is_empty()
         });
 

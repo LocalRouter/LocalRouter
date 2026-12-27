@@ -1392,6 +1392,7 @@ mod mixed_tool_tests {
             vec![],
             None,
             &cm_config,
+            None,
             Default::default(),
             false,
         )

@@ -444,6 +444,29 @@ async fn a_satisfied_tool_choice_is_released() {
     }
 }
 
+/// A named gateway tool that ran before the turn failed satisfied the choice:
+/// sent again, the request does not make the model call it a second time.
+#[tokio::test]
+async fn a_retried_turn_is_not_made_to_call_its_tool_again() {
+    for stream in [false, true] {
+        let script = vec![calls(&[("call-1", MCP_TOOL, r#"{"path":"/tmp/a"}"#)])];
+        let h = harness(true, script, |_| {}).await;
+        let mut body = chat(&[user("Read /tmp/a")], stream);
+        body["tool_choice"] = json!({"type": "function", "function": {"name": MCP_TOOL}});
+        // The script ends after the tool call, which fails the turn.
+        let (status, failed) = h.post_chat(body.clone()).await;
+        assert!(
+            !status.is_success() || failed.contains("\"error\""),
+            "stream={stream}: {failed}"
+        );
+        h.script(vec![text("Read")]);
+        assert_eq!(h.chat_text(body).await, "Read", "stream={stream}");
+        let last = h.last_request();
+        assert_eq!(results(&last, &["call-1"]), ["FILE-CONTENTS-42"]);
+        assert!(last.tool_choice.is_none(), "stream={stream}");
+    }
+}
+
 // ── Memory ─────────────────────────────────────────────────────────────────
 
 /// A long conversation moves on to a new transcript when its memory session
@@ -451,7 +474,14 @@ async fn a_satisfied_tool_choice_is_released() {
 /// nothing more is recorded.
 #[tokio::test]
 async fn a_conversation_follows_its_memory_session() {
-    let h = harness(true, vec![text("One"), text("Two"), text("Three")], |_| {}).await;
+    let script = vec![
+        text("One"),
+        text("Two"),
+        mixed("call-w", "call-g"),
+        text("Warm"),
+        text("Three"),
+    ];
+    let h = harness(true, script, |_| {}).await;
     let enable = |on: bool| {
         h.state
             .config_manager
@@ -505,9 +535,20 @@ async fn a_conversation_follows_its_memory_session() {
         transcripts()
     );
 
-    enable(false);
+    // A turn that stopped for the client's tools is recorded with its answer.
     messages.extend([
         json!({"role": "assistant", "content": "Two"}),
+        user("Question about the weather"),
+    ]);
+    h.chat_text(chat(&messages, false)).await;
+    messages.extend(weather_answer("call-w", "sunny"));
+    h.chat_text(chat(&messages, true)).await;
+    wait_for(|| holding("Warm") == 1).await;
+    assert_eq!(holding("Question about the weather"), 1);
+
+    enable(false);
+    messages.extend([
+        json!({"role": "assistant", "content": "Warm"}),
         user("Question 3"),
     ]);
     h.chat_text(chat(&messages, false)).await;
@@ -648,6 +689,58 @@ async fn resources_and_prompts_are_read_beside_the_clients_tools() {
             answers[1].contains("GREETING"),
             "stream={stream}: {answers:?}"
         );
+    }
+}
+
+/// Reading may need the user's approval too, who may take longer than two
+/// minutes, whether the turn waits for it or the client runs its own tool.
+#[tokio::test]
+async fn a_read_waits_for_its_approval() {
+    for beside_client_tool in [false, true] {
+        for (tool, name, content) in [
+            (RESOURCE_READ, "library__manual", "MANUAL-TEXT"),
+            (PROMPT_READ, "library__greet", "GREETING"),
+        ] {
+            let case = format!("{tool} beside client tool={beside_client_tool}");
+            let arguments = json!({"name": name}).to_string();
+            let mut answer = vec![("call-r", tool, arguments.as_str())];
+            if beside_client_tool {
+                answer.push(("call-w", CLIENT_TOOL, r#"{"city":"Oslo"}"#));
+            }
+            let (h, _library) = library_harness(vec![calls(&answer), text("Done")], |_| {}).await;
+            h.state
+                .config_manager
+                .update(|config| {
+                    config.clients[0].mcp_permissions.global = PermissionState::Ask;
+                })
+                .unwrap();
+            h.state
+                .client_manager
+                .sync_clients(h.state.config_manager.get().clients);
+
+            let turn = async {
+                h.chat_text(chat(&[user("Read it")], true)).await;
+                if beside_client_tool {
+                    let [call, result] = weather_answer("call-w", "sunny");
+                    h.chat_text(chat(&[user("Read it"), call, result], true))
+                        .await;
+                }
+            };
+            let approval = async {
+                let firewall = &h.state.mcp_gateway.firewall_manager;
+                wait_for(|| !firewall.list_pending().is_empty()).await;
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(150)).await;
+                tokio::time::resume();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let popup = firewall.list_pending().pop();
+                let popup = popup.unwrap_or_else(|| panic!("{case}: the popup is gone"));
+                h.decide(&popup, FirewallApprovalAction::AllowOnce);
+            };
+            tokio::join!(turn, approval);
+            let read = results(&h.last_request(), &["call-r"]).remove(0);
+            assert!(read.contains(content), "{case}: {read}");
+        }
     }
 }
 
