@@ -320,6 +320,48 @@ fn process_auth_config(
     Ok(Some(backend_auth))
 }
 
+/// The keychain accounts that hold an MCP server's secrets.
+fn secret_accounts(
+    server_id: &str,
+    auth: Option<&McpAuthConfig>,
+) -> std::collections::HashSet<String> {
+    match auth {
+        None | Some(McpAuthConfig::None) => Default::default(),
+        Some(McpAuthConfig::BearerToken { token_ref }) => {
+            let mut accounts = std::collections::HashSet::new();
+            accounts.insert(lr_config::mcp_bearer_token_account(server_id));
+            if token_ref == lr_config::LEGACY_PENDING_BEARER_TOKEN_REF {
+                accounts.insert(server_id.to_string());
+            }
+            accounts
+        }
+        Some(McpAuthConfig::CustomHeaders { header_refs: refs })
+        | Some(McpAuthConfig::EnvVars { env_refs: refs }) => refs.values().cloned().collect(),
+        Some(McpAuthConfig::OAuth {
+            client_secret_ref, ..
+        })
+        | Some(McpAuthConfig::OAuthBrowser {
+            client_secret_ref, ..
+        }) => [client_secret_ref.clone()].into(),
+    }
+}
+
+/// Delete the secrets of `old` that `new` no longer uses. What cannot be
+/// deleted is logged: the settings are saved already.
+fn delete_unused_secrets(
+    keychain: &dyn KeychainStorage,
+    server_id: &str,
+    old: Option<&McpAuthConfig>,
+    new: Option<&McpAuthConfig>,
+) {
+    let used = secret_accounts(server_id, new);
+    for account in secret_accounts(server_id, old).difference(&used) {
+        if let Err(e) = keychain.delete(lr_config::MCP_KEYRING_SERVICE, account) {
+            tracing::warn!("Failed to delete a secret of MCP server {server_id}: {e}");
+        }
+    }
+}
+
 /// MCP server information for display
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpServerInfo {
@@ -472,6 +514,13 @@ pub async fn create_mcp_server(
     Ok(server_info)
 }
 
+/// How the settings say to authenticate to a server.
+fn stored_auth_config(config_manager: &ConfigManager, server_id: &str) -> Option<McpAuthConfig> {
+    let servers = config_manager.get().mcp_servers;
+    let server = servers.into_iter().find(|s| s.id == server_id)?;
+    server.auth_config
+}
+
 /// Delete an MCP server
 ///
 /// # Arguments
@@ -489,16 +538,11 @@ pub async fn delete_mcp_server(
 ) -> Result<(), String> {
     tracing::info!("Deleting MCP server: {}", server_id);
 
-    // Stop if running
-    if mcp_manager.is_running(&server_id) {
-        mcp_manager
-            .stop_server(&server_id)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
+    let auth_config = stored_auth_config(&config_manager, &server_id);
 
-    // Remove from manager
+    // Remove from manager, then stop, so that nothing starts it again
     mcp_manager.remove_config(&server_id);
+    mcp_manager.stop_if_running(&server_id).await;
 
     // Remove from config file
     config_manager
@@ -509,6 +553,12 @@ pub async fn delete_mcp_server(
 
     // Persist to disk
     config_manager.save().await.map_err(|e| e.to_string())?;
+
+    match lr_api_keys::CachedKeychain::auto() {
+        Ok(keychain) => delete_unused_secrets(&keychain, &server_id, auth_config.as_ref(), None),
+        Err(e) => tracing::warn!("Failed to access keychain: {e}"),
+    }
+    mcp_manager.oauth_manager().forget_server(&server_id);
 
     // Remove from health cache (this emits health-status-changed event)
     app_state.health_cache.remove_mcp_server(&server_id);
@@ -939,16 +989,12 @@ pub async fn update_mcp_server(
     };
 
     // Parse auth config if provided and store secrets in keychain
+    let old_auth_config = stored_auth_config(&config_manager, &server_id);
     let parsed_auth_config = if auth_config_update.is_some() {
         process_auth_config(
             &server_id,
             auth_config_update.cloned(),
-            config_manager
-                .get()
-                .mcp_servers
-                .iter()
-                .find(|s| s.id == server_id)
-                .and_then(|s| s.auth_config.as_ref()),
+            old_auth_config.as_ref(),
         )?
     } else {
         None
@@ -974,7 +1020,7 @@ pub async fn update_mcp_server(
         })
         .map_err(|e| e.to_string())?;
 
-    let mut connection_changed = false;
+    let mut check_health = false;
     // Update in manager
     if let Some(config) = config_manager
         .get()
@@ -983,17 +1029,34 @@ pub async fn update_mcp_server(
         .find(|s| s.id == server_id)
         .cloned()
     {
-        connection_changed = config.enabled
-            && mcp_manager
+        // A new secret can be stored under the reference of the old one.
+        let connection_changed = auth_config_update.is_some()
+            || mcp_manager
                 .get_config(&server_id)
                 .is_some_and(|old| !old.same_connection(&config));
+        check_health = config.enabled && connection_changed;
         mcp_manager.add_config(config);
+        if connection_changed {
+            mcp_manager.stop_if_running(&server_id).await;
+        }
     }
 
     // Persist to disk
     config_manager.save().await.map_err(|e| e.to_string())?;
 
-    if connection_changed {
+    if auth_config_update.is_some() {
+        match lr_api_keys::CachedKeychain::auto() {
+            Ok(keychain) => delete_unused_secrets(
+                &keychain,
+                &server_id,
+                old_auth_config.as_ref(),
+                parsed_auth_config.as_ref(),
+            ),
+            Err(e) => tracing::warn!("Failed to access keychain: {e}"),
+        }
+    }
+
+    if check_health {
         if let Some(state) = app.try_state::<Arc<lr_server::state::AppState>>() {
             let state = state.inner().clone();
             let target = HealthTarget::McpServer(server_id);
@@ -1041,6 +1104,9 @@ pub async fn toggle_mcp_server_enabled(
 
     // Update in MCP manager (in-memory)
     mcp_manager.set_config_enabled(&server_id, enabled);
+    if !enabled {
+        mcp_manager.stop_if_running(&server_id).await;
+    }
 
     // Update in config file
     config_manager
@@ -1657,6 +1723,59 @@ mod auth_update_tests {
         };
         assert_ne!(first_ref, "test_oauth_browser_secret");
         assert_ne!(first_ref, second_ref);
+    }
+
+    /// The secrets of a deleted server go, and so do those an update
+    /// replaced. Other servers keep theirs.
+    #[test]
+    fn unused_secrets_are_deleted() {
+        let refs = |names: &[&str]| -> std::collections::HashMap<String, String> {
+            let pair = |name: &&str| (name.to_string(), format!("ref-{name}"));
+            names.iter().map(pair).collect()
+        };
+        let headers = |names: &[&str]| McpAuthConfig::CustomHeaders {
+            header_refs: refs(names),
+        };
+        let bearer = |token_ref: &str| McpAuthConfig::BearerToken {
+            token_ref: token_ref.into(),
+        };
+        let mut oauth = json!({"type": "oauth_browser", "client_id": "c", "client_secret_ref": "ref-a",
+            "auth_url": "", "token_url": "", "scopes": [], "redirect_uri": ""});
+        let browser: McpAuthConfig = serde_json::from_value(oauth.clone()).unwrap();
+        oauth["type"] = json!("oauth");
+        let client: McpAuthConfig = serde_json::from_value(oauth).unwrap();
+        let own = ["ref-a", "ref-b", "srv", "srv_bearer_token"];
+        for (old, new, deleted) in [
+            (headers(&["a", "b"]), None, &["ref-a", "ref-b"][..]),
+            (headers(&["a", "b"]), Some(headers(&["b", "c"])), &["ref-a"]),
+            (
+                McpAuthConfig::EnvVars {
+                    env_refs: refs(&["a", "b"]),
+                },
+                Some(McpAuthConfig::None),
+                &["ref-a", "ref-b"],
+            ),
+            (browser, None, &["ref-a"]),
+            (client, None, &["ref-a"]),
+            (bearer("srv_bearer_token"), None, &["srv_bearer_token"]),
+            (bearer("pending"), None, &["srv", "srv_bearer_token"]),
+            (
+                bearer("pending"),
+                Some(bearer("srv_bearer_token")),
+                &["srv"],
+            ),
+        ] {
+            let keychain = lr_api_keys::MockKeychain::new();
+            let service = lr_config::MCP_KEYRING_SERVICE;
+            for account in own.iter().chain(&["other_bearer_token"]) {
+                keychain.store(service, account, "secret").unwrap();
+            }
+            let gone = |account: &&str| keychain.get(service, account).unwrap().is_none();
+            delete_unused_secrets(&keychain, "srv", Some(&old), new.as_ref());
+            assert!(!gone(&"other_bearer_token"));
+            let gone: Vec<_> = own.into_iter().filter(gone).collect();
+            assert_eq!(gone, deleted, "{old:?} -> {new:?}");
+        }
     }
 
     #[test]

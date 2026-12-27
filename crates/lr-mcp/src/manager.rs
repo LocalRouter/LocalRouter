@@ -1141,6 +1141,18 @@ impl McpServerManager {
         Err(AppError::Mcp(format!("Server not running: {}", server_id)))
     }
 
+    /// Stop the connection this manager holds to a server, if there is one, so
+    /// that nothing goes on with settings that no longer apply. Sessions of
+    /// clients have connections of their own.
+    pub async fn stop_if_running(&self, server_id: &str) {
+        if !self.is_running(server_id) {
+            return;
+        }
+        if let Err(e) = self.stop_server(server_id).await {
+            tracing::warn!("Failed to stop MCP server {server_id}: {e}");
+        }
+    }
+
     /// Send a JSON-RPC request to an MCP server
     ///
     /// # Arguments
