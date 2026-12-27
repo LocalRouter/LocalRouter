@@ -56,6 +56,12 @@ impl StrategyLimitDenial {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Checks made on this thread, each of which queries the metrics.
+    pub(crate) static CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Whether one more request fits every enabled limit of `strategy`, given
 /// recorded metrics, the requests in flight, and the averages a new request
 /// is projected at. A refusal names the limit that frees last: the request
@@ -67,6 +73,8 @@ pub fn check(
     avg_cost: f64,
     in_flight: &ReservedUsage,
 ) -> Result<(), StrategyLimitDenial> {
+    #[cfg(test)]
+    CHECKS.with(|checks| checks.set(checks.get() + 1));
     let in_flight_requests = in_flight.requests as f64;
     let in_flight_tokens = in_flight
         .input_tokens

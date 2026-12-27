@@ -115,14 +115,16 @@ impl Router {
                 let models = decision_routing::route_models(policy, baseline, route);
                 let mut known = false;
                 let mut within = true;
+                let facts = self.request_facts(strategy, request);
                 for (priority, (provider, model)) in models.iter().enumerate() {
-                    let candidate = self.assess_candidate(
+                    let candidate = self.assess_candidate_with(
                         strategy,
                         provider,
                         model,
                         request,
                         priority,
                         request.endpoint_type(),
+                        facts,
                     );
                     if candidate.eligible {
                         known = true;

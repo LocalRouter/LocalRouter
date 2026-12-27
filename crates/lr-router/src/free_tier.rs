@@ -336,7 +336,8 @@ const COST_BACKOFF_RECOVERY_SECS: u64 = 300;
 /// Cost-based backoff state for a provider.
 ///
 /// When a free-tier provider silently starts charging (instead of returning 429),
-/// this watchdog detects the cost and enters exponential backoff. After the backoff
+/// this watchdog sees the cost the provider reports and enters exponential
+/// backoff. A list price is no such report: free tiers have one too. After the backoff
 /// expires, a single probe request is allowed. If the probe is free, the backoff
 /// shrinks linearly. If the probe costs money, the backoff doubles.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -369,7 +370,9 @@ pub struct CostBackoffStatus {
 pub struct FreeTierState {
     pub rate_trackers: Vec<(String, RateLimitTracker)>,
     pub credit_trackers: Vec<(String, CreditTracker)>,
-    #[serde(default)]
+    /// Backoffs from charges a provider reported. State files may also hold
+    /// `cost_backoffs`, which took list prices for charges; it is not read.
+    #[serde(default, rename = "charge_backoffs")]
     pub cost_backoffs: Vec<(String, CostBackoff)>,
 }
 
@@ -424,7 +427,15 @@ impl FreeTierManager {
                 }
                 debug!("Loaded free tier state from {:?}", path);
             } else {
-                warn!("Failed to parse free tier state from {:?}", path);
+                // Keep the file: the next write would replace it.
+                let damaged = persist_path.with_extension("json.damaged");
+                warn!(
+                    "Failed to parse free tier state from {:?}; moving it to {:?}",
+                    path, damaged
+                );
+                if let Err(e) = std::fs::rename(&persist_path, &damaged) {
+                    warn!("Failed to move {:?}: {}", path, e);
+                }
             }
         }
 
@@ -460,7 +471,7 @@ impl FreeTierManager {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, data)?;
+        lr_utils::fs::write_atomically(path, data.as_bytes())?;
         debug!("Persisted free tier state to {:?}", path);
         Ok(())
     }
@@ -808,7 +819,8 @@ impl FreeTierManager {
             tracker.api_remaining_usd = None;
         }
 
-        // Use API-reported balance if available and recent
+        // A balance known from the provider or the user, less what was spent
+        // since, is more exact than the budget minus the tracked cost.
         let remaining = if let Some(api_remaining) = tracker.api_remaining_usd {
             api_remaining
         } else if *budget_usd == 0.0 && tracker.current_cost_usd == 0.0 {
@@ -857,6 +869,9 @@ impl FreeTierManager {
             .or_insert_with(|| RwLock::new(CreditTracker::default()));
         let mut tracker = entry.write();
         tracker.current_cost_usd += cost_usd;
+        if let Some(remaining) = tracker.api_remaining_usd.as_mut() {
+            *remaining -= cost_usd;
+        }
     }
 
     /// Record usage based on the provider's free tier kind.
@@ -1092,9 +1107,13 @@ impl FreeTierManager {
     }
 
     /// Manually set credit usage for a provider (from UI)
+    ///
+    /// The remaining balance follows `used_usd` when only that is given and
+    /// the budget is known.
     pub fn set_credit_usage(
         &self,
         provider_instance: &str,
+        free_tier: &FreeTierKind,
         used_usd: Option<f64>,
         remaining_usd: Option<f64>,
     ) {
@@ -1105,6 +1124,10 @@ impl FreeTierManager {
         let mut tracker = entry.write();
         if let Some(used) = used_usd {
             tracker.current_cost_usd = used;
+            if matches!(free_tier, FreeTierKind::CreditBased { budget_usd, .. } if *budget_usd > 0.0)
+            {
+                tracker.api_remaining_usd = None;
+            }
         }
         if let Some(remaining) = remaining_usd {
             tracker.api_remaining_usd = Some(remaining);
@@ -1124,6 +1147,8 @@ impl FreeTierManager {
             .entry(provider_instance.to_string())
             .or_insert_with(|| RwLock::new(RateLimitTracker::default()));
         let mut tracker = entry.write();
+        // A window that has ended would take the new values with it.
+        tracker.reset_expired_windows();
         if let Some(v) = daily_requests {
             tracker.daily_requests = v;
         }
@@ -1135,11 +1160,14 @@ impl FreeTierManager {
         }
     }
 
-    /// Get rate limit tracker for a provider (for UI status)
+    /// Get rate limit tracker for a provider (for UI status), with the
+    /// windows that have ended counted as empty.
     pub fn get_rate_tracker(&self, provider_instance: &str) -> Option<RateLimitTracker> {
-        self.rate_trackers
-            .get(provider_instance)
-            .map(|entry| entry.read().clone())
+        self.rate_trackers.get(provider_instance).map(|entry| {
+            let mut tracker = entry.read().clone();
+            tracker.reset_expired_windows();
+            tracker
+        })
     }
 
     /// Get credit tracker for a provider (for UI status)
@@ -1207,6 +1235,28 @@ impl FreeTierManager {
         } else {
             // Backoff expired — allow as a probe
             None
+        }
+    }
+
+    /// After hook for a free-tier-only request: what the provider itself says
+    /// it charged.
+    ///
+    /// Without a report there is no evidence either way. A charge against a
+    /// credit budget is what the budget is for, and counted there.
+    pub fn record_reported_cost(
+        &self,
+        provider_instance: &str,
+        free_tier: &FreeTierKind,
+        reported_usd: Option<f64>,
+    ) {
+        match reported_usd {
+            Some(cost) if cost > 0.0 => {
+                if !matches!(free_tier, FreeTierKind::CreditBased { .. }) {
+                    self.record_cost_trigger(provider_instance);
+                }
+            }
+            Some(_) => self.record_cost_free(provider_instance),
+            None => {}
         }
     }
 
@@ -2599,7 +2649,7 @@ mod tests {
             detection: lr_config::CreditDetection::LocalOnly,
         };
 
-        manager.set_credit_usage("deepinfra", Some(4.0), Some(1.0));
+        manager.set_credit_usage("deepinfra", &free_tier, Some(4.0), Some(1.0));
 
         let cap = manager.check_credit_balance("deepinfra", &free_tier);
         assert!(cap.has_capacity);
@@ -2762,6 +2812,171 @@ mod tests {
         // reset_usage should also clear cost backoff
         manager.reset_usage("groq");
         assert!(manager.check_cost_backoff("groq").is_none());
+    }
+
+    fn credits(budget_usd: f64) -> FreeTierKind {
+        FreeTierKind::CreditBased {
+            budget_usd,
+            reset_period: lr_config::FreeTierResetPeriod::Never,
+            detection: lr_config::CreditDetection::LocalOnly,
+        }
+    }
+
+    /// Spending goes on reducing a balance the user entered.
+    #[test]
+    fn usage_reduces_a_remaining_balance_set_by_hand() {
+        let manager = FreeTierManager::new(None);
+        let tier = credits(5.0);
+        let remaining = || manager.check_credit_balance("p", &tier).remaining_usd;
+
+        manager.set_credit_usage("p", &tier, None, Some(1.0));
+        manager.record_credit_usage("p", 0.4);
+        assert!((remaining().unwrap() - 0.6).abs() < 1e-9);
+        manager.record_credit_usage("p", 1.1);
+        assert!(!manager.check_credit_balance("p", &tier).has_capacity);
+    }
+
+    #[test]
+    fn setting_only_the_used_credits_sets_the_balance_from_the_budget() {
+        let manager = FreeTierManager::new(None);
+        let tier = credits(5.0);
+        manager.set_credit_usage("p", &tier, None, Some(3.2));
+        manager.set_credit_usage("p", &tier, Some(5.0), None);
+        assert!(!manager.check_credit_balance("p", &tier).has_capacity);
+        manager.set_credit_usage("p", &tier, Some(1.0), None);
+        let cap = manager.check_credit_balance("p", &tier);
+        assert_eq!(cap.remaining_usd, Some(4.0));
+
+        // Without a known budget only the entered balance says anything.
+        let unknown = credits(0.0);
+        manager.set_credit_usage("q", &unknown, None, Some(3.0));
+        manager.set_credit_usage("q", &unknown, Some(2.0), None);
+        let cap = manager.check_credit_balance("q", &unknown);
+        assert_eq!(cap.remaining_usd, Some(3.0));
+    }
+
+    /// The status shows a minute that is over as empty, although nothing was
+    /// routed to the provider since.
+    #[test]
+    fn the_rate_tracker_status_leaves_out_ended_windows() {
+        let manager = FreeTierManager::new(None);
+        for _ in 0..20 {
+            manager.record_rate_limit_usage("p", 10);
+        }
+        assert_eq!(manager.get_rate_tracker("p").unwrap().minute_requests, 20);
+
+        let minute_ago = Utc::now() - chrono::Duration::seconds(61);
+        manager
+            .rate_trackers
+            .get("p")
+            .unwrap()
+            .write()
+            .minute_window_start = minute_ago;
+        let tracker = manager.get_rate_tracker("p").unwrap();
+        assert_eq!((tracker.minute_requests, tracker.minute_tokens), (0, 0));
+        assert_eq!((tracker.daily_requests, tracker.daily_tokens), (20, 200));
+    }
+
+    /// Usage entered for a provider last used on an earlier day is today's.
+    #[test]
+    fn usage_set_by_hand_counts_in_the_current_windows() {
+        let manager = FreeTierManager::new(None);
+        manager.record_rate_limit_usage("p", 10);
+        {
+            let entry = manager.rate_trackers.get("p").unwrap();
+            let mut tracker = entry.write();
+            tracker.daily_window_start = Utc::now() - chrono::Duration::days(40);
+            tracker.monthly_window_start = tracker.daily_window_start;
+        }
+        manager.set_rate_limit_usage("p", Some(50), Some(60), None);
+        let tracker = manager.get_rate_tracker("p").unwrap();
+        assert_eq!((tracker.daily_requests, tracker.monthly_requests), (50, 60));
+    }
+
+    #[test]
+    fn only_a_reported_charge_on_a_free_tier_triggers_the_watchdog() {
+        let manager = FreeTierManager::new(None);
+        let limited = free_list(&["*"], 0);
+        manager.record_reported_cost("p", &limited, None);
+        manager.record_reported_cost("p", &limited, Some(0.0));
+        assert_eq!(manager.check_cost_backoff("p"), None);
+        manager.record_reported_cost("credits", &credits(5.0), Some(0.01));
+        assert_eq!(manager.check_cost_backoff("credits"), None);
+        manager.record_reported_cost("p", &limited, Some(0.01));
+        assert!(manager.check_cost_backoff("p").is_some());
+        // No report leaves the backoff as it is; a free one shortens it.
+        manager.record_reported_cost("p", &limited, None);
+        assert!(manager.check_cost_backoff("p").is_some());
+        manager.record_reported_cost("p", &limited, Some(0.0));
+        assert_eq!(manager.check_cost_backoff("p"), None);
+    }
+
+    /// State files whose backoffs may come from list prices load without
+    /// them, and with everything else.
+    #[test]
+    fn backoffs_from_list_prices_are_not_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("free_tier_state.json");
+        let manager = FreeTierManager::new(Some(path.clone()));
+        manager.record_rate_limit_usage("groq", 100);
+        manager.record_cost_trigger("groq");
+        manager.persist().unwrap();
+        let state = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, state.replace("charge_backoffs", "cost_backoffs")).unwrap();
+
+        let loaded = FreeTierManager::load(&path);
+        assert_eq!(loaded.check_cost_backoff("groq"), None);
+        assert_eq!(loaded.get_rate_tracker("groq").unwrap().daily_requests, 1);
+    }
+
+    /// The state is replaced as a whole or not at all.
+    #[test]
+    fn a_failed_write_keeps_the_previous_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let path = state_dir.join("free_tier_state.json");
+        let manager = FreeTierManager::new(Some(path.clone()));
+        manager.record_credit_usage("p", 1.5);
+        manager.persist().unwrap();
+        assert_eq!(
+            std::fs::read_dir(&state_dir).unwrap().count(),
+            1,
+            "no temporary file is left"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |mode| {
+                std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(mode)).unwrap()
+            };
+            manager.record_credit_usage("p", 1.0);
+            mode(0o500);
+            // Root may write anyway.
+            let failed = manager.persist().is_err();
+            mode(0o700);
+            let cost = FreeTierManager::load(&path)
+                .get_credit_tracker("p")
+                .unwrap()
+                .current_cost_usd;
+            assert_eq!(cost, if failed { 1.5 } else { 2.5 });
+        }
+    }
+
+    #[test]
+    fn a_damaged_state_file_is_set_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("free_tier_state.json");
+        std::fs::write(&path, "{\"rate_trackers\": [").unwrap();
+        let manager = FreeTierManager::load(&path);
+        manager.persist().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("free_tier_state.json.damaged")).unwrap(),
+            "{\"rate_trackers\": ["
+        );
+        assert!(
+            serde_json::from_str::<FreeTierState>(&std::fs::read_to_string(&path).unwrap()).is_ok()
+        );
     }
 }
 

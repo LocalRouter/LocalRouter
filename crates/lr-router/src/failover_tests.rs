@@ -96,6 +96,8 @@ struct Script {
     /// When set, a call waits for a permit before answering.
     gate: parking_lot::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     probe: parking_lot::Mutex<Option<Probe>>,
+    /// What the provider says a chat call cost, when it says so.
+    reported_cost: parking_lot::Mutex<Option<f64>>,
     /// Call order across every provider of the harness.
     order: Arc<parking_lot::Mutex<Vec<String>>>,
 }
@@ -119,6 +121,15 @@ impl Script {
 
     fn probe(&self, probe: impl Fn() + Send + Sync + 'static) {
         *self.probe.lock() = Some(Box::new(probe));
+    }
+
+    /// The response extensions that carry the reported cost.
+    fn extensions(&self) -> Option<HashMap<String, serde_json::Value>> {
+        let cost = (*self.reported_cost.lock())?;
+        Some(HashMap::from([(
+            lr_providers::gateway::EXTENSION.to_string(),
+            serde_json::json!({ "cost_usd": cost }),
+        )]))
     }
 
     /// Common start of a call: count it, run the probe, wait at the gate.
@@ -243,7 +254,7 @@ impl ModelProvider for MockProvider {
                 usage: usage(),
                 system_fingerprint: None,
                 service_tier: None,
-                extensions: None,
+                extensions: self.0.extensions(),
                 routellm_win_rate: None,
                 request_usage_entries: None,
             }),
@@ -258,7 +269,10 @@ impl ModelProvider for MockProvider {
             Behavior::Fail(fail) => return Err(fail.error()),
             Behavior::Succeed => vec![
                 Ok(chunk(&format!("first from {name}"), None)),
-                Ok(chunk(&format!("last from {name}"), Some(usage()))),
+                Ok(CompletionChunk {
+                    extensions: self.0.extensions(),
+                    ..chunk(&format!("last from {name}"), Some(usage()))
+                }),
             ],
             Behavior::BreakAfterFirstChunk => vec![
                 Ok(chunk(&format!("first from {name}"), None)),
@@ -269,6 +283,50 @@ impl ModelProvider for MockProvider {
     }
     fn supports_embeddings(&self) -> bool {
         true
+    }
+
+    async fn transcribe(
+        &self,
+        _request: AudioTranscriptionRequest,
+    ) -> AppResult<AudioTranscriptionResponse> {
+        match self.0.begin().await {
+            Behavior::Fail(fail) => Err(fail.error()),
+            _ => Ok(AudioTranscriptionResponse {
+                text: format!("text from {}", self.0.name),
+                task: None,
+                language: None,
+                duration: None,
+                words: None,
+                segments: None,
+            }),
+        }
+    }
+
+    async fn translate_audio(
+        &self,
+        request: AudioTranslationRequest,
+    ) -> AppResult<AudioTranslationResponse> {
+        self.transcribe(AudioTranscriptionRequest {
+            file: request.file,
+            file_name: request.file_name,
+            model: request.model,
+            language: None,
+            prompt: None,
+            response_format: None,
+            temperature: None,
+            timestamp_granularities: None,
+        })
+        .await
+    }
+
+    async fn speech(&self, _request: SpeechRequest) -> AppResult<SpeechResponse> {
+        match self.0.begin().await {
+            Behavior::Fail(fail) => Err(fail.error()),
+            _ => Ok(SpeechResponse {
+                audio_data: vec![1],
+                content_type: "audio/mpeg".into(),
+            }),
+        }
     }
 
     async fn embed(
@@ -432,6 +490,7 @@ async fn harness_with(
             entered: AtomicUsize::new(0),
             gate: parking_lot::Mutex::new(None),
             probe: parking_lot::Mutex::new(None),
+            reported_cost: parking_lot::Mutex::new(None),
             order: order.clone(),
         });
         let type_name = format!("mock-{}", instance.name);
@@ -2219,5 +2278,367 @@ async fn upstream_failures_are_still_written_as_failed_requests() {
         assert!(complete_like_a_route(&h, "a/m").await.is_err());
         assert_eq!(h.script("a").calls(), 1);
         assert_eq!(strategy_requests(&h), 1);
+    }
+}
+
+// ============================================================================
+// Free tiers only
+// ============================================================================
+
+fn rate_limited_free() -> lr_config::FreeTierKind {
+    lr_config::FreeTierKind::RateLimitedFree {
+        max_rpm: 100,
+        max_rpd: 0,
+        max_tpm: 0,
+        max_tpd: 0,
+        max_monthly_calls: 0,
+        max_monthly_tokens: 0,
+    }
+}
+
+/// A harness of one provider `a` with the given free tier, whose client may
+/// use free tiers only.
+async fn free_only(
+    free_tier: lr_config::FreeTierKind,
+    fallback: lr_config::FreeTierFallback,
+) -> Harness {
+    let h = harness_with(vec![ok("a")], |strategy| {
+        strategy.free_tier_only = true;
+        strategy.free_tier_fallback = fallback;
+    })
+    .await;
+    h.router
+        .config_manager
+        .update(|config| {
+            config.providers.push(lr_config::ProviderConfig {
+                name: "a".into(),
+                free_tier: Some(free_tier),
+                ..lr_config::ProviderConfig::default_ollama()
+            })
+        })
+        .unwrap();
+    // Auto asks only models that are listed as embedding models.
+    h.router.provider_registry.list_all_models().await.unwrap();
+    h
+}
+
+async fn stream_to_end(h: &Harness, model: &str) -> AppResult<()> {
+    let (stream, _) = h
+        .router
+        .stream_complete(&h.client_id, request(model))
+        .await?;
+    stream.collect::<Vec<_>>().await;
+    Ok(())
+}
+
+/// The mock's model has a list price. Its provider never says it charged
+/// anything, so the free tier stays in use.
+#[tokio::test]
+async fn a_list_price_does_not_put_a_free_tier_into_cost_backoff() {
+    let h = free_only(rate_limited_free(), FreeTierFallback::Off).await;
+    for _ in 0..2 {
+        h.complete(AUTO).await.unwrap();
+        stream_to_end(&h, AUTO).await.unwrap();
+    }
+    assert_eq!(h.script("a").calls(), 4);
+    assert_eq!(h.router.free_tier_manager.check_cost_backoff("a"), None);
+}
+
+#[tokio::test]
+async fn a_charge_the_provider_reports_does() {
+    for streaming in [false, true] {
+        let h = free_only(rate_limited_free(), FreeTierFallback::Off).await;
+        *h.script("a").reported_cost.lock() = Some(0.01);
+        if streaming {
+            stream_to_end(&h, AUTO).await.unwrap();
+        } else {
+            h.complete(AUTO).await.unwrap();
+        }
+        assert!(h.router.free_tier_manager.check_cost_backoff("a").is_some());
+        assert!(matches!(
+            h.complete(AUTO).await,
+            Err(AppError::FreeTierExhausted { .. })
+        ));
+        assert_eq!(h.script("a").calls(), 1);
+    }
+}
+
+/// Spending a credit budget is what it is for.
+#[tokio::test]
+async fn a_reported_charge_on_credits_only_reduces_them() {
+    let credits = lr_config::FreeTierKind::CreditBased {
+        budget_usd: 5.0,
+        reset_period: lr_config::FreeTierResetPeriod::Never,
+        detection: lr_config::CreditDetection::LocalOnly,
+    };
+    let h = free_only(credits, FreeTierFallback::Off).await;
+    *h.script("a").reported_cost.lock() = Some(0.01);
+    for _ in 0..2 {
+        h.complete(AUTO).await.unwrap();
+    }
+    let manager = &h.router.free_tier_manager;
+    assert_eq!(manager.check_cost_backoff("a"), None);
+    let used = manager.get_credit_tracker("a").unwrap().current_cost_usd;
+    assert!((used - 0.02).abs() < 1e-9);
+}
+
+/// The endpoints next to chat that go through the router.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Endpoint {
+    Embedding,
+    Transcription,
+    Translation,
+    Speech,
+}
+
+const AUDIO: [Endpoint; 3] = [
+    Endpoint::Transcription,
+    Endpoint::Translation,
+    Endpoint::Speech,
+];
+
+impl Harness {
+    /// Send a request to `endpoint`; `paid`: after the user agreed to pay.
+    async fn call(&self, endpoint: Endpoint, model: &str, paid: bool) -> AppResult<()> {
+        let (router, client) = (&self.router, &self.client_id);
+        match endpoint {
+            Endpoint::Embedding => {
+                let mut request = embedding(EmbeddingInput::Single("text".into()));
+                request.model = model.into();
+                if paid {
+                    router.embed_with_paid_fallback(client, request).await
+                } else {
+                    router.embed(client, request).await
+                }
+                .map(|_| ())
+            }
+            Endpoint::Transcription => {
+                let request = AudioTranscriptionRequest {
+                    file: vec![0; 16_000],
+                    file_name: "a.wav".into(),
+                    model: model.into(),
+                    language: None,
+                    prompt: None,
+                    response_format: None,
+                    temperature: None,
+                    timestamp_granularities: None,
+                };
+                if paid {
+                    router.transcribe_with_paid_fallback(client, request).await
+                } else {
+                    router.transcribe(client, request).await
+                }
+                .map(|_| ())
+            }
+            Endpoint::Translation => {
+                let request = AudioTranslationRequest {
+                    file: vec![0; 16_000],
+                    file_name: "a.wav".into(),
+                    model: model.into(),
+                    prompt: None,
+                    response_format: None,
+                    temperature: None,
+                };
+                if paid {
+                    router
+                        .translate_audio_with_paid_fallback(client, request)
+                        .await
+                } else {
+                    router.translate_audio(client, request).await
+                }
+                .map(|_| ())
+            }
+            Endpoint::Speech => {
+                let request = SpeechRequest {
+                    model: model.into(),
+                    input: "hello".into(),
+                    voice: "alloy".into(),
+                    response_format: None,
+                    speed: None,
+                };
+                if paid {
+                    router.speech_with_paid_fallback(client, request).await
+                } else {
+                    router.speech(client, request).await
+                }
+                .map(|_| ())
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn free_tiers_only_holds_for_every_endpoint() {
+    let endpoints = [Endpoint::Embedding].into_iter().chain(AUDIO);
+    for (endpoint, model) in endpoints.flat_map(|e| [(e, "a/m"), (e, AUTO)]) {
+        let h = free_only(lr_config::FreeTierKind::None, FreeTierFallback::Off).await;
+        let result = h.call(endpoint, model, false).await;
+        assert!(
+            matches!(result, Err(AppError::FreeTierExhausted { .. })),
+            "{endpoint:?} {model}: {result:?}"
+        );
+        assert_eq!(h.script("a").calls(), 0, "{endpoint:?} {model}");
+
+        // With a paid fallback the caller is told, and may retry.
+        let h = free_only(lr_config::FreeTierKind::None, FreeTierFallback::Allow).await;
+        let result = h.call(endpoint, model, false).await;
+        assert!(
+            matches!(result, Err(AppError::FreeTierFallbackAvailable { .. })),
+            "{endpoint:?} {model}: {result:?}"
+        );
+        h.call(endpoint, model, true).await.unwrap();
+        assert_eq!(h.script("a").calls(), 1, "{endpoint:?} {model}");
+
+        // A free tier with room answers, and counts the request.
+        let h = free_only(rate_limited_free(), FreeTierFallback::Off).await;
+        h.call(endpoint, model, false).await.unwrap();
+        let tracker = h.router.free_tier_manager.get_rate_tracker("a").unwrap();
+        assert_eq!(tracker.minute_requests, 1, "{endpoint:?} {model}");
+    }
+}
+
+#[tokio::test]
+async fn free_tiers_only_holds_for_requests_sent_past_the_router() {
+    let h = free_only(lr_config::FreeTierKind::None, FreeTierFallback::Ask).await;
+    let admit = |h: &Harness, paid| {
+        let (router, client) = (h.router.clone(), h.client_id.clone());
+        async move {
+            router
+                .admit_direct_model_request(&client, "a", "m", paid)
+                .await
+        }
+    };
+    assert!(matches!(
+        admit(&h, false).await,
+        Err(AppError::FreeTierFallbackAvailable { .. })
+    ));
+    assert!(admit(&h, true).await.is_ok());
+
+    let h = free_only(rate_limited_free(), FreeTierFallback::Off).await;
+    admit(&h, false).await.unwrap().complete(None);
+    let tracker = h.router.free_tier_manager.get_rate_tracker("a").unwrap();
+    assert_eq!(tracker.minute_requests, 1);
+}
+
+// ============================================================================
+// Audio auto-routing
+// ============================================================================
+
+#[tokio::test]
+async fn auto_routed_audio_answers_a_full_strategy_limit_with_its_wait() {
+    for endpoint in AUDIO {
+        let h = strategy_limited(1.0).await;
+        h.router
+            .metrics_collector
+            .record_success(&lr_monitoring::metrics::RequestMetrics {
+                api_key_name: "client",
+                provider: "a",
+                model: "m",
+                strategy_id: &h.strategy_id,
+                input_tokens: 1,
+                output_tokens: 1,
+                cost_usd: 0.0,
+                latency_ms: 1,
+            });
+        match h.call(endpoint, AUTO, false).await {
+            Err(AppError::StrategyRateLimited {
+                retry_after_secs, ..
+            }) => assert!(retry_after_secs >= 1),
+            other => panic!("{endpoint:?}: {other:?}"),
+        }
+        assert!(h.order().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn auto_routed_audio_passes_the_shortest_backoff_on() {
+    for endpoint in AUDIO {
+        let h = harness(vec![ok("a"), ok("b")]).await;
+        for (provider, wait) in [("a", 90), ("b", 30)] {
+            h.router.free_tier_manager.record_rate_limit_error(
+                provider,
+                "m",
+                429,
+                Some(wait),
+                None,
+                false,
+            );
+        }
+        match h.call(endpoint, AUTO, false).await {
+            Err(AppError::RateLimitWithRetryAfter { retry_after_secs }) => {
+                assert!((29..=30).contains(&retry_after_secs), "{retry_after_secs}")
+            }
+            other => panic!("{endpoint:?}: {other:?}"),
+        }
+        assert!(h.order().is_empty());
+
+        // An error a provider answered with is not replaced by a wait.
+        h.router.free_tier_manager.clear_backoff("a", "m");
+        h.script("a").set(Behavior::Fail(Fail::Unavailable));
+        assert!(matches!(
+            h.call(endpoint, AUTO, false).await,
+            Err(AppError::ProviderUnavailable { .. })
+        ));
+    }
+}
+
+#[tokio::test]
+async fn auto_routed_audio_leaves_out_models_the_client_may_not_use() {
+    for endpoint in AUDIO {
+        let h = harness_with(vec![ok("a"), ok("b")], |strategy| {
+            strategy
+                .model_permissions
+                .providers
+                .insert("a".into(), lr_config::PermissionState::Off);
+        })
+        .await;
+        h.call(endpoint, AUTO, false).await.unwrap();
+        assert_eq!(h.order(), ["b"], "{endpoint:?}");
+    }
+}
+
+// ============================================================================
+// Cost of assessing candidates
+// ============================================================================
+
+/// The strategy's limits are the same for every candidate: how often they
+/// are read does not depend on how many models there are.
+#[tokio::test]
+async fn strategy_limits_are_not_read_once_per_candidate() {
+    let mut checks = Vec::new();
+    for names in [
+        vec!["a"],
+        vec!["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"],
+    ] {
+        let h = harness_with(names.into_iter().map(ok).collect(), |strategy| {
+            strategy.rate_limits = vec![StrategyRateLimit {
+                limit_type: lr_config::RateLimitType::Requests,
+                value: 100.0,
+                time_window: RateLimitTimeWindow::Day,
+                enabled: true,
+            }];
+        })
+        .await;
+        let before = strategy_limits::CHECKS.with(|checks| checks.get());
+        h.complete(AUTO).await.unwrap();
+        checks.push(strategy_limits::CHECKS.with(|checks| checks.get()) - before);
+    }
+    assert!(checks[0] > 0);
+    assert_eq!(checks[0], checks[1]);
+}
+
+/// A full limit still shows for every candidate in the routing preview.
+#[tokio::test]
+async fn the_routing_preview_lists_a_full_strategy_limit() {
+    let h = strategy_limited(0.0).await;
+    let (_, strategy) = h.router.validate_client_and_strategy(&h.client_id).unwrap();
+    let preview =
+        h.router
+            .routing_explanation(&strategy, &Default::default(), &request(AUTO), None);
+    let candidates = &preview.routes[0].candidates;
+    assert_eq!(candidates.len(), 2);
+    for candidate in candidates {
+        assert_eq!(candidate.exclusions, ["strategy_rate_limit"]);
+        assert!(candidate.retry_after_secs.is_some_and(|secs| secs >= 1));
     }
 }

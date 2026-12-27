@@ -309,7 +309,7 @@ impl Router {
             if !instance.supports_systemone_model(model).await {
                 return Err("native_decision_model_required".into());
             }
-            self.check_strategy_rate_limits(strategy, provider, model)
+            self.check_strategy_rate_limits(strategy)
                 .map_err(|e| e.to_string())?;
             let decision_request = SystemOneRequest {
                 decisions: None,

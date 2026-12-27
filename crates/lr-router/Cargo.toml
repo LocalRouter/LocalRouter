@@ -10,6 +10,7 @@ description = "Request routing and rate limiting for LocalRouter"
 [dependencies]
 lr-batches = { workspace = true }
 lr-types = { workspace = true }
+lr-utils = { workspace = true }
 lr-config = { workspace = true }
 lr-providers = { workspace = true }
 lr-monitoring = { workspace = true }
