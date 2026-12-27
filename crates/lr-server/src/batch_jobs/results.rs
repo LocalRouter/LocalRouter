@@ -150,6 +150,14 @@ fn aggregate(
     let Some(done) = counts.completed.checked_add(counts.failed) else {
         return Ok(None);
     };
+    // Fewer than were seen to run before: these are not the final counts.
+    if job
+        .request_counts
+        .as_ref()
+        .is_some_and(|seen| done < seen.completed + seen.failed)
+    {
+        return Ok(None);
+    }
     let stopped = matches!(
         native.status,
         NativeBatchStatus::Failed | NativeBatchStatus::Cancelled | NativeBatchStatus::Expired
@@ -196,7 +204,12 @@ fn aggregate(
     let mut seen = HashSet::new();
     // Every request that ran has a row. Those that never ran may have one too,
     // whether or not the provider counts them as failed.
-    let never_ran = |row: &Value| row["error"]["code"] == "batch_expired";
+    let never_ran = |row: &Value| {
+        matches!(
+            row["error"]["code"].as_str(),
+            Some("batch_expired" | "batch_cancelled")
+        )
+    };
     let mut usage_known =
         rows.len() == job.rows || rows.iter().filter(|row| !never_ran(row)).count() >= done;
     for row in rows {
@@ -360,8 +373,10 @@ mod tests {
         };
         let row = json!({"custom_id":"one","response":{"body":{"usage":{"prompt_tokens":3,"completion_tokens":2}}}});
         let expired = |id: &str| json!({"custom_id":id,"error":{"code":"batch_expired"}});
+        let cancelled = json!({"custom_id":"two","error":{"code":"batch_cancelled"}});
         for (status, rows) in [
             ("cancelled", vec![row.clone()]),
+            ("cancelled", vec![row.clone(), cancelled]),
             (
                 "expired",
                 vec![row.clone(), expired("two"), expired("three")],
@@ -425,6 +440,19 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(bill.quota_usage, BatchUsage::default());
+
+        // Nor are counts below the ones seen before.
+        let mut seen = job.clone();
+        seen.request_counts = Some(lr_batches::BatchRequestCounts {
+            total: 2,
+            completed: 1,
+            failed: 0,
+        });
+        for native in [&rejected, &stopped("cancelled", 2, 0, 0)] {
+            assert!(aggregate(&seen, native, &[], None, false)
+                .unwrap()
+                .is_none());
+        }
 
         // Anything that hints at work, or at another batch, is no proof.
         rejected.output_file_id = Some("file_output".into());
