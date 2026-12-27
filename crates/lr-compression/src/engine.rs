@@ -230,22 +230,17 @@ impl CompressionService {
         let mut total_original = 0usize;
         let mut total_compressed = 0usize;
 
-        let recent_start = if messages.len() > preserve_recent {
-            messages.len() - preserve_recent
-        } else {
-            messages.len()
-        };
-
         let guard = self.model.lock().await;
         let model = guard.as_ref().ok_or("Model not loaded")?;
 
         for (idx, msg) in messages.iter().enumerate() {
-            let is_recent = idx >= recent_start;
-            let is_system = msg.role == "system";
-            let is_tool = msg.role == "tool" || msg.role == "function";
-
-            // Preserve: recent messages, tool messages, system (unless compress_system)
-            if is_recent || is_tool || (is_system && !compress_system) {
+            if is_preserved(
+                idx,
+                messages.len(),
+                &msg.role,
+                preserve_recent,
+                compress_system,
+            ) {
                 let word_count = msg.content.split_whitespace().count();
                 total_original += word_count;
                 total_compressed += word_count;
@@ -304,7 +299,44 @@ impl CompressionService {
     }
 }
 
+/// Whether message `idx` of `count` is left as it is: one of the
+/// `preserve_recent` last ones, a tool result, or a system message (unless
+/// those are to be compressed).
+fn is_preserved(
+    idx: usize,
+    count: usize,
+    role: &str,
+    preserve_recent: usize,
+    compress_system: bool,
+) -> bool {
+    let is_recent = idx >= count.saturating_sub(preserve_recent);
+    let is_tool = matches!(role, "tool" | "function");
+    let is_system = matches!(role, "system" | "developer");
+    is_recent || is_tool || (is_system && !compress_system)
+}
+
 // SAFETY: CompressionService's internal model Mutex serializes all GPU access.
 // The remaining fields (config, paths) are inherently Send+Sync.
 unsafe impl Send for CompressionService {}
 unsafe impl Sync for CompressionService {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recent_tool_and_system_messages_are_preserved() {
+        let preserved = |idx, count, role| is_preserved(idx, count, role, 4, false);
+        assert!(!preserved(0, 6, "user"));
+        assert!(!preserved(1, 6, "assistant"));
+        assert!(preserved(2, 6, "user"));
+        // A conversation of recent messages only is not touched at all.
+        assert!((0..4).all(|idx| preserved(idx, 4, "user")));
+        assert!((0..3).all(|idx| preserved(idx, 3, "user")));
+        for role in ["tool", "function", "system", "developer"] {
+            assert!(preserved(0, 6, role), "{role}");
+        }
+        assert!(!is_preserved(0, 6, "system", 4, true));
+        assert!(is_preserved(0, 6, "tool", 4, true));
+    }
+}
