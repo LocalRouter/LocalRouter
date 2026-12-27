@@ -42,6 +42,9 @@ impl SseDecoder {
     /// stream cannot be read any further.
     pub fn feed(&mut self, mut chunk: &[u8]) -> Result<Vec<SseEvent>, String> {
         let mut events = Vec::new();
+        if chunk.is_empty() {
+            return Ok(events);
+        }
         if self.pending_cr {
             self.pending_cr = false;
             if chunk.first() == Some(&b'\n') {
@@ -162,6 +165,7 @@ mod tests {
                 let mut out = Vec::new();
                 for chunk in text.as_bytes().chunks(size) {
                     out.extend(d.feed(chunk).unwrap());
+                    out.extend(d.feed(b"").unwrap());
                 }
                 let out: Vec<_> = out
                     .iter()

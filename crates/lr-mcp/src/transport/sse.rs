@@ -97,6 +97,26 @@ const RECONNECT_DELAY_MAX: Duration = Duration::from_secs(60);
 /// A stream that stayed up this long reconnects without a growing delay.
 const STREAM_HEALTHY_AFTER: Duration = Duration::from_secs(10);
 
+/// Paces reopening an event stream: one that keeps ending early is reopened
+/// less and less often.
+#[derive(Default)]
+struct StreamPace {
+    /// Streams in a row that ended before [`STREAM_HEALTHY_AFTER`]
+    short_streams: u32,
+}
+
+impl StreamPace {
+    /// How long to wait after a stream that was open for `lasted`.
+    fn delay_after(&mut self, lasted: Duration) -> Duration {
+        self.short_streams = if lasted >= STREAM_HEALTHY_AFTER {
+            0
+        } else {
+            self.short_streams.saturating_add(1)
+        };
+        reconnect_delay(self.short_streams)
+    }
+}
+
 /// The delay before attempt `attempt` + 1, doubling from
 /// [`RECONNECT_DELAY_MIN`] up to [`RECONNECT_DELAY_MAX`].
 fn reconnect_delay(attempt: u32) -> Duration {
@@ -644,8 +664,7 @@ impl SseTransport {
 
         // Attempts in a row that opened no stream
         let mut failed_attempts = 0u32;
-        // Streams in a row that ended before STREAM_HEALTHY_AFTER
-        let mut short_streams = 0u32;
+        let mut pace = StreamPace::default();
         let mut was_connected = false;
         let mut auth_refreshed = false;
 
@@ -999,12 +1018,7 @@ impl SseTransport {
             }
 
             // Connection lost - reconnect after a delay
-            short_streams = if connected_at.elapsed() >= STREAM_HEALTHY_AFTER {
-                0
-            } else {
-                short_streams.saturating_add(1)
-            };
-            let delay = reconnect_delay(short_streams);
+            let delay = pace.delay_after(connected_at.elapsed());
             tracing::info!("SSE stream connection lost, reconnecting in {:?}", delay);
             tokio::time::sleep(delay).await;
         }
@@ -1013,6 +1027,10 @@ impl SseTransport {
         // for its answer here would wait in vain. Requests answered in their
         // POST body do not listen to this.
         pending.write().clear();
+        // The same goes for the long-lived requests of a legacy server
+        if message_endpoint.read().is_some() {
+            streams.write().clear();
+        }
         tracing::info!("SSE stream task terminated");
     }
 
@@ -1072,6 +1090,14 @@ impl SseTransport {
     /// Check if the transport is healthy
     pub fn is_healthy(&self) -> bool {
         !*self.closed.read()
+    }
+
+    /// Whether the server can still send something on the persistent stream.
+    fn has_event_stream(&self) -> bool {
+        self.stream_task
+            .read()
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
     }
 
     /// Close the transport
@@ -1202,7 +1228,7 @@ impl Transport for SseTransport {
         );
 
         // Create oneshot channel for response
-        let (tx, rx) = oneshot::channel();
+        let (tx, mut rx) = oneshot::channel();
 
         // Register pending request
         self.pending.write().insert(request_id.clone(), tx);
@@ -1320,13 +1346,14 @@ impl Transport for SseTransport {
         }
 
         // The server only accepted the request. Its answer would come on the
-        // persistent stream, which some servers do not have.
-        if self
-            .stream_task
-            .read()
-            .as_ref()
-            .is_none_or(JoinHandle::is_finished)
-        {
+        // persistent stream, which some servers do not have. One that ended
+        // may have delivered the answer before.
+        if !self.has_event_stream() {
+            if let Ok(mut response) = rx.try_recv() {
+                self.record_negotiated_version(&request, &response);
+                response.id = original_request_id.unwrap_or(Value::Null);
+                return Ok(response);
+            }
             return Err(AppError::Mcp(
                 "MCP server accepted the request without answering it and has no event stream to answer on; the outcome is unknown"
                     .to_string(),
@@ -1610,7 +1637,11 @@ impl Transport for SseTransport {
                 return Ok(stream);
             }
             // Acknowledged only: a legacy server answers on the GET stream,
-            // which routes through the registry.
+            // which routes through the registry. Without that stream only
+            // what it already delivered is left to read.
+            if !self.has_event_stream() {
+                self.streams.write().remove(&key);
+            }
             let streams = self.streams.clone();
             stream.set_cancel(Box::new(move || {
                 streams.write().remove(&key);
@@ -1735,6 +1766,8 @@ impl Transport for SseTransport {
         let next_id = self.next_id.clone();
         let task = tokio::spawn(async move {
             let mut was_connected = false;
+            let mut failed_attempts = 0u32;
+            let mut pace = StreamPace::default();
             loop {
                 if *closed.read() {
                     return;
@@ -1780,10 +1813,12 @@ impl Transport for SseTransport {
                     }
                     Ok(response) if response.status().is_client_error() => return, // unsupported
                     _ => {
-                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        failed_attempts = failed_attempts.saturating_add(1);
+                        tokio::time::sleep(reconnect_delay(failed_attempts)).await;
                         continue;
                     }
                 };
+                failed_attempts = 0;
                 if !is_event_stream(response.headers()) {
                     return;
                 }
@@ -1791,6 +1826,7 @@ impl Transport for SseTransport {
                     notify_catalogs_changed(&callback);
                 }
                 was_connected = true;
+                let connected_at = tokio::time::Instant::now();
                 let mut stream = response.bytes_stream();
                 let mut decoder = SseDecoder::new(MAX_SSE_EVENT_BYTES);
                 while let Some(Ok(chunk)) = stream.next().await {
@@ -1807,7 +1843,7 @@ impl Transport for SseTransport {
                         }
                     }
                 }
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                tokio::time::sleep(pace.delay_after(connected_at.elapsed())).await;
             }
         });
         *self.stream_task.write() = Some(task);
@@ -3336,6 +3372,114 @@ mod tests {
         }
     }
 
+    /// An answer on the event stream counts although the stream ended before
+    /// the server acknowledged the request.
+    #[tokio::test]
+    async fn an_answer_ahead_of_its_acknowledgement_is_not_lost() {
+        use axum::{routing::get, routing::post, Json, Router};
+        let (messages, _) = tokio::sync::broadcast::channel::<String>(4);
+        let outgoing = messages.clone();
+        let app = Router::new()
+            .route(
+                "/sse",
+                get(move || {
+                    let mut incoming = messages.subscribe();
+                    async move {
+                        event_stream(async_stream::stream! {
+                            yield "event: endpoint\ndata: /messages\n\n".to_string();
+                            if let Ok(message) = incoming.recv().await {
+                                yield format!("data: {message}\n\n");
+                            }
+                        })
+                    }
+                }),
+            )
+            .route(
+                "/messages",
+                post(move |Json(request): Json<JsonRpcRequest>| async move {
+                    let answer = json!({"jsonrpc":"2.0","id":request.id,"result":{"ok":true}});
+                    outgoing.send(answer.to_string()).unwrap();
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    axum::http::StatusCode::ACCEPTED
+                }),
+            );
+        let (origin, server) = serve(app).await;
+        let transport = SseTransport::connect(format!("{origin}/sse"), HashMap::new())
+            .await
+            .unwrap();
+        promptly(async {
+            while transport.message_endpoint.read().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let request = JsonRpcRequest::with_id(1, "tools/call".into(), None);
+        let response = promptly(transport.send_request(request)).await.unwrap();
+        assert_eq!(response.result, Some(json!({"ok": true})));
+        assert!(!transport.has_event_stream());
+        server.abort();
+    }
+
+    /// Long-lived requests answered on the event stream of a legacy server
+    /// end with it, and one that is only acknowledged ends at once when there
+    /// is no event stream.
+    #[tokio::test]
+    async fn long_lived_requests_end_with_the_event_stream_that_answers_them() {
+        use axum::{http::StatusCode, routing::get, routing::post, Router};
+        let end = Arc::new(tokio::sync::Notify::new());
+        let ending = end.clone();
+        let app = Router::new()
+            .route(
+                "/sse",
+                get(move || async move {
+                    event_stream(async_stream::stream! {
+                        yield "event: endpoint\ndata: /messages\n\n".to_string();
+                        ending.notified().await;
+                    })
+                }),
+            )
+            .route("/messages", post(|| async { StatusCode::ACCEPTED }))
+            .route(
+                "/mcp",
+                get(|| async { StatusCode::METHOD_NOT_ALLOWED })
+                    .post(|| async { StatusCode::ACCEPTED }),
+            );
+        let (origin, server) = serve(app).await;
+        let request = || JsonRpcRequest::with_id(1, "events/stream".into(), None);
+
+        let legacy = SseTransport::connect(format!("{origin}/sse"), HashMap::new())
+            .await
+            .unwrap();
+        promptly(async {
+            while legacy.message_endpoint.read().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let mut stream = legacy.open_rpc_stream(request(), 4).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), stream.next())
+                .await
+                .is_err(),
+            "open as long as the event stream is"
+        );
+        end.notify_one();
+        assert!(promptly(stream.next()).await.unwrap().is_err());
+
+        let post_only = SseTransport::connect(format!("{origin}/mcp"), HashMap::new())
+            .await
+            .unwrap();
+        promptly(async {
+            while post_only.has_event_stream() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let mut stream = post_only.open_rpc_stream(request(), 4).await.unwrap();
+        assert!(promptly(stream.next()).await.unwrap().is_err());
+        server.abort();
+    }
+
     /// Closing the transport fails everything still waiting for the server,
     /// whether its answer was due on the GET stream or in the POST body.
     #[tokio::test]
@@ -3439,6 +3583,41 @@ mod tests {
         assert!(transport.is_healthy());
         transport.disconnect().await.unwrap();
         server.abort();
+    }
+
+    /// The same for the notification stream of a 2026-07-28 server.
+    #[tokio::test]
+    async fn short_notification_streams_are_reopened_with_growing_delays() {
+        use axum::{routing::post, Router};
+        let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = opened.clone();
+        let app = Router::new().route(
+            "/mcp",
+            post(move || {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { event_stream(futures_util::stream::iter([": hello\n\n".to_string()])) }
+            }),
+        );
+        let (origin, server) = serve(app).await;
+        let transport = SseTransport::connect(format!("{origin}/mcp"), HashMap::new())
+            .await
+            .unwrap();
+        transport.set_protocol_revision(crate::protocol::ProtocolRevision::V2026_07_28);
+        // After 0, 1, 3 and 7 seconds; every 2 seconds would be one more
+        tokio::time::sleep(Duration::from_millis(8500)).await;
+        assert_eq!(opened.load(std::sync::atomic::Ordering::SeqCst), 4);
+        assert!(transport.is_healthy());
+        transport.disconnect().await.unwrap();
+        server.abort();
+    }
+
+    #[test]
+    fn only_short_streams_slow_down_reopening() {
+        let mut pace = StreamPace::default();
+        let seconds: Vec<_> = [0, 9, 1, 10, 0, 0]
+            .map(|lasted| pace.delay_after(Duration::from_secs(lasted)).as_secs())
+            .into();
+        assert_eq!(seconds, [1, 2, 4, 1, 1, 2]);
     }
 
     #[test]
