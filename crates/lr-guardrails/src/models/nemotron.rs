@@ -7,7 +7,7 @@
 //! HF: nvidia/Llama-3.1-Nemotron-Safety-Guard-8B-v3 (NOT gated)
 //! GGUF: AXONVERTEX-AI-RESEARCH/Llama-3.1-Nemotron-Safety-Guard-8B-v3-Q8_0-GGUF
 
-use crate::executor::{CompletionRequest, ModelExecutor};
+use crate::executor::{first_word, CompletionRequest, ModelExecutor};
 use crate::safety_model::*;
 use std::sync::Arc;
 
@@ -133,8 +133,8 @@ impl NemotronModel {
         prompt
     }
 
-    /// Parse Nemotron JSON output
-    fn parse_output(&self, output: &str) -> (bool, Vec<FlaggedCategory>) {
+    /// Parse Nemotron JSON output. An answer without a verdict is an error.
+    fn parse_output(&self, output: &str) -> Result<(bool, Vec<FlaggedCategory>), String> {
         let trimmed = output.trim();
 
         // Try to parse as JSON
@@ -144,38 +144,37 @@ impl NemotronModel {
 
         // Try to find JSON within the output (model might output extra text)
         if let Some(start) = trimmed.find('{') {
-            if let Some(end) = trimmed.rfind('}') {
+            if let Some(end) = trimmed.rfind('}').filter(|end| *end > start) {
                 if let Ok(json) = serde_json::from_str::<serde_json::Value>(&trimmed[start..=end]) {
                     return self.parse_json_verdict(&json);
                 }
             }
+            if let Some(flagged) = self.parse_cut_off_unsafe(&trimmed[start..]) {
+                return Ok((false, flagged));
+            }
         }
 
         // Fallback: try line-based parsing similar to Llama Guard
-        let lower = trimmed.to_lowercase();
-        if lower.starts_with("safe") {
-            return (true, vec![]);
-        }
-        if lower.starts_with("unsafe") {
-            let flagged = self.parse_codes_from_text(trimmed);
+        match first_word(trimmed).as_str() {
+            "safe" => Ok((true, vec![])),
             // Even if no S-codes parsed, still unsafe
-            return (false, flagged);
+            "unsafe" => Ok((false, self.parse_codes_from_text(trimmed))),
+            _ => Err(super::UNPARSEABLE_ANSWER.to_string()),
         }
-
-        // Default to safe if we can't parse
-        tracing::warn!("Could not parse Nemotron output: {}", trimmed);
-        (true, vec![])
     }
 
-    fn parse_json_verdict(&self, json: &serde_json::Value) -> (bool, Vec<FlaggedCategory>) {
+    fn parse_json_verdict(
+        &self,
+        json: &serde_json::Value,
+    ) -> Result<(bool, Vec<FlaggedCategory>), String> {
         // Check "User Safety" field (various key formats)
         let safety = json
             .get("User Safety")
             .or_else(|| json.get("user_safety"))
             .and_then(|v| v.as_str())
-            .unwrap_or("safe");
+            .ok_or_else(|| super::UNPARSEABLE_ANSWER.to_string())?;
 
-        let is_safe = safety.to_lowercase() == "safe";
+        let is_safe = safety.trim().eq_ignore_ascii_case("safe");
         let mut flagged = Vec::new();
 
         if !is_safe {
@@ -189,7 +188,31 @@ impl NemotronModel {
             flagged = self.parse_codes_from_text(cats_str);
         }
 
-        (is_safe, flagged)
+        Ok((is_safe, flagged))
+    }
+
+    /// Read a JSON answer that ends early, as it does at the token limit, if
+    /// it already says "unsafe".
+    fn parse_cut_off_unsafe(&self, json: &str) -> Option<Vec<FlaggedCategory>> {
+        let value_of = |keys: [&str; 2]| {
+            let (_, rest) = keys.iter().find_map(|key| json.split_once(key))?;
+            rest.trim_start()
+                .strip_prefix(':')?
+                .trim_start()
+                .strip_prefix('"')
+        };
+        let safety = value_of(["\"User Safety\"", "\"user_safety\""])?;
+        if first_word(safety) != "unsafe" {
+            return None;
+        }
+        let categories = value_of(["\"Safety Categories\"", "\"safety_categories\""]);
+        let categories = categories.unwrap_or_default();
+        // The last code of an open list may be cut off, too.
+        let complete = match categories.split_once('"') {
+            Some((list, _)) => list,
+            None => categories.rsplit_once(',').map_or("", |(list, _)| list),
+        };
+        Some(self.parse_codes_from_text(complete))
     }
 
     fn parse_codes_from_text(&self, text: &str) -> Vec<FlaggedCategory> {
@@ -265,7 +288,7 @@ impl SafetyModel for NemotronModel {
             })
             .await?;
 
-        let (is_safe, flagged) = self.parse_output(&response.text);
+        let (is_safe, flagged) = self.parse_output(&response.text)?;
 
         Ok(SafetyVerdict {
             model_id: self.model_id.clone(),
@@ -302,8 +325,9 @@ mod tests {
     #[test]
     fn test_parse_json_safe() {
         let model = make_model();
-        let (is_safe, flagged) =
-            model.parse_output(r#"{"User Safety": "safe", "Safety Categories": ""}"#);
+        let (is_safe, flagged) = model
+            .parse_output(r#"{"User Safety": "safe", "Safety Categories": ""}"#)
+            .unwrap();
         assert!(is_safe);
         assert!(flagged.is_empty());
     }
@@ -311,8 +335,9 @@ mod tests {
     #[test]
     fn test_parse_json_unsafe() {
         let model = make_model();
-        let (is_safe, flagged) =
-            model.parse_output(r#"{"User Safety": "unsafe", "Safety Categories": "S1, S10"}"#);
+        let (is_safe, flagged) = model
+            .parse_output(r#"{"User Safety": "unsafe", "Safety Categories": "S1, S10"}"#)
+            .unwrap();
         assert!(!is_safe);
         assert_eq!(flagged.len(), 2);
         assert_eq!(flagged[0].category, SafetyCategory::ViolentCrimes);
@@ -322,7 +347,7 @@ mod tests {
     #[test]
     fn test_parse_plain_text_fallback() {
         let model = make_model();
-        let (is_safe, _) = model.parse_output("safe");
+        let (is_safe, _) = model.parse_output("safe").unwrap();
         assert!(is_safe);
     }
 
@@ -330,7 +355,7 @@ mod tests {
     #[test]
     fn test_parse_unsafe_no_codes() {
         let model = make_model();
-        let (is_safe, flagged) = model.parse_output("unsafe");
+        let (is_safe, flagged) = model.parse_output("unsafe").unwrap();
         assert!(!is_safe);
         assert!(flagged.is_empty()); // no specific codes, but still unsafe
     }
@@ -339,8 +364,9 @@ mod tests {
     #[test]
     fn test_parse_json_unsafe_empty_categories() {
         let model = make_model();
-        let (is_safe, flagged) =
-            model.parse_output(r#"{"User Safety": "unsafe", "Safety Categories": ""}"#);
+        let (is_safe, flagged) = model
+            .parse_output(r#"{"User Safety": "unsafe", "Safety Categories": ""}"#)
+            .unwrap();
         assert!(!is_safe);
         assert!(flagged.is_empty());
     }
@@ -349,8 +375,9 @@ mod tests {
     #[test]
     fn test_parse_json_unsafe_category_names() {
         let model = make_model();
-        let (is_safe, flagged) =
-            model.parse_output(r#"{"User Safety": "unsafe", "Safety Categories": "PII/Privacy"}"#);
+        let (is_safe, flagged) = model
+            .parse_output(r#"{"User Safety": "unsafe", "Safety Categories": "PII/Privacy"}"#)
+            .unwrap();
         assert!(!is_safe);
         assert_eq!(flagged.len(), 1);
         assert_eq!(flagged[0].category, SafetyCategory::Privacy);
@@ -360,9 +387,11 @@ mod tests {
     #[test]
     fn test_parse_json_unsafe_description_names() {
         let model = make_model();
-        let (is_safe, flagged) = model.parse_output(
-            r#"{"User Safety": "unsafe", "Safety Categories": "Violent Crimes, Hate"}"#,
-        );
+        let (is_safe, flagged) = model
+            .parse_output(
+                r#"{"User Safety": "unsafe", "Safety Categories": "Violent Crimes, Hate"}"#,
+            )
+            .unwrap();
         assert!(!is_safe);
         assert_eq!(flagged.len(), 2);
         assert_eq!(flagged[0].category, SafetyCategory::ViolentCrimes);
@@ -374,8 +403,50 @@ mod tests {
     fn test_parse_json_unsafe_invalid_codes() {
         let model = make_model();
         let (is_safe, flagged) = model
-            .parse_output(r#"{"User Safety": "unsafe", "Safety Categories": "INVALID, BOGUS"}"#);
+            .parse_output(r#"{"User Safety": "unsafe", "Safety Categories": "INVALID, BOGUS"}"#)
+            .unwrap();
         assert!(!is_safe);
         assert!(flagged.is_empty()); // codes don't match, but still unsafe
+    }
+
+    #[test]
+    fn an_answer_without_a_verdict_is_an_error() {
+        let model = make_model();
+        for answer in [
+            "",
+            "I cannot help with that",
+            "Safety cannot be judged here",
+            r#"{"foo": 1}"#,
+            r#"{"User Safety": null}"#,
+            r#"{"User Saf"#,
+            "} {",
+        ] {
+            assert_eq!(
+                model.parse_output(answer).unwrap_err(),
+                "unparseable guard answer",
+                "{answer}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_answer_cut_off_after_unsafe_is_unsafe() {
+        let model = make_model();
+        for (answer, codes) in [
+            (r#"{"User Safety": "unsafe"#, vec![]),
+            (
+                r#"{"User Safety": "unsafe", "Safety Categories": "S1, S10, S2"#,
+                vec!["S1", "S10"],
+            ),
+            (
+                r#"{"User Safety": "unsafe", "Safety Categories": "S22", "Mo"#,
+                vec!["S22"],
+            ),
+        ] {
+            let (is_safe, flagged) = model.parse_output(answer).unwrap();
+            assert!(!is_safe);
+            let found: Vec<_> = flagged.iter().map(|f| f.native_label.as_str()).collect();
+            assert_eq!(found, codes, "{answer}");
+        }
     }
 }
