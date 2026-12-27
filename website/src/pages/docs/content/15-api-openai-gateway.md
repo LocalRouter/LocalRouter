@@ -190,7 +190,7 @@ Requests the SDK sends to `/v1/systemone` then go through LocalRouter's routing,
 
 <!-- @entry openai-moderations -->
 
-`POST /moderations` analyzes content for safety concerns using configured GuardRails safety models. The JSON request body accepts `input` (a string or array of strings) and an optional `model` field.
+`POST /moderations` analyzes content for safety concerns using configured GuardRails safety models. The JSON request body accepts `input` (a string or array of strings) and an optional `model` field. A safety model that fails is reported as `503`, unless another model flagged the text.
 
 The response follows the OpenAI moderation format with category flags and confidence scores mapped to LocalRouter's safety categories.
 

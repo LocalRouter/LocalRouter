@@ -341,9 +341,9 @@ pub fn complete_llm_call(
     });
 }
 
-/// Mark an LlmCall event failed, keeping what it already records. For a turn
-/// whose calls were recorded one by one (MCP via LLM): the call that ran on
-/// this event finished, the turn did not.
+/// Mark an LlmCall event failed, keeping what it already records: the usage
+/// of a stream that broke off, or, for a turn whose calls were recorded one
+/// by one (MCP via LLM), the call that finished on this event.
 pub fn mark_llm_call_failed(state: &AppState, event_id: &str, error_msg: &str) {
     let error_msg = truncate_string(error_msg, 1000);
     state.monitor_store.update(event_id, |event| {
@@ -460,7 +460,7 @@ pub fn build_streaming_response_body(
     generation_id: &str,
     model: &str,
     content: &str,
-    finish_reason: &str,
+    finish_reason: Option<&str>,
     prompt_tokens: u64,
     completion_tokens: u64,
     created_timestamp: i64,
@@ -892,24 +892,28 @@ fn truncate_string(s: &str, max_len: usize) -> String {
 /// as a non-streaming response: its message, `type` and `code`, and the
 /// HTTP `status` it would have had (the stream's own status is already
 /// 200 when the failure happens).
-pub(super) fn classified_streaming_error_body(error: lr_types::AppError) -> serde_json::Value {
+pub(super) fn classified_stream_failure(
+    error: lr_types::AppError,
+) -> (super::finalize::CallFailure, serde_json::Value) {
     let api: crate::middleware::error::ApiErrorResponse = error.into();
     let mut body = serde_json::to_value(api.error.as_ref()).unwrap_or_default();
     body["error"]["status"] = serde_json::json!(api.status.as_u16());
-    body
+    (super::finalize::CallFailure::from(&api), body)
 }
 
-pub(super) fn streaming_error_body<E>(error: E, label: &str) -> serde_json::Value
-where
-    E: Into<crate::middleware::error::ApiErrorResponse> + std::fmt::Display,
-{
-    let message = format!("{label}: {error}");
-    let mut api = error.into();
+/// The error a stream ends with: what is recorded about it, and the body of
+/// the client's error event.
+pub(super) fn stream_failure(
+    error: lr_types::AppError,
+) -> (super::finalize::CallFailure, serde_json::Value) {
+    let message = format!("Streaming error: {error}");
+    let mut api: crate::middleware::error::ApiErrorResponse = error.into();
+    let failure = super::finalize::CallFailure::from(&api);
     api.error.error.message = message;
     let mut body = serde_json::to_value(api.error.as_ref()).unwrap_or_default();
     body["error"]["type"] = serde_json::json!("server_error");
     if body["error"]["code"].is_null() {
         body["error"]["code"] = serde_json::json!("streaming_error");
     }
-    body
+    (failure, body)
 }

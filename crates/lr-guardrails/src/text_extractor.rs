@@ -26,6 +26,8 @@ pub struct ExtractedText {
 ///   `input_text` / `output_text` parts, custom/function calls, tool outputs,
 ///   and Responses Lite `additional_tools` declarations) and
 ///   the top-level `instructions` system prompt
+/// - **OpenAI Chat predicted output**: `prediction.content` (string or text
+///   parts)
 /// - **Anthropic Messages**: the top-level `system` prompt (string or blocks)
 ///
 /// System-prompt text is labelled with a leading `system` so downstream
@@ -62,11 +64,12 @@ pub struct RequestTextProjection {
     functions: Vec<ExtractedText>,
     response_format: Vec<ExtractedText>,
     text_format: Vec<ExtractedText>,
+    prediction: Vec<ExtractedText>,
     text_bytes: usize,
 }
 
 /// Sections of a projection, in the order of [`extract_request_text`].
-const SECTIONS: usize = 9;
+const SECTIONS: usize = 10;
 
 impl RequestTextProjection {
     /// A top-level member `key` with its whole value.
@@ -119,6 +122,7 @@ impl RequestTextProjection {
                     extract_schema(format, "system response format", &mut self.text_format);
                 }
             }
+            "prediction" => extract_prediction(value, &mut self.prediction),
             _ => {}
         }
         self.count_from(before);
@@ -152,6 +156,7 @@ impl RequestTextProjection {
             &self.functions,
             &self.response_format,
             &self.text_format,
+            &self.prediction,
         ]
     }
 
@@ -186,6 +191,7 @@ impl RequestTextProjection {
         texts.extend(self.functions);
         texts.extend(self.response_format);
         texts.extend(self.text_format);
+        texts.extend(self.prediction);
         texts
     }
 }
@@ -318,6 +324,22 @@ fn extract_prompt(prompt: &serde_json::Value, texts: &mut Vec<ExtractedText>) {
             label: "prompt".into(),
             role: "user".into(),
         });
+    }
+}
+
+/// Predicted output (`{"type": "content", "content": …}`): one text, or an
+/// array of text parts.
+fn extract_prediction(prediction: &serde_json::Value, texts: &mut Vec<ExtractedText>) {
+    let mut push = |text: &str| {
+        push_text(inspectable_tool_text(text), "predicted output", texts);
+    };
+    match prediction.get("content") {
+        Some(serde_json::Value::String(text)) => push(text),
+        Some(serde_json::Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|part| part.get("text").and_then(|t| t.as_str()))
+            .for_each(push),
+        _ => {}
     }
 }
 
@@ -736,6 +758,41 @@ mod tests {
     }
 
     #[test]
+    fn predicted_output_is_extracted_in_both_shapes() {
+        let texts = |prediction: serde_json::Value| -> Vec<String> {
+            extract_request_text(&json!({ "prediction": prediction }))
+                .into_iter()
+                .map(|t| {
+                    assert_eq!(t.label, "predicted output");
+                    assert_eq!(t.role, "user");
+                    assert_eq!(t.message_index, None);
+                    t.text
+                })
+                .collect()
+        };
+        assert_eq!(
+            texts(json!({"type": "content", "content": "key = AKIAIOSFODNN7EXAMPLE"})),
+            ["key = AKIAIOSFODNN7EXAMPLE"]
+        );
+        assert_eq!(
+            texts(json!({"type": "content", "content": [
+                {"type": "text", "text": "one"},
+                {"type": "text", "text": ""},
+                {"type": "text", "text": "two"},
+            ]})),
+            ["one", "two"]
+        );
+        for nothing in [
+            json!(null),
+            json!({"type": "content"}),
+            json!({"type": "content", "content": ""}),
+            json!({"type": "content", "content": 5}),
+        ] {
+            assert!(texts(nothing).is_empty());
+        }
+    }
+
+    #[test]
     fn test_state_without_questions_is_ignored() {
         // Only System One bodies (with a questions map) contribute `state`.
         let body = json!({"state": "not a system one request"});
@@ -1115,6 +1172,8 @@ mod projection_tests {
             json!({"questions": [{"instructions": "i", "choices": ["a", "b"]}], "state": "s"}),
             json!({"messages": "not an array", "input": 5, "system": null}),
             json!([1, 2]),
+            json!({"prediction": {"type": "content", "content": "guess"}, "messages": [{"role": "user", "content": "hello"}]}),
+            json!({"prediction": {"type": "content", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}, "model": "m"}),
         ]
     }
 

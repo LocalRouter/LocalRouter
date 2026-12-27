@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
+use futures::StreamExt as _;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 
@@ -39,9 +40,28 @@ const MODEL: &str = "mock/test-model";
 const MCP_TOOL: &str = "fs__read";
 const CLIENT_TOOL: &str = "get_weather";
 
+#[path = "turn_tests.rs"]
+mod turn_tests;
+
 // ── Scripted provider ──────────────────────────────────────────────────────
 
+/// How a stream goes on after its first piece of text.
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Ending {
+    #[default]
+    Complete,
+    /// The upstream breaks off.
+    BreaksOff,
+    /// Nothing more ever comes.
+    Stalls,
+}
+
 struct ScriptedProvider {
+    ending: Mutex<Ending>,
+    /// Never answers a request.
+    stalls_calls: std::sync::atomic::AtomicBool,
+    /// Answers every request with this error.
+    refuses: Mutex<Option<fn() -> AppError>>,
     responses: Mutex<VecDeque<CompletionResponse>>,
     requests: Mutex<Vec<CompletionRequest>>,
     /// Streams end with a usage-only chunk carrying the response's usage
@@ -178,6 +198,12 @@ impl ModelProvider for ScriptedProvider {
 
     async fn complete(&self, request: CompletionRequest) -> AppResult<CompletionResponse> {
         self.requests.lock().push(request);
+        if let Some(error) = *self.refuses.lock() {
+            return Err(error());
+        }
+        if self.stalls_calls.load(std::sync::atomic::Ordering::Relaxed) {
+            std::future::pending::<()>().await;
+        }
         self.responses
             .lock()
             .pop_front()
@@ -189,8 +215,20 @@ impl ModelProvider for ScriptedProvider {
         request: CompletionRequest,
     ) -> AppResult<std::pin::Pin<Box<dyn futures::Stream<Item = AppResult<CompletionChunk>> + Send>>>
     {
+        let ending = std::mem::take(&mut *self.ending.lock());
         let response = self.complete(request).await?;
         let mut chunks = as_chunks(&response);
+        if ending != Ending::Complete {
+            // The role and the first piece of text
+            let start = futures::stream::iter(chunks.into_iter().take(2).map(Ok));
+            return Ok(if ending == Ending::Stalls {
+                Box::pin(start.chain(futures::stream::pending()))
+            } else {
+                Box::pin(start.chain(futures::stream::iter([Err(AppError::Provider(
+                    "connection reset by upstream".into(),
+                ))])))
+            });
+        }
         if self.stream_usage.load(std::sync::atomic::Ordering::Relaxed) {
             let mut usage = chunk(delta(None, None, None), None);
             usage.choices.clear();
@@ -441,6 +479,9 @@ async fn harness(
     let config = Arc::new(ConfigManager::new(config, root.path().join("config.yaml")));
 
     let provider = Arc::new(ScriptedProvider {
+        ending: Default::default(),
+        stalls_calls: Default::default(),
+        refuses: Default::default(),
         responses: Mutex::new(script.into()),
         requests: Mutex::new(Vec::new()),
         stream_usage: Default::default(),
@@ -2281,7 +2322,7 @@ async fn streamed_text_waits_for_the_guardrail_verdict() {
             assert!(errors[0].contains("blocked by policy"), "{errors:?}");
             // The 403 a non-streaming request gets.
             let error = items.into_iter().find_map(Result::err).unwrap();
-            let body = crate::routes::monitor_helpers::classified_streaming_error_body(error);
+            let (_, body) = crate::routes::monitor_helpers::classified_stream_failure(error);
             assert_eq!(body["error"]["status"], 403, "{body}");
             assert_eq!(body["error"]["type"], "permission_error", "{body}");
             assert_eq!(body["error"]["code"], "guardrail_denied", "{body}");

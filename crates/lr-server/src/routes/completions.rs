@@ -5,21 +5,15 @@
 use super::gateway_json::GatewayJson;
 use axum::{
     extract::State,
-    response::{
-        sse::{Event, KeepAlive, Sse},
-        IntoResponse, Response,
-    },
+    response::{sse::Event, IntoResponse, Response},
     Extension, Json,
 };
-use chrono::Utc;
-use futures::stream::StreamExt;
-use std::time::Instant;
-use uuid::Uuid;
 
-use super::helpers::get_enabled_client_from_manager;
-use super::stream_usage::{finalize_stream, StreamTracker};
+use super::dispatch::{GuardrailScan, StreamFormat, Turn};
+use super::monitor_helpers::LlmCallGuard;
+use super::stream_usage::StreamTracker;
 use crate::middleware::client_auth::ClientAuthContext;
-use crate::middleware::error::{ApiErrorResponse, ApiResult};
+use crate::middleware::error::ApiResult;
 use crate::state::{AppState, AuthContext};
 use crate::types::{
     CompletionChoice, CompletionChunk, CompletionChunkChoice, CompletionRequest,
@@ -27,6 +21,8 @@ use crate::types::{
 };
 use lr_providers::CompletionRequest as ProviderCompletionRequest;
 
+#[cfg(test)]
+use crate::middleware::error::ApiErrorResponse;
 #[cfg(test)]
 use lr_providers::{ChatMessage as ProviderChatMessage, ChatMessageContent};
 
@@ -103,6 +99,7 @@ pub async fn completions(
     )
     .await?;
     let super::pipeline::TurnContext {
+        chat_req,
         provider_request,
         guardrail_handle,
         compression_tokens_saved,
@@ -122,106 +119,22 @@ pub async fn completions(
         );
     }
 
-    // Determine if we can run guardrails in parallel with the LLM request
-    let config = state.config_manager.get();
-    let use_parallel = config.guardrails.parallel_guardrails
-        && !has_side_effects(&request)
-        && guardrail_handle.is_some();
-
-    if use_parallel {
-        // Defuse the guard: parallel handler functions manage their own completion.
-        let llm_event_id = llm_guard.into_event_id();
-        let guardrail_handle = guardrail_handle.unwrap();
-
-        if request.stream {
-            handle_streaming_parallel(
-                state,
-                auth,
-                client_auth,
-                request,
-                provider_request,
-                guardrail_handle,
-                compression_tokens_saved,
-                llm_event_id,
-            )
-            .await
-        } else {
-            handle_non_streaming_parallel(
-                state,
-                auth,
-                client_auth,
-                request,
-                provider_request,
-                guardrail_handle,
-                compression_tokens_saved,
-                llm_event_id,
-            )
-            .await
-        }
+    let include_usage = request
+        .stream_options
+        .as_ref()
+        .is_some_and(|o| o.include_usage);
+    let turn = Turn::new(state, auth, client_auth, chat_req, compression_tokens_saved);
+    if request.stream {
+        handle_streaming(
+            turn,
+            provider_request,
+            guardrail_handle,
+            llm_guard,
+            include_usage,
+        )
+        .await
     } else {
-        // Sequential mode: if the pipeline spawned a guardrail scan
-        // (parallel caps but parallel dispatch disabled by side-
-        // effects), await and approve here. If guardrails ran
-        // inline already, `guardrail_handle` is `None` and there's
-        // nothing to do.
-        if let Some(handle) = guardrail_handle {
-            let guardrail_result = handle
-                .await
-                .map_err(|e| {
-                    llm_guard.capture_err(ApiErrorResponse::internal_error(format!(
-                        "Guardrail check failed: {}",
-                        e
-                    )))
-                })?
-                .map_err(|e| llm_guard.capture_err(e))?;
-
-            if let Some(check_result) = guardrail_result {
-                super::pipeline::handle_guardrail_approval(
-                    &state,
-                    client_auth.as_ref().map(|e| &e.0),
-                    // Synthesize a throwaway ChatCompletionRequest for
-                    // the approval popup — the helper only inspects
-                    // `model` and `messages` for display. We'd re-
-                    // convert `&request` but the conversion just built
-                    // a ChatCompletionRequest moments ago; the minimal
-                    // ask here is OK since the popup is cosmetic.
-                    &legacy_to_chat_completion_request(&request)
-                        .map_err(|e| llm_guard.capture_err(e))?,
-                    check_result,
-                    "request",
-                    llm_guard.event_id(),
-                )
-                .await
-                .map_err(|e| llm_guard.capture_err(e))?;
-            }
-        }
-
-        // Now defuse — sub-functions manage their own completion from here
-        let llm_event_id = llm_guard.into_event_id();
-
-        if request.stream {
-            handle_streaming(
-                state,
-                auth,
-                client_auth,
-                request,
-                provider_request,
-                compression_tokens_saved,
-                llm_event_id,
-            )
-            .await
-        } else {
-            handle_non_streaming(
-                state,
-                auth,
-                client_auth,
-                request,
-                provider_request,
-                compression_tokens_saved,
-                llm_event_id,
-            )
-            .await
-        }
+        handle_non_streaming(turn, provider_request, guardrail_handle, llm_guard).await
     }
 }
 
@@ -288,142 +201,6 @@ fn validate_request(request: &CompletionRequest) -> ApiResult<()> {
     }
 
     Ok(())
-}
-
-/// Check whether a completions request may cause side effects that require sequential guardrails.
-fn has_side_effects(request: &CompletionRequest) -> bool {
-    // Legacy completions have no tools; only check model name
-    let model = request.model.to_lowercase();
-    model.contains("sonar")
-}
-
-/// Handle guardrail approval popup for detected violations
-async fn handle_guardrail_approval(
-    state: &AppState,
-    client_context: Option<&ClientAuthContext>,
-    request: &CompletionRequest,
-    result: lr_guardrails::SafetyCheckResult,
-) -> ApiResult<()> {
-    use lr_mcp::gateway::firewall::{FirewallApprovalAction, GuardrailApprovalDetails};
-
-    if !result.needs_approval() {
-        return Ok(());
-    }
-
-    let Some(client_ctx) = client_context else {
-        return Ok(());
-    };
-
-    // Check for time-based guardrail denial (Deny All for 1 Hour)
-    if state
-        .guardrail_denial_tracker
-        .has_valid_denial(&client_ctx.client_id)
-    {
-        tracing::info!(
-            "Guardrail: auto-denying request for client {} (active denial bypass)",
-            client_ctx.client_id
-        );
-        return Err(ApiErrorResponse::forbidden(
-            "Request blocked by safety guardrails (auto-denied)",
-        ));
-    }
-
-    let client = get_enabled_client_from_manager(state, &client_ctx.client_id)?;
-
-    // Extract the scanned text for display in the approval popup
-    let request_json = serde_json::to_value(request).unwrap_or_default();
-    let flagged_text = build_flagged_text_preview(
-        &lr_guardrails::text_extractor::extract_request_text(&request_json),
-    );
-
-    let details = GuardrailApprovalDetails {
-        verdicts: result
-            .verdicts
-            .iter()
-            .map(|v| serde_json::to_value(v).unwrap_or_default())
-            .collect(),
-        actions_required: result
-            .actions_required
-            .iter()
-            .map(|a| serde_json::to_value(a).unwrap_or_default())
-            .collect(),
-        total_duration_ms: result.total_duration_ms,
-        scan_direction: "request".to_string(),
-        flagged_text,
-    };
-
-    let preview = result
-        .actions_required
-        .iter()
-        .map(|a| format!("{}: {:?}", a.category, a.action))
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    let response = state
-        .mcp_gateway
-        .firewall_manager
-        .request_guardrail_approval(
-            client.id.clone(),
-            client.name.clone(),
-            request.model.clone(),
-            "guardrails".to_string(),
-            details,
-            preview,
-        )
-        .await
-        .map_err(|e| {
-            ApiErrorResponse::internal_error(format!("Guardrail approval failed: {}", e))
-        })?;
-
-    match response.action {
-        FirewallApprovalAction::AllowOnce
-        | FirewallApprovalAction::AllowSession
-        | FirewallApprovalAction::Allow1Minute
-        | FirewallApprovalAction::Allow1Hour
-        | FirewallApprovalAction::AllowPermanent
-        | FirewallApprovalAction::AllowCategories => Ok(()),
-        FirewallApprovalAction::Deny
-        | FirewallApprovalAction::DenySession
-        | FirewallApprovalAction::ReplaceSecrets
-        | FirewallApprovalAction::ContinueWithRedaction
-        | FirewallApprovalAction::RedactOnce
-        | FirewallApprovalAction::DenyAlways
-        | FirewallApprovalAction::BlockCategories
-        | FirewallApprovalAction::Deny1Hour
-        | FirewallApprovalAction::DisableClient => Err(ApiErrorResponse::forbidden(
-            "Request blocked by safety check",
-        )),
-    }
-}
-
-/// Build a truncated text preview from extracted texts for the guardrail approval popup.
-fn build_flagged_text_preview(texts: &[lr_guardrails::text_extractor::ExtractedText]) -> String {
-    const MAX_LEN: usize = 500;
-
-    // Prefer the last user message as the most relevant context
-    let best = texts
-        .iter()
-        .rev()
-        .find(|t| t.label.starts_with("user"))
-        .or_else(|| texts.last());
-
-    match best {
-        Some(t) => {
-            let prefix = format!("[{}] ", t.label);
-            let available = MAX_LEN.saturating_sub(prefix.len());
-            if t.text.len() <= available {
-                format!("{}{}", prefix, t.text)
-            } else {
-                // Find a safe char boundary to avoid panicking on multi-byte UTF-8
-                let mut safe_end = available.saturating_sub(3).min(t.text.len());
-                while safe_end > 0 && !t.text.is_char_boundary(safe_end) {
-                    safe_end -= 1;
-                }
-                format!("{}{}...", prefix, &t.text[..safe_end])
-            }
-        }
-        None => String::new(),
-    }
 }
 
 /// Convert prompt(s) to chat message format
@@ -523,251 +300,26 @@ fn legacy_to_chat_completion_request(
     })
 }
 
-/// Handle non-streaming completion
-/// Type alias for a spawned guardrail scan task
-type GuardrailHandle = tokio::task::JoinHandle<ApiResult<Option<lr_guardrails::SafetyCheckResult>>>;
-
-/// Handle non-streaming completion with parallel guardrails.
-#[allow(clippy::too_many_arguments)]
-async fn handle_non_streaming_parallel(
-    state: AppState,
-    auth: AuthContext,
-    client_auth: Option<Extension<ClientAuthContext>>,
-    request: CompletionRequest,
-    provider_request: ProviderCompletionRequest,
-    guardrail_handle: GuardrailHandle,
-    compression_tokens_saved: u64,
-    llm_event_id: String,
-) -> ApiResult<Response> {
-    let generation_id = format!("gen-{}", Uuid::new_v4());
-    let started_at = Instant::now();
-    let created_at = Utc::now();
-
-    // Start LLM request immediately. Preserve the router's routing
-    // metadata so `build_non_streaming_response` can attach it to the
-    // monitor event — matches `handle_non_streaming`'s behavior.
-    // Run the LLM call as an in-handler future rather than a detached spawn:
-    // if the request is aborted (client disconnect or server Stop), the
-    // provider call is dropped with it, which closes the upstream connection
-    // and cancels generation (local providers like Ollama otherwise keep
-    // generating to completion).
-    let router = state.router.clone();
-    let api_key_id = auth.api_key_id.clone();
-    let llm_future = router.complete(&api_key_id, provider_request);
-
-    // Wait for both concurrently
-    let (guardrail_result, llm_result) = tokio::join!(guardrail_handle, llm_future);
-
-    // Process guardrail result first
-    let guardrail_result = guardrail_result.map_err(|e| {
-        ApiErrorResponse::internal_error(format!("Guardrail check failed: {}", e))
-    })??;
-
-    if let Some(check_result) = guardrail_result {
-        handle_guardrail_approval(
-            &state,
-            client_auth.as_ref().map(|e| &e.0),
-            &request,
-            check_result,
-        )
-        .await?;
-    }
-
-    // Unwrap LLM response (and router's routing metadata)
-    let (response, routing_metadata) = llm_result.map_err(|e| {
-        let err_text = e.to_string();
-        let api_err: ApiErrorResponse = e.into();
-        if let Some(metadata) = api_err
-            .error
-            .extensions
-            .as_ref()
-            .and_then(|extensions| extensions.get("localrouter.routing"))
-        {
-            super::monitor_helpers::update_llm_call_routing(&state, &llm_event_id, metadata);
-        }
-        let status_code = api_err.status.as_u16();
-        let latency = Instant::now().duration_since(started_at).as_millis() as u64;
-        let strategy_id = state
-            .client_manager
-            .get_client(&auth.api_key_id)
-            .map(|c| c.strategy_id.clone())
-            .unwrap_or_else(|| "default".to_string());
-        state.metrics_collector.record_failure(
-            &auth.api_key_id,
-            "unknown",
-            "unknown",
-            &strategy_id,
-            latency,
-        );
-        if let Err(log_err) = state.access_logger.log_failure(
-            &auth.api_key_id,
-            "unknown",
-            "unknown",
-            latency,
-            &generation_id,
-            status_code,
-        ) {
-            tracing::warn!("Failed to write access log: {}", log_err);
-        }
-
-        // Emit monitor error event
-        super::monitor_helpers::complete_llm_call_error(
-            &state,
-            &llm_event_id,
-            "unknown",
-            &request.model,
-            status_code,
-            &err_text,
-        );
-
-        api_err
-    })?;
-
-    build_non_streaming_response(
-        state,
-        auth,
-        client_auth,
-        request,
-        response,
-        generation_id,
-        started_at,
-        created_at,
-        compression_tokens_saved,
-        llm_event_id,
-        routing_metadata,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
+/// Answer a completion in one piece. A guardrail `scan` still in flight runs
+/// beside the LLM call; the answer waits for its verdict.
 async fn handle_non_streaming(
-    state: AppState,
-    auth: AuthContext,
-    _client_auth: Option<Extension<ClientAuthContext>>,
-    request: CompletionRequest,
+    turn: Turn,
     provider_request: ProviderCompletionRequest,
-    compression_tokens_saved: u64,
-    llm_event_id: String,
+    scan: Option<GuardrailScan>,
+    mut guard: LlmCallGuard,
 ) -> ApiResult<Response> {
-    let generation_id = format!("gen-{}", Uuid::new_v4());
-    let started_at = Instant::now();
-    let created_at = Utc::now();
-
-    // Call router to get completion. Routing metadata is emitted
-    // onto the `LlmCall` monitor event below so auto-routing
-    // decisions show up alongside the completion.
-    let (response, routing_metadata) = match state
+    let (mut response, routing_metadata) =
+        turn.complete(provider_request, scan, &mut guard).await?;
+    turn.state
         .router
-        .complete(&auth.api_key_id, provider_request)
-        .await
-    {
-        Ok((resp, routing_meta)) => (resp, routing_meta),
-        Err(e) => {
-            let err_text = e.to_string();
-            let api_err: ApiErrorResponse = e.into();
-            if let Some(metadata) = api_err
-                .error
-                .extensions
-                .as_ref()
-                .and_then(|extensions| extensions.get("localrouter.routing"))
-            {
-                super::monitor_helpers::update_llm_call_routing(&state, &llm_event_id, metadata);
-            }
-            let status_code = api_err.status.as_u16();
-            // Record failure metrics
-            let latency = Instant::now().duration_since(started_at).as_millis() as u64;
-            let strategy_id = state
-                .client_manager
-                .get_client(&auth.api_key_id)
-                .map(|c| c.strategy_id.clone())
-                .unwrap_or_else(|| "default".to_string());
-            state.metrics_collector.record_failure(
-                &auth.api_key_id,
-                "unknown",
-                "unknown",
-                &strategy_id,
-                latency,
-            );
-
-            // Log to access log (persistent storage)
-            if let Err(log_err) = state.access_logger.log_failure(
-                &auth.api_key_id,
-                "unknown",
-                "unknown",
-                latency,
-                &generation_id,
-                status_code,
-            ) {
-                tracing::warn!("Failed to write access log: {}", log_err);
-            }
-
-            // Emit monitor error event
-            super::monitor_helpers::complete_llm_call_error(
-                &state,
-                &llm_event_id,
-                "unknown",
-                &request.model,
-                status_code,
-                &err_text,
-            );
-
-            return Err(api_err);
-        }
-    };
-
-    build_non_streaming_response(
-        state,
-        auth,
-        _client_auth,
-        request,
-        response,
-        generation_id,
-        started_at,
-        created_at,
-        compression_tokens_saved,
-        llm_event_id,
-        routing_metadata,
-    )
-    .await
-}
-
-/// Build the non-streaming completion response. Shared by both sequential and parallel handlers.
-#[allow(clippy::too_many_arguments)]
-async fn build_non_streaming_response(
-    state: AppState,
-    auth: AuthContext,
-    _client_auth: Option<Extension<ClientAuthContext>>,
-    request: CompletionRequest,
-    response: lr_providers::CompletionResponse,
-    generation_id: String,
-    started_at: Instant,
-    created_at: chrono::DateTime<Utc>,
-    compression_tokens_saved: u64,
-    llm_event_id: String,
-    routing_metadata: Option<serde_json::Value>,
-) -> ApiResult<Response> {
-    let mut response = response;
-    state
-        .router
-        .commit_chat_cache(&auth.api_key_id, &mut response);
-    // Legacy `/v1/completions` charges the full prompt_tokens from
-    // the provider (single-shot prompt — no chat-style incremental
-    // accounting). The shared finalize helper handles
-    // cost/metrics/tray/access-log/monitor completion using exactly
-    // that value.
+        .commit_chat_cache(&turn.auth.api_key_id, &mut response);
     let finalize_inputs = super::finalize::FinalizeInputs {
-        state: &state,
-        auth: &auth,
-        llm_event_id: &llm_event_id,
-        generation_id: &generation_id,
-        started_at,
-        created_at,
-        prompt_tokens: response.usage.prompt_tokens,
-        compression_tokens_saved,
         routing_metadata: routing_metadata.as_ref(),
-        user: request.user.clone(),
-        streamed: false,
-        skip_monitor_completion: false,
+        ..turn.finalize_inputs(
+            guard.event_id(),
+            super::dispatch::prompt_tokens(&response, &turn.chat_req.messages),
+            false,
+        )
     };
     let metrics = super::finalize::finalize_metrics_and_monitor(&finalize_inputs, &response).await;
 
@@ -777,9 +329,9 @@ async fn build_non_streaming_response(
     // row.
     let api_response = CompletionResponse {
         extensions: response.extensions.clone(),
-        id: generation_id.clone(),
+        id: turn.generation_id.clone(),
         object: "text_completion".to_string(),
-        created: created_at.timestamp(),
+        created: turn.created_at.timestamp(),
         model: response.model.clone(),
         choices: response
             .choices
@@ -817,676 +369,94 @@ async fn build_non_streaming_response(
         api_response.usage.clone(),
     );
 
+    // Completed above by the finalize helpers.
+    let _ = guard.into_event_id();
+
     Ok(Json(api_response).into_response())
 }
 
-/// The chunk sent before `[DONE]` when the client set
-/// `stream_options.include_usage`: empty `choices`, the request's usage.
-fn usage_chunk_event(
-    id: &str,
+/// `text_completion` stream events.
+struct CompletionsFormat {
+    id: String,
     created: i64,
-    tracked: &StreamTracker,
-    prompt_estimate: u64,
-    include_usage: bool,
-) -> Event {
-    let chunk = CompletionChunk {
-        extensions: tracked.response_extensions(),
-        id: id.to_string(),
-        object: "text_completion".to_string(),
-        created,
-        choices: Vec::new(),
-        usage: include_usage.then(|| tracked.client_usage(prompt_estimate)),
-    };
-    Event::default().data(serde_json::to_string(&chunk).unwrap_or_default())
 }
 
-/// Handle streaming completion
-#[allow(clippy::too_many_arguments)]
-async fn handle_streaming(
-    state: AppState,
-    auth: AuthContext,
-    _client_auth: Option<Extension<ClientAuthContext>>,
-    request: CompletionRequest,
-    provider_request: ProviderCompletionRequest,
-    compression_tokens_saved: u64,
-    llm_event_id: String,
-) -> ApiResult<Response> {
-    let generation_id = format!("gen-{}", Uuid::new_v4());
-    let created_at = Utc::now();
-    let started_at = Instant::now();
+impl CompletionsFormat {
+    fn event(
+        &self,
+        choices: Vec<CompletionChunkChoice>,
+        usage: Option<TokenUsage>,
+        extensions: Option<std::collections::HashMap<String, serde_json::Value>>,
+    ) -> Event {
+        let chunk = CompletionChunk {
+            extensions,
+            id: self.id.clone(),
+            object: "text_completion".to_string(),
+            created: self.created,
+            choices,
+            usage,
+        };
+        Event::default().data(serde_json::to_string(&chunk).unwrap_or_default())
+    }
+}
 
-    // Clone model before moving provider_request
-    let model = provider_request.model.clone();
-    let prompt_estimate = lr_providers::usage_estimate::prompt_tokens(
-        &provider_request.messages,
-        provider_request.tools.as_deref(),
-    );
+impl StreamFormat for CompletionsFormat {
+    fn chunk(&mut self, chunk: lr_providers::CompletionChunk) -> Event {
+        let choices = chunk
+            .choices
+            .into_iter()
+            .map(|choice| CompletionChunkChoice {
+                text: choice.delta.content.unwrap_or_default(),
+                index: choice.index,
+                finish_reason: choice.finish_reason,
+            })
+            .collect();
+        self.event(choices, None, chunk.extensions)
+    }
 
-    // Call router to get streaming completion. Routing metadata is
-    // forwarded into the spawned stream task below so auto-routing
-    // decisions show up on the monitor event.
-    let (stream, routing_metadata) = match state
-        .router
-        .stream_complete(&auth.api_key_id, provider_request)
-        .await
-    {
-        Ok((s, routing_meta)) => (s, routing_meta),
-        Err(e) => {
-            let err_text = e.to_string();
-            let api_err: ApiErrorResponse = e.into();
-            if let Some(metadata) = api_err
-                .error
-                .extensions
-                .as_ref()
-                .and_then(|extensions| extensions.get("localrouter.routing"))
-            {
-                super::monitor_helpers::update_llm_call_routing(&state, &llm_event_id, metadata);
-            }
-            let status_code = api_err.status.as_u16();
-            // Record failure metrics
-            let latency = Instant::now().duration_since(started_at).as_millis() as u64;
-            let strategy_id = state
-                .client_manager
-                .get_client(&auth.api_key_id)
-                .map(|c| c.strategy_id.clone())
-                .unwrap_or_else(|| "default".to_string());
-            state.metrics_collector.record_failure(
-                &auth.api_key_id,
-                "unknown",
-                &model,
-                &strategy_id,
-                latency,
-            );
-
-            // Log to access log (persistent storage)
-            if let Err(log_err) = state.access_logger.log_failure(
-                &auth.api_key_id,
-                "unknown",
-                &model,
-                latency,
-                &generation_id,
-                status_code,
-            ) {
-                tracing::warn!("Failed to write access log: {}", log_err);
-            }
-
-            // Emit monitor error event
-            super::monitor_helpers::complete_llm_call_error(
-                &state,
-                &llm_event_id,
-                "unknown",
-                &model,
-                status_code,
-                &err_text,
-            );
-
-            return Err(api_err);
-        }
-    };
-
-    // Convert provider stream to SSE stream
-    let created_timestamp = created_at.timestamp();
-    let gen_id = generation_id.clone();
-
-    // Track what the stream produced; finalize once it ends
-    use parking_lot::Mutex;
-    use std::sync::Arc;
-    let tracker = Arc::new(Mutex::new(StreamTracker::default()));
-
-    // Resolves when the stream finishes, or when it is dropped because the
-    // client disconnected (the sender is dropped with it)
-    let (completion_tx, completion_rx) = tokio::sync::oneshot::channel::<()>();
-    let completion_tx = Arc::new(Mutex::new(Some(completion_tx)));
-    let tracker_map = tracker.clone();
-    let tracker_end = tracker.clone();
-    let gen_id_end = generation_id.clone();
-    let include_usage = request
-        .stream_options
-        .as_ref()
-        .is_some_and(|o| o.include_usage);
-
-    // Clone for tracking after stream completes
-    let state_clone = state.clone();
-    let auth_clone = auth.clone();
-    let gen_id_clone = generation_id.clone();
-    let model_clone = model.clone();
-    let created_at_clone = created_at;
-    let request_user = request.user.clone();
-
-    let sse_stream = stream.filter_map(move |chunk_result| {
-        std::future::ready(match chunk_result {
-            Ok(provider_chunk) => {
-                tracker_map.lock().observe(&provider_chunk);
-                if StreamTracker::is_usage_only(&provider_chunk) {
-                    return std::future::ready(None);
-                }
-
-                // Convert chat completion chunk to legacy completion chunk
-                let api_chunk = CompletionChunk {
-                    extensions: provider_chunk.extensions,
-                    id: gen_id.clone(),
-                    object: "text_completion".to_string(),
-                    created: created_timestamp,
-                    choices: provider_chunk
-                        .choices
-                        .into_iter()
-                        .map(|choice| CompletionChunkChoice {
-                            text: choice.delta.content.unwrap_or_default(),
-                            index: choice.index,
-                            finish_reason: choice.finish_reason,
-                        })
-                        .collect(),
-                    usage: None,
-                };
-
-                let json = serde_json::to_string(&api_chunk).unwrap_or_default();
-                Some(Ok::<Event, std::convert::Infallible>(
-                    Event::default().data(json),
-                ))
-            }
-            Err(e) => {
-                tracing::error!("Error in streaming: {}", e);
-                // Return error in SSE format with actual error message
-                let error_response =
-                    super::monitor_helpers::streaming_error_body(e, "Streaming error");
-                Some(Ok(Event::default().data(
-                    serde_json::to_string(&error_response)
-                        .unwrap_or_else(|_| "[ERROR]".to_string()),
-                )))
-            }
-        })
-    });
-    // End of stream: optional usage chunk, then [DONE]
-    let sse_stream = sse_stream.chain(futures::stream::iter(std::iter::once(()).flat_map(
-        move |_| {
-            let mut tail = Vec::new();
-            if include_usage || tracker_end.lock().response_extensions().is_some() {
-                tail.push(Ok(usage_chunk_event(
-                    &gen_id_end,
-                    created_timestamp,
-                    &tracker_end.lock(),
-                    prompt_estimate,
-                    include_usage,
-                )));
-            }
-            tail.push(Ok::<Event, std::convert::Infallible>(
-                Event::default().data("[DONE]"),
-            ));
-            if let Some(tx) = completion_tx.lock().take() {
-                let _ = tx.send(());
-            }
-            tail
-        },
-    )));
-
-    // Record telemetry after the stream completes via the shared
-    // finalize helper. Same output shape as chat.rs streaming and
-    // responses.rs streaming — cost, metrics, tray graph, access log,
-    // `complete_llm_call`, `update_llm_call_response_body`, and the
-    // generation-tracker row.
-    // The request's admission handoff lives until the metrics row is in.
-    lr_types::spawn_traced(lr_router::AdmissionHandoff::hold_current(async move {
-        // Ends normally or when the client disconnects
-        let _ = completion_rx.await;
-        let tracked = std::mem::take(&mut *tracker.lock());
-        finalize_stream(
-            super::finalize::FinalizeInputs {
-                state: &state_clone,
-                auth: &auth_clone,
-                llm_event_id: &llm_event_id,
-                generation_id: &gen_id_clone,
-                started_at,
-                created_at: created_at_clone,
-                prompt_tokens: 0, // from the stream
-                compression_tokens_saved,
-                routing_metadata: routing_metadata.as_ref(),
-                user: request_user,
-                streamed: true,
-                skip_monitor_completion: false,
-            },
-            &model_clone,
-            &tracked,
-            prompt_estimate,
+    fn usage(&mut self, tracked: &StreamTracker, prompt_estimate: u64) -> Event {
+        self.event(
+            Vec::new(),
+            Some(tracked.client_usage(prompt_estimate)),
+            tracked.response_extensions(),
         )
-        .await;
-    }));
-
-    Ok(Sse::new(sse_stream)
-        .keep_alive(KeepAlive::default())
-        .into_response())
+    }
 }
 
-/// Handle streaming completion with parallel guardrails.
-/// Buffers SSE events until guardrails resolve, then flushes or aborts.
-#[allow(clippy::too_many_arguments)]
-async fn handle_streaming_parallel(
-    state: AppState,
-    auth: AuthContext,
-    client_auth: Option<Extension<ClientAuthContext>>,
-    request: CompletionRequest,
+/// Stream a completion. A guardrail `scan` still in flight runs beside the
+/// LLM call; the client sees nothing before its verdict.
+async fn handle_streaming(
+    turn: Turn,
     provider_request: ProviderCompletionRequest,
-    guardrail_handle: GuardrailHandle,
-    compression_tokens_saved: u64,
-    llm_event_id: String,
+    scan: Option<GuardrailScan>,
+    mut guard: LlmCallGuard,
+    include_usage: bool,
 ) -> ApiResult<Response> {
-    use tokio::sync::{mpsc, watch};
-    use tokio_stream::wrappers::ReceiverStream;
-
-    let generation_id = format!("gen-{}", Uuid::new_v4());
-    let created_at = Utc::now();
-    let started_at = Instant::now();
     let model = provider_request.model.clone();
     let prompt_estimate = lr_providers::usage_estimate::prompt_tokens(
         &provider_request.messages,
         provider_request.tools.as_deref(),
     );
-    let include_usage = request
-        .stream_options
-        .as_ref()
-        .is_some_and(|o| o.include_usage);
-
-    // Start LLM streaming request immediately
-    let (stream, routing_metadata) = match state
-        .router
-        .stream_complete(&auth.api_key_id, provider_request)
-        .await
-    {
-        Ok((s, routing_meta)) => (s, routing_meta),
-        Err(e) => {
-            let err_text = e.to_string();
-            let api_err: ApiErrorResponse = e.into();
-            if let Some(metadata) = api_err
-                .error
-                .extensions
-                .as_ref()
-                .and_then(|extensions| extensions.get("localrouter.routing"))
-            {
-                super::monitor_helpers::update_llm_call_routing(&state, &llm_event_id, metadata);
-            }
-            let status_code = api_err.status.as_u16();
-            let latency = Instant::now().duration_since(started_at).as_millis() as u64;
-            let strategy_id = state
-                .client_manager
-                .get_client(&auth.api_key_id)
-                .map(|c| c.strategy_id.clone())
-                .unwrap_or_else(|| "default".to_string());
-            state.metrics_collector.record_failure(
-                &auth.api_key_id,
-                "unknown",
-                &model,
-                &strategy_id,
-                latency,
-            );
-            if let Err(log_err) = state.access_logger.log_failure(
-                &auth.api_key_id,
-                "unknown",
-                &model,
-                latency,
-                &generation_id,
-                status_code,
-            ) {
-                tracing::warn!("Failed to write access log: {}", log_err);
-            }
-
-            // Emit monitor error event
-            super::monitor_helpers::complete_llm_call_error(
-                &state,
-                &llm_event_id,
-                "unknown",
-                &model,
-                status_code,
-                &err_text,
-            );
-
-            return Err(api_err);
-        }
+    let (upstream, _) = turn.open_stream(provider_request, &mut guard).await?;
+    let format = CompletionsFormat {
+        id: turn.generation_id.clone(),
+        created: turn.created_at.timestamp(),
     };
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum GuardrailGate {
-        Pending,
-        Passed,
-        Denied,
-    }
-
-    let (gate_tx, gate_rx) = watch::channel(GuardrailGate::Pending);
-    let (event_tx, event_rx) = mpsc::channel::<Result<Event, std::convert::Infallible>>(256);
-
-    // Spawn guardrail resolver
-    {
-        let state = state.clone();
-        let client_auth = client_auth.clone();
-        let request = request.clone();
-        lr_types::spawn_traced(async move {
-            let result = guardrail_handle.await;
-            match result {
-                Ok(Ok(None)) => {
-                    let _ = gate_tx.send(GuardrailGate::Passed);
-                }
-                Ok(Ok(Some(check_result))) => {
-                    match handle_guardrail_approval(
-                        &state,
-                        client_auth.as_ref().map(|e| &e.0),
-                        &request,
-                        check_result,
-                    )
-                    .await
-                    {
-                        Ok(()) => {
-                            let _ = gate_tx.send(GuardrailGate::Passed);
-                        }
-                        Err(_) => {
-                            let _ = gate_tx.send(GuardrailGate::Denied);
-                        }
-                    }
-                }
-                Ok(Err(_)) | Err(_) => {
-                    tracing::warn!("Guardrail check failed, failing open");
-                    let _ = gate_tx.send(GuardrailGate::Passed);
-                }
-            }
-        });
-    }
-
-    // Spawn buffer/flush worker
-    {
-        let created_timestamp = created_at.timestamp();
-        let gen_id = generation_id.clone();
-        let gen_id_clone = generation_id.clone();
-        let model_clone = model.clone();
-        let state_clone = state.clone();
-        let auth_clone = auth.clone();
-        let request_user = request.user.clone();
-        let mut gate_rx = gate_rx;
-        let mut stream = stream;
-
-        lr_types::spawn_traced(lr_router::AdmissionHandoff::hold_current(async move {
-            let mut buffer: Vec<Result<Event, std::convert::Infallible>> = Vec::new();
-            let mut gate_resolved = false;
-            let mut gate_state = GuardrailGate::Pending;
-            let mut tracker = StreamTracker::default();
-
-            let convert_chunk = |provider_chunk: lr_providers::CompletionChunk,
-                                 gen_id: &str,
-                                 created_ts: i64|
-             -> Result<Event, std::convert::Infallible> {
-                let api_chunk = CompletionChunk {
-                    extensions: provider_chunk.extensions,
-                    id: gen_id.to_string(),
-                    object: "text_completion".to_string(),
-                    created: created_ts,
-                    choices: provider_chunk
-                        .choices
-                        .into_iter()
-                        .map(|choice| CompletionChunkChoice {
-                            text: choice.delta.content.unwrap_or_default(),
-                            index: choice.index,
-                            finish_reason: choice.finish_reason,
-                        })
-                        .collect(),
-                    usage: None,
-                };
-
-                let json = serde_json::to_string(&api_chunk).unwrap_or_default();
-                Ok(Event::default().data(json))
-            };
-
-            loop {
-                tokio::select! {
-                    // The client is gone — disconnect, or server Stop dropped
-                    // the response body via the kill-switch. Stop consuming the
-                    // provider stream so it is dropped and the upstream
-                    // connection closes, cancelling generation (local
-                    // providers like Ollama otherwise keep generating).
-                    _ = event_tx.closed() => {
-                        break;
-                    }
-                    chunk = stream.next() => {
-                        match chunk {
-                            Some(Ok(provider_chunk)) => {
-                                // Keep reading past the finish reason: the
-                                // upstream's usage often follows it
-                                tracker.observe(&provider_chunk);
-                                if StreamTracker::is_usage_only(&provider_chunk) {
-                                    continue;
-                                }
-                                let event = convert_chunk(provider_chunk, &gen_id, created_timestamp);
-                                if gate_resolved && gate_state == GuardrailGate::Passed {
-                                    if event_tx.send(event).await.is_err() {
-                                        break;
-                                    }
-                                } else if !gate_resolved {
-                                    buffer.push(event);
-                                }
-                            }
-                            Some(Err(e)) => {
-                                tracing::error!("Error in streaming: {}", e);
-                                let error_response = super::monitor_helpers::streaming_error_body(e,"Streaming error");
-                                let event = Ok(Event::default().data(
-                                    serde_json::to_string(&error_response)
-                                        .unwrap_or_else(|_| "[ERROR]".to_string()),
-                                ));
-                                if gate_resolved && gate_state == GuardrailGate::Passed {
-                                    let _ = event_tx.send(event).await;
-                                } else if !gate_resolved {
-                                    buffer.push(event);
-                                }
-                                break;
-                            }
-                            None => {
-                                break;
-                            }
-                        }
-                    }
-                    result = gate_rx.changed(), if !gate_resolved => {
-                        if result.is_ok() {
-                            gate_resolved = true;
-                            gate_state = *gate_rx.borrow();
-                            match gate_state {
-                                GuardrailGate::Passed => {
-                                    for event in buffer.drain(..) {
-                                        if event_tx.send(event).await.is_err() {
-                                            break;
-                                        }
-                                    }
-                                }
-                                GuardrailGate::Denied => {
-                                    let error_response = serde_json::json!({
-                                        "error": {
-                                            "message": "Request blocked by safety guardrails",
-                                            "type": "permission_error",
-                                            "code": "guardrails_denied"
-                                        }
-                                    });
-                                    let _ = event_tx.send(Ok(Event::default().data(
-                                        serde_json::to_string(&error_response)
-                                            .unwrap_or_else(|_| "[ERROR]".to_string()),
-                                    ))).await;
-                                    // Drop the provider stream immediately —
-                                    // no point letting the model keep
-                                    // generating a response nobody will see.
-                                    break;
-                                }
-                                GuardrailGate::Pending => unreachable!(),
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Stream done, gate may still be pending
-            if !gate_resolved {
-                let _ = gate_rx.changed().await;
-                gate_state = *gate_rx.borrow();
-                match gate_state {
-                    GuardrailGate::Passed => {
-                        for event in buffer.drain(..) {
-                            if event_tx.send(event).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                    GuardrailGate::Denied => {
-                        let error_response = serde_json::json!({
-                            "error": {
-                                "message": "Request blocked by safety guardrails",
-                                "type": "permission_error",
-                                "code": "guardrails_denied"
-                            }
-                        });
-                        let _ = event_tx
-                            .send(Ok(Event::default().data(
-                                serde_json::to_string(&error_response)
-                                    .unwrap_or_else(|_| "[ERROR]".to_string()),
-                            )))
-                            .await;
-                    }
-                    GuardrailGate::Pending => {
-                        for event in buffer.drain(..) {
-                            if event_tx.send(event).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // End of stream for a client that is still there and allowed
-            // to see it: optional usage chunk, then [DONE]
-            if gate_state != GuardrailGate::Denied && !event_tx.is_closed() {
-                if include_usage || tracker.response_extensions().is_some() {
-                    let _ = event_tx
-                        .send(Ok(usage_chunk_event(
-                            &gen_id,
-                            created_timestamp,
-                            &tracker,
-                            prompt_estimate,
-                            include_usage,
-                        )))
-                        .await;
-                }
-                let _ = event_tx.send(Ok(Event::default().data("[DONE]"))).await;
-            }
-
-            // Shared finalize at stream end — same path as
-            // `handle_streaming` above.
-            finalize_stream(
-                super::finalize::FinalizeInputs {
-                    state: &state_clone,
-                    auth: &auth_clone,
-                    llm_event_id: &llm_event_id,
-                    generation_id: &gen_id_clone,
-                    started_at,
-                    created_at,
-                    prompt_tokens: 0, // from the stream
-                    compression_tokens_saved,
-                    routing_metadata: routing_metadata.as_ref(),
-                    user: request_user,
-                    streamed: true,
-                    skip_monitor_completion: false,
-                },
-                &model_clone,
-                &tracker,
-                prompt_estimate,
-            )
-            .await;
-        }));
-    }
-
-    Ok(Sse::new(ReceiverStream::new(event_rx))
-        .keep_alive(KeepAlive::default())
-        .into_response())
+    Ok(super::dispatch::stream_response(
+        turn,
+        model,
+        prompt_estimate,
+        upstream,
+        scan,
+        guard,
+        format,
+        include_usage,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lr_guardrails::text_extractor::ExtractedText;
-
-    // === build_flagged_text_preview tests ===
-
-    #[test]
-    fn test_build_flagged_text_preview_ascii() {
-        let texts = vec![ExtractedText {
-            text: "a".repeat(600),
-            message_index: Some(0),
-            label: "user".to_string(),
-            role: "user".to_string(),
-        }];
-        let result = build_flagged_text_preview(&texts);
-        assert!(result.len() <= 500);
-        assert!(result.ends_with("..."));
-        assert!(result.starts_with("[user] "));
-    }
-
-    #[test]
-    fn test_build_flagged_text_preview_empty() {
-        let result = build_flagged_text_preview(&[]);
-        assert_eq!(result, "");
-    }
-
-    #[test]
-    fn test_build_flagged_text_preview_multibyte_utf8() {
-        // Each Chinese character is 3 bytes. Fill with enough to exceed MAX_LEN.
-        let text = "你好世界".repeat(200); // 4 chars * 200 = 800 chars, 2400 bytes
-        let texts = vec![ExtractedText {
-            text,
-            message_index: Some(0),
-            label: "user".to_string(),
-            role: "user".to_string(),
-        }];
-        let result = build_flagged_text_preview(&texts);
-        // Must not panic and must be valid UTF-8
-        assert!(result.ends_with("..."));
-        assert!(result.starts_with("[user] "));
-    }
-
-    #[test]
-    fn test_build_flagged_text_preview_emoji() {
-        // Emoji are 4 bytes each
-        let text = "😀".repeat(200);
-        let texts = vec![ExtractedText {
-            text,
-            message_index: Some(0),
-            label: "user".to_string(),
-            role: "user".to_string(),
-        }];
-        let result = build_flagged_text_preview(&texts);
-        assert!(result.ends_with("..."));
-    }
-
-    #[test]
-    fn test_build_flagged_text_preview_short_text() {
-        let texts = vec![ExtractedText {
-            text: "Hello".to_string(),
-            message_index: Some(0),
-            label: "user".to_string(),
-            role: "user".to_string(),
-        }];
-        let result = build_flagged_text_preview(&texts);
-        assert_eq!(result, "[user] Hello");
-        assert!(!result.ends_with("..."));
-    }
-
-    #[test]
-    fn test_build_flagged_text_preview_prefers_user() {
-        let texts = vec![
-            ExtractedText {
-                text: "system prompt".to_string(),
-                message_index: Some(0),
-                label: "system".to_string(),
-                role: "system".to_string(),
-            },
-            ExtractedText {
-                text: "user message".to_string(),
-                message_index: Some(1),
-                label: "user".to_string(),
-                role: "user".to_string(),
-            },
-        ];
-        let result = build_flagged_text_preview(&texts);
-        assert_eq!(result, "[user] user message");
-    }
 
     // === validate_request tests ===
 

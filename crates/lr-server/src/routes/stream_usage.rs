@@ -11,7 +11,7 @@
 
 use lr_providers::{CompletionChunk, TokenUsage};
 
-use super::finalize::{FinalizeInputs, StreamingFinalizeSummary};
+use super::finalize::{CallFailure, FinalizeInputs, StreamingFinalizeSummary};
 
 #[derive(Default, Debug)]
 pub(crate) struct StreamTracker {
@@ -29,6 +29,7 @@ pub(crate) struct StreamTracker {
     usage: Vec<(String, TokenUsage)>,
     provider: Option<String>,
     model: Option<String>,
+    failure: Option<CallFailure>,
 }
 
 /// Token totals for a finished stream.
@@ -118,6 +119,12 @@ impl StreamTracker {
         }
     }
 
+    /// The stream ended with an error, or its answer was withheld. What it
+    /// produced until then is still counted.
+    pub fn fail(&mut self, failure: CallFailure) {
+        self.failure = Some(failure);
+    }
+
     pub fn gateway_extensions(
         &self,
     ) -> Option<std::collections::HashMap<String, serde_json::Value>> {
@@ -173,16 +180,12 @@ impl StreamTracker {
         self.model.clone().unwrap_or_else(|| requested.to_string())
     }
 
-    /// A chunk that only carries usage (no choices) is bookkeeping for us,
-    /// not something to forward as a content chunk.
-    pub fn is_usage_only(chunk: &CompletionChunk) -> bool {
-        chunk.choices.is_empty() && chunk.reported_usage().is_some()
-    }
-
-    pub fn finish_reason(&self) -> String {
+    /// The upstream's finish reason. A stream that ended normally without
+    /// one counts as `stop`; a failed one has none.
+    pub fn finish_reason(&self) -> Option<String> {
         self.finish_reason
             .clone()
-            .unwrap_or_else(|| "stop".to_string())
+            .or_else(|| self.failure.is_none().then(|| "stop".to_string()))
     }
 
     /// The provider instance that served the stream: stamped by the router,
@@ -288,17 +291,72 @@ impl StreamTracker {
     }
 }
 
+/// Which chunks of a stream go to a chat or completions client, and when.
+///
+/// OpenAI sends a chunk without `choices` only to clients that asked for
+/// usage (`stream_options.include_usage`), so clients may read `choices[0]`
+/// of every chunk. Upstream chunks without choices (usage, routing or cache
+/// metadata) therefore end here, after [`StreamTracker::observe`] has read
+/// them. What they said reaches the client on the final usage chunk if it
+/// asked for one, else on the last chunk with a choice: the finish chunk,
+/// which is held back until the stream ends.
+#[derive(Debug, Default)]
+pub(crate) struct ClientChunks {
+    include_usage: bool,
+    held: Option<CompletionChunk>,
+}
+
+impl ClientChunks {
+    pub fn new(include_usage: bool) -> Self {
+        Self {
+            include_usage,
+            held: None,
+        }
+    }
+
+    /// The chunks to send now that `chunk` has arrived, in order.
+    pub fn push(&mut self, chunk: CompletionChunk) -> impl Iterator<Item = CompletionChunk> {
+        let finishes = chunk.choices.iter().any(|c| c.finish_reason.is_some());
+        let (first, second) = if chunk.choices.is_empty() {
+            (None, None)
+        } else if finishes && !self.include_usage {
+            (self.held.replace(chunk), None)
+        } else {
+            (self.held.take(), Some(chunk))
+        };
+        first.into_iter().chain(second)
+    }
+
+    /// The held chunk, unchanged, for a stream that goes on with an error.
+    pub fn release(&mut self) -> Option<CompletionChunk> {
+        self.held.take()
+    }
+
+    /// The held chunk with the finished stream's metadata.
+    pub fn finish(&mut self, tracked: &StreamTracker) -> Option<CompletionChunk> {
+        let mut chunk = self.held.take()?;
+        if let Some(metadata) = tracked.response_extensions() {
+            chunk
+                .extensions
+                .get_or_insert_with(Default::default)
+                .extend(metadata);
+        }
+        Some(chunk)
+    }
+}
+
 /// Record a finished (or abandoned) stream: cost, metrics, access log,
-/// monitor event and generation tracker. `inputs.prompt_tokens` is
-/// overwritten with the stream's totals.
-pub(crate) async fn finalize_stream(
-    mut inputs: FinalizeInputs<'_>,
+/// monitor event and generation tracker. `inputs.prompt_tokens` and
+/// `inputs.failure` are overwritten with what the stream reported.
+pub(crate) async fn finalize_stream<'a>(
+    mut inputs: FinalizeInputs<'a>,
     requested_model: &str,
-    tracked: &StreamTracker,
+    tracked: &'a StreamTracker,
     prompt_estimate: u64,
 ) {
     let totals = tracked.totals(prompt_estimate);
     inputs.prompt_tokens = totals.prompt_tokens;
+    inputs.failure = tracked.failure.as_ref();
     let finish_reason = tracked.finish_reason();
     // Chunks carry `provider/model`; pricing and metrics use the bare model
     // with the provider alongside, like non-streaming responses
@@ -312,7 +370,7 @@ pub(crate) async fn finalize_stream(
         inputs.generation_id,
         requested_model,
         &tracked.content,
-        &finish_reason,
+        finish_reason.as_deref(),
         totals.prompt_tokens as u64,
         totals.completion_tokens as u64,
         inputs.created_at.timestamp(),
@@ -330,7 +388,7 @@ pub(crate) async fn finalize_stream(
             completion_tokens: totals.completion_tokens,
             reasoning_tokens: totals.reasoning_tokens.map(u64::from),
             prompt_tokens_details: tracked.prompt_tokens_details(),
-            finish_reason: Some(finish_reason),
+            finish_reason,
             content_preview: tracked.content.clone(),
         },
         &wire_body,
@@ -410,6 +468,7 @@ impl Drop for FinalizeOnDrop {
                     user: None,
                     streamed: true,
                     skip_monitor_completion: ctx.skip_monitor_completion,
+                    failure: None, // from the stream
                 },
                 &ctx.model,
                 &tracked,
@@ -550,13 +609,12 @@ mod tests {
         let mut tail = chunk(None, None);
         tail.choices.clear();
         tail.usage = Some(usage(1200, 34));
-        assert!(StreamTracker::is_usage_only(&tail));
         t.observe(&tail);
         let totals = t.totals(5);
         assert_eq!((totals.prompt_tokens, totals.completion_tokens), (1200, 34));
         assert!(!totals.estimated);
         assert_eq!(t.content, "Hello");
-        assert_eq!(t.finish_reason(), "stop");
+        assert_eq!(t.finish_reason().as_deref(), Some("stop"));
         assert_eq!(t.client_usage(5).total_tokens, 1234);
     }
 
@@ -595,7 +653,7 @@ mod tests {
         assert_eq!(totals.prompt_tokens, 900);
         // (6 + 394) chars / 4
         assert_eq!(totals.completion_tokens, 100);
-        assert_eq!(t.finish_reason(), "tool_calls");
+        assert_eq!(t.finish_reason().as_deref(), Some("tool_calls"));
     }
 
     #[test]
@@ -644,5 +702,73 @@ mod tests {
         none.observe(&c);
         assert_eq!(none.provider("openai/gpt-4o"), "openai");
         assert_eq!(none.provider("gpt-4o"), "unknown");
+    }
+
+    /// What the client gets of a stream with a text chunk, a finish chunk
+    /// and a metadata chunk without choices.
+    fn sent(include_usage: bool) -> Vec<CompletionChunk> {
+        let mut meta = chunk(None, None);
+        meta.choices.clear();
+        meta.extensions = Some(
+            [(
+                "localrouter.routing".into(),
+                serde_json::json!({"route":"plan"}),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let mut tracker = StreamTracker::default();
+        let mut chunks = ClientChunks::new(include_usage);
+        let mut sent = Vec::new();
+        for chunk in [chunk(Some("Hi"), None), chunk(None, Some("stop")), meta] {
+            tracker.observe(&chunk);
+            sent.extend(chunks.push(chunk));
+        }
+        sent.extend(chunks.finish(&tracker));
+        sent
+    }
+
+    #[test]
+    fn metadata_travels_on_the_finish_chunk_without_a_usage_chunk() {
+        let sent = sent(false);
+        assert_eq!(sent.len(), 2);
+        assert!(sent.iter().all(|c| c.choices.len() == 1));
+        assert!(sent[0].extensions.is_none());
+        assert_eq!(sent[1].choices[0].finish_reason.as_deref(), Some("stop"));
+        assert_eq!(
+            sent[1].extensions.as_ref().unwrap()["localrouter.routing"]["route"],
+            "plan"
+        );
+    }
+
+    #[test]
+    fn metadata_is_left_to_the_usage_chunk_of_a_client_that_asked_for_one() {
+        let sent = sent(true);
+        assert_eq!(sent.len(), 2);
+        assert!(sent
+            .iter()
+            .all(|c| c.choices.len() == 1 && c.extensions.is_none()));
+    }
+
+    #[test]
+    fn chunks_keep_their_order_around_a_held_finish_chunk() {
+        let mut chunks = ClientChunks::new(false);
+        assert_eq!(chunks.push(chunk(None, Some("stop"))).count(), 0);
+        // A second choice still streaming
+        let sent: Vec<_> = chunks.push(chunk(Some("late"), None)).collect();
+        assert_eq!(sent[0].choices[0].finish_reason.as_deref(), Some("stop"));
+        assert_eq!(sent[1].choices[0].delta.content.as_deref(), Some("late"));
+        assert!(chunks.release().is_none());
+    }
+
+    #[test]
+    fn a_failed_stream_has_no_made_up_finish_reason() {
+        let mut t = StreamTracker::default();
+        t.observe(&chunk(Some("Hel"), None));
+        assert_eq!(t.finish_reason().as_deref(), Some("stop"));
+        t.fail(CallFailure::from(
+            &crate::middleware::error::ApiErrorResponse::bad_gateway("cut off"),
+        ));
+        assert_eq!(t.finish_reason(), None);
     }
 }

@@ -98,10 +98,12 @@ use lr_providers::openai_responses::{
 };
 use lr_providers::{ChatMessage, Tool};
 
+use super::dispatch::{route_complete, route_stream, Call, ChunkStream};
 use super::finalize::{
-    finalize_metrics_and_monitor, update_response_body_and_record_generation, FinalizeInputs,
+    finalize_metrics_and_monitor, update_response_body_and_record_generation, CallFailure,
+    FinalizeInputs,
 };
-use super::stream_usage::{AbandonedStream, FinalizeOnDrop, StreamTracker};
+use super::stream_usage::{finalize_stream, AbandonedStream, FinalizeOnDrop, StreamTracker};
 use lr_responses_sessions::{
     deserialize_history, serialize_history, ReplayState, ResponsesSession, ResponsesSessionStore,
     RetentionConfig,
@@ -416,6 +418,14 @@ pub async fn create_response(
     let merged_tools = provider_request.tools.clone();
 
     let native_documents = provider_request.has_file_inputs();
+    let call = Call {
+        state: &state,
+        client_id: &auth.api_key_id,
+        generation_id: &response_id,
+        started_at,
+        model: &req.model,
+        native_files: native_documents,
+    };
     if req.stream {
         let (stream, routing_metadata) = if let Some((client, _, allowed_servers)) = mcp_via_llm {
             match state
@@ -441,12 +451,9 @@ pub async fn create_response(
                 }
             }
         } else {
-            match route_stream(&state, &auth.api_key_id, provider_request).await {
-                Ok(routed) => routed,
-                Err(e) => {
-                    return Err(llm_guard.capture_err(e.without_retry_if(native_documents)));
-                }
-            }
+            route_stream(&state, &auth.api_key_id, provider_request)
+                .await
+                .map_err(|e| call.failed(&mut llm_guard, e))?
         };
 
         let prompt_estimate =
@@ -515,7 +522,7 @@ pub async fn create_response(
     } else {
         route_complete(&state, &auth.api_key_id, provider_request)
             .await
-            .map_err(|e| llm_guard.capture_err(e.without_retry_if(native_documents)))?
+            .map_err(|e| call.failed(&mut llm_guard, e))?
     };
 
     let mut completion = completion;
@@ -527,11 +534,7 @@ pub async fn create_response(
         .commit_chat_cache(&auth.api_key_id, &mut completion);
     // The upstream's prompt tokens (the whole prompt, history included,
     // which is what it bills); estimated only when it reports none
-    let prompt_tokens = if completion.usage.prompt_tokens > 0 {
-        completion.usage.prompt_tokens
-    } else {
-        super::finalize::estimate_token_count(&chat_req.messages) as u32
-    };
+    let prompt_tokens = super::dispatch::prompt_tokens(&completion, &chat_req.messages);
 
     let finalize_inputs = FinalizeInputs {
         state: &state,
@@ -546,6 +549,7 @@ pub async fn create_response(
         user: None,
         streamed: false,
         skip_monitor_completion: false,
+        failure: None,
     };
     let metrics = finalize_metrics_and_monitor(&finalize_inputs, &completion).await;
 
@@ -632,72 +636,6 @@ pub async fn create_response(
     let _ = llm_guard.into_event_id();
     Ok(JsonResponse(response_object).into_response())
 }
-
-/// Non-streaming router dispatch. When the free tier is exhausted and the
-/// strategy offers a paid fallback, the chat route's approval decides
-/// (`check_free_tier_fallback`: allow, deny, or ask the user) before the
-/// request is retried on paid models.
-async fn route_complete(
-    state: &AppState,
-    client_id: &str,
-    request: lr_providers::CompletionRequest,
-) -> ApiResult<(lr_providers::CompletionResponse, Option<Value>)> {
-    let paid_fallback = request.clone();
-    match state.router.complete(client_id, request).await {
-        Err(lr_types::AppError::FreeTierFallbackAvailable {
-            retry_after_secs,
-            exhausted_models,
-        }) => {
-            super::chat::check_free_tier_fallback(
-                state,
-                client_id,
-                &exhausted_models,
-                retry_after_secs,
-            )
-            .await?;
-            state
-                .router
-                .complete_with_paid_fallback(client_id, paid_fallback)
-                .await
-                .map_err(ApiErrorResponse::from)
-        }
-        other => other.map_err(ApiErrorResponse::from),
-    }
-}
-
-/// Streaming counterpart of [`route_complete`].
-async fn route_stream(
-    state: &AppState,
-    client_id: &str,
-    request: lr_providers::CompletionRequest,
-) -> ApiResult<(ChunkStream, Option<Value>)> {
-    let paid_fallback = request.clone();
-    match state.router.stream_complete(client_id, request).await {
-        Err(lr_types::AppError::FreeTierFallbackAvailable {
-            retry_after_secs,
-            exhausted_models,
-        }) => {
-            super::chat::check_free_tier_fallback(
-                state,
-                client_id,
-                &exhausted_models,
-                retry_after_secs,
-            )
-            .await?;
-            state
-                .router
-                .stream_complete_with_paid_fallback(client_id, paid_fallback)
-                .await
-                .map_err(ApiErrorResponse::from)
-        }
-        other => other.map_err(ApiErrorResponse::from),
-    }
-}
-
-/// Chat-completions chunks from the router or the MCP-via-LLM orchestrator.
-type ChunkStream = std::pin::Pin<
-    Box<dyn futures::Stream<Item = lr_types::AppResult<lr_providers::CompletionChunk>> + Send>,
->;
 
 /// Resolve the MCP servers this client is allowed to invoke via the
 /// orchestrator, as chat.rs's `handle_mcp_via_llm` does.
@@ -1525,15 +1463,11 @@ fn build_stream_response(
             let chunk = match chunk_result {
                 Ok(c) => c,
                 Err(e) => {
-                    // Emit an error frame, complete the LlmCall monitor
-                    // event with the error so it doesn't dangle in
-                    // `Pending`, and terminate. We previously just
-                    // returned here, leaving the event un-completed —
-                    // which left the UI's "in flight" indicator stuck
-                    // and dropped the failure from the access log.
+                    // Emit an error frame, record the turn as failed with
+                    // what it produced until now, and terminate.
                     let api_error:ApiErrorResponse=e.into();
                     let error_status=api_error.status.as_u16();
-                    let error_message=api_error.error.error.message.clone();
+                    let failure=CallFailure::from(&api_error);
                     let mut error_body=serde_json::to_value(api_error.error.as_ref()).unwrap_or_default();
                     // What a non-streaming request gets for the failure:
                     // its type and status, and its code (required on a
@@ -1541,9 +1475,6 @@ fn build_stream_response(
                     error_body["error"]["status"]=serde_json::json!(error_status);
                     if error_body["error"]["code"].is_null() {
                         error_body["error"]["code"]=error_body["error"]["type"].clone();
-                    }
-                    if let Some(routing)=api_error.error.extensions.as_ref().and_then(|extensions| extensions.get("localrouter.routing")) {
-                        super::monitor_helpers::update_llm_call_routing(&state,&llm_event_id,routing);
                     }
                     for mut frame in emitter.fail(error_body["error"].clone()) {
                         if frame.event == "response.failed" {
@@ -1554,19 +1485,31 @@ fn build_stream_response(
                     abandoned.disarm();
                     if mcp_via_llm {
                         // Keep the orchestrator's record of the calls that ran.
-                        super::monitor_helpers::mark_llm_call_failed(&state, &llm_event_id, &error_message);
-                    } else {
-                        let provider_for_err = tracker.lock().provider(&model);
-                        let model_for_err = model_name_observed.clone().unwrap_or_else(|| model.clone());
-                        super::monitor_helpers::complete_llm_call_error(
-                            &state,
-                            &llm_event_id,
-                            &provider_for_err,
-                            &model_for_err,
-                            error_status,
-                            &error_message,
-                        );
+                        super::monitor_helpers::mark_llm_call_failed(&state, &llm_event_id, &failure.message);
                     }
+                    let mut tracked = std::mem::take(&mut *tracker.lock());
+                    tracked.fail(failure);
+                    finalize_stream(
+                        FinalizeInputs {
+                            state: &state,
+                            auth: &auth,
+                            llm_event_id: &llm_event_id,
+                            generation_id: &response_id,
+                            started_at,
+                            created_at: created_at_dt,
+                            prompt_tokens: 0, // from the stream
+                            compression_tokens_saved,
+                            routing_metadata: routing_metadata.as_ref(),
+                            user: None,
+                            streamed: true,
+                            skip_monitor_completion: mcp_via_llm,
+                            failure: None, // from the stream
+                        },
+                        &model,
+                        &tracked,
+                        prompt_estimate,
+                    )
+                    .await;
                     return;
                 }
             };
@@ -1714,6 +1657,7 @@ fn build_stream_response(
             user: None,
             streamed: true,
             skip_monitor_completion: mcp_via_llm,
+            failure: None,
         };
         crate::routes::finalize::finalize_streaming_at_end(
             &finalize_inputs,

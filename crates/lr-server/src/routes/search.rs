@@ -97,11 +97,7 @@ pub async fn search(
         &mut guard,
         "/v1/search",
         session_id,
-        PipelineCaps {
-            allow_compression: false,
-            allow_decision_routing: false,
-            parallel_guardrails: false,
-        },
+        PipelineCaps::checks_only(),
     )
     .await?;
     // Chat-specific approval edits cannot silently diverge from the query that
