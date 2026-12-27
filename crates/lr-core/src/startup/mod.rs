@@ -1085,10 +1085,7 @@ pub(crate) async fn bring_up(app: &AppHandle) -> anyhow::Result<()> {
         state.set_event_sink(event_sink.clone());
 
         // Spawn background aggregation task for metrics
-        let metrics_db = state.metrics_collector.db();
-        tokio::spawn(async move {
-            let _ = monitoring::aggregation_task::spawn_aggregation_task(metrics_db).await;
-        });
+        monitoring::aggregation_task::spawn_aggregation_task(state.metrics_collector.clone());
         info!("Spawned metrics aggregation task");
 
         // Initialize health cache with current providers and MCP servers
