@@ -62,3 +62,7 @@ Both projects are made by the LocalRouter team. Assets are copied without modifi
 
 - `github.svg`: official Primer Octicons `mark-github-16.svg`, copied without modification from https://raw.githubusercontent.com/primer/octicons/main/icons/mark-github-16.svg (retrieved 2026-10-27). MIT license bundled as `github-LICENSE.txt` from https://github.com/primer/octicons/blob/main/LICENSE. GitHub owns the mark; used solely to identify the service. Replaces the opaque `github.png` in ServiceIcon.
 - Transparent monochrome bundled marks are rendered white in dark mode using CSS filters. Colored logos and discovered favicons keep their original colors; no shared background is added.
+
+## Android (website)
+
+- `website/public/icons/android.svg`: official Android robot head, https://developer.android.com/static/images/brand/android-head_flat.svg (linked by https://developer.android.com/distribute/marketing-tools/brand-guidelines; retrieved 2026-12-27, SHA-256 `5f05dae657da9f31e5d4a09b7976f39881617f6b3e4d4562d9ee16295d250bdb`). Copied without modification. The Android robot is reproduced or modified from work created and shared by Google and used according to terms described in the Creative Commons 3.0 Attribution License. Android is a trademark of Google LLC.
