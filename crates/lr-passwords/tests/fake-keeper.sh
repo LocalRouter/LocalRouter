@@ -72,7 +72,9 @@ if [ "$1 $2 $3" = "login --new-login --skip-scan" ]; then
     [ "$password" = "$right" ] && break
     echo "Invalid email or password combination, please re-enter." >&2
   done
-  echo "${green}Successfully authenticated with Master Password$plain" >&2
+  echo "${green}Keeper login successful.$plain" >&2
+  echo "Type \"${green}keeper shell$plain\" for the interactive shell, \"${green}keeper supershell$plain\" for the vault UI," >&2
+  echo "or \"${green}keeper help$plain\" to see all available commands." >&2
   exit
 fi
 

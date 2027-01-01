@@ -42,7 +42,7 @@ pub fn kind() -> Kind {
     Kind {
         id: "lastpass",
         name: "LastPass",
-        description: "On macOS and Linux, with a sign-in of its own.",
+        description: "On macOS and Linux. The sign-in is separate from \"lpass\" in the terminal.",
         program: "lpass",
         options: vec![Field::text("program", "Path of \"lpass\"")
             .optional()

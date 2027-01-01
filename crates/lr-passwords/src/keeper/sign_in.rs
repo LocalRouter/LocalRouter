@@ -22,6 +22,11 @@ const LIMIT: Duration = Duration::from_secs(120);
 /// Until the user has to have found the code, or approved the device.
 const ANSWER_LIMIT: Duration = Duration::from_secs(10 * 60);
 
+/// It asks that before every command, and a "no" cancels the request.
+pub(super) const SHARE_REQUEST: &str = "Do you want to accept these request?";
+pub(super) const ANSWER_SHARE_REQUEST: &str =
+    "Somebody wants to share records with you. Accept or decline that in Keeper, then try again here";
+
 /// A `keeper login` that waits for an answer.
 pub(super) struct Running {
     terminal: Terminal,
@@ -245,12 +250,25 @@ fn failure(shown: &str) -> Error {
     Error::Failed(known.into())
 }
 
+/// It says the first when it was started to run one command, and the other in
+/// its own shell.
+fn signed_in(shown: &str) -> bool {
+    [
+        "Keeper login successful.",
+        "Successfully authenticated with",
+    ]
+    .iter()
+    .any(|text| shown.contains(text))
+}
+
 /// Something it can ask in the middle that only Keeper's own apps can answer.
 fn stuck(shown: &str) -> Option<&'static str> {
     if shown.contains("Master Password has expired") {
         Some("Your master password has expired. Change it in Keeper, then sign in here again")
     } else if shown.contains("Account transfer required") {
         Some("Keeper wants you to accept the transfer of your account. Do that in Keeper, then sign in here again")
+    } else if shown.contains(SHARE_REQUEST) {
+        Some(ANSWER_SHARE_REQUEST)
     } else {
         None
     }
@@ -278,7 +296,7 @@ impl Running {
             let text = self.new_text();
             if ended {
                 let shown = self.terminal.shown();
-                if !shown.contains("Successfully authenticated") {
+                if !signed_in(&shown) {
                     return Err(failure(&shown));
                 }
                 // Otherwise it is not known whether the password is right.

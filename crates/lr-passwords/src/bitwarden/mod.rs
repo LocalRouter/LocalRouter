@@ -39,13 +39,13 @@ pub fn kind() -> Kind {
         description: "Bitwarden, self-hosted Bitwarden and Vaultwarden.",
         program: "bw",
         options: vec![
-            Field::text("login", "Sign-in")
+            Field::text("login", "Which sign-in to use")
                 .optional()
                 .choices(&[
-                    (SHARED_LOGIN, "The one \"bw\" has in the terminal"),
-                    (OWN_LOGIN, "One of its own"),
+                    (OWN_LOGIN, "Separate, only for LocalRouter"),
+                    (SHARED_LOGIN, "Shared with the terminal on this computer"),
                 ])
-                .help("With a sign-in of its own, a second account can be connected, and locking here does not lock \"bw\" in the terminal."),
+                .help("Separate: you sign in here, and nothing else on this computer is affected. Shared: LocalRouter uses the account you signed in to with Bitwarden's \"bw\" command in a terminal, and locking one locks the other."),
             Field::text("program", "Path of \"bw\"")
                 .optional()
                 .placeholder("Found automatically"),
@@ -75,7 +75,9 @@ pub struct Bitwarden {
 
 impl Bitwarden {
     pub fn new(options: &BTreeMap<String, String>, own_dir: PathBuf) -> Self {
-        let own = options.get("login").is_some_and(|login| login == OWN_LOGIN);
+        let own = options
+            .get("login")
+            .is_none_or(|login| login != SHARED_LOGIN);
         Self {
             program: Program::new(LABEL, "bw", options.get("program").cloned()),
             data_dir: own.then_some(own_dir),

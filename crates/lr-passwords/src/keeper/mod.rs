@@ -151,6 +151,8 @@ fn problem(output: &Output) -> Error {
         Error::Locked
     } else if has("is locked") {
         Error::Failed("Keeper locked this account or this device".into())
+    } else if output.stdout.contains(sign_in::SHARE_REQUEST) {
+        Error::Failed(sign_in::ANSWER_SHARE_REQUEST.into())
     } else if has("license has expired") {
         Error::Failed("Your Keeper license has expired".into())
     } else {

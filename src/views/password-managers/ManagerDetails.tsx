@@ -179,7 +179,7 @@ export function ManagerDetails({ manager, kind, onChanged, onRemoved, onOpenKnow
           <AlertDialogHeader>
             <AlertDialogTitle>Remove {manager.name}?</AlertDialogTitle>
             <AlertDialogDescription>
-              Clients can no longer use it, and a sign-in of its own is signed out. Nothing changes in the vault. Passwords that were read stay redacted: they may still be in files and conversations.
+              Clients can no longer use it. If you signed in only for LocalRouter, it is signed out. Nothing changes in the vault. Passwords that were read stay redacted: they may still be in files and conversations.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

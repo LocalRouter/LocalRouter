@@ -238,6 +238,91 @@ async fn with_the_real_program() {
     keeper.cancel_sign_in().await;
 }
 
+/// Keeper's own program, with a made-up account in place of its server.
+#[tokio::test]
+#[ignore = "needs keeper"]
+async fn a_whole_account_with_the_real_program() {
+    let found = crate::program::find("keeper").expect("keeper is installed");
+    let found = std::fs::read_to_string(found).unwrap();
+    let python = found.lines().next().unwrap();
+    let script = include_str!("../../tests/simulated_keeper.py");
+    let fake = Fake::new("keeper", &format!("{python}\n{script}"));
+    let keeper = Keeper::new(&fake.options(&[]), fake.own_dir());
+
+    let first = keeper.sign_in("password", values("me@example.com", PASSWORD));
+    let first = form(first.await);
+    let sent = form(answer(&keeper, &first, "1").await);
+    assert!(
+        sent.description.starts_with("Keeper sent an email"),
+        "{sent:?}"
+    );
+    let wrong = form(answer(&keeper, &sent, "1").await);
+    assert!(
+        wrong.description.starts_with("The code is not correct."),
+        "{wrong:?}"
+    );
+    let method = form(answer(&keeper, &wrong, "123456").await);
+    assert_eq!(method.id, "method");
+    assert_eq!(method.fields[0].choices[0].1, "Authenticator app phone");
+    let code = form(answer(&keeper, &method, "1").await);
+    let wrong = form(answer(&keeper, &code, "1").await);
+    assert!(
+        wrong.description.starts_with("The code is not correct."),
+        "{wrong:?}"
+    );
+    assert_eq!(
+        answer(&keeper, &wrong, "424242").await,
+        Ok(SignInStep::Done)
+    );
+
+    let items = keeper.items().await.unwrap();
+    let names: Vec<_> = items.iter().map(|item| item.name.as_str()).collect();
+    assert_eq!(names, ["Mail", "Plain"]);
+    assert_eq!(items[0].username.as_deref(), Some("me"));
+    let secrets = |item: &Item| -> Vec<String> {
+        let all = item.secrets();
+        all.map(|(_, secret)| secret.expose_to_redact().into())
+            .collect()
+    };
+    let mail = keeper.item(&items[0].id).await.unwrap();
+    let totp = "otpauth://totp/Mail?secret=JBSWY3DPEHPK3PXP";
+    assert_eq!(
+        secrets(&mail),
+        ["mail password", totp, "hidden value", "a note"]
+    );
+    assert!(mail.totp.is_some());
+    let note = keeper.item(&items[1].id).await.unwrap();
+    assert_eq!(secrets(&note), ["a secret note"]);
+    let missing = keeper.item("CCCC").await.unwrap_err();
+    assert!(matches!(missing, Error::NotFound(_)), "{missing}");
+
+    // From now on the password is enough.
+    keeper.lock().await.unwrap();
+    let wrong = keeper.start_unlock(password("no")).await;
+    assert_eq!(wrong, Err(Error::WrongPassword));
+    assert_eq!(
+        keeper.start_unlock(password(PASSWORD)).await,
+        Ok(SignInStep::Done)
+    );
+
+    // It asks that in the middle of everything.
+    fake.set("share_request", "");
+    let waiting = [
+        keeper.items().await.unwrap_err(),
+        keeper.start_unlock(password(PASSWORD)).await.unwrap_err(),
+    ];
+    for error in waiting {
+        assert!(error.to_string().contains("wants to share"), "{error}");
+    }
+    std::fs::remove_file(fake.path("share_request")).unwrap();
+
+    // Keeper wants the code again.
+    std::fs::remove_file(fake.path("trusted")).unwrap();
+    assert_eq!(keeper.items().await.unwrap_err(), Error::Locked);
+    let method = form(keeper.start_unlock(password(PASSWORD)).await);
+    assert_eq!(method.id, "method");
+}
+
 #[test]
 fn json_between_other_output() {
     let text = "Logging in\n{\n  \"a\": 1\n}\n[not json\n[1,\n2]\n{\"b\": 2}";

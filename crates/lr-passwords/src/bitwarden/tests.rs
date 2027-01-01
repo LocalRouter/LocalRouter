@@ -54,6 +54,19 @@ impl Setup {
     }
 }
 
+#[test]
+fn the_sign_in_is_separate_unless_told_otherwise() {
+    let separate = |login: Option<&str>| {
+        let login = login.map(|login| ("login".to_string(), login.to_string()));
+        let options = login.into_iter().collect();
+        Bitwarden::new(&options, "/data".into()).data_dir.is_some()
+    };
+    assert!(separate(None) && separate(Some(OWN_LOGIN)));
+    assert!(!separate(Some(SHARED_LOGIN)));
+    let kind = kind();
+    assert_eq!(kind.options[0].choices[0].0, OWN_LOGIN);
+}
+
 #[tokio::test]
 async fn signing_in_reading_and_locking() {
     let s = setup();

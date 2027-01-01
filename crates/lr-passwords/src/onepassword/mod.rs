@@ -36,11 +36,11 @@ pub fn kind() -> Kind {
         description: "Through the 1Password app on the same machine, or a service account.",
         program: "op",
         options: vec![
-            Field::text("login", "Sign-in")
+            Field::text("login", "How to sign in")
                 .optional()
                 .choices(&[
-                    (APP_LOGIN, "The 1Password app"),
-                    (TOKEN_LOGIN, "A service account"),
+                    (APP_LOGIN, "With the 1Password app"),
+                    (TOKEN_LOGIN, "With a service account token"),
                 ])
                 .help("A service account reads only the vaults it was given, and needs no app. Its token is asked for when it is unlocked."),
             Field::text("account", "Account")
@@ -63,7 +63,7 @@ pub fn kind() -> Kind {
         // arguments can be read by other programs.
         writes: Writes::NewItems,
         deleted: Some("It stays under \"Recently Deleted\" in 1Password for 30 days."),
-        lock_note: Some("The 1Password app has a lock of its own. It asks you again after 10 minutes without use, and after the app was locked. A service account has no such lock, but its token has to be entered each time it is unlocked."),
+        lock_note: Some("The 1Password app also locks by itself. It asks you again after 10 minutes without use, and after the app was locked. A service account has no such lock, but its token has to be entered each time it is unlocked."),
     }
 }
 

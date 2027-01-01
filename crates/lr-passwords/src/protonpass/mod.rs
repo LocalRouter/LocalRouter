@@ -47,14 +47,14 @@ pub fn kind() -> Kind {
     Kind {
         id: "protonpass",
         name: "Proton Pass",
-        description: "With a sign-in of its own in the browser, or a personal access token.",
+        description: "You sign in in the browser, or with a personal access token.",
         program: "pass-cli",
         options: vec![
-            Field::text("login", "Sign-in")
+            Field::text("login", "How to sign in")
                 .optional()
                 .choices(&[
-                    (ACCOUNT_LOGIN, "In the browser"),
-                    (TOKEN_LOGIN, "A personal access token"),
+                    (ACCOUNT_LOGIN, "With your Proton account, in the browser"),
+                    (TOKEN_LOGIN, "With a personal access token"),
                 ])
                 .help("A token reads only the vaults it was given. It is asked for when it is unlocked."),
             Field::text("program", "Path of \"pass-cli\"")

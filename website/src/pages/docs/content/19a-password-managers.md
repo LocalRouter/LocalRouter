@@ -23,7 +23,7 @@ A password you type in to unlock a vault is not stored, unless the vault is set 
 
 **Bitwarden**
 
-- By default LocalRouter uses the sign-in `bw` has in the terminal, and locking here locks it there too. With a sign-in of its own, `bw` in the terminal stays as it is, and a second account can be connected.
+- **Which sign-in to use**: by default it is **Separate, only for LocalRouter**. You sign in here, and `bw` in the terminal is not affected. With **Shared with the terminal on this computer**, LocalRouter uses the account you signed in to with `bw`, and locking one locks the other.
 - For a server of your own, enter its address when signing in. Two-step codes from an authenticator app or email, and codes for a new device, are asked for. Accounts that sign in with a passkey, a security key or Duo use their API key.
 - To unlock with a fingerprint, turn on **Unlock with Touch ID** (or Windows Hello) and **Allow browser integration** in the Bitwarden app. The app has to be open and signed in to the same account.
 
@@ -31,7 +31,7 @@ A password you type in to unlock a vault is not stored, unless the vault is set 
 
 - In the 1Password app, turn on **Integrate with 1Password CLI** under **Settings → Developer**. The app then asks whether LocalRouter may read items, with a fingerprint or your account password, and asks again after 10 minutes without use.
 - If the app has several accounts, enter the address or email of the one to use.
-- For a machine without the app, or to offer only some vaults, choose **A service account**. LocalRouter asks for its token when it is unlocked.
+- For a machine without the app, or to offer only some vaults, choose **With a service account token**. LocalRouter asks for its token when it is unlocked.
 
 **KeePass**
 
@@ -42,14 +42,14 @@ A password you type in to unlock a vault is not stored, unless the vault is set 
 
 **LastPass**
 
-- The sign-in is one of its own, so `lpass` in the terminal stays as it is. A code of your authenticator is asked for, or you agree to the sign-in on your phone. LastPass may first send an email to allow the new device.
+- The sign-in is separate from `lpass` in the terminal, which stays as it is. A code of your authenticator is asked for, or you agree to the sign-in on your phone. LastPass may first send an email to allow the new device.
 - Accounts that sign in through a company are not supported by `lpass`, and there is no `lpass` for Windows.
 - With **never**, LocalRouter keeps the master password in the credential store of the system.
 
 **Proton Pass**
 
 - You sign in on a page of Proton in the browser. Before that, you choose a passcode. It encrypts the sign-in on this machine and unlocks Proton Pass in LocalRouter. Proton does not know it. If you forget it, sign out and in again.
-- To offer only some vaults, choose **A personal access token** and create one in Proton Pass. LocalRouter asks for it when it is unlocked.
+- To offer only some vaults, choose **With a personal access token** and create one in Proton Pass. LocalRouter asks for it when it is unlocked.
 - The program is part of paid Proton plans.
 - Searches find items by name and folder only, because `pass-cli` lists nothing else.
 

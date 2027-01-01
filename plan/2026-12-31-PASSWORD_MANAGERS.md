@@ -170,8 +170,8 @@ a KeePass file may be written by another program at the same time.
   it appears in the connected UI; fingerprints only work on the server's machine.
 - On phones the page is left out: they cannot start other programs.
 - Bitwarden's app unlocks through `bw` itself: without `--nointeraction`, `bw unlock`
-  asks the app first (2026.10). `bw` uses its sign-in of the terminal, or one of its own
-  that LocalRouter keeps, which allows a second account.
+  asks the app first (2026.10). By default `bw` gets a separate sign-in that LocalRouter
+  keeps, which allows a second account; it can use the one of the terminal instead.
 
 LocalRouter does not bundle these programs. Where one is missing, the page shows the
 commands that install it and runs one on a click, with the installer of the local

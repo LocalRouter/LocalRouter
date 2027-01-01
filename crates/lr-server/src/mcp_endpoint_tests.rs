@@ -210,7 +210,16 @@ async fn mcp_bodies_follow_the_configured_limit() {
         .update(|config| config.server.max_request_body_bytes = 2 * MIB as u64)
         .unwrap();
     for path in ["/", "/mcp", lr_mcp::gateway::types::LOCALROUTER_MCP_PATH] {
-        let response = server.post(path, &token, &sized(3 * MIB)).await;
+        // It is refused before all of it is sent, and then a client may see
+        // that the connection ended instead of the answer.
+        let response = loop {
+            let request = server.http.post(format!("{}{path}", server.url));
+            let request = request.bearer_auth(&token).json(&sized(3 * MIB));
+            match request.send().await {
+                Ok(response) => break response,
+                Err(error) => assert!(error.is_request(), "{error:?}"),
+            }
+        };
         assert_eq!(response.status(), 413, "{path}");
         let body: Value = response.json().await.unwrap();
         assert_eq!(body["error"]["code"], "request_too_large", "{path}");
