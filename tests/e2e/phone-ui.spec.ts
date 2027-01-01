@@ -244,6 +244,74 @@ test('approvals are answered on the page, one after the other', async ({ page },
   await expect(card).toBeHidden()
 })
 
+/** What the page answers with, in the place of the demo. */
+async function recordAnswers(page: Page, commands: string[], fail?: string) {
+  await page.evaluate(([commands, fail]) => {
+    const w = window as unknown as { __TAURI_IPC_HANDLER__: (cmd: string, args: unknown) => unknown; answers: unknown[] }
+    const handler = w.__TAURI_IPC_HANDLER__
+    w.answers = []
+    Object.defineProperty(window, '__TAURI_IPC_HANDLER__', {
+      value: (cmd: string, args: { password?: string }) => {
+        if (!commands.includes(cmd)) return handler(cmd, args)
+        w.answers.push([cmd, args])
+        if (args.password === fail) throw 'Wrong password'
+        return null
+      },
+    })
+  }, [commands, fail] as const)
+  return () => page.evaluate(() => (window as unknown as { answers: unknown[] }).answers)
+}
+
+test('a locked vault is unlocked where a client waits for it', async ({ page }, testInfo) => {
+  await asPhoneApp(page, {
+    list_pending_approvals: [{ kind: 'firewall', request_id: 'one', notify_only: false }],
+    get_firewall_approval_details: {
+      ...approval('one'), tool_name: '', arguments_preview: '', server_name: '_password_unlock',
+      password_unlock: {
+        id: 'vault', name: 'Bitwarden', kind: 'bitwarden', account: 'me@example.com', server: 'https://vault.example.com',
+        app: 'Touch ID', password: true, note: null,
+      },
+    },
+  })
+  await page.goto('/demo')
+  const card = page.getByRole('alertdialog', { name: 'Approval required' })
+  await expect(card).toContainText('Notes app')
+  await expect(card).toContainText('me@example.com')
+  await expect(card.getByRole('button', { name: 'Unlock with Touch ID' })).toBeVisible()
+  await page.screenshot({ path: testInfo.outputPath('unlock.png') })
+  const answers = await recordAnswers(page, ['unlock_password_manager', 'submit_firewall_approval'], 'wrong')
+  const unlock = card.getByRole('button', { name: 'Unlock', exact: true })
+  await expect(unlock).toBeDisabled()
+  await card.getByLabel('Password of the vault').fill('wrong')
+  await unlock.click()
+  await expect(card).toContainText('Wrong password')
+  await card.getByLabel('Password of the vault').fill('right')
+  await unlock.click()
+  await expect(card).toBeHidden()
+  expect(await answers()).toEqual(['wrong', 'right'].map((password) => ['unlock_password_manager', { id: 'vault', password }]))
+})
+
+test('a password is used after the user agrees', async ({ page }, testInfo) => {
+  await asPhoneApp(page, {
+    list_pending_approvals: [{ kind: 'firewall', request_id: 'one', notify_only: false }],
+    get_firewall_approval_details: {
+      ...approval('one'), server_name: '_password_use', arguments_preview: '{"text":"login <localrouter-redacted id=\'1\'/>"}',
+      password_use: { id: 'vault', name: 'Bitwarden', kind: 'bitwarden', item: 'Mail', field: 'password' },
+    },
+  })
+  await page.goto('/demo')
+  const card = page.getByRole('alertdialog', { name: 'Approval required' })
+  await expect(card).toContainText('Mail · password')
+  await expect(card).toContainText('send_mail')
+  await expect(card).toContainText('localrouter-redacted')
+  await page.screenshot({ path: testInfo.outputPath('use.png') })
+  const answers = await recordAnswers(page, ['submit_firewall_approval'])
+  await card.getByRole('button', { name: 'More allow options' }).click()
+  await page.getByRole('menuitem', { name: 'Allow this item for 1 hour' }).click()
+  await expect(card).toBeHidden()
+  expect(await answers()).toEqual([['submit_firewall_approval', expect.objectContaining({ requestId: 'one', action: 'allow_1_hour' })]])
+})
+
 test('a tapped notification opens its approval first', async ({ page }) => {
   await asPhoneApp(page, {
     list_pending_approvals: [

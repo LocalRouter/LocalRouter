@@ -29,6 +29,7 @@ import type { MemoryCompactComplete, MemoryRecompactComplete, MemoryReindexCompl
 import type { CancelElicitationParams, ElicitationDetails, GetElicitationDetailsParams, GetSamplingApprovalDetailsParams, SamplingApprovalDetails, ServerStatus, SubmitElicitationResponseParams, SubmitSamplingApprovalParams } from '@app/types/tauri-commands'
 import { toast } from 'sonner'
 import { mockReplay } from './mockReplay'
+import { DEMO_PASSWORD_MANAGER, mockPasswordManagers } from './mockPasswordManagers'
 import { mockServers } from './mockServers'
 import { mockData } from './mockData'
 import { clientPush, mockClaudeCodeTransport, mockClientPushSettings, mockPendingPushApprovals, mockPushRelayConfig, mockPushSourcesFor, mockPushStatusFor, mockReceivesPush } from './mockPushRelay'
@@ -1565,6 +1566,7 @@ let demoSecretStore: RedactedSecretEntry[] | null = null
 let demoKnownSecrets: KnownSecret[] = [
   { id: '1'.repeat(64), origins: [{ source: 'marked', item: 'demo-decision', field: 'value' }], added_at: 1798600000, last_seen_at: 1798680000 },
   { id: '2'.repeat(64), origins: [{ source: 'marked', item: 'demo-decision-2', field: 'value' }], added_at: 1798500000, last_seen_at: null },
+  { id: '3'.repeat(64), origins: [{ source: DEMO_PASSWORD_MANAGER, item: 'demo-item', field: 'password' }], added_at: 1798700000, last_seen_at: 1798790000 },
 ]
 const demoSecretOriginals = new Map<string, string>()
 const demoSecretDecisions = new Map<string, { clientId: string; referenceId: string; decision: DismissedSecret }>()
@@ -1597,6 +1599,7 @@ function finishLater<T>(event: string, payload: T, finish = () => {}) {
 
 const mockHandlers: Record<string, (args?: any) => unknown> = {
   ...mockReplay,
+  ...mockPasswordManagers,
   ...mockServers,
   // ============================================================================
   // Setup & Configuration

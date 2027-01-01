@@ -119,6 +119,12 @@ fn forward(app: &AppHandle, channel: &str, notification: &JsonRpcNotification) {
             }
             return;
         }
+        // Nothing that is worth reading about once it is answered.
+        "firewall/approvalClosed" => {
+            firewall_changed(app);
+            closed(app, kind, request_id);
+            return;
+        }
         "sampling/approvalResolved" | "elicitation/resolved" => {
             closed(app, kind, request_id);
             return;

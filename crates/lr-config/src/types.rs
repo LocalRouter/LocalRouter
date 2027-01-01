@@ -628,6 +628,10 @@ pub struct AppConfig {
     /// Push Relay: relaying server push between upstream MCP servers and clients.
     #[serde(default, skip_serializing_if = "crate::PushRelayConfig::is_default")]
     pub push_relay: crate::PushRelayConfig,
+
+    /// Password managers offered as built-in MCP servers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub password_managers: Vec<crate::PasswordManagerConfig>,
 }
 
 /// How `/v1/systemone` handles models whose provider does not speak the
@@ -5286,6 +5290,7 @@ impl Default for AppConfig {
             systemone: SystemOneConfig::default(),
             usage_tracking: UsageTrackingConfig::default(),
             push_relay: crate::PushRelayConfig::default(),
+            password_managers: Vec::new(),
         }
     }
 }

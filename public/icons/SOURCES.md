@@ -66,3 +66,7 @@ Both projects are made by the LocalRouter team. Assets are copied without modifi
 ## Android (website)
 
 - `website/public/icons/android.svg`: official Android robot head, https://developer.android.com/static/images/brand/android-head_flat.svg (linked by https://developer.android.com/distribute/marketing-tools/brand-guidelines; retrieved 2026-12-27, SHA-256 `5f05dae657da9f31e5d4a09b7976f39881617f6b3e4d4562d9ee16295d250bdb`). Copied without modification. The Android robot is reproduced or modified from work created and shared by Google and used according to terms described in the Creative Commons 3.0 Attribution License. Android is a trademark of Google LLC.
+
+## Password managers
+
+- `bitwarden.svg`: official Bitwarden shield, [icons/icon.svg](https://github.com/bitwarden/brand/blob/a354b22f62a9c5fc52daf1ae28468f8fbcd83d9f/icons/icon.svg) of Bitwarden's brand repository (retrieved 2027-01-01, SHA-256 `e4adf52599f318a4f4d614b4c43c388139fe3ac5e7a120787a641595e601e66c`). Copied without modification. Bitwarden is a trademark of Bitwarden Inc.; no open-source license is claimed. Used solely to identify the password manager, without implying endorsement.

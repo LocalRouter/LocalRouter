@@ -15,6 +15,7 @@ pub mod dispatch;
 pub mod host;
 pub mod launcher;
 pub mod lock;
+pub mod passwords;
 pub mod service;
 mod startup;
 

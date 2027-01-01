@@ -109,7 +109,7 @@ impl Type {
     }
 
     fn actions(&self) -> Vec<Action> {
-        // A form can only be filled in in the app.
+        // A form, or a password, can only be filled in in the app.
         let here = self.actions.iter().filter(|(id, _)| *id != "submit");
         here.map(|(id, label)| Action {
             id: id.clone(),
@@ -693,6 +693,24 @@ fn firewall(request: &ApprovalRequest, details: &Value, state: &State) -> About 
     // Of a tool, the id of its server. An MCP server cannot choose its own.
     let server_id = text(details, "server_name");
 
+    let unlock = &details["password_unlock"];
+    if unlock.is_object() {
+        return About {
+            kind: "password_unlock",
+            subject: text(unlock, "name").to_string(),
+            text: client.to_string(),
+            details: joined(&[text(unlock, "account"), text(unlock, "server")]),
+        };
+    }
+    let used = &details["password_use"];
+    if used.is_object() {
+        return About {
+            kind: "password_use",
+            subject: text(used, "item").to_string(),
+            text: joined(&[client, text(used, "name"), tool]),
+            details: text(details, "arguments_preview").to_string(),
+        };
+    }
     if is("is_push_event_request") {
         let push = &details["push_event_details"];
         let is_url = push["kind"] == "webhook_url";
@@ -763,7 +781,11 @@ fn firewall(request: &ApprovalRequest, details: &Value, state: &State) -> About 
             "guardrail" => joined(&[client, tool]),
             "auto_router" | "free_tier_fallback" | "marketplace" | "skill" => client.to_string(),
             _ if server_id == "_coding_agents" => joined(&[client, "Coding Agents"]),
-            _ => joined(&[client, state.mcp_name(server_id)]),
+            _ => {
+                // LocalRouter's own servers are not among those it checks.
+                let server = details["server_label"].as_str();
+                joined(&[client, server.unwrap_or(state.mcp_name(server_id))])
+            }
         },
         details: match flagged.as_str() {
             Some(flagged) => flagged.to_string(),

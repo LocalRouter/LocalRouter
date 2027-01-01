@@ -108,6 +108,9 @@ const ICON_MAP: Record<string, string | null> = {
   figma: 'figma.png',
   obsidian: 'obsidian.svg',
 
+  // Password managers (official assets; see public/icons/SOURCES.md)
+  bitwarden: 'bitwarden.svg',
+
   // Databases
   postgres: 'postgres.png',
   postgresql: 'postgres.png',

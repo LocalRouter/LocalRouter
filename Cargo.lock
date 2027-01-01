@@ -5647,6 +5647,7 @@ dependencies = [
  "lr-monitor",
  "lr-monitoring",
  "lr-oauth",
+ "lr-passwords",
  "lr-providers",
  "lr-proxy",
  "lr-replay",
@@ -5988,6 +5989,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "lr-passwords"
+version = "0.0.214"
+dependencies = [
+ "async-trait",
+ "hmac",
+ "lr-config",
+ "lr-utils",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "url",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
 name = "lr-providers"
 version = "0.0.214"
 dependencies = [
@@ -6152,6 +6175,7 @@ version = "0.0.214"
 dependencies = [
  "aho-corasick",
  "async-stream",
+ "async-trait",
  "base64 0.22.1",
  "bytes",
  "futures",

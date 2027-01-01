@@ -6,11 +6,10 @@ import { Button } from '@/components/ui/Button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/Card'
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog'
 import { listenSafe } from '@/hooks/useTauriListener'
-import type { KnownSecret, KnownSecretsOverview, RemoveKnownSecretsParams } from '@/types/tauri-commands'
+import type { KnownSecret, KnownSecretsOverview, PasswordManagerInfo, RemoveKnownSecretsParams } from '@/types/tauri-commands'
 
 const PAGE = 25
 const date = (seconds: number) => new Date(seconds * 1000).toLocaleDateString()
-const sourceName = (source: string) => source === 'marked' ? 'Marked as "Always redact"' : source
 const count = (n: number) => `${n} ${n === 1 ? 'secret' : 'secrets'}`
 
 /** Entries of each origin; one that has several is listed with each of them. */
@@ -33,6 +32,7 @@ export function KnownSecretsStore() {
   const [shown, setShown] = useState<Record<string, number>>({})
   const [removal, setRemoval] = useState<Removal | null>(null)
   const [removing, setRemoving] = useState(false)
+  const [managers, setManagers] = useState<PasswordManagerInfo[]>([])
 
   const load = useCallback(async () => {
     try {
@@ -40,11 +40,22 @@ export function KnownSecretsStore() {
       setError(null)
     } catch (error) { setError(String(error)) }
   }, [])
+  const loadManagers = useCallback(() => {
+    invoke<PasswordManagerInfo[]>('list_password_managers')
+      .then(setManagers)
+      .catch(error => console.error('Failed to load password managers:', error))
+  }, [])
   useEffect(() => {
     void load()
-    const listener = listenSafe('secret-store-changed', () => { void load() })
-    return () => listener.cleanup()
-  }, [load])
+    loadManagers()
+    const listeners = [
+      listenSafe('secret-store-changed', () => { void load() }),
+      listenSafe('password-managers-changed', () => { loadManagers(); void load() }),
+    ]
+    return () => listeners.forEach(listener => listener.cleanup())
+  }, [load, loadManagers])
+  const sourceName = (source: string) => source === 'marked' ? 'Marked as "Always redact"'
+    : managers.find(manager => manager.id === source)?.name ?? 'A password manager that was removed'
 
   const confirm = async () => {
     if (!removal) return
@@ -65,13 +76,13 @@ export function KnownSecretsStore() {
           <CardTitle>Always redacted</CardTitle>
           <Button variant="outline" size="sm" className="text-destructive" disabled={!entries.length || removing} onClick={() => setRemoval({ id: null, source: null, label: `all ${count(entries.length)}` })}><Trash2 className="mr-2 h-4 w-4" />Remove all</Button>
         </div>
-        <CardDescription>These are redacted in the requests of every client, also of those with Secret Scanning off. LocalRouter only keeps a keyed fingerprint of each one, so it can recognise a secret but not show it. Very short and very common values are left out, since they occur in ordinary text.</CardDescription>
+        <CardDescription>These are redacted in the requests of every client, also of those with Secret Scanning off. LocalRouter only keeps a keyed fingerprint of each one, so it can recognise a secret but not show it. Passwords that a client read through a password manager are added by themselves. Very short and very common values are left out, since they occur in ordinary text.</CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
         {overview?.problem && <p className="rounded-md border border-amber-500/40 p-3 text-sm" role="status">{overview.problem}</p>}
         {error && <p className="rounded-md border border-destructive/30 p-3 text-sm text-destructive" role="status">{error}</p>}
         {!overview && !error && <p className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" />Loading…</p>}
-        {overview && !entries.length && <p className="text-sm text-muted-foreground">Nothing yet. Choose &quot;Always redact this secret&quot; when LocalRouter finds one.</p>}
+        {overview && !entries.length && <p className="text-sm text-muted-foreground">Nothing yet. Choose &quot;Always redact this secret&quot; when LocalRouter finds one, or connect a password manager.</p>}
         {bySource(entries).map(([source, group]) => {
           const limit = shown[source] ?? PAGE
           return <section key={source} className="space-y-2" aria-label={sourceName(source)}>

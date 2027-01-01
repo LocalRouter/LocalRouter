@@ -1884,18 +1884,20 @@ async fn answer_firewall_approval(
         edited_arguments.is_some()
     );
 
-    if state
-        .mcp_gateway
-        .firewall_manager
-        .list_pending()
-        .iter()
-        .any(|pending| {
-            pending.request_id == request_id
-                && lr_mcp::gateway::firewall::is_one_shot(&pending.server_name)
-        })
-    {
-        let action = if action == FirewallApprovalAction::AllowOnce && edited_arguments.is_none() {
-            FirewallApprovalAction::AllowOnce
+    let pending = state.mcp_gateway.firewall_manager.list_pending();
+    let one_shot = pending.iter().find(|pending| {
+        pending.request_id == request_id
+            && lr_mcp::gateway::firewall::is_one_shot(&pending.server_name)
+    });
+    if let Some(pending) = one_shot {
+        // Whoever asked about a password remembers these for its item.
+        let remembered = matches!(
+            action,
+            FirewallApprovalAction::Allow1Hour | FirewallApprovalAction::AllowSession
+        ) && pending.password_use.is_some();
+        let allowed = action == FirewallApprovalAction::AllowOnce || remembered;
+        let action = if allowed && edited_arguments.is_none() {
+            action
         } else {
             FirewallApprovalAction::Deny
         };
@@ -2470,6 +2472,19 @@ pub(crate) fn reevaluate_pending_approvals(
                 }
                 // No MCP server has such an id, so no permission is known
                 own if own.starts_with('_') => continue,
+                manager if config.password_manager(manager).is_some() => {
+                    let tool = own_tool_name(info);
+                    let reveals = crate::passwords::reveals(tool);
+                    let permission = client
+                        .mcp_permissions
+                        .resolve_password_tool(manager, tool, reveals);
+                    let result = match permission {
+                        PermissionState::Allow => FirewallCheckResult::Allow,
+                        PermissionState::Ask => FirewallCheckResult::Ask,
+                        PermissionState::Off => FirewallCheckResult::Deny,
+                    };
+                    (result, Some(InterceptCategory::Mcp))
+                }
                 server_id => {
                     let result = check_needs_approval(&FirewallCheckContext::McpTool {
                         permissions: &client.mcp_permissions,
@@ -2843,9 +2858,16 @@ async fn update_permission_for_deny_permanent(
 pub async fn get_firewall_approval_details(
     request_id: String,
     state: State<'_, Arc<lr_server::state::AppState>>,
+    config_manager: State<'_, ConfigManager>,
 ) -> Result<Option<lr_mcp::gateway::firewall::PendingApprovalInfo>, String> {
     let pending = state.mcp_gateway.firewall_manager.list_pending();
-    Ok(pending.into_iter().find(|p| p.request_id == request_id))
+    let found = pending.into_iter().find(|p| p.request_id == request_id);
+    Ok(found.map(|mut info| {
+        let config = config_manager.get();
+        let manager = config.password_manager(&info.server_name);
+        info.server_label = manager.map(|manager| manager.name.clone());
+        info
+    }))
 }
 
 /// Reveal the unmasked secret behind one finding of a pending secret-scan
@@ -3456,7 +3478,8 @@ pub async fn set_client_model_permission(
 
 /// Clear child MCP permissions for a client
 /// If server_id is provided, only clears children of that server (tools, resources, prompts)
-/// If server_id is None, clears all children (servers, tools, resources, prompts)
+/// If server_id is None, clears all children (servers, tools, resources, prompts).
+/// Access to a password manager does not follow from that to all servers, so it stays.
 #[command]
 pub async fn clear_client_mcp_child_permissions(
     client_id: String,
@@ -3473,6 +3496,11 @@ pub async fn clear_client_mcp_child_permissions(
     let mut found = false;
     config_manager
         .update(|cfg| {
+            let managers: std::collections::HashSet<_> = cfg
+                .password_managers
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect();
             if let Some(client) = cfg.clients.iter_mut().find(|c| c.id == client_id) {
                 if let Some(ref sid) = server_id {
                     // Only clear children of the specific server
@@ -3491,8 +3519,11 @@ pub async fn clear_client_mcp_child_permissions(
                         .retain(|k, _| !k.starts_with(&prefix));
                 } else {
                     // Clear all children
-                    client.mcp_permissions.servers.clear();
-                    client.mcp_permissions.tools.clear();
+                    let of_manager = |key: &str| {
+                        managers.contains(key.split_once("__").map_or(key, |(id, _)| id))
+                    };
+                    client.mcp_permissions.servers.retain(|k, _| of_manager(k));
+                    client.mcp_permissions.tools.retain(|k, _| of_manager(k));
                     client.mcp_permissions.resources.clear();
                     client.mcp_permissions.prompts.clear();
                 }
@@ -4835,6 +4866,9 @@ mod tests {
             push_event_details: None,
             request_preview: None,
             mcp_item: None,
+            password_unlock: None,
+            password_use: None,
+            server_label: None,
         }
     }
 

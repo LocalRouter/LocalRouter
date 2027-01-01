@@ -603,6 +603,17 @@ fn every_kind_of_request_says_what_it_is_about() {
         assert_eq!(card.title, title);
         assert_eq!(labels(&card), ["Deny Once", "Allow Once"]);
     }
+    let locked = firewall(json!({
+        "tool_name": "get_item", "server_name": "_password_unlock",
+        "password_unlock": { "name": "Work", "account": "me@example.com", "server": null },
+    }));
+    assert_eq!(locked.title, "Unlock Password Manager: Work");
+    assert_eq!(locked.details, "me@example.com");
+    // A password is not typed into a notification.
+    assert_eq!(labels(&locked), ["Don't Unlock"]);
+    assert_eq!(locked.topic, Some("password_unlock"));
+    let item = firewall(json!({ "server_name": "d2c3", "server_label": "Work" }));
+    assert!(item.text.ends_with("Work"), "{}", item.text);
     let cut_off = json!({
         "arguments_preview": "{\"command\":\"ls...", "full_arguments": "{\"command\":\"ls; rm x\"}",
     });

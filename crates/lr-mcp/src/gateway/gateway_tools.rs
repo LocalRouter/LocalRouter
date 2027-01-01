@@ -477,8 +477,11 @@ impl McpGateway {
     ) -> AppResult<JsonRpcResponse> {
         let mut request = request;
         if let Some(context) = lr_types::secret_context::current() {
-            if let Some(arguments) = request.params.as_mut().and_then(|p| p.get_mut("arguments")) {
-                context.restore(arguments, true)?;
+            let params = request.params.as_mut();
+            let tool = params.as_ref().and_then(|p| p["name"].as_str());
+            let tool = tool.unwrap_or_default().to_string();
+            if let Some(arguments) = params.and_then(|p| p.get_mut("arguments")) {
+                context.restore_for_tool(arguments, &tool).await?;
             }
         }
         let cancellation = self.track_request(&session, request.id.as_ref()).await;
@@ -522,7 +525,8 @@ impl McpGateway {
         // where namespaced_name uses human-readable server name but server_id is the UUID for routing
         // Protected arguments are checked against the tool's input schema,
         // which only the cached list has.
-        let needs_schema = lr_types::secret_context::current().is_some();
+        let needs_schema = lr_types::secret_context::current()
+            .is_some_and(|context| context.validates_arguments());
         let lookup = || async {
             let state = session.read().await;
             let mapped = state.tool_mapping.get(&tool_name).cloned();
@@ -641,7 +645,7 @@ impl McpGateway {
                 .as_mut()
                 .and_then(|p| p.get_mut("arguments"))
             {
-                context.restore(arguments, true)?;
+                context.restore_for_tool(arguments, &tool_name).await?;
                 if let Some(schema) = &protected_schema {
                     lr_secret_scanner::schema::validate(schema, arguments)?;
                 }
@@ -1244,7 +1248,9 @@ impl McpGateway {
     ) -> AppResult<JsonRpcResponse> {
         use super::virtual_server::*;
 
-        let protected_schema = if lr_types::secret_context::current().is_some() {
+        let protected_schema = if lr_types::secret_context::current()
+            .is_some_and(|context| context.validates_arguments())
+        {
             let s = session.read().await;
             let state = s.virtual_server_state.get(vs.id()).ok_or_else(|| {
                 AppError::InvalidParams("Missing protected virtual tool state".into())
@@ -1372,7 +1378,7 @@ impl McpGateway {
         // Keep the accepted arguments in their protected form for Monitor.
         let mon_arguments = arguments.clone();
         if let Some(context) = lr_types::secret_context::current() {
-            context.restore(&mut arguments, true)?;
+            context.restore_for_tool(&mut arguments, tool_name).await?;
             if let Some(schema) = &protected_schema {
                 lr_secret_scanner::schema::validate(schema, &arguments)?;
             }

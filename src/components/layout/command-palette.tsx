@@ -13,6 +13,7 @@ import {
   ScrollText,
   Info,
   ServerCog,
+  Vault,
   Zap,
 } from "lucide-react"
 import { ProvidersIcon, McpIcon, SkillsIcon, CodingAgentsIcon } from "@/components/icons/category-icons"
@@ -138,6 +139,12 @@ export function CommandPalette({
             <SkillsIcon className="mr-2 h-4 w-4" />
             <span>Skills</span>
           </CommandItem>
+          {!serverOnPhone && <CommandItem
+            onSelect={() => runCommand(() => onViewChange('password-managers'))}
+          >
+            <Vault className="mr-2 h-4 w-4" />
+            <span>Password managers</span>
+          </CommandItem>}
           {!serverOnPhone && <CommandItem
             onSelect={() => runCommand(() => onViewChange('coding-agents'))}
           >

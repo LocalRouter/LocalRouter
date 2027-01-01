@@ -878,6 +878,10 @@ pub struct AppState {
     /// marked as always to redact.
     pub known_secrets: Arc<lr_secret_scanner::KnownSecrets>,
 
+    /// Asks before a password is put in for its reference, if the user wants
+    /// that. Set once the password managers are started.
+    pub password_use: Arc<std::sync::OnceLock<Arc<dyn lr_secret_scanner::placeholders::UseGuard>>>,
+
     /// Memoized "has the user permanently ignored this secret?" verdicts.
     /// The digest KDF is deliberately slow, and a dismissed secret recurs on
     /// every later request carrying it, so verdicts must not be recomputed
@@ -1051,6 +1055,7 @@ impl AppState {
             secret_scanner: Arc::new(RwLock::new(None)),
             secret_scanner_error: Arc::new(RwLock::new(None)),
             known_secrets,
+            password_use: Arc::default(),
             secret_dismissal_cache: Arc::new(lr_secret_scanner::dismissal::DismissalCache::new()),
             safety_engine: Arc::new(RwLock::new(None)),
             compression_service: Arc::new(RwLock::new(None)),

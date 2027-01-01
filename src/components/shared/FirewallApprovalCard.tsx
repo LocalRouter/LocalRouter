@@ -18,7 +18,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import { ProvidersIcon, McpIcon, SkillsIcon, StoreIcon } from "@/components/icons/category-icons"
-import { Coins, Bot } from "lucide-react"
+import { Coins, Bot, Vault } from "lucide-react"
 import { APPROVAL_TYPES } from "@/constants/approval-types"
 import { FEATURES } from "@/constants/features"
 import { isValidHttpUrl } from "@/utils/url"
@@ -38,6 +38,8 @@ const TYPE_ICONS: Record<RequestType, ReactNode> = {
   auto_router: <Bot className="h-5 w-5 text-emerald-500" />,
   secret_scan: <FEATURES.secretScanning.icon className={`h-5 w-5 ${FEATURES.secretScanning.color}`} />,
   push_event: <FEATURES.pushRelay.icon className={`h-5 w-5 ${FEATURES.pushRelay.color}`} />,
+  password_unlock: <Vault className="h-5 w-5 text-indigo-500" />,
+  password_use: <Vault className="h-5 w-5 text-indigo-500" />,
   tool: <McpIcon className="h-5 w-5 text-blue-500" />,
   resource: <McpIcon className="h-5 w-5 text-blue-500" />,
   prompt: <McpIcon className="h-5 w-5 text-blue-500" />,
@@ -570,6 +572,8 @@ function StandardApprovalCard({
   const canEdit = !oneShotOnly && !requestPreview && requestType !== "marketplace" && requestType !== "resource" && requestType !== "guardrail" && requestType !== "free_tier_fallback" && requestType !== "secret_scan"
   // Each marketplace install is asked about, so no longer approval is offered.
   const allowOnceOnly = oneShotOnly || requestType === "marketplace"
+  const { actions } = APPROVAL_TYPES[requestType]
+  const allowLabel = "allow_once" in actions ? actions.allow_once : "Allow Once"
   const disabled = !onAction || submitting || savingPolicy
 
   return (
@@ -994,7 +998,7 @@ function StandardApprovalCard({
             onClick={() => act("allow_once")}
             disabled={disabled}
           >
-            {APPROVAL_TYPES[requestType].actions.allow_once}
+            {allowLabel}
           </Button>
           {!allowOnceOnly && (
             <DropdownMenu>

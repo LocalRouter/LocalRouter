@@ -12,6 +12,7 @@ import { ResourcesView } from './views/resources'
 import { McpServersView } from './views/mcp-servers'
 import { SkillsView } from './views/skills'
 import { PushRelayView } from './views/push-relay'
+import { PasswordManagersView } from './views/password-managers'
 import { SettingsView } from './views/settings'
 import { GuardrailsView } from './views/guardrails'
 import { DecisionRoutingView } from './views/decision-routing'
@@ -347,6 +348,13 @@ function App() {
       case 'memory':
         return (
           <MemoryView
+            activeSubTab={activeSubTab}
+            onTabChange={handleChildViewChange}
+          />
+        )
+      case 'password-managers':
+        return (
+          <PasswordManagersView
             activeSubTab={activeSubTab}
             onTabChange={handleChildViewChange}
           />

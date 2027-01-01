@@ -182,6 +182,7 @@ crates/
 ├── lr-router/      # Rate limiting, routing engine, decision-model policies
 ├── lr-clients/     # Unified client system
 ├── lr-catalog/     # Model catalog and pricing
+├── lr-passwords/   # Password managers: one adapter each, unlocking, locking, search
 └── ...             # skills, memory, guardrails, oauth, types, utils, more
 
 src-tauri/src/
@@ -220,6 +221,10 @@ src/
 - Providers: `crates/lr-providers/`
 - MCP: `crates/lr-mcp/`
 - OpenAPI: `crates/lr-server/src/openapi/`
+- Password managers: `crates/lr-passwords/` (adapters; a new one is an entry in
+  `kinds.rs`), `crates/lr-core/src/passwords/` (MCP tools, redaction, prompts),
+  page `src/views/password-managers/`. Their secrets are `SecretField`s, which only
+  the redaction turns into text
 - Commands of the server: `crates/lr-core/src/control/`, table in `crates/lr-core/src/commands.rs`
 - Commands of the UI's machine: `src-tauri/src/ui/commands.rs`
 - Control API: `crates/lr-core/src/api/` (user guide: `docs/REMOTE_SERVER.md`)

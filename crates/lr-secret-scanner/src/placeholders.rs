@@ -655,6 +655,33 @@ impl Finder {
     }
 }
 
+/// Whether a secret may be put in for its reference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Use {
+    Allowed,
+    Refused,
+    /// The user wants to be asked.
+    Ask,
+}
+
+/// Decides about the secrets whose use the user wants to be asked about.
+#[async_trait::async_trait]
+pub trait UseGuard: Send + Sync {
+    /// Whether it asks about anything at all.
+    fn active(&self) -> bool;
+    fn check(&self, client: &str, secret: &str) -> Use;
+    /// Ask whether `client` may have it for `tool`, or for what its model
+    /// wrote if that is empty. `context` has the reference in its place.
+    async fn ask(&self, client: &str, secret: &str, tool: &str, context: &str) -> bool;
+}
+
+/// A reference that was left in place until the user has decided.
+struct Undecided {
+    id: String,
+    secret: Zeroizing<String>,
+    excerpt: String,
+}
+
 /// What the content of a request is masked with.
 struct Masking {
     /// As they were read, to see what was added.
@@ -672,6 +699,8 @@ struct RestoredText {
     excerpts: BTreeMap<String, String>,
     changed: bool,
     unresolved: bool,
+    /// The user has to decide first, and then it is done again.
+    undecided: bool,
 }
 
 pub struct Vault {
@@ -692,6 +721,10 @@ pub struct Vault {
     scanned: AtomicBool,
     restore_only: AtomicBool,
     known: Mutex<Option<Arc<KnownSecrets>>>,
+    guard: Mutex<Option<Arc<dyn UseGuard>>>,
+    /// What the user decided for this request, by the id of the reference.
+    decisions: Mutex<BTreeMap<String, bool>>,
+    undecided: Mutex<Vec<Undecided>>,
     detector: Mutex<Option<Arc<Detector>>>,
     async_detector: Mutex<Option<Arc<AsyncDetector>>>,
     contract: Mutex<crate::schema::ResponseContract>,
@@ -723,6 +756,9 @@ impl Vault {
             scanned: AtomicBool::new(false),
             restore_only: AtomicBool::new(false),
             known: Mutex::new(None),
+            guard: Mutex::new(None),
+            decisions: Mutex::new(BTreeMap::new()),
+            undecided: Mutex::new(Vec::new()),
             detector: Mutex::new(None),
             async_detector: Mutex::new(None),
             contract: Mutex::new(crate::schema::ResponseContract::default()),
@@ -736,6 +772,62 @@ impl Vault {
     /// Mask these wherever they occur, also when only restoring.
     pub fn set_known(&self, known: Arc<KnownSecrets>) {
         *self.known.lock().expect("known secrets") = Some(known);
+    }
+    pub fn set_guard(&self, guard: Arc<dyn UseGuard>) {
+        *self.guard.lock().expect("use guard") = Some(guard);
+    }
+    fn guard(&self) -> Option<Arc<dyn UseGuard>> {
+        let guard = self.guard.lock().ok()?.clone()?;
+        guard.active().then_some(guard)
+    }
+    /// Whether [`decide`](Self::decide) may have something to ask.
+    pub fn asks(&self) -> bool {
+        self.guard().is_some()
+    }
+    fn may_use(&self, guard: &dyn UseGuard, id: &str, secret: &str) -> Use {
+        let decided = self.decisions.lock().ok();
+        match decided.and_then(|decided| decided.get(id).copied()) {
+            Some(true) => Use::Allowed,
+            Some(false) => Use::Refused,
+            None => guard.check(&self.owner, secret),
+        }
+    }
+    /// Whether references were left in place until the user has decided.
+    pub fn waits(&self) -> bool {
+        self.undecided.lock().is_ok_and(|u| !u.is_empty())
+    }
+    /// Ask the user about the references that were left in place. Returns
+    /// whether there were any: then it has to be restored again.
+    pub async fn decide(&self, tool: &str, context: Option<&str>) -> bool {
+        let undecided = match self.undecided.lock() {
+            Ok(mut undecided) => std::mem::take(&mut *undecided),
+            Err(_) => return false,
+        };
+        if undecided.is_empty() {
+            return false;
+        }
+        for Undecided {
+            id,
+            secret,
+            excerpt,
+        } in undecided
+        {
+            let decided = |id: &str| self.decisions.lock().map_or(true, |d| d.contains_key(id));
+            if decided(&id) {
+                continue;
+            }
+            let allowed = match self.guard() {
+                Some(guard) => {
+                    let context = context.unwrap_or(&excerpt);
+                    guard.ask(&self.owner, &secret, tool, context).await
+                }
+                None => true,
+            };
+            if let Ok(mut decisions) = self.decisions.lock() {
+                decisions.insert(id, allowed);
+            }
+        }
+        true
     }
     /// The known secrets, if there are any to look for.
     fn known(&self) -> Option<Arc<KnownSecrets>> {
@@ -980,6 +1072,7 @@ impl Vault {
                 excerpts: BTreeMap::new(),
                 changed: false,
                 unresolved: false,
+                undecided: false,
             });
         }
         let entries = {
@@ -987,10 +1080,27 @@ impl Vault {
             self.load()?
         };
         let allowed = self.allowed.lock().map_err(|_| storage_error())?.clone();
+        let guard = self.guard();
         let mut counts = BTreeMap::new();
         let mut unresolved = false;
+        let mut refused = false;
+        let mut undecided = Vec::new();
         let value = restore_text(text, strict, |id| {
             if let Some(secret) = entries.get(id).filter(|_| allowed.contains(id)) {
+                let allowed = guard.as_ref().map_or(Use::Allowed, |guard| {
+                    self.may_use(guard.as_ref(), id, secret)
+                });
+                match allowed {
+                    Use::Allowed => {}
+                    Use::Refused => {
+                        refused = true;
+                        return Ok(None);
+                    }
+                    Use::Ask => {
+                        undecided.push((id.to_owned(), Zeroizing::new(secret.to_string())));
+                        return Ok(None);
+                    }
+                }
                 *counts.entry(id.to_owned()).or_default() += 1;
                 Ok(Some(secret.to_string()))
             } else {
@@ -999,7 +1109,25 @@ impl Vault {
             }
         })?;
         let changed = value != text;
-        unresolved |= !changed;
+        unresolved |= !changed && !refused && undecided.is_empty();
+        if refused {
+            self.diagnostic(
+                "The user did not allow the use of a password; its reference was left in place",
+            );
+        }
+        let waits = !undecided.is_empty();
+        if waits {
+            let mut excerpts = reference_excerpts(text);
+            let undecided = undecided.into_iter().map(|(id, secret)| Undecided {
+                excerpt: excerpts.remove(&id).unwrap_or_default(),
+                id,
+                secret,
+            });
+            self.undecided
+                .lock()
+                .map_err(|_| storage_error())?
+                .extend(undecided);
+        }
         // Context comes from the incoming text, which carries the tags.
         let excerpts = if changed {
             let mut excerpts = reference_excerpts(text);
@@ -1014,6 +1142,7 @@ impl Vault {
             excerpts,
             changed,
             unresolved,
+            undecided: waits,
         })
     }
     fn restore_text_impl(
@@ -1025,7 +1154,7 @@ impl Vault {
     ) -> AppResult<String> {
         match self.resolve_text(text, strict) {
             Ok(restored) => {
-                if notify {
+                if notify && !restored.undecided {
                     if restored.changed {
                         self.restored.store(true, Ordering::Release);
                         self.notify_operations_with(
@@ -2271,6 +2400,85 @@ impl Vault {
         }
         outcome
     }
+    fn references_inner(&self, secrets: &[&str]) -> AppResult<Vec<String>> {
+        let _lock = STORE_LOCK.lock().map_err(|_| storage_error())?;
+        let index = self.index()?;
+        let mut entries = self.load_with(&index)?;
+        let known = entries.len();
+        let mut ids = Vec::with_capacity(secrets.len());
+        for secret in secrets {
+            if secret.is_empty() {
+                return Err(error());
+            }
+            let stored = entries.iter().find(|(_, s)| s.as_str() == *secret);
+            ids.push(match stored {
+                Some((id, _)) => id.clone(),
+                None => {
+                    self.check_original(&index, secret)?;
+                    Self::insert(&mut entries, secret)?
+                }
+            });
+        }
+        if entries.len() > known {
+            self.save(&entries)?;
+        }
+        self.allowed
+            .lock()
+            .map_err(|_| storage_error())?
+            .extend(ids.iter().cloned());
+        Ok(ids)
+    }
+    /// Allow the references in `value`, which the client itself sent, to be
+    /// restored.
+    pub fn authorize(&self, value: &Value) -> AppResult<()> {
+        fn references(value: &Value, found: &mut HashSet<String>) -> AppResult<()> {
+            match value {
+                Value::String(text) if crate::encoding::has_marker_name(text) => {
+                    restore_text(text, false, |id| {
+                        found.insert(id.to_owned());
+                        Ok(None)
+                    })?;
+                }
+                Value::Array(items) => {
+                    for item in items {
+                        references(item, found)?;
+                    }
+                }
+                Value::Object(map) => {
+                    for (key, item) in map {
+                        if crate::encoding::has_marker_name(key) {
+                            restore_text(key, false, |id| {
+                                found.insert(id.to_owned());
+                                Ok(None)
+                            })?;
+                        }
+                        references(item, found)?;
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+        let mut found = HashSet::new();
+        references(value, &mut found)?;
+        if found.is_empty() {
+            return Ok(());
+        }
+        let entries = {
+            let _lock = STORE_LOCK.lock().map_err(|_| storage_error())?;
+            self.load()?
+        };
+        found.retain(|id| entries.contains_key(id));
+        let used = !found.is_empty();
+        self.allowed
+            .lock()
+            .map_err(|_| storage_error())?
+            .extend(found);
+        if used {
+            self.record_activity()?;
+        }
+        Ok(())
+    }
 }
 impl Drop for Vault {
     fn drop(&mut self) {
@@ -2421,6 +2629,18 @@ impl SecretContext for Vault {
         self.report_persistence_events();
         Ok(())
     }
+    fn references(&self, secrets: &[&str]) -> AppResult<Vec<String>> {
+        let result = self.references_inner(secrets);
+        self.report_persistence_events();
+        let ids = result?;
+        self.record_activity()?;
+        let mut counts = BTreeMap::new();
+        for id in &ids {
+            *counts.entry(id.clone()).or_default() += 1;
+        }
+        self.notify_operations("redact", "Password manager", counts);
+        Ok(ids.iter().map(|id| marker(id)).collect())
+    }
     fn detect<'a>(
         &'a self,
         value: &'a mut Value,
@@ -2479,10 +2699,30 @@ impl SecretContext for Vault {
     fn restore_text_at(&self, text: &str, strict: bool, location: &str) -> AppResult<String> {
         self.restore_text_impl(text, strict, location, true)
     }
+    fn restore_for_tool<'a>(
+        &'a self,
+        value: &'a mut Value,
+        tool: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AppResult<()>> + Send + 'a>> {
+        Box::pin(async move {
+            loop {
+                let mut candidate = value.clone();
+                self.restore(&mut candidate, true)?;
+                let shown = self
+                    .asks()
+                    .then(|| serde_json::to_string_pretty(&*value).unwrap_or_default());
+                if !self.decide(tool, shown.as_deref()).await {
+                    *value = candidate;
+                    return Ok(());
+                }
+            }
+        })
+    }
     fn restore(&self, value: &mut Value, strict: bool) -> AppResult<()> {
         let mut restored = value.clone();
         let mut operations = Vec::new();
         let mut unresolved = false;
+        let mut undecided = false;
         let result = visit(
             &mut restored,
             &mut |text, executable| {
@@ -2494,6 +2734,7 @@ impl SecretContext for Vault {
                 match self.resolve_text(text, strict || executable) {
                     Ok(outcome) => {
                         unresolved |= outcome.unresolved;
+                        undecided |= outcome.undecided;
                         if outcome.changed {
                             operations.push((location, outcome.counts, outcome.excerpts));
                         }
@@ -2514,6 +2755,9 @@ impl SecretContext for Vault {
             return Ok(());
         }
         *value = restored;
+        if undecided {
+            return Ok(());
+        }
         if !operations.is_empty() {
             self.restored.store(true, Ordering::Release);
         }
@@ -2536,6 +2780,9 @@ impl SecretContext for Vault {
             message,
             BTreeMap::from([(String::new(), 1)]),
         );
+    }
+    fn validates_arguments(&self) -> bool {
+        !self.restore_only.load(Ordering::Acquire)
     }
     fn validate_tool(&self, name: Option<&str>, arguments: &Value) -> AppResult<()> {
         if self.restored.load(Ordering::Acquire) {

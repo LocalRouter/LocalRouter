@@ -25,6 +25,7 @@ members = [
     "crates/lr-mcp-via-llm",
     "crates/lr-context",
     "crates/lr-secret-scanner",
+    "crates/lr-passwords",
     "crates/lr-memory",
     "crates/lr-embeddings",
     "crates/lr-monitor",
@@ -103,6 +104,7 @@ lr-local-models = { path = "crates/lr-local-models" }
 lr-mcp-via-llm = { path = "crates/lr-mcp-via-llm" }
 lr-context = { path = "crates/lr-context" }
 lr-secret-scanner = { path = "crates/lr-secret-scanner" }
+lr-passwords = { path = "crates/lr-passwords" }
 lr-memory = { path = "crates/lr-memory" }
 lr-embeddings = { path = "crates/lr-embeddings" }
 lr-monitor = { path = "crates/lr-monitor" }

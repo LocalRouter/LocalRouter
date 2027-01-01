@@ -16,6 +16,14 @@ pub trait SecretContext: Send + Sync {
         }
         outcome
     }
+    /// A reference for each of these values, to show in its place. Unlike
+    /// masking, this fails if one of them cannot be stored: without a
+    /// reference there is nothing that may be shown.
+    fn references(&self, _secrets: &[&str]) -> AppResult<Vec<String>> {
+        Err(crate::AppError::Internal(
+            "References are not available here".into(),
+        ))
+    }
     fn protect(&self, value: &mut Value) -> AppResult<()>;
     /// Mask already-protected originals in diagnostic data without detecting
     /// new secrets or changing the outbound request's authorization.
@@ -35,6 +43,15 @@ pub trait SecretContext: Send + Sync {
         Box::pin(async { Ok(()) })
     }
     fn restore(&self, value: &mut Value, strict: bool) -> AppResult<()>;
+    /// As [`restore`](Self::restore) for the arguments of `tool`, after asking
+    /// the user about what they want to be asked about.
+    fn restore_for_tool<'a>(
+        &'a self,
+        value: &'a mut Value,
+        _tool: &'a str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = AppResult<()>> + Send + 'a>> {
+        Box::pin(async move { self.restore(value, true) })
+    }
     fn restore_text(&self, text: &str, strict: bool) -> AppResult<String>;
     fn restore_text_at(&self, text: &str, strict: bool, _location: &str) -> AppResult<String> {
         self.restore_text(text, strict)
@@ -45,6 +62,10 @@ pub trait SecretContext: Send + Sync {
         self.diagnostic(message);
     }
     fn active(&self) -> bool;
+    /// Whether the arguments of a tool call have to match the tool's schema.
+    fn validates_arguments(&self) -> bool {
+        true
+    }
     fn validate_tool(&self, _name: Option<&str>, _arguments: &Value) -> AppResult<()> {
         Ok(())
     }

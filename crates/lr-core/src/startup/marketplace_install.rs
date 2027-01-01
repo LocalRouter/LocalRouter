@@ -41,7 +41,7 @@ pub fn wire(
                         .map_err(|e| e.to_string())?;
                     server_config.name = lr_config::unique_mcp_server_name(
                         &server_config.name,
-                        config_mgr.get().mcp_servers.iter().map(|s| s.name.as_str()),
+                        config_mgr.get().mcp_names(""),
                     );
                     let server_id = server_config.id.clone();
                     let server_name = server_config.name.clone();

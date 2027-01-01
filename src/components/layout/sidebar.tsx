@@ -14,6 +14,7 @@ import {
   Zap,
   Play,
   Square,
+  Vault,
 } from "lucide-react"
 import { FEATURES, type FeatureKey } from "@/constants/features"
 import { ProvidersIcon, McpIcon, SkillsIcon, CodingAgentsIcon, StoreIcon } from "@/components/icons/category-icons"
@@ -61,7 +62,7 @@ interface HealthCacheState {
 
 export type View = 'dashboard' | 'clients' | 'resources' | 'mcp-servers' | 'catalog-compression' | 'response-rag' | 'skills'
   | 'coding-agents' | 'marketplace' | 'guardrails' | 'decision-routing' | 'compression' | 'json-repair'
-  | 'secret-scanning' | 'memory' | 'push-relay' | 'optimize-overview' | 'settings' | 'debug'
+  | 'password-managers' | 'secret-scanning' | 'memory' | 'push-relay' | 'optimize-overview' | 'settings' | 'debug'
 
 interface SidebarProps {
   activeView: View
@@ -126,10 +127,14 @@ const MAX_SIDEBAR_CHILDREN = 10
 const mcpStaticChildren: NavStaticChild[] = [
   { view: 'skills', icon: SkillsIcon, label: 'Skills' },
   { view: 'coding-agents', icon: CodingAgentsIcon, label: 'Coding Agents' },
+  { view: 'password-managers', icon: Vault, label: 'Passwords' },
   { view: 'memory', icon: FEATURES.memory.icon, label: 'Memory' },
   { view: 'marketplace', icon: StoreIcon, label: 'Marketplace' },
   { view: 'mcp-servers', subTab: LOCALROUTER_MCP_ID, icon: Logo, label: LOCALROUTER_MCP_NAME },
 ]
+
+/** A server on a phone starts no other programs. */
+const STARTS_PROGRAMS: View[] = ['coding-agents', 'password-managers']
 
 const OPTIMIZE_FEATURES: FeatureKey[] = ['guardrails', 'secretScanning', 'jsonRepair', 'compression', 'routing', 'catalogCompression', 'responseRag', 'pushRelay']
 
@@ -188,7 +193,7 @@ export function Sidebar({ activeView, activeSubTab, onViewChange, inDrawer = fal
       setCollapsibleOpen(prev => ({ ...prev, 'mcp-servers': true }))
     }
     // Expand MCPs when a built-in subpage is active
-    if (activeView === 'skills' || activeView === 'coding-agents' || activeView === 'marketplace') {
+    if (activeView === 'skills' || activeView === 'password-managers' || activeView === 'coding-agents' || activeView === 'marketplace') {
       setCollapsibleOpen(prev => ({ ...prev, 'mcp-servers': true }))
     }
   }, [activeView, activeSubTab])
@@ -665,7 +670,7 @@ export function Sidebar({ activeView, activeSubTab, onViewChange, inDrawer = fal
           {/* Dynamic collapsible sections */}
           {renderNavDynamicCollapsible('clients', Users, 'Clients', dynamicGroups?.clients ?? [])}
           {renderNavDynamicCollapsible('resources', ProvidersIcon, 'LLMs', dynamicGroups?.providers ?? [])}
-          {renderNavDynamicCollapsible('mcp-servers', McpIcon, 'MCPs', dynamicGroups?.mcpServers ?? [], mcpStaticChildren.filter((item) => item.view !== 'coding-agents' || !serverOnPhone))}
+          {renderNavDynamicCollapsible('mcp-servers', McpIcon, 'MCPs', dynamicGroups?.mcpServers ?? [], mcpStaticChildren.filter((item) => !serverOnPhone || !STARTS_PROGRAMS.includes(item.view)))}
 
           {/* Static resource items */}
           {resourceNavEntries.map(renderNavEntry)}

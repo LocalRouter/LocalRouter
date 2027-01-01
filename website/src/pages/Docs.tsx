@@ -31,6 +31,7 @@ import {
   Minimize2,
   Zap,
   ScanSearch,
+  Vault,
   Brain,
   BellRing,
   Scale,
@@ -317,6 +318,19 @@ export const sections: DocSection[] = [
     ],
   },
   {
+    id: 'password-managers',
+    title: 'Password Managers',
+    icon: <Vault className="h-4 w-4" />,
+    subsections: [
+      { id: 'password-managers-overview', title: 'Overview' },
+      { id: 'password-managers-setup', title: 'Setup' },
+      { id: 'password-managers-clients', title: 'Clients and Tools' },
+      { id: 'password-managers-use', title: 'Where a Password Is Used' },
+      { id: 'password-managers-locking', title: 'Locking' },
+      { id: 'password-managers-limits', title: 'Limits' },
+    ],
+  },
+  {
     id: 'context-management',
     title: 'Context Management',
     icon: <Database className="h-4 w-4" />,
@@ -512,7 +526,7 @@ const sidebarGroups: SidebarGroup[] = [
   { label: 'Core Features', sectionIds: ['clients', 'providers', 'model-selection-routing', 'rate-limiting'] },
   { label: 'MCP & Extensions', sectionIds: ['unified-mcp-gateway', 'mcp-via-llm', 'skills', 'coding-agents', 'memory', 'marketplace'] },
   { label: 'Optimization', sectionIds: ['context-management', 'prompt-compression'] },
-  { label: 'Security', sectionIds: ['firewall', 'guardrails', 'secret-scanning', 'privacy-security', 'privacy-policy', 'terms-of-service'] },
+  { label: 'Security', sectionIds: ['firewall', 'guardrails', 'secret-scanning', 'password-managers', 'privacy-security', 'privacy-policy', 'terms-of-service'] },
   { label: 'Operations', sectionIds: ['monitoring', 'configuration'] },
   { label: 'API Reference', sectionIds: ['api-openai-gateway', 'api-mcp-gateway'] },
 ]

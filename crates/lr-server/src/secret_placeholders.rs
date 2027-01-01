@@ -546,6 +546,33 @@ fn forward(
         None => crate::routes::gateway_json::parsed_request(parts, value),
     }
 }
+/// What a direct MCP request of `client` is handled with while there are known
+/// secrets: they are masked in what servers answer, and references in the
+/// arguments of a tool call are replaced by what they stand for.
+pub(crate) fn mcp_context(
+    state: &AppState,
+    storage: impl FnOnce() -> Arc<dyn lr_api_keys::KeychainStorage>,
+    client: &str,
+    request: &lr_mcp::protocol::JsonRpcRequest,
+) -> Option<Arc<dyn SecretContext>> {
+    let reads_or_calls = matches!(
+        request.method.as_str(),
+        "tools/call" | "resources/read" | "prompts/get" | "events/stream"
+    );
+    if !reads_or_calls || !state.known_secrets.in_use() {
+        return None;
+    }
+    let vault = Vault::for_client(storage(), client);
+    vault.set_restore_only();
+    attach_monitor(state, &vault, client, None);
+    let arguments = request.params.as_ref().and_then(|p| p.get("arguments"));
+    if let Some(arguments) = arguments.filter(|_| request.method == "tools/call") {
+        if vault.authorize(arguments).is_err() {
+            vault.diagnostic("Stored references could not be read; the tool call goes on without");
+        }
+    }
+    Some(Arc::new(vault))
+}
 /// Request-local lifecycle events use metadata only. Vault callbacks run after
 /// releasing credential locks, so Monitor sanitization can safely read the map.
 pub fn attach_monitor(state: &AppState, vault: &Vault, owner: &str, session: Option<&str>) {

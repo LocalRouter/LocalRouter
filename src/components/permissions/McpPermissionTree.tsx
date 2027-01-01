@@ -7,7 +7,7 @@ import { PermissionStateButton } from "./PermissionStateButton"
 import type { PermissionState, TreeNode, McpPermissions, PermissionTreeProps } from "./types"
 
 import { LOCALROUTER_MCP_ID, LOCALROUTER_MCP_NAME } from "@/constants/localrouter-mcp"
-import type { AdminMcpAccess, GetClientAdminMcpAccessParams, SetClientAdminMcpAccessParams } from "@/types/tauri-commands"
+import type { AdminMcpAccess, GetClientAdminMcpAccessParams, PasswordManagerInfo, SetClientAdminMcpAccessParams } from "@/types/tauri-commands"
 
 const adminScopes = [
   { key: "configuration", label: "Read configuration" },
@@ -71,6 +71,7 @@ export function McpPermissionTree({ clientId, permissions, onUpdate }: McpPermis
   const [saving, setSaving] = useState(false)
   const [admin, setAdmin] = useState<AdminMcpAccess | null>(null)
   const [adminError, setAdminError] = useState(false)
+  const [passwordManagers, setPasswordManagers] = useState<PasswordManagerInfo[]>([])
 
   useEffect(() => {
     let cancelled = false
@@ -139,9 +140,29 @@ export function McpPermissionTree({ clientId, permissions, onUpdate }: McpPermis
     }
   }, [loadServers])
 
+  useEffect(() => {
+    const load = () => {
+      invoke<PasswordManagerInfo[]>("list_password_managers")
+        .then(managers => setPasswordManagers(managers.filter(manager => manager.enabled)))
+        .catch(error => console.error("Failed to load password managers:", error))
+    }
+    load()
+    const l = listenSafe("password-managers-changed", load)
+    return () => l.cleanup()
+  }, [])
+
   const loadCapabilities = async (serverId: string) => {
     if (capabilities[serverId]) return // Already loaded
     await fetchCapabilities(serverId)
+  }
+
+  /** What a tool of a password manager does without a setting of its own.
+   *  "Ask" is about reading secrets; looking for an item does not ask.
+   *  Rust: McpPermissions::resolve_password_tool */
+  const inheritedPasswordTool = (manager: PasswordManagerInfo, tool: string): PermissionState => {
+    const state = permissions.servers?.[manager.id] ?? "off"
+    const reveals = manager.tools.find(({ name }) => name === tool)?.reveals ?? true
+    return state === "ask" && !reveals ? "allow" : state
   }
 
   const handlePermissionChange = async (key: string, state: PermissionState, parentState: PermissionState) => {
@@ -163,12 +184,17 @@ export function McpPermissionTree({ clientId, permissions, onUpdate }: McpPermis
       }
       // If the new state matches the parent, clear the override (inherit from parent)
       // If the new state differs, set an explicit override
-      const shouldClear = state === parentState
+      let shouldClear = state === parentState
 
       // Parse the key to determine the level
       // Format: server_id or server_id__type__name
       const parsed = parseMcpNodeKey(key)
       if (!parsed) return
+      // Access to all MCP servers does not include password managers.
+      const manager = passwordManagers.find(({ id }) => id === parsed.serverId)
+      if (manager) {
+        shouldClear = state === ("type" in parsed ? inheritedPasswordTool(manager, parsed.name) : "off")
+      }
 
       if (!("type" in parsed)) {
         // Server level - also clear all child permissions (tools/resources/prompts)
@@ -184,7 +210,7 @@ export function McpPermissionTree({ clientId, permissions, onUpdate }: McpPermis
           clear: shouldClear,
         })
         // Load capabilities when server is enabled
-        if (state !== "off") {
+        if (state !== "off" && !manager) {
           loadCapabilities(key)
         }
       } else {
@@ -243,7 +269,18 @@ export function McpPermissionTree({ clientId, permissions, onUpdate }: McpPermis
         disabled: !admin || (scope.key === "configuration" && admin.manage),
       })),
     }
-    return [adminNode, ...servers.map((server) => {
+    const passwordNodes = passwordManagers.map((manager): TreeNode => ({
+      id: manager.id,
+      label: manager.name,
+      description: "PASSWORD MANAGER",
+      independent: true,
+      children: manager.tools.map(tool => ({
+        id: `${manager.id}__tool__${tool.name}`,
+        label: tool.name,
+        description: tool.description,
+      })),
+    }))
+    return [adminNode, ...passwordNodes, ...servers.map((server) => {
       const caps = capabilities[server.id]
       const children: TreeNode[] = []
 
@@ -322,6 +359,16 @@ export function McpPermissionTree({ clientId, permissions, onUpdate }: McpPermis
     addChildren(permissions.tools, "tool")
     addChildren(permissions.resources, "resource")
     addChildren(permissions.prompts, "prompt")
+
+    for (const manager of passwordManagers) {
+      map[manager.id] ??= "off"
+      for (const { name } of manager.tools) {
+        const own = map[`${manager.id}__tool__${name}`]
+        if (own === undefined && inheritedPasswordTool(manager, name) !== map[manager.id]) {
+          map[`${manager.id}__tool__${name}`] = inheritedPasswordTool(manager, name)
+        }
+      }
+    }
 
     return map
   }

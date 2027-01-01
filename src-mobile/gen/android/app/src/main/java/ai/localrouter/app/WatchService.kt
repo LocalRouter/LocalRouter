@@ -618,6 +618,8 @@ private fun lookOf(topic: String?): Look =
     "auto_router" -> Look(R.drawable.ic_bot, 0xFF10B981)
     "free_tier_fallback" -> Look(R.drawable.ic_coins, 0xFFF59E0B)
     "guardrail" -> Look(R.drawable.ic_shield, 0xFFEF4444)
+    "password_unlock",
+    "password_use" -> Look(R.drawable.ic_vault, 0xFF6366F1)
     "secret_scan",
     "secret_notice" -> Look(R.drawable.ic_key, 0xFFF97316)
     "push_event",

@@ -17,6 +17,7 @@ pub mod commands_mcp_metrics;
 pub mod commands_metrics;
 pub mod commands_monitor;
 pub mod commands_named_routes;
+pub mod commands_passwords;
 pub mod commands_providers;
 pub mod commands_push_relay;
 pub mod commands_replay;

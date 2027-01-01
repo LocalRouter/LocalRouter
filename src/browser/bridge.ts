@@ -26,6 +26,7 @@ const RELOAD_EVENTS = [
   'coding-agents-changed',
   'routing-profiles-changed',
   'secret-store-changed',
+  'password-managers-changed',
   'usage-limits-changed',
   'health-status-changed',
   'server-status-changed',

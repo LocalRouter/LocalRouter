@@ -1175,89 +1175,101 @@ impl WsSession {
             .as_ref()
             .and_then(|value| value.get("item_id").or_else(|| value.pointer("/item/id")))
             .and_then(Value::as_str);
-        let (output, finished) = {
-            let mut current = self.cycle.lock();
-            let mut previous = self.previous.lock();
-            let selected = {
-                let all: Vec<_> = previous.iter().chain(current.iter()).collect();
-                let responses: Vec<_> = all
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, cycle)| {
-                        response_id.is_some_and(|id| cycle.response_id.as_deref() == Some(id))
-                    })
-                    .map(|(i, _)| i)
-                    .collect();
-                let items: Vec<_> = all
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, cycle)| item_id.is_some_and(|id| cycle.item_ids.contains(id)))
-                    .map(|(i, _)| i)
-                    .collect();
-                if responses.len() == 1 {
-                    Some(responses[0])
-                } else if responses.len() > 1 {
-                    None
-                } else if items.len() == 1 {
-                    Some(items[0])
-                } else if items.len() > 1 {
-                    None
-                } else if kind == "response.created" {
-                    all.iter().position(|cycle| cycle.response_id.is_none())
-                } else if all.len() == 1 {
-                    Some(0)
-                } else {
-                    let known: Vec<_> = all
+        let (output, finished) = 'again: loop {
+            let undecided = 'locked: {
+                let mut current = self.cycle.lock();
+                let mut previous = self.previous.lock();
+                let selected = {
+                    let all: Vec<_> = previous.iter().chain(current.iter()).collect();
+                    let responses: Vec<_> = all
                         .iter()
                         .enumerate()
-                        .filter(|(_, cycle)| cycle.response_id.is_some())
+                        .filter(|(_, cycle)| {
+                            response_id.is_some_and(|id| cycle.response_id.as_deref() == Some(id))
+                        })
                         .map(|(i, _)| i)
                         .collect();
-                    (known.len() == 1).then(|| known[0])
-                }
-            };
-            let Some(index) = selected else {
-                if kind.starts_with("codex.") || kind.starts_with("responsesapi.") {
-                    return Ok(vec![text.into()]);
-                }
-                let mut output = Vec::new();
-                for cycle in previous.iter_mut().chain(current.iter_mut()) {
-                    if let Some(restorer) = &mut cycle.restorer {
-                        output.extend(restorer.abandon_messages(
+                    let items: Vec<_> = all
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, cycle)| item_id.is_some_and(|id| cycle.item_ids.contains(id)))
+                        .map(|(i, _)| i)
+                        .collect();
+                    if responses.len() == 1 {
+                        Some(responses[0])
+                    } else if responses.len() > 1 {
+                        None
+                    } else if items.len() == 1 {
+                        Some(items[0])
+                    } else if items.len() > 1 {
+                        None
+                    } else if kind == "response.created" {
+                        all.iter().position(|cycle| cycle.response_id.is_none())
+                    } else if all.len() == 1 {
+                        Some(0)
+                    } else {
+                        let known: Vec<_> = all
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, cycle)| cycle.response_id.is_some())
+                            .map(|(i, _)| i)
+                            .collect();
+                        (known.len() == 1).then(|| known[0])
+                    }
+                };
+                let Some(index) = selected else {
+                    if kind.starts_with("codex.") || kind.starts_with("responsesapi.") {
+                        return Ok(vec![text.into()]);
+                    }
+                    let mut output = Vec::new();
+                    for cycle in previous.iter_mut().chain(current.iter_mut()) {
+                        if let Some(restorer) = &mut cycle.restorer {
+                            output.extend(restorer.abandon_messages(
                             "Concurrent response identity is ambiguous; original content delivered",
                         ));
+                        }
                     }
-                }
-                output.push(text.into());
-                return Ok(output);
-            };
-            let cycle = if index < previous.len() {
-                &mut previous[index]
-            } else {
-                current.as_mut().expect("selected current cycle")
-            };
-            if let Some(id) = response_id {
-                cycle.response_id = Some(id.into());
-            }
-            if let Some(id) = item_id {
-                cycle.item_ids.insert(id.into());
-            }
-            let output = if let Some(restorer) = &mut cycle.restorer {
-                restorer.message(text).unwrap_or_else(|_| vec![text.into()])
-            } else {
-                vec![text.into()]
-            };
-            cycle.capture_event(text);
-            let finished = if terminal {
-                if index < previous.len() {
-                    Some(previous.remove(index))
+                    output.push(text.into());
+                    return Ok(output);
+                };
+                let cycle = if index < previous.len() {
+                    &mut previous[index]
                 } else {
-                    current.take()
+                    current.as_mut().expect("selected current cycle")
+                };
+                if let Some(id) = response_id {
+                    cycle.response_id = Some(id.into());
                 }
-            } else {
-                None
+                if let Some(id) = item_id {
+                    cycle.item_ids.insert(id.into());
+                }
+                let output = if let Some(restorer) = &mut cycle.restorer {
+                    let vault = restorer.vault().clone();
+                    let before = vault.asks().then(|| restorer.clone());
+                    let output = restorer.message(text).unwrap_or_else(|_| vec![text.into()]);
+                    if let Some(before) = before.filter(|_| vault.waits()) {
+                        // Without holding the locks, or everyone else would wait
+                        // for the user too. Then it is done again.
+                        *restorer = before;
+                        break 'locked vault;
+                    }
+                    output
+                } else {
+                    vec![text.into()]
+                };
+                cycle.capture_event(text);
+                let finished = if terminal {
+                    if index < previous.len() {
+                        Some(previous.remove(index))
+                    } else {
+                        current.take()
+                    }
+                } else {
+                    None
+                };
+                break 'again (output, finished);
             };
-            (output, finished)
+            undecided.decide("", None).await;
         };
         if let Some(cycle) = finished {
             let status = json
@@ -3376,8 +3388,10 @@ mod protected_cancellation_tests {
 #[cfg(test)]
 mod concurrent_restoration_tests {
     use super::*;
+    use lr_secret_scanner::placeholders::{Use, UseGuard};
     use lr_types::secret_context::SecretContext;
-    struct Protected;
+    #[derive(Default)]
+    struct Protected(Option<Arc<Asked>>);
     #[async_trait::async_trait]
     impl ProxyInterceptor for Protected {
         fn on_connect(
@@ -3394,6 +3408,9 @@ mod concurrent_restoration_tests {
                 Arc::new(lr_api_keys::MockKeychain::new()),
                 "concurrent-client",
             ));
+            if let Some(guard) = &self.0 {
+                vault.set_guard(guard.clone());
+            }
             vault.register(body["input"].as_str().unwrap()).unwrap();
             vault.protect(&mut body).unwrap();
             RequestAction::Protect {
@@ -3436,7 +3453,7 @@ mod concurrent_restoration_tests {
     #[tokio::test]
     async fn held_originals_precede_the_forwarded_close() {
         let session = Arc::new(WsSession::new(
-            Arc::new(Protected),
+            Arc::new(Protected::default()),
             WireFormat::OpenAiResponses,
             ObservedExchange::default(),
         ));
@@ -3508,7 +3525,7 @@ mod concurrent_restoration_tests {
     #[tokio::test]
     async fn identifiable_concurrent_responses_restore_independently_and_never_return_409() {
         let session = WsSession::new(
-            Arc::new(Protected),
+            Arc::new(Protected::default()),
             WireFormat::OpenAiResponses,
             ObservedExchange::default(),
         );
@@ -3539,7 +3556,7 @@ mod concurrent_restoration_tests {
     async fn ambiguous_concurrent_events_release_held_content_without_failing_or_disabling_future_turns(
     ) {
         let session = WsSession::new(
-            Arc::new(Protected),
+            Arc::new(Protected::default()),
             WireFormat::OpenAiResponses,
             ObservedExchange::default(),
         );
@@ -3562,6 +3579,75 @@ mod concurrent_restoration_tests {
         let third = start(&session, "third-synthetic-original", "response-c").await;
         let output=session.on_server_message(&serde_json::json!({"type":"response.output_text.delta","item_id":"c","delta":third}).to_string()).await.unwrap();
         assert_eq!(deltas(output), "third-synthetic-original");
+    }
+
+    /// Asks about the first one, and waits for the answer.
+    #[derive(Default)]
+    struct Asked {
+        asked: tokio::sync::Notify,
+        answer: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<bool>>>,
+    }
+    #[async_trait::async_trait]
+    impl UseGuard for Asked {
+        fn active(&self) -> bool {
+            true
+        }
+        fn check(&self, _: &str, secret: &str) -> Use {
+            match secret.starts_with("first") {
+                true => Use::Ask,
+                false => Use::Allowed,
+            }
+        }
+        async fn ask(&self, _: &str, _: &str, _: &str, _: &str) -> bool {
+            self.asked.notify_one();
+            let answer = self.answer.lock().await.take();
+            answer.expect("asked once").await.unwrap()
+        }
+    }
+    #[tokio::test]
+    async fn only_the_response_that_is_asked_about_waits() {
+        for allowed in [true, false] {
+            let (answer, receiver) = tokio::sync::oneshot::channel();
+            let guard = Arc::new(Asked::default());
+            *guard.answer.lock().await = Some(receiver);
+            let session = Arc::new(WsSession::new(
+                Arc::new(Protected(Some(guard.clone()))),
+                WireFormat::OpenAiResponses,
+                ObservedExchange::default(),
+            ));
+            let first = start(&session, "first-synthetic-original", "response-a").await;
+            let second = start(&session, "second-synthetic-original", "response-b").await;
+            let delta = |response: &str, item: &str, text: &str| {
+                serde_json::json!({"type": "response.output_text.delta",
+                    "response_id": response, "item_id": item, "delta": text})
+                .to_string()
+            };
+            let message = delta("response-a", "a", &format!("{first} {first}"));
+            let waiting = tokio::spawn({
+                let session = session.clone();
+                async move { session.on_server_message(&message).await.unwrap() }
+            });
+            guard.asked.notified().await;
+            let message = delta("response-b", "b", &second);
+            let other = session.on_server_message(&message);
+            let other = tokio::time::timeout(std::time::Duration::from_secs(5), other);
+            assert_eq!(
+                deltas(other.await.expect("another response waits too").unwrap()),
+                "second-synthetic-original"
+            );
+            assert!(!waiting.is_finished());
+            answer.send(allowed).unwrap();
+            let shown = match allowed {
+                true => "first-synthetic-original",
+                false => &first,
+            };
+            let output = deltas(waiting.await.unwrap());
+            assert_eq!(output, format!("{shown} {shown}"));
+            // What was decided holds for the rest of the response.
+            let message = delta("response-a", "a", &first);
+            let later = session.on_server_message(&message).await.unwrap();
+            assert_eq!(deltas(later), shown);
+        }
     }
 }
 

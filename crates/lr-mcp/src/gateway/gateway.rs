@@ -774,8 +774,41 @@ impl McpGateway {
             })
     }
 
+    /// Add a virtual server, in place of the one that had its id.
     pub fn register_virtual_server(&self, server: Arc<dyn VirtualMcpServer>) {
-        self.virtual_servers.write().push(server);
+        let mut servers = self.virtual_servers.write();
+        match servers.iter_mut().find(|known| known.id() == server.id()) {
+            Some(known) => *known = server,
+            None => servers.push(server),
+        }
+    }
+
+    pub fn unregister_virtual_server(&self, id: &str) {
+        self.virtual_servers.write().retain(|vs| vs.id() != id);
+    }
+
+    /// Virtual servers came, went, or have other tools than before: every
+    /// client lists its tools again.
+    pub async fn notify_virtual_servers_changed(&self) {
+        let sessions: Vec<_> = self
+            .sessions
+            .iter()
+            .map(|entry| (entry.key().clone(), entry.value().clone()))
+            .collect();
+        for (key, session) in sessions {
+            if super::types::is_localrouter_session(&key) {
+                continue;
+            }
+            session.write().await.invalidate_tools_cache();
+            self.send_list_changed(
+                &session_notification_key(&key),
+                super::session::ListChanges {
+                    tools: true,
+                    resources: false,
+                    prompts: false,
+                },
+            );
+        }
     }
 
     /// Check if skill support has been configured (via virtual server)

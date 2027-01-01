@@ -56,6 +56,9 @@ pub fn exemptions(
 /// Give `vault` the client's decisions and the secrets that are always masked.
 pub fn attach(state: &crate::state::AppState, vault: &Vault, owner: &str) {
     vault.set_known(state.known_secrets.clone());
+    if let Some(guard) = state.password_use.get() {
+        vault.set_guard(guard.clone());
+    }
     let config = state.config_manager.clone();
     let cache = state.secret_dismissal_cache.clone();
     let owner = owner.to_owned();

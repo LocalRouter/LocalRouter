@@ -1827,6 +1827,37 @@ export interface PendingPushApproval {
 export type PushApprovalKind = 'event' | 'webhook_url'
 
 /**
+ * A locked password manager a client needs (`password_unlock` of an approval).
+ * Rust: crates/lr-mcp/src/gateway/firewall.rs - PasswordUnlockDetails struct
+ */
+export interface PasswordUnlockDetails {
+  id: string
+  name: string
+  /** Which one it is, such as `bitwarden` */
+  kind: string
+  account: string | null
+  server: string | null
+  /** What its own app unlocks it with, if that can be tried (again) */
+  app: string | null
+  /** Whether a password unlocks it */
+  password: boolean
+  /** Why it is not unlocked yet */
+  note: string | null
+}
+
+/**
+ * A password about to be put in for its reference (`password_use` of an approval).
+ * Rust: crates/lr-mcp/src/gateway/firewall.rs - PasswordUseDetails struct
+ */
+export interface PasswordUseDetails {
+  id: string
+  name: string
+  kind: string
+  item: string
+  field: string
+}
+
+/**
  * Push Relay details on a firewall approval (`push_event_details`).
  * Rust: crates/lr-mcp/src/gateway/firewall.rs - PushEventApprovalDetails struct
  */
@@ -5813,3 +5844,98 @@ export interface MarkRedactedSecretNotSecretParams { clientId: string; reference
 export interface UnmarkRedactedSecretNotSecretParams { clientId: string; referenceId: string }
 /** Params for redacted_secret_is_not_secret; returns boolean */
 export interface RedactedSecretIsNotSecretParams { clientId: string; referenceId: string }
+
+// Password managers
+
+/** Rust: crates/lr-passwords/src/kinds.rs - Field struct */
+export interface PasswordManagerField {
+  key: string
+  label: string
+  /** Typed without showing it, and never stored */
+  secret: boolean
+  optional: boolean
+  placeholder: string
+  help: string
+  /** Values to choose from, with what to call them */
+  choices: [value: string, label: string][]
+}
+/** Rust: crates/lr-passwords/src/kinds.rs - Form struct */
+export interface PasswordManagerForm {
+  id: string
+  title: string
+  description: string
+  fields: PasswordManagerField[]
+}
+/** Rust: crates/lr-core/src/control/commands_passwords.rs - PasswordManagerKind struct */
+export interface PasswordManagerKind {
+  id: string
+  name: string
+  description: string
+  /** The program it needs, if it needs one */
+  program: string | null
+  install: string
+  install_url: string
+  /** Settings of the connection */
+  options: PasswordManagerField[]
+  /** The ways to sign in; the user picks one */
+  sign_in: PasswordManagerForm[]
+  /** What unlocks it besides a password, such as "Touch ID" */
+  app_unlock: string | null
+  /** What is different about locking this one */
+  lock_note: string | null
+  installed: boolean
+}
+/** Rust: crates/lr-config/src/password_managers.rs - PasswordLockAfter enum */
+export type PasswordLockAfter = 'immediately' | { minutes: number } | 'restart' | 'never'
+/** Rust: crates/lr-config/src/password_managers.rs - PasswordLockConfig struct */
+export interface PasswordLockConfig {
+  after: PasswordLockAfter
+  on_idle: boolean
+  on_sleep: boolean
+  on_screen_lock: boolean
+}
+/** Rust: crates/lr-core/src/control/commands_passwords.rs - PasswordManagerChanges struct */
+export interface PasswordManagerChanges {
+  name: string
+  enabled: boolean
+  options: Record<string, string>
+  lock: PasswordLockConfig
+  /** Always redact every password of the vault, not only fetched ones */
+  protect_all: boolean
+  /** Ask each time a password of this vault is put in for its reference */
+  ask_before_use: boolean
+}
+/** Rust: crates/lr-core/src/control/commands_passwords.rs - PasswordManagerInfo struct */
+export interface PasswordManagerInfo extends Omit<PasswordManagerChanges, 'options'> {
+  id: string
+  type: string
+  /** Absent if there are none */
+  options?: Record<string, string>
+  /** What its tools start with, before the two underscores */
+  slug: string
+  unlocked: boolean
+  tools: { name: string; description: string; reveals: boolean }[]
+}
+/** Rust: crates/lr-passwords/src/connection.rs - Status struct */
+export interface PasswordManagerStatus {
+  state: 'not_installed' | 'signed_out' | 'locked' | 'unlocked' | 'failed'
+  account: { name: string | null; server: string | null }
+  /** Why it failed */
+  problem: string | null
+  /** Seconds until it locks if nobody uses it */
+  locks_in: number | null
+}
+/** Rust: crates/lr-passwords/src/manager.rs - SignInStep enum */
+export type PasswordManagerSignInStep = { step: 'done' } | ({ step: 'form' } & PasswordManagerForm)
+
+/** Params for get_password_manager_status, delete_password_manager, lock_password_manager,
+ *  password_manager_cancel_sign_in and password_manager_sign_out */
+export interface PasswordManagerParams { id: string }
+/** Params for create_password_manager; without a name it gets that of its kind */
+export interface CreatePasswordManagerParams { kind: string; name: string | null; options: Record<string, string> }
+/** Params for update_password_manager */
+export interface UpdatePasswordManagerParams { id: string; changes: PasswordManagerChanges }
+/** Params for password_manager_sign_in */
+export interface PasswordManagerSignInParams { id: string; form: string; values: Record<string, string> }
+/** Params for unlock_password_manager; without a password through its own app */
+export interface UnlockPasswordManagerParams { id: string; password: string | null }

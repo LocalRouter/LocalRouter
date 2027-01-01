@@ -553,3 +553,26 @@ mod requests {
         assert_eq!(value, original);
     }
 }
+
+#[test]
+fn values_that_are_not_looked_for_still_have_an_origin() {
+    let fixture = Fixture::new();
+    let known = fixture.open();
+    assert_eq!(known.origins_of("1234").unwrap(), []);
+    known.note_unsuitable(&[("1234", origin("card"))]).unwrap();
+    assert!(!known.found_in("PIN 1234"));
+    assert_eq!(known.list().unwrap(), []);
+    // Also after a restart, and with secrets that are looked for.
+    let known = fixture.open();
+    assert!(known.problem().is_none());
+    let secret = made_up(4, 24);
+    known.add(&[(&secret, origin("login"))]).unwrap();
+    known.add(&[(&secret, origin("copy"))]).unwrap();
+    let known = fixture.open();
+    assert_eq!(known.origins_of(" 1234\n").unwrap(), [origin("card")]);
+    let items: Vec<_> = known.origins_of(&secret).unwrap();
+    assert_eq!(items, [origin("copy"), origin("login")]);
+    assert_eq!(known.origins_of("12345").unwrap(), []);
+    known.clear().unwrap();
+    assert_eq!(known.origins_of("1234").unwrap(), []);
+}

@@ -27,6 +27,7 @@ use lr_mcp::gateway::types::{
     LOCALROUTER_MCP_PATH,
 };
 use lr_mcp::protocol::{JsonRpcRequest, JsonRpcResponse, Root};
+use lr_types::secret_context;
 
 /// Query parameters for MCP POST requests
 #[derive(serde::Deserialize, Default)]
@@ -34,6 +35,16 @@ pub struct McpQueryParams {
     /// Per-connection session ID (sent in the SSE endpoint event)
     #[serde(rename = "sessionId")]
     session_id: Option<String>,
+}
+
+/// See [`crate::secret_placeholders::mcp_context`].
+fn mcp_secrets(
+    state: &AppState,
+    client_id: &str,
+    request: &JsonRpcRequest,
+) -> Option<Arc<dyn secret_context::SecretContext>> {
+    let storage = lr_api_keys::keychain_trait::redacted_secret_storage;
+    crate::secret_placeholders::mcp_context(state, storage, client_id, request)
 }
 
 fn mcp_session_scope(localrouter: bool, key: &str) -> String {
@@ -249,7 +260,10 @@ pub async fn mcp_gateway_get_handler(
                 "Internal test client establishing SSE connection for server {}",
                 mcp_access_header
             );
-            vec![mcp_access_header.to_string()]
+            match config.password_manager(mcp_access_header) {
+                Some(_) => vec![],
+                None => vec![mcp_access_header.to_string()],
+            }
         }
     } else {
         // Get enabled client from manager
@@ -860,7 +874,11 @@ pub async fn mcp_gateway_handler(
                 .mcp_permissions
                 .servers
                 .insert(server_id.clone(), lr_config::PermissionState::Allow);
-            vec![server_id]
+            // A password manager is part of LocalRouter: nothing to start.
+            match config.password_manager(&server_id) {
+                Some(_) => vec![],
+                None => vec![server_id],
+            }
         };
 
         // Apply skills access from header using skills_permissions
@@ -1077,7 +1095,8 @@ pub async fn mcp_gateway_handler(
             request_id
         );
 
-        let join_handle = tokio::spawn(async move {
+        let secrets = mcp_secrets(&state, &client_id, &request);
+        let join_handle = tokio::spawn(secret_context::scope(secrets, async move {
             // Overall timeout: must complete before the MCP SDK's client-side timeout (60s).
             // initialize gets room for its 15s server start budget plus the
             // handshake broadcast. Calls, reads and prompts are bounded by
@@ -1162,7 +1181,7 @@ pub async fn mcp_gateway_handler(
                     request_method
                 );
             }
-        });
+        }));
 
         // Register the task handle so it can be aborted if the client
         // sends a new initialize (e.g., after SSE reconnection).
@@ -1198,35 +1217,33 @@ pub async fn mcp_gateway_handler(
         }
 
         // No SSE connection — process synchronously and return response in body
-        match state
-            .mcp_gateway
-            .handle_request_with_client_cwd(
-                &client_id,
-                session_id.as_deref(),
-                allowed_servers,
-                roots,
-                client.mcp_permissions.clone(),
-                client.skills_permissions.clone(),
-                client.name.clone(),
-                client.marketplace_permission.clone(),
-                client.coding_agent_permission.clone(),
-                client.coding_agent_type,
-                Some(lr_config::ContextManagementOverrides {
-                    context_management_enabled: client.context_management_enabled,
-                    catalog_compression_enabled: client.catalog_compression_enabled,
-                }),
-                client.mcp_sampling_permission.clone(),
-                client.mcp_elicitation_permission.clone(),
-                client.memory_enabled,
-                client.memory_folder.clone(),
-                client.effective_client_mode(),
-                lr_config::ClientPushSettings::from_client(&client),
-                request,
-                None, // monitor_session_id
-                client_cwd,
-            )
-            .await
-        {
+        let secrets = mcp_secrets(&state, &client_id, &request);
+        let handling = state.mcp_gateway.handle_request_with_client_cwd(
+            &client_id,
+            session_id.as_deref(),
+            allowed_servers,
+            roots,
+            client.mcp_permissions.clone(),
+            client.skills_permissions.clone(),
+            client.name.clone(),
+            client.marketplace_permission.clone(),
+            client.coding_agent_permission.clone(),
+            client.coding_agent_type,
+            Some(lr_config::ContextManagementOverrides {
+                context_management_enabled: client.context_management_enabled,
+                catalog_compression_enabled: client.catalog_compression_enabled,
+            }),
+            client.mcp_sampling_permission.clone(),
+            client.mcp_elicitation_permission.clone(),
+            client.memory_enabled,
+            client.memory_folder.clone(),
+            client.effective_client_mode(),
+            lr_config::ClientPushSettings::from_client(&client),
+            request,
+            None, // monitor_session_id
+            client_cwd,
+        );
+        match secret_context::scope(secrets, handling).await {
             Ok(_) if is_notification => accepted_empty(),
             Ok(response) => {
                 let mut http_response =
@@ -1389,7 +1406,8 @@ async fn run_stateless_with_mrtr(
         let client_for_task = client.clone();
         let client_id_for_task = client_id.clone();
         let session_id_for_task = session_id.clone();
-        tokio::spawn(async move {
+        let secrets = mcp_secrets(&state, &client_id, &request);
+        tokio::spawn(secret_context::scope(secrets, async move {
             gateway
                 .handle_request_with_client_cwd(
                     &client_id_for_task,
@@ -1417,7 +1435,7 @@ async fn run_stateless_with_mrtr(
                     client_cwd,
                 )
                 .await
-        })
+        }))
     };
 
     // Race the in-flight task against elicitations directed at this session
@@ -1827,7 +1845,8 @@ fn events_stream_response(
         lr_mcp::transport::rpc_stream::DEFAULT_RPC_STREAM_BUFFER,
     );
     let gateway = state.mcp_gateway.clone();
-    let task = tokio::spawn(async move {
+    let secrets = mcp_secrets(&state, &client_id, &request);
+    let task = tokio::spawn(secret_context::scope(secrets, async move {
         gateway
             .handle_request_with_client_cwd(
                 &client_id,
@@ -1855,7 +1874,7 @@ fn events_stream_response(
                 client_cwd,
             )
             .await
-    });
+    }));
     let abort = AbortOnDrop(task.abort_handle());
 
     let sse_stream = async_stream::stream! {

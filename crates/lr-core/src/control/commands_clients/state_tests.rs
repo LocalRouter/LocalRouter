@@ -459,6 +459,8 @@ impl Held {
                 push_event_details: None,
                 request_preview: None,
                 mcp_item: None,
+                password_unlock: None,
+                password_use: None,
             },
         );
     }

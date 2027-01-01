@@ -13,6 +13,9 @@ use crate::dispatch::CommandSpec;
 pub static TABLE: &[CommandSpec] = command_table! {
     Read {
         crate::control::commands_ui_state::get_ui_state,
+        crate::control::commands_passwords::list_password_manager_kinds,
+        crate::control::commands_passwords::list_password_managers,
+        crate::control::commands_passwords::get_password_manager_status,
         crate::control::commands::list_provider_types,
         crate::control::commands::list_provider_instances,
         crate::control::commands::get_health_cache,
@@ -310,6 +313,9 @@ pub static TABLE: &[CommandSpec] = command_table! {
         crate::control::commands_free_tier::reset_cost_backoff,
     }
     Intercept {
+        // As an answer to a tool that waits for it.
+        crate::control::commands_passwords::unlock_password_manager,
+        crate::control::commands_passwords::lock_password_manager,
         crate::control::commands::submit_firewall_approval,
         crate::control::commands::dismiss_firewall_notification,
         crate::control::commands::ignore_secret_permanently,
@@ -327,6 +333,12 @@ pub static TABLE: &[CommandSpec] = command_table! {
         crate::control::approvals::list_pending_approvals,
     }
     Manage {
+        crate::control::commands_passwords::create_password_manager,
+        crate::control::commands_passwords::update_password_manager,
+        crate::control::commands_passwords::delete_password_manager,
+        crate::control::commands_passwords::password_manager_sign_in,
+        crate::control::commands_passwords::password_manager_cancel_sign_in,
+        crate::control::commands_passwords::password_manager_sign_out,
         crate::api::settings::get_control_settings,
         crate::api::settings::update_control_settings,
         crate::api::settings::revoke_control_token,

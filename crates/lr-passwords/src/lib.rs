@@ -1,0 +1,38 @@
+//! Password managers, as LocalRouter offers them to MCP clients.
+//!
+//! A [`PasswordManager`] talks to one signed-in account, mostly through the
+//! official program of its maker. A [`Connection`] adds what is the same for
+//! all of them: one prompt for everyone who waits for a locked vault, when it
+//! locks again, and searching.
+//!
+//! What is secret comes as a [`SecretField`], which cannot be printed or
+//! serialized. Only whoever puts a reference in its place can read it.
+
+mod bitwarden;
+mod connection;
+mod kinds;
+mod manager;
+mod model;
+mod program;
+mod search;
+mod secret;
+mod system;
+mod totp;
+
+pub use connection::{
+    Answer, Connection, Host, Requester, SearchResult, State, Status, UnlockRequest,
+};
+pub use kinds::{create, kind, kinds, Field, Form, Kind};
+pub use manager::{
+    Account, Error, FormValues, PasswordManager, Result, SignInStep, Unlock, VaultSecret,
+};
+pub use model::{FieldValue, Item, ItemField, ItemKind, ItemSummary};
+pub use secret::SecretField;
+pub use system::{RealSystem, System};
+
+/// Whether a program is where programs usually are.
+pub async fn is_installed(program: &'static str) -> bool {
+    tokio::task::spawn_blocking(move || lr_utils::binary::find_binary(program).is_some())
+        .await
+        .unwrap_or(false)
+}

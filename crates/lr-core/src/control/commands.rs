@@ -3171,6 +3171,8 @@ pub async fn debug_trigger_firewall_popup(
             push_event_details: debug_session.push_event_details,
             request_preview: None,
             mcp_item: None,
+            password_unlock: None,
+            password_use: None,
         };
 
         firewall_manager.insert_pending(request_id.clone(), session);

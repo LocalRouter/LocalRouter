@@ -909,6 +909,8 @@ pub(crate) async fn bring_up(app: &AppHandle) -> anyhow::Result<()> {
                 &app_state,
             )));
 
+        crate::passwords::start(&app, &app_state, config_manager.clone());
+
         // Read the latest config after taking the lock so separate
         // settings events cannot apply stale permissions out of order.
         let permission_updates = Arc::new(tokio::sync::Mutex::new(()));

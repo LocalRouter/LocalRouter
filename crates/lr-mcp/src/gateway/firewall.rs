@@ -197,6 +197,37 @@ pub struct PushEventApprovalDetails {
     pub pending_of_type: usize,
 }
 
+/// A locked password manager that a client needs. Unlocking it ends the
+/// request: the password never comes through here.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PasswordUnlockDetails {
+    /// The id of the password manager in the configuration.
+    pub id: String,
+    pub name: String,
+    /// Which one it is, such as `bitwarden`.
+    pub kind: String,
+    pub account: Option<String>,
+    pub server: Option<String>,
+    /// What its own app unlocks it with, if that can be tried (again).
+    pub app: Option<String>,
+    /// Whether a password unlocks it.
+    pub password: bool,
+    /// Why it is not unlocked yet.
+    pub note: Option<String>,
+}
+
+/// A password that is about to be put in for its reference.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PasswordUseDetails {
+    /// The id of the password manager in the configuration.
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub item: String,
+    /// Which part of the item, such as `password`.
+    pub field: String,
+}
+
 /// The resource or prompt an approval is about, where it is not a tool.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -313,6 +344,12 @@ pub struct FirewallApprovalSession {
 
     /// Set if this is about a resource or prompt instead of a tool
     pub mcp_item: Option<McpItem>,
+
+    /// Set if this asks to unlock a password manager
+    pub password_unlock: Option<PasswordUnlockDetails>,
+
+    /// Set if this asks whether a password may be used
+    pub password_use: Option<PasswordUseDetails>,
 }
 
 impl FirewallApprovalSession {
@@ -332,6 +369,9 @@ pub struct PendingApprovalInfo {
     pub client_name: String,
     pub tool_name: String,
     pub server_name: String,
+    /// What to call the server, where the UI cannot know it from its id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_label: Option<String>,
     pub arguments_preview: String,
     /// Full arguments as JSON string (for edit mode, lazy-loaded by UI)
     pub full_arguments: Option<String>,
@@ -376,6 +416,12 @@ pub struct PendingApprovalInfo {
     /// Set if this is about a resource or prompt instead of a tool
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_item: Option<McpItem>,
+    /// Set if this asks to unlock a password manager
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_unlock: Option<PasswordUnlockDetails>,
+    /// Set if this asks whether a password may be used
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_use: Option<PasswordUseDetails>,
 }
 
 /// Category of requests to intercept from the monitor page
@@ -421,10 +467,55 @@ pub const ADMIN_MCP_SERVER_ID: &str = "_localrouter_admin";
 /// Reserved server name for the tools a supervised coding agent wants to use.
 pub const CODING_AGENT_TOOLS_ID: &str = "_coding_agent_tools";
 
+/// Reserved server name for a password manager that has to be unlocked.
+pub const PASSWORD_UNLOCK_ID: &str = "_password_unlock";
+
+/// Reserved server name for the use of a password of a password manager.
+pub const PASSWORD_USE_ID: &str = "_password_use";
+
+/// A request about a password manager, still without what it asks.
+fn password_session(
+    about: &str,
+    client_id: String,
+    client_name: String,
+    tool_name: String,
+) -> FirewallApprovalSession {
+    FirewallApprovalSession {
+        request_id: Uuid::new_v4().to_string(),
+        client_id,
+        client_name,
+        tool_name,
+        server_name: about.into(),
+        arguments_preview: String::new(),
+        full_arguments: None,
+        response_sender: None,
+        created_at: Instant::now(),
+        timeout_seconds: 0,
+        is_model_request: false,
+        is_guardrail_request: false,
+        is_free_tier_fallback: false,
+        is_auto_router_request: false,
+        is_mcp_via_llm_request: false,
+        is_secret_scan_request: false,
+        is_notify_only: false,
+        guardrail_details: None,
+        secret_scan_details: None,
+        is_push_event_request: false,
+        push_event_details: None,
+        request_preview: None,
+        mcp_item: None,
+        password_unlock: None,
+        password_use: None,
+    }
+}
+
 /// Whether approvals under this server name answer one request and nothing
 /// else: no edits, no remembered decisions, no client permission behind them.
 pub fn is_one_shot(server_name: &str) -> bool {
-    matches!(server_name, ADMIN_MCP_SERVER_ID | CODING_AGENT_TOOLS_ID)
+    matches!(
+        server_name,
+        ADMIN_MCP_SERVER_ID | CODING_AGENT_TOOLS_ID | PASSWORD_UNLOCK_ID | PASSWORD_USE_ID
+    )
 }
 
 /// The intercept rule in force, as a UI shows it.
@@ -673,6 +764,8 @@ impl FirewallManager {
             push_event_details: Some(details.clone()),
             request_preview: None,
             mcp_item: None,
+            password_unlock: None,
+            password_use: None,
         };
         self.pending.insert(request_id.clone(), session);
         let _pending_guard = self.guard(&request_id);
@@ -708,6 +801,74 @@ impl FirewallManager {
             edited_arguments: None,
         };
         Ok(rx.await.unwrap_or(denied))
+    }
+
+    /// Ask to unlock a password manager. The answer is to refuse, or to let
+    /// its own app try again. Dropping this, as when it was unlocked with a
+    /// password, closes the popup.
+    pub async fn request_password_unlock(
+        &self,
+        client_id: String,
+        client_name: String,
+        tool_name: String,
+        details: PasswordUnlockDetails,
+        timeout: Duration,
+    ) -> FirewallApprovalAction {
+        let session = password_session(PASSWORD_UNLOCK_ID, client_id, client_name, tool_name);
+        let session = FirewallApprovalSession {
+            password_unlock: Some(details),
+            ..session
+        };
+        self.ask_about_password(session, timeout).await
+    }
+
+    /// Ask whether a password may be put in for its reference. `tool` is
+    /// empty if the model wrote the reference into its answer, and `context`
+    /// is what it is part of.
+    pub async fn request_password_use(
+        &self,
+        client_id: String,
+        client_name: String,
+        tool: String,
+        context: String,
+        details: PasswordUseDetails,
+        timeout: Duration,
+    ) -> FirewallApprovalAction {
+        let session = password_session(PASSWORD_USE_ID, client_id, client_name, tool);
+        let session = FirewallApprovalSession {
+            arguments_preview: context,
+            password_use: Some(details),
+            ..session
+        };
+        self.ask_about_password(session, timeout).await
+    }
+
+    async fn ask_about_password(
+        &self,
+        mut session: FirewallApprovalSession,
+        timeout: Duration,
+    ) -> FirewallApprovalAction {
+        let request_id = session.request_id.clone();
+        let (tx, rx) = oneshot::channel();
+        session.response_sender = Some(tx);
+        session.timeout_seconds = timeout.as_secs();
+        self.pending.insert(request_id.clone(), session);
+        let mut pending_guard = self.guard(&request_id);
+        pending_guard.resolved.1 = "firewall/approvalClosed";
+        if let Some(broadcast) = &self.notification_broadcast {
+            let notification = JsonRpcNotification {
+                jsonrpc: "2.0".to_string(),
+                method: "firewall/approvalRequired".to_string(),
+                params: Some(json!({ "request_id": request_id })),
+            };
+            if let Err(e) = broadcast.send(("_firewall".to_string(), notification)) {
+                debug!("Failed to broadcast a request about a password: {e}");
+            }
+        }
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(response)) => response.action,
+            _ => FirewallApprovalAction::Deny,
+        }
     }
 
     /// The firewall request id of a pending Push Relay item.
@@ -932,6 +1093,8 @@ impl FirewallManager {
             push_event_details: None,
             request_preview: None,
             mcp_item: None,
+            password_unlock: None,
+            password_use: None,
         };
         self.pending.insert(request_id.clone(), session);
 
@@ -1109,6 +1272,8 @@ impl FirewallManager {
             push_event_details: None,
             request_preview,
             mcp_item,
+            password_unlock: None,
+            password_use: None,
         };
 
         // Store session
@@ -1264,6 +1429,7 @@ impl FirewallManager {
                     client_name: session.client_name.clone(),
                     tool_name: session.tool_name.clone(),
                     server_name: session.server_name.clone(),
+                    server_label: None,
                     arguments_preview: session.arguments_preview.clone(),
                     full_arguments,
                     created_at_secs_ago: session.created_at.elapsed().as_secs(),
@@ -1281,6 +1447,8 @@ impl FirewallManager {
                     push_event_details: session.push_event_details.clone(),
                     request_preview: session.request_preview.clone(),
                     mcp_item: session.mcp_item.clone(),
+                    password_unlock: session.password_unlock.clone(),
+                    password_use: session.password_use.clone(),
                 }
             })
             .collect()
@@ -1852,6 +2020,8 @@ mod tests {
             push_event_details: None,
             request_preview: None,
             mcp_item: None,
+            password_unlock: None,
+            password_use: None,
         };
         assert!(session.is_expired());
     }
@@ -1882,6 +2052,8 @@ mod tests {
             push_event_details: None,
             request_preview: None,
             mcp_item: None,
+            password_unlock: None,
+            password_use: None,
         };
         assert!(!session.is_expired());
     }

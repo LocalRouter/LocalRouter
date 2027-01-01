@@ -56,7 +56,7 @@ pub const DEVICE: &str = if cfg!(mobile) { "phone" } else { "computer" };
 const BUILTIN_IS_APART: bool = cfg!(target_os = "android");
 
 /// Events that make every view load its data again.
-const RELOAD_EVENTS: [&str; 17] = [
+const RELOAD_EVENTS: [&str; 18] = [
     // For what is built from single events, such as the list of requests.
     "events-missed",
     "config-changed",
@@ -69,6 +69,7 @@ const RELOAD_EVENTS: [&str; 17] = [
     "coding-agents-changed",
     "routing-profiles-changed",
     "secret-store-changed",
+    "password-managers-changed",
     "usage-limits-changed",
     "health-status-changed",
     "server-status-changed",

@@ -14,6 +14,7 @@ lr-types = { workspace = true }
 lr-utils = { workspace = true }
 lr-catalog = { workspace = true }
 lr-config = { workspace = true }
+lr-passwords = { workspace = true }
 lr-api-keys = { workspace = true }
 lr-oauth = { workspace = true }
 lr-clients = { workspace = true }

@@ -13,6 +13,7 @@ import {
   type ApprovalAction,
   type MarketplaceListingInfo,
 } from "@/components/shared/FirewallApprovalCard"
+import { PasswordUnlockCard, PasswordUseCard } from "@/components/shared/PasswordApprovalCards"
 import {
   CODING_AGENTS_SERVER,
   MARKETPLACE_SERVER,
@@ -32,7 +33,7 @@ import {
   type ArgumentField,
   type MessageField,
 } from "@/utils/firewall-edit"
-import type { HealthCacheState, DecodedSecretJwt, DecodeSecretScanJwtParams, ModelInfo, ClientInfo, ModelPermissions, SafetyVerdict, CategoryActionRequired, McpServerListing, SkillListing, SecretFindingSummary, RedactSecretPermanentlyParams, PushEventApprovalDetails, RequestPreview, PendingPushApproval, ListPendingPushApprovalsParams, SubmitPushApprovalParams, McpItem } from "@/types/tauri-commands"
+import type { HealthCacheState, DecodedSecretJwt, DecodeSecretScanJwtParams, ModelInfo, ClientInfo, ModelPermissions, SafetyVerdict, CategoryActionRequired, McpServerListing, SkillListing, SecretFindingSummary, RedactSecretPermanentlyParams, PushEventApprovalDetails, RequestPreview, PendingPushApproval, ListPendingPushApprovalsParams, SubmitPushApprovalParams, McpItem, PasswordUnlockDetails, PasswordUseDetails, UnlockPasswordManagerParams } from "@/types/tauri-commands"
 
 interface ApprovalDetails {
   request_id: string
@@ -40,6 +41,8 @@ interface ApprovalDetails {
   client_name: string
   tool_name: string
   server_name: string
+  /** What to call the server, where its id does not say. */
+  server_label?: string | null
   /** May be cut. `full_arguments` are complete. */
   arguments_preview: string
   full_arguments?: string | null
@@ -69,6 +72,8 @@ interface ApprovalDetails {
   push_event_details?: PushEventApprovalDetails | null
   request_preview?: RequestPreview | null
   mcp_item?: McpItem | null
+  password_unlock?: PasswordUnlockDetails | null
+  password_use?: PasswordUseDetails | null
 }
 
 /** Window size for a Push Relay popup: room for the payload view. */
@@ -94,6 +99,11 @@ function popupSize(details: ApprovalDetails): LogicalSize | null {
   const type = getRequestType(details)
   if (details.server_name === CODING_AGENT_TOOLS_ID) return new LogicalSize(500, 460)
   if (type === "push_event" && details.push_event_details) return pushPopupSize(details.push_event_details)
+  if (details.password_unlock) {
+    const { app, password, note, server } = details.password_unlock
+    return new LogicalSize(420, 220 + (note ? 56 : 0) + (password ? 48 : 0) + (app ? 48 : 0) + (server ? 20 : 0))
+  }
+  if (type === "password_use") return new LogicalSize(440, 360)
   if (type === "marketplace") return new LogicalSize(440, 380)
   if (type === "free_tier_fallback") return new LogicalSize(400, 280)
   if (type === "guardrail") {
@@ -258,7 +268,7 @@ export function FirewallApproval() {
           }
         }
 
-        if (isToolRequest(getRequestType(result)) && !result.server_name.startsWith("_")) {
+        if (isToolRequest(getRequestType(result)) && !result.server_label && !result.server_name.startsWith("_")) {
           const health = await invoke<HealthCacheState | null>("get_health_cache").catch(() => null)
           setMcpServerName(health?.mcp_servers?.[result.server_name]?.name ?? null)
         }
@@ -617,6 +627,31 @@ export function FirewallApproval() {
     }
   }
 
+  /** Unlocking ends this request, and every other one that waits for it. */
+  const handleUnlock = async (password: string | null) => {
+    const vault = details?.password_unlock
+    if (!vault || inactiveRef.current || submittingRef.current) return
+    submittingRef.current = true
+    setSubmitting(true)
+    setError(null)
+    try {
+      await invoke<void>("unlock_password_manager", { id: vault.id, password } satisfies UnlockPasswordManagerParams)
+    } catch (err) {
+      setError(typeof err === "string" ? err : "It could not be unlocked")
+      submittingRef.current = false
+      setSubmitting(false)
+      return
+    }
+    setDecisionAccepted(true)
+    try {
+      await approvalWindow.close()
+      await approvalWindow.destroy()
+    } catch {
+      submittingRef.current = false
+      markInactive()
+    }
+  }
+
   /** "Allow all pending of this type": the relay decides every held event of
    *  the type for this client, this popup's own included. */
   const handleAllowAllPending = async () => {
@@ -960,7 +995,38 @@ export function FirewallApproval() {
   const serverLabel = localrouterApproval ? LOCALROUTER_MCP_NAME
     : codingAgentTool ? CODING_AGENT_TOOLS_NAME
     : details.server_name === CODING_AGENTS_SERVER ? "Coding Agents"
-    : mcpServerName
+    : details.server_label ?? mcpServerName
+
+  if (details.password_unlock || details.password_use) {
+    const common = {
+      className: "flex flex-col flex-1 p-4 overflow-hidden",
+      clientName: details.client_name,
+      submitting,
+      inactive,
+      onDismiss: handleDismiss,
+    }
+    return (
+      <div className="flex flex-col h-full bg-background overflow-hidden">
+        {submissionError}
+        {details.password_unlock ? (
+          <PasswordUnlockCard
+            {...common}
+            details={details.password_unlock}
+            onUnlock={buttonsReady ? handleUnlock : undefined}
+            onDeny={buttonsReady ? () => handleAction("deny") : undefined}
+          />
+        ) : details.password_use ? (
+          <PasswordUseCard
+            {...common}
+            details={details.password_use}
+            toolName={details.tool_name}
+            context={details.arguments_preview}
+            onAction={buttonsReady ? handleAction : undefined}
+          />
+        ) : null}
+      </div>
+    )
+  }
 
   if (!editMode) {
     return (

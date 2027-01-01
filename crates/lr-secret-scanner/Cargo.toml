@@ -12,6 +12,7 @@ zxcvbn = { version = "3.1", default-features = false }
 bytes = "1"
 futures = { workspace = true }
 async-stream = { workspace = true }
+async-trait = { workspace = true }
 jsonschema = { workspace = true }
 lr-types = { workspace = true }
 lr-api-keys = { workspace = true }

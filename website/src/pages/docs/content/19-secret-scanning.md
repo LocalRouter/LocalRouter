@@ -59,7 +59,7 @@ Open **Secret Scanning → Stored secrets**, or a client's Secret Scanning setti
 
 ### Always redacted
 
-Some secrets are known for certain: those you marked with **Always redact this secret**. LocalRouter recognises them wherever they occur, without a label such as `password=` next to them, and replaces them with a restorable reference in the requests of **every** client, also of clients whose action is Off, Ask or Notify. Nobody is asked or notified about them.
+Some secrets are known for certain: those you marked with **Always redact this secret**, and those that were read from a [password manager](/docs/password-managers) connected to LocalRouter. LocalRouter recognises them wherever they occur, without a label such as `password=` next to them, and replaces them with a restorable reference in the requests of **every** client, also of clients whose action is Off, Ask or Notify. Nobody is asked or notified about them.
 
 LocalRouter does not keep these values. Its database, `known-secrets.db` in the configuration folder, holds an HMAC-SHA256 fingerprint of each one, its length, two short keyed tags to search by, and where it came from. The key is in the OS credential store, so the database on its own says nothing even about a weak password. If the key is lost, the entries can no longer be used; LocalRouter says so and starts again with the next secret.
 

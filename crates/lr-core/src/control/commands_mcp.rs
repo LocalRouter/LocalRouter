@@ -467,8 +467,7 @@ pub async fn create_mcp_server(
 
     let name = {
         let config = config_manager.get();
-        let others = config.mcp_servers.iter().map(|s| s.name.as_str());
-        lr_config::unique_mcp_server_name(&name, others)
+        lr_config::unique_mcp_server_name(&name, config.mcp_names(""))
     };
 
     // Create server config (need ID for auth processing)
@@ -621,7 +620,7 @@ pub async fn clone_mcp_server(
     // Generate clone name
     let existing_names: Vec<&str> = config.mcp_servers.iter().map(|s| s.name.as_str()).collect();
     let clone_name = generate_clone_name(&source.name, &existing_names);
-    let clone_name = lr_config::unique_mcp_server_name(&clone_name, existing_names);
+    let clone_name = lr_config::unique_mcp_server_name(&clone_name, config.mcp_names(""));
 
     let new_id = uuid::Uuid::new_v4().to_string();
 
@@ -959,12 +958,11 @@ pub async fn check_single_mcp_health(
 /// of its own. A name that did not change stays, so that saving other settings
 /// never renames the server's tools.
 fn renamed_mcp_server(config: &lr_config::AppConfig, server_id: &str, name: &str) -> String {
-    let (this, others): (Vec<_>, Vec<_>) =
-        config.mcp_servers.iter().partition(|s| s.id == server_id);
-    if this.iter().any(|server| server.name == name) {
+    let mut servers = config.mcp_servers.iter();
+    if servers.any(|server| server.id == server_id && server.name == name) {
         return name.to_string();
     }
-    lr_config::unique_mcp_server_name(name, others.iter().map(|s| s.name.as_str()))
+    lr_config::unique_mcp_server_name(name, config.mcp_names(server_id))
 }
 
 /// Update an MCP server with partial updates

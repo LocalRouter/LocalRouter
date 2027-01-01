@@ -19,6 +19,16 @@
     "description": "Review this package before installing",
     "actions": { "deny": "Deny Once", "allow_once": "Allow Once" }
   },
+  "password_unlock": {
+    "title": "Unlock Password Manager",
+    "description": "A client needs an item of a locked vault",
+    "actions": { "deny": "Don't Unlock", "submit": "Unlock" }
+  },
+  "password_use": {
+    "title": "Use a Password",
+    "description": "A password of your vault is about to be handed out",
+    "actions": { "deny": "Deny Once", "allow_once": "Allow Once" }
+  },
   "skill": {
     "title": "Skill Execution",
     "description": "A skill is requesting permission to run",

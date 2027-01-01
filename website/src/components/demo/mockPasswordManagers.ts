@@ -1,0 +1,115 @@
+import type {
+  CreatePasswordManagerParams,
+  PasswordManagerInfo,
+  PasswordManagerKind,
+  PasswordManagerParams,
+  PasswordManagerSignInParams,
+  PasswordManagerSignInStep,
+  PasswordManagerStatus,
+  UnlockPasswordManagerParams,
+  UpdatePasswordManagerParams,
+} from '@app/types/tauri-commands'
+import { emit } from '@tauri-apps/api/event'
+// Written by a test of lr-core, from what the app knows.
+import known from './passwordManagers.json'
+
+const kinds = known.kinds as unknown as Omit<PasswordManagerKind, 'installed'>[]
+
+/** A connection, and the account it is signed in to. */
+interface Connection {
+  info: PasswordManagerInfo
+  account: string | null
+  server: string | null
+}
+const connections = new Map<string, Connection>()
+
+const slug = (name: string) => name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
+const changed = () => void emit('password-managers-changed')
+
+function connect(id: string, kind: string, name: string, options: Record<string, string>): Connection {
+  const connection: Connection = {
+    info: {
+      id, type: kind, name, options, slug: slug(name), enabled: true, unlocked: false,
+      lock: { after: { minutes: 15 }, on_idle: false, on_sleep: true, on_screen_lock: true },
+      protect_all: false, ask_before_use: false, tools: known.tools,
+    },
+    account: null,
+    server: null,
+  }
+  connections.set(id, connection)
+  return connection
+}
+/** Of the known secrets and client permissions of the demo, too. */
+export const DEMO_PASSWORD_MANAGER = 'demo-bitwarden'
+Object.assign(connect(DEMO_PASSWORD_MANAGER, 'bitwarden', 'Bitwarden', {}), {
+  account: 'you@example.com', server: 'https://vault.bitwarden.com',
+}).info.unlocked = true
+
+function find(args?: { id: string }): Connection {
+  const connection = args && connections.get(args.id)
+  if (!connection) throw 'This password manager is no longer set up'
+  return connection
+}
+
+export const mockPasswordManagers = {
+  'list_password_manager_kinds': (): PasswordManagerKind[] => kinds.map(kind => ({ ...kind, installed: true })),
+  'list_password_managers': (): PasswordManagerInfo[] => [...connections.values()].map(({ info }) => structuredClone(info)),
+  'get_password_manager_status': (args?: PasswordManagerParams): PasswordManagerStatus => {
+    const { info, account, server } = find(args)
+    const { after } = info.lock
+    return {
+      state: !account ? 'signed_out' : info.unlocked ? 'unlocked' : 'locked',
+      account: { name: account, server },
+      problem: null,
+      locks_in: info.unlocked && typeof after === 'object' ? after.minutes * 60 : null,
+    }
+  },
+  'create_password_manager': (args?: CreatePasswordManagerParams): PasswordManagerInfo => {
+    const kind = kinds.find(({ id }) => id === args?.kind)
+    if (!args || !kind) throw `This version of LocalRouter does not know the password manager "${args?.kind}"`
+    const wanted = args.name?.trim() || kind.name
+    const taken = new Set([...connections.values()].map(({ info }) => info.slug))
+    let name = wanted
+    for (let n = 2; taken.has(slug(name)); n++) name = `${wanted} ${n}`
+    const { info } = connect(crypto.randomUUID(), kind.id, name, args.options)
+    changed()
+    return structuredClone(info)
+  },
+  'update_password_manager': (args?: UpdatePasswordManagerParams): PasswordManagerInfo => {
+    const connection = find(args)
+    const { changes } = args!
+    if (!changes.name.trim()) throw 'A password manager needs a name'
+    Object.assign(connection.info, structuredClone(changes), { name: changes.name.trim(), slug: slug(changes.name) })
+    if (!changes.enabled) connection.info.unlocked = false
+    changed()
+    return structuredClone(connection.info)
+  },
+  'delete_password_manager': (args?: PasswordManagerParams): void => {
+    connections.delete(find(args).info.id)
+    changed()
+  },
+  'password_manager_sign_in': (args?: PasswordManagerSignInParams): PasswordManagerSignInStep => {
+    const connection = find(args)
+    const { values } = args!
+    connection.account = values.email || values.client_id || connection.info.name
+    connection.server = values.server || null
+    connection.info.unlocked = true
+    changed()
+    return { step: 'done' }
+  },
+  'password_manager_cancel_sign_in': (): void => undefined,
+  'password_manager_sign_out': (args?: PasswordManagerParams): void => {
+    const connection = find(args)
+    connection.account = null
+    connection.info.unlocked = false
+    changed()
+  },
+  'unlock_password_manager': (args?: UnlockPasswordManagerParams): void => {
+    find(args).info.unlocked = true
+    changed()
+  },
+  'lock_password_manager': (args?: PasswordManagerParams): void => {
+    find(args).info.unlocked = false
+    changed()
+  },
+}

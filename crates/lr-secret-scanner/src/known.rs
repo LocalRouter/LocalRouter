@@ -346,7 +346,14 @@ impl KnownSecrets {
                      field TEXT NOT NULL,
                      PRIMARY KEY (digest, source, item, field)
                  ) WITHOUT ROWID;
-                 CREATE INDEX IF NOT EXISTS origins_of ON origins (source, item);",
+                 CREATE INDEX IF NOT EXISTS origins_of ON origins (source, item);
+                 CREATE TABLE IF NOT EXISTS unsuitable (
+                     digest BLOB NOT NULL,
+                     source TEXT NOT NULL,
+                     item TEXT NOT NULL,
+                     field TEXT NOT NULL,
+                     PRIMARY KEY (digest, source, item, field)
+                 ) WITHOUT ROWID;",
             )
             .map_err(|e| e.to_string())?;
         Ok(Some(connection))
@@ -567,10 +574,9 @@ impl KnownSecrets {
         let mut connection = self
             .connect(true)?
             .ok_or("The database could not be created")?;
-        let (mut index, replace) = match &*self.state.read() {
+        let (mut index, first) = match &*self.state.read() {
             State::Ready(index) => (index.clone(), false),
             State::Failed { reason, .. } => return Err(reason.clone()),
-            // The entries of a lost key are of no use to anyone.
             State::Empty | State::KeyLost(_) => {
                 let key = match self.key()? {
                     Some(key) => key,
@@ -583,7 +589,8 @@ impl KnownSecrets {
         let changed = Arc::make_mut(&mut index);
         let transaction = connection.transaction().map_err(|e| e.to_string())?;
         let result = (|| -> rusqlite::Result<Vec<Added>> {
-            if replace {
+            if first {
+                // The entries of a lost key are of no use to anyone.
                 transaction.execute("DELETE FROM secrets", [])?;
                 transaction.execute(
                     "INSERT OR REPLACE INTO meta (name, value) VALUES ('check', ?1)",
@@ -620,6 +627,66 @@ impl KnownSecrets {
         transaction.commit().map_err(|e| e.to_string())?;
         *self.state.write() = State::Ready(index);
         Ok(result)
+    }
+
+    /// Note where values come from that are [`Added::Unsuitable`]. They are
+    /// not looked for, but [`origins_of`](Self::origins_of) knows them.
+    pub fn note_unsuitable(&self, secrets: &[(&str, Origin)]) -> Result<(), String> {
+        let _database = self.database.lock();
+        let mut connection = self
+            .connect(true)?
+            .ok_or("The database could not be created")?;
+        let key = match self.key()? {
+            Some(key) => key,
+            None => self.create_key()?,
+        };
+        let index = Index::new(&key);
+        let transaction = connection.transaction().map_err(|e| e.to_string())?;
+        for (value, origin) in secrets {
+            transaction
+                .execute(
+                    "INSERT OR IGNORE INTO unsuitable (digest, source, item, field)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        index.digest(value.trim().as_bytes()),
+                        origin.source,
+                        origin.item,
+                        origin.field
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        transaction.commit().map_err(|e| e.to_string())
+    }
+
+    /// Where exactly this value came from.
+    pub fn origins_of(&self, value: &str) -> Result<Vec<Origin>, String> {
+        let _database = self.database.lock();
+        let Some(connection) = self.connect(false)? else {
+            return Ok(Vec::new());
+        };
+        let Some(key) = self.key()? else {
+            return Ok(Vec::new());
+        };
+        let digest = Index::new(&key).digest(value.trim().as_bytes());
+        let mut statement = connection
+            .prepare(
+                "SELECT source, item, field FROM origins WHERE digest = ?1
+                 UNION SELECT source, item, field FROM unsuitable WHERE digest = ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let origins = statement
+            .query_map([digest], |row| {
+                Ok(Origin {
+                    source: row.get(0)?,
+                    item: row.get(1)?,
+                    field: row.get(2)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        origins
+            .collect::<rusqlite::Result<_>>()
+            .map_err(|e| e.to_string())
     }
 
     /// Every entry, newest first.
@@ -720,7 +787,10 @@ impl KnownSecrets {
 
     /// Remove every entry, and the key they were made with.
     pub fn clear(&self) -> Result<usize, String> {
-        let removed = self.change(|t| t.execute("DELETE FROM secrets", []))?;
+        let removed = self.change(|t| {
+            t.execute("DELETE FROM unsuitable", [])?;
+            t.execute("DELETE FROM secrets", [])
+        })?;
         let _database = self.database.lock();
         if matches!(*self.state.read(), State::Empty) {
             if let Err(error) = self.storage.delete(SERVICE, ACCOUNT) {

@@ -1,6 +1,6 @@
 # Password managers as built-in MCP servers
 
-Status: in progress. Phase 1 is done.
+Status: in progress. Phases 1 and 2 are done.
 
 ## Goal
 
@@ -57,7 +57,8 @@ New module `lr-secret-scanner/src/known.rs`, stored in `known-secrets.db`
   about or notified: what happens with it is already decided.
 - Short values: 6 or 7 characters match only as a whole word. 5 or fewer, and the
   most common passwords (`password`, `12345678`), are redacted in the tool's answer
-  but not added, or ordinary text would be full of references.
+  but not searched for, or ordinary text would be full of references. Where they are
+  from is noted, so that they are asked about too.
 - A changed password is a new entry. The old one stays, as it may still be in use
   somewhere.
 - If the key is lost, the index cannot be used. LocalRouter says so and fills a new
@@ -93,8 +94,9 @@ detected secrets, and it stays the same.
 - For a client that uses LocalRouter only for MCP, LocalRouter does not see the
   model's answer. References then work in the arguments of MCP tools, not in files or
   commands. Setup says so.
-- Option "Ask before a password is used", off by default: an approval for each item
-  and tool, once, for the session or always. It is for models that read untrusted
+- Option "Ask before a password is used", off by default: an approval for each client
+  and item, once, for an hour or until LocalRouter restarts ("always" is turning the
+  option off). One-time codes are not asked about. It is for models that read untrusted
   content, which could tell them to send a reference to someone else.
 
 ### 4. The MCP servers
@@ -113,8 +115,8 @@ trait PasswordManager {
 ```
 
 Each connection is a `VirtualMcpServer` named after it, for example
-`bitwarden_personal`. Virtual servers are only added at startup now; the gateway
-learns to add and remove them while it runs, with `tools/list_changed`.
+`bitwarden-personal`. The gateway adds and removes them while it runs, with
+`tools/list_changed`.
 
 | Tool | Answer |
 | --- | --- |
@@ -129,7 +131,7 @@ notes**, since keys and passwords are often stored there. Attachments are listed
 name only.
 
 Permissions are the usual ones per client and tool. New clients have no access; once
-given, `search` is allowed and `get_item` asks.
+given, "Ask" allows `search` and asks for `get_item`, and "Allow" allows both.
 
 The first version only reads. See phase 5 for writing.
 
@@ -152,6 +154,9 @@ The first version only reads. See phase 5 for writing.
 - A tool call on a locked manager brings up the unlock prompt. With a remote server
   it appears in the connected UI; fingerprints only work on the server's machine.
 - On phones the page is left out: they cannot start other programs.
+- Bitwarden's app unlocks through `bw` itself: without `--nointeraction`, `bw unlock`
+  asks the app first (2026.10). `bw` uses its sign-in of the terminal, or one of its own
+  that LocalRouter keeps, which allows a second account.
 
 LocalRouter does not bundle or download these programs.
 
