@@ -127,7 +127,7 @@ name only.
 Permissions are the usual ones per client and tool. New clients have no access; once
 given, `search` is allowed and `get_item` asks.
 
-The first version only reads. See phase 6 for writing.
+The first version only reads. See phase 5 for writing.
 
 ### 5. Signing in and locking
 
@@ -153,30 +153,37 @@ LocalRouter does not bundle or download these programs.
 
 ### 6. Which ones, and why
 
-Chosen by how many people use them. The ones built into phones and browsers come
-first there: one estimate gives Apple, Google and Microsoft together about 55% of all
-users. None of these three has an official way for another program to look up a
-password, so each has two ways in: a live one, and a transfer that is official but a
-copy.
+**First, in this order** (decided). All have an official program that answers in JSON,
+or an open file format.
 
-**Included**
-
-| Manager | Live | Transfer | Phase |
+| Manager | Through | Unlock | Phase |
 | --- | --- | --- | --- |
-| Bitwarden, self-hosted, Vaultwarden | `bw`, official, Touch ID through its app | not needed | 2 |
-| Google Password Manager (Chrome) | Mac and Linux: Chrome's own file, with its key from the keychain, which the system asks you about. Not on Windows, where Chrome locks the file to itself | Export file from Chrome; on Android the official credential transfer | 3 |
-| Apple Passwords | Mac: through Apple's own extension in a supported browser, paired with a 6-digit code. Experimental | Export file from Passwords; on macOS 26 and later the official transfer between apps | 3 |
-| Edge, Brave | As Chrome, the same file format | Export file | 3 |
-| Firefox | Its own file, with the primary password if there is one | Export file | 3 |
-| 1Password | `op`, official, unlocked by its app | not needed | 4 |
-| KeePass, KeePassXC | The `.kdbx` file, `keepass` crate (MIT) | not needed | 4 |
-| LastPass | `lpass`, official, last change found April 2025 | not needed | 5 |
-| Dashlane | `dcli`, official, Touch ID on macOS | not needed | 5 |
-| Proton Pass | `pass-cli`, official | not needed | 5 |
+| Bitwarden, self-hosted, Vaultwarden | `bw` | Touch ID through its app, master password | 2 |
+| 1Password | `op` | Its app: fingerprint or password. Service account token without the app | 3 |
+| KeePass, KeePassXC | The `.kdbx` file, read only, `keepass` crate (MIT) | Master password, key file | 3 |
+| LastPass | `lpass show --json` | Master password, asked through `LPASS_ASKPASS` | 4 |
+| Proton Pass | `pass-cli … --output json` | Sign-in in the browser, or an access token | 4 |
+| Keeper | Commander (MIT), `get --format json` | Touch ID or Windows Hello once registered, master password | 4 |
 
-**Only if someone asks:** NordPass, Keeper, pass and gopass, RoboForm, Enpass. Few
-people use them or their interfaces are unclear. Secret stores of servers, such as
-HashiCorp Vault and Doppler, are another feature.
+Notes on Keeper: "never lock" needs its "Stay logged in", which then applies to all of
+the user's Keeper devices. The page says so before it turns it on. `--unmask` is needed
+for hidden fields.
+
+**Later:** the ones built into phones and browsers, then Dashlane (`dcli`, official).
+One estimate gives Apple, Google and Microsoft about 55% of all users, but none has an
+official way for another program to look up a password. Each has a live way that is not
+official, and a transfer that is, but is a copy.
+
+| Manager | Live | Transfer |
+| --- | --- | --- |
+| Google Password Manager (Chrome) | Mac and Linux: Chrome's own file, with its key from the keychain, which the system asks you about. Not on Windows, where Chrome locks the file to itself | Export file from Chrome; on Android the official credential transfer |
+| Apple Passwords | Mac: through Apple's own extension in a supported browser, paired with a 6-digit code. Experimental | Export file from Passwords; on macOS 26 and later the official transfer between apps |
+| Edge, Brave | As Chrome, the same file format | Export file |
+| Firefox | Its own file, with the primary password if there is one | Export file |
+
+**Only if someone asks:** NordPass, pass and gopass, RoboForm, Enpass. Few people use
+them or their interfaces are unclear. Secret stores of servers, such as HashiCorp Vault
+and Doppler, are another feature.
 
 **Apple, in detail**
 
@@ -220,14 +227,14 @@ Each one can be released by itself.
 2. **Bitwarden**, with everything the others need: the crate, redaction at the MCP
    boundary, restoring for `/mcp`, the page, setup, locking. It replaces the Bitwarden
    MCP server that is set up by hand.
-3. **Google and Apple**, then Edge, Brave and Firefox. First a test of both live ways on
-   a real Mac; what does not hold up comes as transfer only. The KeePass file for
-   transferred passwords is part of this.
-4. **1Password and KeePass.**
-5. **LastPass, Dashlane, Proton Pass.**
-6. **Writing.** Create an item with a password LocalRouter generates, so that the
+3. **1Password and KeePass.**
+4. **LastPass, Proton Pass and Keeper.**
+5. **Writing.** Create an item with a password LocalRouter generates, so that the
    model never has it; store a file's content as a secret by its path; update.
    Always asks.
+6. **Later: Google and Apple**, then Edge, Brave, Firefox and Dashlane. First a test of
+   both live ways on a real Mac; what does not hold up comes as transfer only. The
+   KeePass file for transferred passwords is part of this.
 
 Every new command also gets its TypeScript types, demo mock and grant: a remote
 caller needs `Manage` to connect a manager and never gets a password over the
@@ -269,7 +276,7 @@ What is not marked as decided is a recommendation, and what the plan assumes.
 2. The index covers every client, also those with secret scanning off.
 3. Only fetched passwords are added. An option "Protect the whole vault" adds all
    of them right after unlocking; off by default.
-4. Read only first, writing in phase 6.
+4. Read only first, writing in phase 5.
 5. Decided: locking as in Bitwarden, with "when LocalRouter restarts" and "never".
 
 ## Steps for the work itself
