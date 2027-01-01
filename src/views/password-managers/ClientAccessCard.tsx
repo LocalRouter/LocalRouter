@@ -66,8 +66,7 @@ export function ClientAccessCard({ manager, onOpenClient }: ClientAccessCardProp
         <ul className="divide-y">
           {clients?.map((client) => {
             const mcpOnly = client.mcp_mode === "gateway" && client.llm_mode === "off"
-            const used = client.mcp_permissions
-            const state = used.servers[manager.id] ?? "off"
+            const state = client.mcp_permissions.servers?.[manager.id] ?? "off"
             return (
               <li key={client.client_id} className="flex items-center justify-between gap-3 py-2">
                 <div className="min-w-0">

@@ -105,10 +105,11 @@ export type PermissionState = 'allow' | 'ask' | 'off'
  */
 export interface McpPermissions {
   global: PermissionState
-  servers: Record<string, PermissionState>
-  tools: Record<string, PermissionState>
-  resources: Record<string, PermissionState>
-  prompts: Record<string, PermissionState>
+  /** Overrides. Rust leaves out the ones that are empty */
+  servers?: Record<string, PermissionState>
+  tools?: Record<string, PermissionState>
+  resources?: Record<string, PermissionState>
+  prompts?: Record<string, PermissionState>
 }
 
 /**
@@ -117,10 +118,10 @@ export interface McpPermissions {
  */
 export interface SkillsPermissions {
   global: PermissionState
-  /** Per-source overrides keyed by the configured source path (omitted when empty) */
+  /** Per-source overrides keyed by the configured source path. Empty ones are left out */
   sources?: Record<string, PermissionState>
-  skills: Record<string, PermissionState>
-  tools: Record<string, PermissionState>
+  skills?: Record<string, PermissionState>
+  tools?: Record<string, PermissionState>
 }
 
 /**
@@ -129,7 +130,7 @@ export interface SkillsPermissions {
  */
 export interface CodingAgentsPermissions {
   global: PermissionState
-  agents: Record<string, PermissionState>
+  agents?: Record<string, PermissionState>
 }
 
 /**
@@ -138,8 +139,8 @@ export interface CodingAgentsPermissions {
  */
 export interface ModelPermissions {
   global: PermissionState
-  providers: Record<string, PermissionState>
-  models: Record<string, PermissionState>
+  providers?: Record<string, PermissionState>
+  models?: Record<string, PermissionState>
 }
 
 // =============================================================================
@@ -160,8 +161,8 @@ export type IndexingState = 'enable' | 'disable'
  */
 export interface GatewayIndexingPermissions {
   global: IndexingState
-  servers: Record<string, IndexingState>
-  tools: Record<string, IndexingState>
+  servers?: Record<string, IndexingState>
+  tools?: Record<string, IndexingState>
 }
 
 /**

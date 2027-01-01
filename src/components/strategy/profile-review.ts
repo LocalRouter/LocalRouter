@@ -11,7 +11,7 @@ export function profileModelRefs(snapshot: RouteSnapshot): [string, string][] {
 }
 export function profilePermissionIssues(snapshot: RouteSnapshot, permissions: ModelPermissions): string[] {
   return profileModelRefs(snapshot).flatMap(([provider, model]) => {
-    const permission = permissions.models[`${provider}__${model}`] ?? permissions.providers[provider] ?? permissions.global
+    const permission = permissions.models?.[`${provider}__${model}`] ?? permissions.providers?.[provider] ?? permissions.global
     return permission === 'off' ? [`Model not permitted: ${provider}/${model}`] : permission === 'ask' ? [`Model requires approval: ${provider}/${model}`] : []
   })
 }

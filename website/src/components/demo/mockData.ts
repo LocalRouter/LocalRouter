@@ -9,6 +9,13 @@ import { routingTemplate } from '@app/components/strategy/RoutingPolicyEditor'
 // Types for mock data validation - see src/types/tauri-commands.ts for full definitions
 import type { ClientInfo, SkillInfo } from '@app/types/tauri-commands'
 
+/** Keeps empty overrides, which the answer of `list_clients` has to leave out. */
+type DemoClient = ClientInfo & {
+  mcp_permissions: Required<ClientInfo['mcp_permissions']>
+  skills_permissions: Omit<Required<ClientInfo['skills_permissions']>, 'sources'>
+  model_permissions: Required<ClientInfo['model_permissions']>
+}
+
 // MCP Server interface - simplified for mock data
 // Full type: McpServerInfo from @app/types/tauri-commands
 interface McpServer {
@@ -109,7 +116,7 @@ export const mockData = {
       guardrails_active: false,
       json_repair_active: true,
     },
-  ] as unknown as ClientInfo[],
+  ] as unknown as DemoClient[],
 
   providers: [
     {

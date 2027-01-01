@@ -43,6 +43,7 @@ import type { MonitorEventFilter, MonitorEventSummary, MonitorIntercept, SetMoni
 // Types for mock return values - see src/types/tauri-commands.ts for full type definitions
 import type { RoutingPolicyPreview, GraphData, TrafficTimeline, ProviderFeatureSupport, FeatureEndpointMatrix, InstallSourceInfo, RequestDedupeConfig, ConfigRecovery } from '@app/types/tauri-commands'
 import type {
+  ClientInfo,
   FreeTierKind,
   GetProviderModelMetadataParams,
   PreviewFreeModelRulesParams,
@@ -1483,7 +1484,7 @@ function demoProfileClients(strategyId: string, snapshot?: RouteSnapshot): impor
   const refs = [...(routing?.prioritized_models ?? []), ...(routing?.routing_policy?.options.flatMap(o => o.models) ?? []), ...(routing?.routing_policy?.decision_model ? [routing.routing_policy.decision_model] : [])]
   for (const [provider, model] of refs) {
     if (!mockData.providers.some(p => p.instance_name === provider && p.enabled)) issues.push(`Provider unavailable: ${provider}`)
-    const permission = s.model_permissions.models[`${provider}__${model}`] ?? s.model_permissions.providers[provider] ?? s.model_permissions.global
+    const permission = s.model_permissions.models?.[`${provider}__${model}`] ?? s.model_permissions.providers?.[provider] ?? s.model_permissions.global
     if (permission === 'off') issues.push(`Model not permitted: ${provider}/${model}`)
     if (permission === 'ask') issues.push(`Model requires approval: ${provider}/${model}`)
   }
@@ -1573,6 +1574,18 @@ function mockMcpAuth(config: any, serverId: string, existing?: any): any {
 }
 
 /** Whether a demo client's MCP permissions allow a server (Allow or Ask). */
+/** A client the way Rust sends it: without the permission overrides that are empty. */
+function asSent(client: ClientInfo): ClientInfo {
+  const withoutEmpty = <T extends object>(permissions: T) =>
+    Object.fromEntries(Object.entries(permissions).filter(([, value]) => typeof value !== 'object' || Object.keys(value).length > 0)) as T
+  return {
+    ...client,
+    mcp_permissions: withoutEmpty(client.mcp_permissions),
+    skills_permissions: withoutEmpty(client.skills_permissions),
+    model_permissions: withoutEmpty(client.model_permissions),
+  }
+}
+
 function mockMcpAccess(client: { mcp_permissions?: { global?: string; servers?: Record<string, string> } } | undefined, serverId: string): boolean {
   const perms = client?.mcp_permissions
   const state = perms?.servers?.[serverId] ?? perms?.global ?? 'off'
@@ -1695,7 +1708,7 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
   // ============================================================================
   // Clients
   // ============================================================================
-  'list_clients': () => mockData.clients,
+  'list_clients': () => mockData.clients.map(asSent),
   'get_feature_clients_status': (args) => mockData.clients.map((c: { client_id: string; name: string; strategy_id: string }) => {
     if (args?.feature === 'decision_routing') {
       const policy = mockData.strategies.find(s => s.id === c.strategy_id)?.auto_config?.routing_policy
@@ -2052,8 +2065,8 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
       const models = mockHandlers['list_all_models_detailed']() as Array<{ model_id: string; provider_instance: string; capabilities: string[] }>
       const model = models.find(model => {
         const permissions = strategy?.model_permissions
-        const permission = permissions?.models[`${model.provider_instance}__${model.model_id}`]
-          ?? permissions?.providers[model.provider_instance]
+        const permission = permissions?.models?.[`${model.provider_instance}__${model.model_id}`]
+          ?? permissions?.providers?.[model.provider_instance]
           ?? permissions?.global
           ?? 'off'
         return model.capabilities.includes('chat') && permission !== 'off'

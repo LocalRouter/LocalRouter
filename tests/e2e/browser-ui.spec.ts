@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test'
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -168,4 +168,56 @@ test('Try It Out reaches the gateway through the control address', async ({ page
   await page.getByRole('tab', { name: 'MCP' }).click()
   await page.screenshot({ path: testInfo.outputPath('mcp.png') })
   await expect(page.getByRole('button', { name: 'Disconnect' })).toBeVisible()
+})
+
+test('a password manager is set up, used and removed', async ({ page }) => {
+  // Answers as `bw` does. What it stores is in a directory of its own.
+  const data = path.join(daemon.home, 'bw-data')
+  mkdirSync(data)
+  const program = path.join(daemon.home, 'bw')
+  writeFileSync(program, `#!/bin/sh\nexport BITWARDENCLI_APPDATA_DIR="${data}"\nexec sh "${ROOT}/crates/lr-passwords/tests/fake-bw.sh" "$@"\n`)
+  chmodSync(program, 0o755)
+
+  await signIn(page, 'passwords')
+  // A new client has no permissions of its own for any server.
+  await invoke(page, 'create_client', { name: 'Agent' })
+  await page.getByRole('navigation').getByRole('button', { name: 'MCPs', exact: true }).click()
+  await page.getByRole('navigation').getByRole('button', { name: 'Passwords', exact: true }).click()
+  await page.getByRole('button', { name: 'Connect Bitwarden' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Connect Bitwarden' })
+  await dialog.getByLabel('Path of "bw"').fill(program)
+  await dialog.getByRole('button', { name: 'Connect', exact: true }).click()
+
+  const form = page.getByRole('form', { name: 'Sign in to Bitwarden' })
+  await form.getByLabel('Email').fill('me@example.com')
+  await form.getByLabel('Master password').fill('wrong')
+  await form.getByRole('button', { name: 'Sign in' }).click()
+  await expect(form.getByRole('alert')).toBeVisible()
+  await form.getByLabel('Master password').fill('right')
+  await form.getByRole('button', { name: 'Sign in' }).click()
+  const status = page.getByRole('status').filter({ hasText: 'me@example.com' })
+  await expect(status).toContainText('Unlocked')
+
+  const client = page.getByRole('listitem').filter({ hasText: 'Agent' })
+  const overrides = async () => {
+    const clients = await invoke(page, 'list_clients') as { name: string; mcp_permissions: { servers?: Record<string, string> } }[]
+    return Object.values(clients.find(({ name }) => name === 'Agent')?.mcp_permissions.servers ?? {})
+  }
+  await client.getByRole('button', { name: 'Allow', exact: true }).click()
+  await expect.poll(overrides).toEqual(['allow'])
+  await client.getByRole('button', { name: 'Off', exact: true }).click()
+  await expect.poll(overrides).toEqual([])
+
+  await page.getByRole('button', { name: 'Lock now' }).click()
+  await expect(status).toContainText('Locked')
+  await page.getByLabel('Password of the vault').fill('right')
+  await page.getByRole('button', { name: 'Unlock', exact: true }).click()
+  await expect(status).toContainText('Unlocked')
+
+  await page.getByRole('button', { name: 'Back to password managers' }).click()
+  await page.getByRole('listitem').getByRole('button', { name: /logo Bitwarden/ }).click()
+  await page.getByRole('button', { name: 'Remove', exact: true }).click()
+  await page.getByRole('alertdialog').getByRole('button', { name: 'Remove', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Password managers' })).toBeVisible()
+  await expect(page.getByText('Connect a password manager')).toBeVisible()
 })

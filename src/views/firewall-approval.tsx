@@ -139,10 +139,7 @@ function resolveModelPermission(
   provider: string,
   modelId: string
 ): string {
-  const modelKey = `${provider}__${modelId}`
-  if (perms.models[modelKey]) return perms.models[modelKey]
-  if (perms.providers[provider]) return perms.providers[provider]
-  return perms.global
+  return perms.models?.[`${provider}__${modelId}`] ?? perms.providers?.[provider] ?? perms.global
 }
 
 const MODEL_PARAM_FIELDS: ModelParamField[] = [
