@@ -3589,6 +3589,9 @@ mod concurrent_restoration_tests {
     }
     #[async_trait::async_trait]
     impl UseGuard for Asked {
+        fn shares(&self, _: &str, _: &str) -> bool {
+            false
+        }
         fn active(&self) -> bool {
             true
         }

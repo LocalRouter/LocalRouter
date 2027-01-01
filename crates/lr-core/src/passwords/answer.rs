@@ -86,6 +86,10 @@ impl Redactor {
             if remember {
                 let fields = secrets.iter().map(|(field, secret)| (&item, field, secret));
                 remember_all(&known, &source, fields)?;
+            } else {
+                for (_, secret) in &secrets {
+                    known.note_code(secret.expose_to_redact(), &source);
+                }
             }
             let values: Vec<_> = secrets
                 .iter()

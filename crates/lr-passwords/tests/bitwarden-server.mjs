@@ -39,6 +39,8 @@ const server=https.createServer({key:fs.readFileSync(dir+'/key.pem'),cert:fs.rea
   if(asks==='device'&&f.get('grant_type')==='password'&&f.get('newDeviceOtp')!=='654321')return send({error:'device_error',error_description:'New device verification required',DeviceVerified:false,ErrorModel:{Message:'new device verification required',Object:'error'}},400)
   return send({access_token:jwt(),expires_in:7200,token_type:'Bearer',refresh_token:'refresh',scope:'api offline_access',Key,PrivateKey,AccountKeys,Kdf:0,KdfIterations:iterations,KdfMemory:null,KdfParallelism:null,ResetMasterPassword:false,ForcePasswordReset:false,MasterPasswordPolicy:{Object:'masterPasswordPolicy'},UserDecryptionOptions:{HasMasterPassword:true,MasterPasswordUnlock:Unlock,Object:'userDecryptionOptions'}})}
  if(path==='/api/sync')return send({profile,folders:[{id:folder,name:e('Work'),revisionDate:now,object:'folder'}],collections:[],ciphers,domains:{equivalentDomains:[],globalEquivalentDomains:[],object:'domains'},policies:[],sends:[],userDecryption:{masterPasswordUnlock:unlock},object:'sync'})
+ const gone=path.match(/^\/api\/ciphers\/([0-9a-f-]+)\/delete$/)
+ if(gone&&q.method==='PUT'){const item=ciphers.find(item=>item.id===gone[1]);if(item)item.deletedDate=new Date().toISOString();return send({})}
  const write=path.match(/^\/api\/ciphers(?:\/([0-9a-f-]+))?$/)
  if(write&&(q.method==='POST'||q.method==='PUT')){const given=JSON.parse(body), made=new Date().toISOString()
   const fields={...given}; for(const key of ['encryptedFor','attachments','lastKnownRevisionDate','collectionIds'])delete fields[key]

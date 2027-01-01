@@ -53,6 +53,7 @@ case "$1 $2 $3" in
   "signout "*) touch "$dir/signed_out" ;;
   "item list "*) echo "[$mail},$card}]" ;;
   "item create -") cat > "$dir/created"; echo '{"id":"item3","title":"New","vault":{"id":"vault1","name":"Private"},"category":"LOGIN"}' ;;
+  "item delete item1") echo "$*" > "$dir/deleted" ;;
   "item get item1") echo "$mail,$mail_fields" ;;
   "item get item2") echo "$card,$card_fields" ;;
   "item get -") cat > "$dir/asked"; echo "$mail,$mail_fields"; echo "$card,$card_fields" ;;

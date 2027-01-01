@@ -723,6 +723,7 @@ fn firewall(request: &ApprovalRequest, details: &Value, state: &State) -> About 
                 match (written["new"] == true, written["note"] == true) {
                     (true, true) => "New note",
                     (true, false) => "New login",
+                    (false, _) if written["delete"] == true => "Delete",
                     (false, _) => "Change",
                 },
             ]),

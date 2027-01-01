@@ -61,7 +61,7 @@ A password you type in to unlock a vault is not stored, unless the vault is set 
 
 <!-- @entry password-managers-clients -->
 
-No client has access by itself, also not one that may use all MCP servers. Turn it on for each client, on the page of the password manager or under **MCP** in the settings of the client. The names of the tools start with the name you gave it.
+Which clients may use it is set where it is for every other MCP server: under **MCP** in the settings of the client. Set **Allow**, **Ask** or **Off** for the password manager or for each tool. A client that may use all MCP servers may use this one too. The names of the tools start with the name you gave it.
 
 | Tool | Answer |
 | --- | --- |
@@ -71,21 +71,20 @@ No client has access by itself, also not one that may use all MCP servers. Turn 
 | `get_totp` | The current one-time code, as a reference |
 | `create_item` | The new login or note, with references in place of its secrets |
 | `update_item` | What was changed, with references in place of its secrets |
-
-With **Ask**, a client can search, and you are asked before an item is read. Before something is written, you are asked each time, also with **Allow**.
+| `delete_item` | That the item was deleted |
 
 Secrets are passwords and earlier passwords, one-time code keys, hidden fields, private keys, card numbers and codes, ID numbers, and the whole text of notes. Attachments are listed by name only.
 
 <!-- @entry password-managers-writing -->
 
-A client can add items, for example an account it just created for you or a key file it made. The prompt shows which client it is, what the item is called, its user name and address, and where its secrets come from. It can be allowed only once.
+A client can add items, for example an account it just created for you or a key file it made. With **Ask**, the prompt shows which client it is, what the item is called, its user name and address, and where its secrets come from, and you allow it once.
 
-| Password manager | Add items | Change items |
-| --- | --- | --- |
-| Bitwarden, Vaultwarden | Yes | Yes |
-| 1Password | Yes | No: changing an item through `op` can delete its passkey |
-| Proton Pass | Yes | No: `pass-cli` takes new values only in a way other programs can read |
-| KeePass, LastPass, Keeper | No | No |
+| Password manager | Add items | Change items | Delete items |
+| --- | --- | --- | --- |
+| Bitwarden, Vaultwarden | Yes | Yes | Yes, to the trash for 30 days |
+| 1Password | Yes | No: changing an item through `op` can delete its passkey | Yes, to Recently Deleted for 30 days |
+| Proton Pass | Yes | No: `pass-cli` takes new values only in a way other programs can read | Yes, for good |
+| KeePass, LastPass, Keeper | No | No | No |
 
 - If the client gives no password for a login, LocalRouter makes a random one of 24 characters. The client gets a reference to it, and can use it like any other, for example in a configuration file.
 - A reference to one password can be used for another item, so a password can be copied without the client seeing it.
@@ -94,14 +93,13 @@ A client can add items, for example an account it just created for you or a key 
 - When an item is changed, what the client does not mention stays as it is. Bitwarden keeps the previous password in the history of the item.
 - New items go to your personal vault in Bitwarden, the default vault in 1Password, or the first vault in Proton Pass or of a service account.
 - If the password manager fails while it saves an item, the client is told that the item may be there all the same, and gets the reference to the password that was made for it.
-- Nothing can be deleted.
 
 <!-- @entry password-managers-use -->
 
 A reference is replaced with its password when the answer of the model uses it, for example in a file it writes or a command it runs, and in the arguments of a tool of another MCP server. The model and its provider do not get the password.
 
-- Each client has its own references. One client cannot use those of another.
-- If a client uses LocalRouter only for MCP and not for its model, LocalRouter does not see what the model writes. References then work in the arguments of MCP tools, but not in files or commands. The page shows this next to such clients.
+- A reference works in every client that may read items of that password manager, whichever client got it, and in clients that do not use MCP through LocalRouter. An app whose tools and whose model are two clients in LocalRouter, such as Claude Code, can so use a password from its tools in files and commands.
+- If the model of an app does not go through LocalRouter at all, LocalRouter does not see what it writes. References then work in the arguments of MCP tools, but not in files or commands.
 - **Ask before a password is used** is off by default. When it is on, you see the item and where its password goes before it is put in, and can allow it once, for an hour or until LocalRouter restarts. It is useful for models that read content of others, which could tell them to send a reference somewhere. If you deny it, the reference stays. One-time codes are not asked about. If LocalRouter cannot tell whose password it is, because the key of the list of known secrets is gone from the credential store of the system, the reference stays.
 - **Redact every password of this vault** also recognises passwords that no client has read, for example when one is in a file the model sees.
 

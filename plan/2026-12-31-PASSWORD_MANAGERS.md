@@ -91,9 +91,10 @@ the arguments of another MCP tool. This is what the existing redaction does for
 detected secrets, and it stays the same.
 
 - A client that uses LocalRouter for its model and for MCP needs nothing else.
-- For a client that uses LocalRouter only for MCP, LocalRouter does not see the
-  model's answer. References then work in the arguments of MCP tools, not in files or
-  commands. Setup says so.
+- An app can be two clients: one for its model, one for its tools. A reference works in
+  every client that may read items of the password manager, and in clients without MCP.
+- If the model of an app does not go through LocalRouter, LocalRouter does not see its
+  answer. References then work in the arguments of MCP tools, not in files or commands.
 - Option "Ask before a password is used", off by default: an approval for each client
   and item, once, for an hour or until LocalRouter restarts ("always" is turning the
   option off). One-time codes are not asked about. It is for models that read untrusted
@@ -267,8 +268,6 @@ control API.
   prints it, the next request is redacted.
 - Parts of a password, or a changed form (reversed, split over two messages), are not
   recognised.
-- A client needs the same LocalRouter identity for MCP and for its LLM traffic, or
-  its references cannot be restored. Setup checks this.
 
 - An email address, a phone number or up to three plain words in notes or hidden
   fields are replaced in the answer, but not redacted elsewhere. Passwords always are.
@@ -299,6 +298,12 @@ What is not marked as decided is a recommendation, and what the plan assumes.
 4. Read only first, writing in phase 5.
 5. Decided: locking as in Bitwarden, with "when LocalRouter restarts" and "never".
 6. Decided: no direct reading of vault files, only official command line programs.
+7. Decided: permissions are those of every other MCP server. Each tool can be Allow, Ask
+   or Off, also those that write, and access to all servers includes password managers.
+   They are set on the page of the client only.
+8. Decided: a reference works across clients, see "Where a password is revealed".
+9. Decided: items can be deleted where LocalRouter can add them: Bitwarden, 1Password and
+   Proton Pass.
 
 ## Steps for the work itself
 

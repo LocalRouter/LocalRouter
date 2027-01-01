@@ -59,6 +59,7 @@ pub fn kind() -> Kind {
             "the Bitwarden app"
         }),
         writes: Writes::Everything,
+        deleted: Some("It stays in the trash of Bitwarden for 30 days."),
         lock_note: None,
     }
 }
@@ -360,6 +361,13 @@ impl PasswordManager for Bitwarden {
         let item = self.bw(&["get", "item", id]).await?;
         let item = items::with_draft(item, draft);
         self.bw_with(&["edit", "item", id], Some(item)).await?;
+        Ok(())
+    }
+
+    async fn delete(&self, id: &str) -> Result<()> {
+        check_id(id)?;
+        // Without `--permanent`, it goes to the trash.
+        self.bw(&["delete", "item", id]).await?;
         Ok(())
     }
 

@@ -326,6 +326,9 @@ enum State {
 }
 
 /// The index of this LocalRouter. Cheap to ask while it is empty.
+/// Longer than any one-time code is valid.
+const CODES_FOR: Duration = Duration::from_secs(5 * 60);
+
 pub struct KnownSecrets {
     path: Option<PathBuf>,
     storage: Arc<dyn KeychainStorage>,
@@ -337,6 +340,8 @@ pub struct KnownSecrets {
     expected: AtomicBool,
     /// When each secret was last found, as far as it is noted.
     seen: Mutex<HashMap<Digest, u64>>,
+    /// One-time codes and where they came from, until they are of no use.
+    codes: Mutex<Vec<(Instant, Zeroizing<String>, String)>>,
 }
 
 impl KnownSecrets {
@@ -350,6 +355,7 @@ impl KnownSecrets {
             database: Mutex::new(()),
             expected: AtomicBool::new(false),
             seen: Mutex::default(),
+            codes: Mutex::default(),
         };
         known.reload();
         known
@@ -700,6 +706,24 @@ impl KnownSecrets {
             self.reload_locked();
         }
         Ok(())
+    }
+
+    /// Note where a one-time code came from, for as long as it can be of use.
+    pub fn note_code(&self, code: &str, source: &str) {
+        let mut codes = self.codes.lock();
+        codes.retain(|(at, ..)| at.elapsed() < CODES_FOR);
+        codes.push((Instant::now(), Zeroizing::new(code.into()), source.into()));
+    }
+
+    /// The password managers this value came from, or a known secret in it.
+    pub fn sources_of(&self, value: &str) -> Result<Vec<String>, String> {
+        let codes = self.codes.lock();
+        let codes = codes
+            .iter()
+            .filter(|(at, code, _)| at.elapsed() < CODES_FOR && code.as_str() == value);
+        let mut sources: Vec<_> = codes.map(|(.., source)| source.clone()).collect();
+        sources.extend(self.origins_of(value)?.into_iter().map(|o| o.source));
+        Ok(sources)
     }
 
     /// Where this value came from, and the known secrets in it. An error if

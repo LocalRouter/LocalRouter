@@ -88,6 +88,8 @@ pub struct Kind {
     pub app_unlock: Option<&'static str>,
     /// What clients can change in it.
     pub writes: Writes,
+    /// What becomes of an item that is deleted, if that is possible.
+    pub deleted: Option<&'static str>,
     /// What is different about locking this one.
     pub lock_note: Option<&'static str>,
 }

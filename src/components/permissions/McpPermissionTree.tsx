@@ -156,20 +156,6 @@ export function McpPermissionTree({ clientId, permissions, onUpdate }: McpPermis
     await fetchCapabilities(serverId)
   }
 
-  /** Tools that write to a password manager ask each time, even if allowed. */
-  const asksEachTime = (manager: PasswordManagerInfo, tool: string) =>
-    (manager.tools.find(({ name }) => name === tool)?.writes ?? "nothing") !== "nothing"
-
-  /** What a tool of a password manager does without a setting of its own.
-   *  "Ask" is about reading secrets; looking for an item does not ask.
-   *  Rust: McpPermissions::resolve_password_tool */
-  const inheritedPasswordTool = (manager: PasswordManagerInfo, tool: string): PermissionState => {
-    const state = permissions.servers?.[manager.id] ?? "off"
-    if (asksEachTime(manager, tool)) return state === "off" ? "off" : "ask"
-    const reveals = manager.tools.find(({ name }) => name === tool)?.reveals ?? true
-    return state === "ask" && !reveals ? "allow" : state
-  }
-
   const handlePermissionChange = async (key: string, state: PermissionState, parentState: PermissionState) => {
     setSaving(true)
     try {
@@ -189,18 +175,12 @@ export function McpPermissionTree({ clientId, permissions, onUpdate }: McpPermis
       }
       // If the new state matches the parent, clear the override (inherit from parent)
       // If the new state differs, set an explicit override
-      let shouldClear = state === parentState
+      const shouldClear = state === parentState
 
       // Parse the key to determine the level
       // Format: server_id or server_id__type__name
       const parsed = parseMcpNodeKey(key)
       if (!parsed) return
-      // Access to all MCP servers does not include password managers.
-      const manager = passwordManagers.find(({ id }) => id === parsed.serverId)
-      if (manager) {
-        shouldClear = state === ("type" in parsed ? inheritedPasswordTool(manager, parsed.name) : "off")
-      }
-
       if (!("type" in parsed)) {
         // Server level - also clear all child permissions (tools/resources/prompts)
         await invoke("clear_client_mcp_child_permissions", {
@@ -215,7 +195,7 @@ export function McpPermissionTree({ clientId, permissions, onUpdate }: McpPermis
           clear: shouldClear,
         })
         // Load capabilities when server is enabled
-        if (state !== "off" && !manager) {
+        if (state !== "off" && !passwordManagers.some(({ id }) => id === key)) {
           loadCapabilities(key)
         }
       } else {
@@ -278,7 +258,6 @@ export function McpPermissionTree({ clientId, permissions, onUpdate }: McpPermis
       id: manager.id,
       label: manager.name,
       description: "PASSWORD MANAGER",
-      independent: true,
       children: manager.tools.map(tool => ({
         id: `${manager.id}__tool__${tool.name}`,
         label: tool.name,
@@ -365,25 +344,11 @@ export function McpPermissionTree({ clientId, permissions, onUpdate }: McpPermis
     addChildren(permissions.resources, "resource")
     addChildren(permissions.prompts, "prompt")
 
-    for (const manager of passwordManagers) {
-      map[manager.id] ??= "off"
-      for (const { name } of manager.tools) {
-        const own = map[`${manager.id}__tool__${name}`]
-        if (own === undefined && inheritedPasswordTool(manager, name) !== map[manager.id]) {
-          map[`${manager.id}__tool__${name}`] = inheritedPasswordTool(manager, name)
-        }
-      }
-    }
-
     return map
   }
 
-  const allowedStates = (nodeId?: string): PermissionState[] | undefined => {
-    if (nodeId?.startsWith(`${LOCALROUTER_MCP_ID}:`)) return ["allow", "off"]
-    const manager = passwordManagers.find(({ id }) => nodeId?.startsWith(`${id}__tool__`))
-    const tool = manager && nodeId?.slice(`${manager.id}__tool__`.length)
-    return manager && tool && asksEachTime(manager, tool) ? ["ask", "off"] : undefined
-  }
+  const allowedStates = (nodeId?: string): PermissionState[] | undefined =>
+    nodeId?.startsWith(`${LOCALROUTER_MCP_ID}:`) ? ["allow", "off"] : undefined
 
   return (
     <PermissionTreeSelector

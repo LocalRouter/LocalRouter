@@ -148,6 +148,12 @@ impl World<'_> {
         );
     }
 
+    fn allow_tool(&self, client: &Client, tool: &str, state: &str) {
+        let key = format!("{}__{tool}", self.id);
+        let args = json!({ "clientId": client.id, "level": "tool", "key": key, "state": state });
+        call(self.core, "set_client_mcp_permission", args);
+    }
+
     async fn rpc(&self, client: &Client, method: &str, params: Value) -> Value {
         let response = self
             .http
@@ -354,7 +360,8 @@ fn write_items(world: &World, client: &Client, echo: &Echo, home: &Home) {
     assert!(!text.contains("made up") && !prompt.to_string().contains("made up"));
     assert!(reference(&text, "notes").contains("localrouter-redacted"));
 
-    world.allow(client, "allow");
+    world.allow_tool(client, "get_item", "allow");
+    world.allow_tool(client, "get_totp", "allow");
     // The user sees the name in the vault, and the password goes from one
     // item to another without anyone seeing it.
     let first = world.tool(
@@ -444,21 +451,50 @@ fn write_items(world: &World, client: &Client, echo: &Echo, home: &Home) {
     }
     assert!(!written.exists());
 
-    let set = |state: &str, clear: bool| {
-        let key = format!("{}__create_item", world.id);
-        let args = json!({
-            "clientId": client.id, "level": "tool", "key": key, "state": state, "clear": clear,
-        });
-        call(core, "set_client_mcp_permission", args);
+    // Before something is deleted, the user sees what it is called.
+    let deleted = written.with_file_name("deleted");
+    let first = json!({ "id": "11111111-aaaa", "item": "Something else" });
+    let delete = |answer: &str| {
+        std::thread::scope(|scope| {
+            let call_it = || {
+                world.block_on(world.tool_async(client, "bitwarden__delete_item", first.clone()))
+            };
+            let waiting = scope.spawn(call_it);
+            let prompt = world.prompt();
+            let details = &prompt["password_write"];
+            assert_eq!(details["delete"], true);
+            assert_eq!(details["item"], "First (me)");
+            let id = &prompt["request_id"];
+            let args = json!({ "requestId": id, "action": answer, "editedArguments": null });
+            call(core, "submit_firewall_approval", args);
+            waiting.join().unwrap().0
+        })
     };
-    set("off", false);
+    assert!(!delete("deny") && !deleted.exists());
+    assert!(delete("allow_once") && deleted.exists());
+    std::fs::remove_file(&deleted).unwrap();
+
+    // Allowed is allowed, also for what writes.
+    world.allow(client, "allow");
+    let note = json!({ "kind": "note", "name": "Free", "notes": "nobody was asked" });
+    let text = world.tool(client, "bitwarden__create_item", note);
+    assert!(!text.contains("nobody was asked") && written.exists());
+    let change = json!({ "id": "22222222-bbbb", "username": "changed" });
+    world.tool(client, "bitwarden__update_item", change);
+    let item: Value = serde_json::from_str(&std::fs::read_to_string(&written).unwrap()).unwrap();
+    assert_eq!(item["login"]["username"], "changed");
+    world.tool(client, "bitwarden__delete_item", first.clone());
+    assert!(deleted.exists());
+    std::fs::remove_file(&written).unwrap();
+
+    world.allow_tool(client, "create_item", "off");
     assert!(!world
         .tools(client)
         .contains(&"bitwarden__create_item".into()));
     let arguments = json!({ "kind": "note", "name": "x", "notes": "x" });
     let (ok, _) = world.block_on(world.tool_async(client, "bitwarden__create_item", arguments));
     assert!(!ok && !written.exists());
-    set("allow", true);
+    world.allow_tool(client, "create_item", "allow");
 }
 
 #[test]
@@ -495,23 +531,34 @@ fn passwords_reach_only_who_they_are_for() {
         .mcp_gateway
         .register_virtual_server(echo.clone());
 
-    // Nobody has access by themselves, not even who may use every server.
+    // Access is as for any other server: who may use all may use this one.
     let client = world.client("Agent");
     call(
         &core,
         "set_client_mcp_permission",
         json!({ "clientId": client.id, "level": "global", "key": null, "state": "allow" }),
     );
+    assert!(world.tools(&client).contains(&"bitwarden__search".into()));
+    world.allow(&client, "off");
     assert_eq!(world.tools(&client), ["echo"]);
     let (ok, text) = world.block_on(world.tool_async(&client, "bitwarden__search", json!({})));
     assert!(!ok && text.contains("denied"), "{text}");
 
     world.allow(&client, "allow");
     let tools = world.tools(&client);
-    for tool in ["status", "search", "get_item", "get_totp"] {
+    for tool in [
+        "status",
+        "search",
+        "get_item",
+        "get_totp",
+        "create_item",
+        "update_item",
+        "delete_item",
+    ] {
         assert!(tools.contains(&format!("bitwarden__{tool}")), "{tools:?}");
     }
-    // Setting all servers at once does not touch it.
+    // Setting all servers at once includes it.
+    world.allow(&client, "off");
     call(
         &core,
         "clear_client_mcp_child_permissions",
@@ -537,7 +584,7 @@ fn passwords_reach_only_who_they_are_for() {
         echo.0.lock().unwrap().pop().unwrap()["text"],
         format!("pw={PASSWORD}")
     );
-    // Only for the client that read it.
+    // Not for another client that may not read it.
     let other = world.client("Other");
     world.tool(&other, "echo", wanted);
     assert_eq!(
@@ -558,13 +605,34 @@ fn passwords_reach_only_who_they_are_for() {
     let written = world.chat(&client, &text);
     assert_eq!(written, format!("TOKEN={PASSWORD} and {PASSWORD}"));
     world.chat(&other, &format!("I found {PASSWORD}"));
+
+    // What one client got works in another that may read it too, and in one
+    // whose tools do not go through LocalRouter.
+    let code = world.tool(
+        &client,
+        "bitwarden__get_totp",
+        json!({ "id": "22222222-bbbb" }),
+    );
+    let code: Value = serde_json::from_str(&code).unwrap();
+    let text = format!("X={reference} {}", code["code"].as_str().unwrap());
+    let apart = world.client("Apart");
+    assert_eq!(world.chat(&apart, &text), text);
+    world.allow(&apart, "ask");
+    let written = world.chat(&apart, &text);
+    assert!(written.starts_with(&format!("X={PASSWORD} ")), "{written}");
+    assert!(!written.contains("localrouter-redacted"), "{written}");
+    world.allow(&apart, "off");
+    assert_eq!(world.chat(&apart, &text), text);
+    let args = json!({ "clientId": apart.id, "mode": "off" });
+    call(&core, "set_client_mcp_mode", args);
+    assert_eq!(world.chat(&apart, &text), written);
     let requests = world.block_on(provider.received_requests()).unwrap();
     let chats: Vec<_> = requests
         .iter()
         .filter(|request| request.url.path().ends_with("/chat/completions"))
         .map(|request| String::from_utf8_lossy(&request.body).into_owned())
         .collect();
-    assert_eq!(chats.len(), 2);
+    assert_eq!(chats.len(), 6);
     for chat in &chats {
         assert!(chat.contains("localrouter-redacted"), "{chat}");
         assert!(!chat.contains(PASSWORD), "{chat}");
@@ -615,7 +683,7 @@ fn passwords_reach_only_who_they_are_for() {
         assert!(!ok && text.contains("chose not to unlock"), "{text}");
     });
 
-    // "Ask" asks for what reveals something, by the name of the item.
+    // "Ask" asks for every tool, and for an item by its name.
     world.allow(&client, "ask");
     call(
         &core,
@@ -623,7 +691,15 @@ fn passwords_reach_only_who_they_are_for() {
         json!({ "id": world.id, "password": MASTER_PASSWORD }),
     );
     std::thread::scope(|scope| {
-        world.tool(&client, "bitwarden__search", json!({}));
+        let words = json!({ "query": "first" });
+        let waiting = scope.spawn(|| world.tool(&client, "bitwarden__search", words));
+        let prompt = world.prompt();
+        let shown = prompt["full_arguments"].as_str().unwrap();
+        assert!(shown.contains("first"), "{shown}");
+        let id = &prompt["request_id"];
+        let args = json!({ "requestId": id, "action": "allow_once", "editedArguments": null });
+        call(&core, "submit_firewall_approval", args);
+        waiting.join().unwrap();
         let mut asked = item.clone();
         asked["note"] = json!("harmless");
         asked["item"] = json!("Another");

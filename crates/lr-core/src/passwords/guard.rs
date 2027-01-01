@@ -1,12 +1,12 @@
-//! Asks before a password is put in for its reference, for the password
-//! managers that are set to "Ask before a password is used".
+//! Decides who may use the references to passwords, and asks before that for
+//! the password managers that are set to "Ask before a password is used".
 
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use lr_config::{ConfigManager, PasswordManagerConfig};
+use lr_config::{ConfigManager, McpMode, PasswordManagerConfig};
 use lr_mcp::gateway::firewall::{FirewallApprovalAction, PasswordUseDetails};
 use lr_passwords::Connection;
 use lr_secret_scanner::known::{KnownSecrets, Origin};
@@ -14,6 +14,7 @@ use lr_secret_scanner::placeholders::{Use, UseGuard};
 use lr_server::state::AppState;
 use parking_lot::Mutex;
 
+use super::server::GET_ITEM;
 use super::PasswordManagers;
 
 /// After the user said no, the same is not asked again for this long.
@@ -104,6 +105,30 @@ impl UseGuard for Guard {
         } else {
             Use::Ask
         }
+    }
+
+    fn shares(&self, client: &str, secret: &str) -> bool {
+        let config = self.config.get();
+        let Some(client) = config.clients.iter().find(|c| c.id == client) else {
+            return false;
+        };
+        let sources = match self.known.sources_of(secret) {
+            Ok(sources) => sources,
+            Err(error) => {
+                tracing::warn!("It is not known whose password this is: {error}");
+                return false;
+            }
+        };
+        sources.iter().any(|source| {
+            let manager = config.password_manager(source);
+            // Permissions are about MCP. A client without it has none to set.
+            manager.is_some_and(|manager| manager.enabled)
+                && (client.mcp_mode == McpMode::Off
+                    || client
+                        .mcp_permissions
+                        .resolve_tool(source, GET_ITEM)
+                        .is_enabled())
+        })
     }
 
     async fn ask(&self, client: &str, secret: &str, tool: &str, context: &str) -> bool {

@@ -262,6 +262,12 @@ async fn new_items() {
     proton.create(Note, &note).await.unwrap();
     assert_eq!(created()["note"], "new note");
     assert!(proton.update(&id, &draft).await.is_err());
+    proton.delete("share1==/item1==").await.unwrap();
+    assert!(fake.read("deleted").starts_with("item delete"));
+    for bad in ["item1==", "share1==/--help", "share1==/item9"] {
+        let error = proton.delete(bad).await.unwrap_err();
+        assert!(matches!(error, Error::NotFound(_)), "{bad}: {error}");
+    }
     let calls = fake.read("calls");
     assert!(!calls.contains("new password") && !calls.contains("new note"));
     proton.lock().await.unwrap();

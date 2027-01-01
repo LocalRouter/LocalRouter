@@ -195,7 +195,7 @@ export function PasswordWriteCard({ clientName, details, onAction, onDismiss, su
         <Facts facts={[
           ["Client", clientName],
           ["Vault", details.name],
-          [!isNew ? "Change" : note ? "New note" : "New login", item],
+          [details.delete ? "Delete" : !isNew ? "Change" : note ? "New note" : "New login", item],
           ["Password", password && PASSWORD_SOURCES[password]],
           [note ? "Text" : "Notes", file
             ? <>The content of <code className="font-mono bg-muted px-1 py-0.5 rounded break-all">{file}</code></>

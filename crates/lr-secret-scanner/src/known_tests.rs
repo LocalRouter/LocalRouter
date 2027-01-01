@@ -349,7 +349,7 @@ fn a_long_row_of_one_character_does_not_hash_everything() {
 /// Known secrets in the requests of a client, whatever its scanning setting.
 mod requests {
     use super::*;
-    use crate::placeholders::Vault;
+    use crate::placeholders::{Use, UseGuard, Vault};
     use lr_types::secret_context::SecretContext;
     use serde_json::{json, Value};
 
@@ -441,6 +441,57 @@ mod requests {
         assert_ne!(of_a, of_b);
         let foreign = of_a["messages"][0]["content"].as_str().unwrap();
         assert_eq!(b.restore_text(foreign, true).unwrap(), foreign);
+    }
+
+    struct Shares(bool);
+    #[async_trait::async_trait]
+    impl UseGuard for Shares {
+        fn active(&self) -> bool {
+            false
+        }
+        fn check(&self, _: &str, _: &str) -> Use {
+            Use::Allowed
+        }
+        fn shares(&self, client: &str, secret: &str) -> bool {
+            assert_eq!((client, secret), ("b", SECRET));
+            self.0
+        }
+        async fn ask(&self, _: &str, _: &str, _: &str, _: &str) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_reference_of_another_client_works_if_it_is_shared() {
+        let client = Client::new();
+        let a = client.vault("a", true);
+        let mut of_a = request(SECRET);
+        a.protect(&mut of_a).unwrap();
+        let reference = of_a["messages"][0]["content"].as_str().unwrap();
+        let text = format!("X={reference}");
+        for (shared, expected) in [(false, text.clone()), (true, format!("X={SECRET}"))] {
+            let b = client.vault("b", true);
+            b.set_guard(Arc::new(Shares(shared)));
+            assert_eq!(b.restore_text(&text, false).unwrap(), expected);
+            let mut answer = json!({ "content": [{ "text": text }] });
+            b.restore(&mut answer, false).unwrap();
+            assert_eq!(answer["content"][0]["text"], expected);
+        }
+        // Forgotten for the client that got it, it is for the others too.
+        Vault::purge_client(client.storage.clone(), "a", None).unwrap();
+        let b = client.vault("b", true);
+        b.set_guard(Arc::new(Shares(true)));
+        assert_eq!(b.restore_text(&text, false).unwrap(), text);
+    }
+
+    #[test]
+    fn a_code_has_a_source_for_a_while() {
+        let client = Client::new();
+        client.known.note_code("123456", "bw");
+        assert_eq!(client.known.sources_of("123456").unwrap(), ["bw"]);
+        assert!(client.known.sources_of("654321").unwrap().is_empty());
+        assert!(!client.known.found_in("123456"));
+        assert!(!client.known.sources_of(SECRET).unwrap().is_empty());
     }
 
     #[test]

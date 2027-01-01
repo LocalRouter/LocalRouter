@@ -283,6 +283,13 @@ async fn new_and_changed_items() {
         let result = bw.update(bad, &change).await;
         assert!(matches!(result, Err(Error::NotFound(_))), "{bad}");
     }
+    bw.delete("11111111-aaaa").await.unwrap();
+    assert!(s.calls().contains("delete item 11111111-aaaa"));
+    assert!(!s.calls().contains("--permanent"));
+    for bad in ["33333333", "--permanent"] {
+        let result = bw.delete(bad).await;
+        assert!(matches!(result, Err(Error::NotFound(_))), "{bad}");
+    }
     assert!(!s.calls().contains("password\"") && !s.calls().contains("new"));
     bw.lock().await.unwrap();
     assert_eq!(bw.create(ItemKind::Login, &draft).await, Err(Error::Locked));

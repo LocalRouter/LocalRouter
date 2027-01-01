@@ -79,6 +79,7 @@ pub fn kind() -> Kind {
         // For changes, `pass-cli` takes values only as arguments, which other
         // programs can read.
         writes: Writes::NewItems,
+        deleted: Some("It is gone for good."),
         lock_note: Some("It is unlocked with the passcode you chose when you signed in, or with the access token. With \"Never\", the key made of the passcode, or the token, is kept in the credential store of the system."),
     }
 }
@@ -427,13 +428,18 @@ impl ProtonPass {
     }
 
     async fn view(&self, id: &str) -> Result<Value> {
-        let ids = id.split_once('/');
-        let ids = ids.filter(|(share, item)| items::is_id(share) && items::is_id(item));
-        let (share, item) = ids.ok_or_else(|| Error::NotFound("There is no such item".into()))?;
-        let (share, item) = (format!("--share-id={share}"), format!("--item-id={item}"));
+        let (share, item) = ids(id)?;
         let args = ["item", "view", &share, &item, "--output=json"];
         self.read(&args, LIMIT).await
     }
+}
+
+/// The options that say which item it is.
+fn ids(id: &str) -> Result<(String, String)> {
+    let ids = id.split_once('/');
+    let ids = ids.filter(|(share, item)| items::is_id(share) && items::is_id(item));
+    let (share, item) = ids.ok_or_else(|| Error::NotFound("There is no such item".into()))?;
+    Ok((format!("--share-id={share}"), format!("--item-id={item}")))
 }
 
 fn problem(output: &Output) -> Error {
@@ -586,6 +592,13 @@ impl PasswordManager for ProtonPass {
             Error::Failed("\"pass-cli\" did not give the id of the new item".into())
         })?;
         Ok(format!("{share}/{id}"))
+    }
+
+    async fn delete(&self, id: &str) -> Result<()> {
+        let (share, item) = ids(id)?;
+        self.ask(&["item", "delete", &share, &item], None, LIMIT)
+            .await?;
+        Ok(())
     }
 
     async fn secrets(&self) -> Result<Vec<VaultSecret>> {

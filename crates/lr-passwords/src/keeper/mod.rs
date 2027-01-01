@@ -50,6 +50,7 @@ pub fn kind() -> Kind {
         app_unlock: None,
         // Values of several lines do not fit in its commands.
         writes: Writes::Nothing,
+        deleted: None,
         lock_note: Some("With \"Never\", the master password is kept in the credential store of the system: Commander has nothing else that opens the vault again. Signing out here leaves Commander signed in, as it is in the terminal."),
     }
 }

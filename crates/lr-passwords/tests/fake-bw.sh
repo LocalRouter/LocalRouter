@@ -86,6 +86,12 @@ case "$1 $2" in
   [ -f "$dir/breaks" ] && fail "Connection reset"
   ok "$(cat "$dir/written" | sed 's/^{/{"id":"33333333-cccc",/')"
   ;;
+"delete item")
+  unlocked
+  [ "$3" = 11111111-aaaa ] || [ "$3" = 22222222-bbbb ] || fail "Not found."
+  echo "$*" >"$dir/deleted"
+  printf '{"success":true}'
+  ;;
 "get item")
   unlocked
   case "$3" in

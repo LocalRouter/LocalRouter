@@ -33,9 +33,12 @@ fn only_what_can_be_written_to_has_tools_for_it() {
         let writing = tools.filter(|tool| tool.writes > lr_passwords::Writes::Nothing);
         writing.map(|tool| tool.name).collect::<Vec<_>>()
     };
-    assert_eq!(writing("bitwarden"), ["create_item", "update_item"]);
-    assert_eq!(writing("onepassword"), ["create_item"]);
-    assert_eq!(writing("protonpass"), ["create_item"]);
+    assert_eq!(
+        writing("bitwarden"),
+        ["create_item", "update_item", "delete_item"]
+    );
+    assert_eq!(writing("onepassword"), ["create_item", "delete_item"]);
+    assert_eq!(writing("protonpass"), ["create_item", "delete_item"]);
     for kind in ["keepass", "lastpass", "keeper", "unknown"] {
         assert!(writing(kind).is_empty(), "{kind}");
         assert_eq!(super::tools(kind).len(), 4);

@@ -233,8 +233,17 @@ async fn new_items() {
         assert_eq!(created()["category"], "SECURE_NOTE");
         assert_eq!(created()["fields"][0]["value"], "new note");
         assert!(s.op.update(&id, &draft).await.is_err());
+        for bad in ["item1", "vault1/--archive"] {
+            let result = s.op.delete(bad).await;
+            assert!(matches!(result, Err(Error::NotFound(_))), "{bad}");
+        }
+        s.op.delete("vault1/item1").await.unwrap();
+        let deleted = std::fs::read_to_string(s.dir.path().join("deleted")).unwrap();
+        assert!(deleted.starts_with("item delete item1 --vault=vault1 "));
         let calls = s.calls();
         assert!(!calls.contains("new password") && !calls.contains("new note"));
-        assert_eq!(calls.contains("--vault=vault1"), !options.is_empty());
+        let created = calls.lines().find(|call| call.starts_with("item create"));
+        let in_vault = created.unwrap().contains("--vault=vault1");
+        assert_eq!(in_vault, !options.is_empty());
     }
 }

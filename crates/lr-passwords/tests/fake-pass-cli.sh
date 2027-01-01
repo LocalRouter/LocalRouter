@@ -56,6 +56,7 @@ case "$*" in
   "item list --share-id=share1"*) echo "{\"items\":[{\"id\":\"item1==\",\"share_id\":\"share1==\",\"folder_id\":\"f2\",\"title\":\"Mail\",\"item_type\":\"login\"},{\"id\":\"item2\",\"share_id\":\"share1==\",\"title\":\"Plain\",\"item_type\":\"note\"}],$folders}" ;;
   "item list"*) echo '{"items":[{"id":"item3","share_id":"share2","title":"Visa","item_type":"credit_card"},{"id":"item4","share_id":"share2","title":"Server","item_type":"ssh_key"}],"folders":[]}' ;;
   "item create login --from-template=- --share-id=share1=="|"item create note --from-template=- --share-id=share1==") cat > "$dir/created"; echo "item5==" ;;
+  "item delete --share-id=share1== --item-id=item1==") echo "$*" > "$dir/deleted" ;;
   "item view"*--item-id=item1==*) echo "{\"item\":$mail,\"attachments\":[{\"id\":\"a\",\"content\":{\"name\":\"codes.txt\"}}]}" ;;
   "item view"*--item-id=item2*) echo "{\"item\":$note,\"attachments\":[]}" ;;
   "item view"*--item-id=item3*) echo "{\"item\":$card,\"attachments\":[]}" ;;

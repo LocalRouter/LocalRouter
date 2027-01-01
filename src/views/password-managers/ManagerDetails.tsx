@@ -14,7 +14,6 @@ import type { PasswordManagerChanges, PasswordManagerInfo, PasswordManagerKind, 
 import { errorMessage } from "@/utils/errors"
 import { changesOf, lockAfter, lockChoices, lockValue, OWN_TIME, ownMinutes } from "@/utils/password-managers"
 import { AccountCard } from "./AccountCard"
-import { ClientAccessCard } from "./ClientAccessCard"
 import { FormFields } from "./FormFields"
 
 interface SettingProps {
@@ -43,11 +42,10 @@ interface ManagerDetailsProps {
   kind: PasswordManagerKind
   onChanged: () => void
   onRemoved: () => void
-  onOpenClient: (clientId: string) => void
   onOpenKnownSecrets: () => void
 }
 
-export function ManagerDetails({ manager, kind, onChanged, onRemoved, onOpenClient, onOpenKnownSecrets }: ManagerDetailsProps) {
+export function ManagerDetails({ manager, kind, onChanged, onRemoved, onOpenKnownSecrets }: ManagerDetailsProps) {
   const [draft, setDraft] = useState<PasswordManagerChanges>(() => changesOf(manager))
   const [saving, setSaving] = useState(false)
   /** The minutes being typed, while that is chosen. */
@@ -109,7 +107,6 @@ export function ManagerDetails({ manager, kind, onChanged, onRemoved, onOpenClie
       </header>
 
       <AccountCard manager={manager} kind={kind} onCheckInstalled={onChanged} />
-      <ClientAccessCard manager={manager} onOpenClient={onOpenClient} />
 
       <Card>
         <CardHeader><CardTitle className="text-sm">Lock the vault</CardTitle></CardHeader>

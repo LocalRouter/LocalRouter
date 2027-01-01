@@ -69,7 +69,6 @@ export function PasswordManagersView({ activeSubTab, onTabChange }: PasswordMana
               kind={selectedKind}
               onChanged={() => { void load(); void loadKinds() }}
               onRemoved={() => { open(null); void load() }}
-              onOpenClient={(clientId) => onTabChange("clients", `${clientId}|mcp`)}
               onOpenKnownSecrets={() => onTabChange("secret-scanning", "known-secrets")}
             />
           ) : managers && kinds.length > 0 ? (

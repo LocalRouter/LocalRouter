@@ -107,6 +107,12 @@ pub trait PasswordManager: Send + Sync {
         Err(Error::Failed("Items cannot be changed here".into()))
     }
 
+    /// Delete an item; the `deleted` of its [`Kind`](crate::Kind) says what
+    /// becomes of it.
+    async fn delete(&self, _id: &str) -> Result<()> {
+        Err(Error::Failed("Items cannot be deleted here".into()))
+    }
+
     /// Every secret there is, for the option to redact all of them.
     async fn secrets(&self) -> Result<Vec<VaultSecret>>;
 

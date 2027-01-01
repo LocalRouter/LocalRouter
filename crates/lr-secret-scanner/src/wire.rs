@@ -963,6 +963,9 @@ mod tests {
     struct Asked(bool, std::sync::atomic::AtomicUsize);
     #[async_trait::async_trait]
     impl crate::placeholders::UseGuard for Asked {
+        fn shares(&self, _: &str, _: &str) -> bool {
+            false
+        }
         fn active(&self) -> bool {
             true
         }

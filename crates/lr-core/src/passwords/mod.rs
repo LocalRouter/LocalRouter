@@ -26,7 +26,7 @@ use crate::host::AppHandle;
 use server::PasswordServer;
 #[cfg(test)]
 use server::TOOLS;
-pub(crate) use server::{reveals, tools, Tool};
+pub(crate) use server::{tools, Tool};
 
 /// Emitted when a password manager was added, changed, locked or unlocked.
 pub const CHANGED: &str = "password-managers-changed";
@@ -267,7 +267,6 @@ impl PasswordManagers {
         if let Some(state) = self.state.upgrade() {
             let server = PasswordServer::new(
                 connection,
-                self.config.clone(),
                 state.known_secrets.clone(),
                 self.references_for(),
                 self.state.clone(),

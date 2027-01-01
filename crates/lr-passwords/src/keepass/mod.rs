@@ -48,6 +48,7 @@ pub fn kind() -> Kind {
         app_unlock: None,
         // KeePass and sync programs write to the file at the same time.
         writes: Writes::Nothing,
+        deleted: None,
         lock_note: Some("With \"Never\", the master password is kept in the credential store of the system: \"keepassxc-cli\" has nothing else that opens the file again."),
     }
 }

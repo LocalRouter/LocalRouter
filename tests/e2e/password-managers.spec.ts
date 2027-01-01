@@ -48,14 +48,8 @@ test('a password manager is unlocked, locked and set up', async ({ page }, testI
   await page.getByRole('switch', { name: 'Ask before a password is used' }).click()
   await expect(page.getByRole('switch', { name: 'Ask before a password is used' })).toBeChecked()
 
-  // No client has it by itself, also with all MCP servers allowed.
-  const client = page.getByRole('listitem').filter({ hasText: 'Claude Code' })
-  await expect(client.getByRole('button', { name: 'Off', exact: true })).toBeVisible()
-  await client.getByRole('button', { name: 'Ask', exact: true }).click()
-  await page.getByRole('button', { name: 'Claude Code', exact: true }).last().click()
-  await expect(page.getByRole('tab', { name: 'MCP' })).toHaveAttribute('data-state', 'active')
-  await expect(page.locator('main')).toContainText('Bitwarden')
-  await page.screenshot({ path: testInfo.outputPath('client.png') })
+  // Who may use it is set on the page of a client, as for every other server.
+  await expect(page.locator('main')).not.toContainText('Claude Code')
 })
 
 test('a second one is connected, signed in and removed', async ({ page }, testInfo) => {
@@ -153,22 +147,25 @@ test('a read password is listed under its password manager', async ({ page }) =>
   await expect(page.getByRole('region', { name: /Bitwarden/ }).getByRole('listitem')).toHaveCount(1)
 })
 
-test('tools that write ask each time', async ({ page }, testInfo) => {
+test('every tool can be allowed, asked about or turned off', async ({ page }, testInfo) => {
   await openPage(page)
-  await page.locator('main').getByRole('listitem').getByRole('button', { name: /logo Bitwarden/ }).click()
-  await expect(page.locator('main')).toContainText('They can also add and change items. You are asked each time.')
-  const client = page.getByRole('listitem').filter({ hasText: 'Claude Code' })
-  await client.getByRole('button', { name: 'Allow', exact: true }).click()
-  await page.getByRole('button', { name: 'Claude Code', exact: true }).last().click()
+  await page.getByRole('navigation').getByRole('button', { name: 'Clients', exact: true }).click()
+  await page.getByRole('button', { name: /Claude Code/ }).first().click()
+  await page.getByRole('tab', { name: 'MCP' }).click()
   const buttons = (node: string) => page.locator('main').getByText(node, { exact: true }).last().locator('xpath=../..').getByRole('button')
   await buttons('Bitwarden').first().click()
-  await expect(buttons('get_item')).toHaveText(['Allow', 'Ask', 'Off'])
-  await expect(buttons('create_item')).toHaveText(['Ask', 'Off'])
-  await expect(buttons('update_item')).toHaveText(['Ask', 'Off'])
-  await expect(buttons('create_item').first()).toHaveClass(/amber/)
-  await buttons('create_item').last().click()
-  await expect(buttons('create_item').last()).toHaveClass(/zinc/)
+  const tools = ['status', 'search', 'get_item', 'get_totp', 'create_item', 'update_item', 'delete_item']
+  const [allow, ask, off] = [0, 1, 2]
+  const colors = [/emerald|green/, /amber/, /zinc/]
+  for (const tool of tools) {
+    await expect(buttons(tool)).toHaveText(['Allow', 'Ask', 'Off'])
+    for (const state of [off, allow, ask]) {
+      await buttons(tool).nth(state).click()
+      await expect(buttons(tool).nth(state)).toHaveClass(colors[state])
+    }
+  }
   await page.screenshot({ path: testInfo.outputPath('tree.png') })
-  await buttons('create_item').first().click()
-  await expect(buttons('create_item').first()).toHaveClass(/amber/)
+  // Set for all of it, every tool follows.
+  await page.locator('main').getByText('Bitwarden', { exact: true }).last().locator('xpath=../..').getByRole('button', { name: 'Allow', exact: true }).click()
+  for (const tool of tools) await expect(buttons(tool).nth(allow)).toHaveClass(colors[allow])
 })

@@ -628,6 +628,11 @@ fn every_kind_of_request_says_what_it_is_about() {
     );
     assert_eq!(written.details, "New random password · /keys/a.pem · bot");
     assert_eq!(labels(&written), ["Deny Once", "Allow Once"]);
+    let deleted = firewall(json!({
+        "tool_name": "delete_item", "server_name": "_password_write",
+        "password_write": { "name": "Work", "new": false, "delete": true, "item": "Old" },
+    }));
+    assert!(deleted.text.ends_with("Work · Delete"), "{}", deleted.text);
     let item = firewall(json!({ "server_name": "d2c3", "server_label": "Work" }));
     assert!(item.text.ends_with("Work"), "{}", item.text);
     let cut_off = json!({

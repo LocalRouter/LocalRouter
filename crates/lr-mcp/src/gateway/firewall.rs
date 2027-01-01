@@ -238,6 +238,9 @@ pub struct PasswordWriteDetails {
     pub kind: String,
     /// A new item, or a change of one there is.
     pub new: bool,
+    /// It is deleted, and nothing else here is about it but its name.
+    #[serde(default)]
+    pub delete: bool,
     pub note: bool,
     /// What the item is called, as the vault has it if it is there already.
     pub item: String,
@@ -886,8 +889,8 @@ impl FirewallManager {
         self.ask_about_password(session, timeout).await
     }
 
-    /// Ask whether something may be written to a password manager. Each time:
-    /// nothing about it is remembered.
+    /// Ask whether something may be written to a password manager. Nothing
+    /// about it is remembered.
     pub async fn request_password_write(
         &self,
         client_id: String,

@@ -12,8 +12,9 @@ use crate::{Error, Item, ItemKind, ItemSummary, Result, SecretField};
 #[serde(rename_all = "snake_case")]
 pub enum Writes {
     Nothing,
+    /// New items, and items can be deleted.
     NewItems,
-    /// New items, and changes of those there are.
+    /// Changes of items too.
     Everything,
 }
 

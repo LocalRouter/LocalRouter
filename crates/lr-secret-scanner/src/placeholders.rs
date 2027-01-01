@@ -670,6 +670,9 @@ pub trait UseGuard: Send + Sync {
     /// Whether it asks about anything at all.
     fn active(&self) -> bool;
     fn check(&self, client: &str, secret: &str) -> Use;
+    /// Whether `client` may use a reference to this secret that another
+    /// client got.
+    fn shares(&self, client: &str, secret: &str) -> bool;
     /// Ask whether `client` may have it for `tool`, or for what its model
     /// wrote if that is empty. `context` has the reference in its place.
     async fn ask(&self, client: &str, secret: &str, tool: &str, context: &str) -> bool;
@@ -1065,7 +1068,9 @@ impl Vault {
         let mut refused = false;
         let mut undecided = Vec::new();
         let value = restore_text(text, strict, |id| {
-            if let Some(secret) = entries.get(id).filter(|_| allowed.contains(id)) {
+            let own = entries.get(id).filter(|_| allowed.contains(id));
+            if let Some(secret) = own.cloned().or_else(|| self.shared(id)) {
+                let secret = &secret;
                 let allowed = guard.as_ref().map_or(Use::Allowed, |guard| {
                     self.may_use(guard.as_ref(), id, secret)
                 });
@@ -1123,6 +1128,27 @@ impl Vault {
             unresolved,
             undecided: waits,
         })
+    }
+    /// The secret of a reference another client got, if this one may use it
+    /// too: what goes through the user's tools and what their model writes
+    /// are often two clients.
+    fn shared(&self, id: &str) -> Option<Zeroizing<String>> {
+        let guard = self.guard.lock().ok()?.clone()?;
+        let secret = {
+            let _lock = STORE_LOCK.lock().ok()?;
+            let owners = Self::registered_owners(self.storage.as_ref()).ok()?;
+            let others = owners.iter().filter(|owner| **owner != self.owner);
+            others.into_iter().find_map(|owner| {
+                let other = Self::for_client(self.storage.clone(), owner);
+                let index = other.index().ok()?;
+                let used = index["scopes"][&other.account].as_u64()?;
+                if now().saturating_sub(used) >= RETENTION_SECS {
+                    return None;
+                }
+                other.load_with(&index).ok()?.remove(id)
+            })?
+        };
+        guard.shares(&self.owner, &secret).then_some(secret)
     }
     fn restore_text_impl(
         &self,

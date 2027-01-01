@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{mcp_server_slug, AppConfig, McpPermissions, PermissionState};
+use crate::{mcp_server_slug, AppConfig};
 
 /// One signed-in password manager (`password_managers` in the config). It
 /// holds no password and no session.
@@ -102,24 +102,6 @@ impl AppConfig {
     }
 }
 
-impl McpPermissions {
-    /// What a client may do with a tool of a password manager.
-    ///
-    /// Access is only ever given to the password manager itself: a client
-    /// that may use every MCP server does not get passwords with it. "Ask"
-    /// is about what reveals something; looking for an item does not.
-    pub fn resolve_password_tool(&self, id: &str, tool: &str, reveals: bool) -> PermissionState {
-        if let Some(state) = self.tools.get(&format!("{id}__{tool}")) {
-            return state.clone();
-        }
-        match self.servers.get(id) {
-            Some(PermissionState::Ask) if !reveals => PermissionState::Allow,
-            Some(state) => state.clone(),
-            None => PermissionState::Off,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,46 +160,5 @@ mod tests {
         assert_eq!(unique("", "bitwarden-work"), "bitwarden-work (2)");
         assert_eq!(unique("a", "Bitwarden (work)"), "Bitwarden (work)");
         assert_eq!(unique("", "Bitwarden"), "Bitwarden");
-    }
-
-    #[test]
-    fn access_to_all_servers_does_not_include_password_managers() {
-        let mut permissions = McpPermissions {
-            global: PermissionState::Allow,
-            ..Default::default()
-        };
-        let resolve =
-            |p: &McpPermissions, tool, reveals| p.resolve_password_tool("a", tool, reveals);
-        assert_eq!(resolve(&permissions, "search", false), PermissionState::Off);
-        assert_eq!(
-            resolve(&permissions, "get_item", true),
-            PermissionState::Off
-        );
-
-        permissions.servers.insert("a".into(), PermissionState::Ask);
-        assert_eq!(
-            resolve(&permissions, "search", false),
-            PermissionState::Allow
-        );
-        assert_eq!(
-            resolve(&permissions, "get_item", true),
-            PermissionState::Ask
-        );
-
-        permissions
-            .tools
-            .insert("a__get_item".into(), PermissionState::Allow);
-        permissions
-            .tools
-            .insert("a__search".into(), PermissionState::Ask);
-        assert_eq!(resolve(&permissions, "search", false), PermissionState::Ask);
-        assert_eq!(
-            resolve(&permissions, "get_item", true),
-            PermissionState::Allow
-        );
-
-        permissions.tools.clear();
-        permissions.servers.insert("a".into(), PermissionState::Off);
-        assert_eq!(resolve(&permissions, "search", false), PermissionState::Off);
     }
 }

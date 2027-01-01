@@ -198,15 +198,7 @@ test('a password manager is set up, used and removed', async ({ page }) => {
   const status = page.getByRole('status').filter({ hasText: 'me@example.com' })
   await expect(status).toContainText('Unlocked')
 
-  const client = page.getByRole('listitem').filter({ hasText: 'Agent' })
-  const overrides = async () => {
-    const clients = await invoke(page, 'list_clients') as { name: string; mcp_permissions: { servers?: Record<string, string> } }[]
-    return Object.values(clients.find(({ name }) => name === 'Agent')?.mcp_permissions.servers ?? {})
-  }
-  await client.getByRole('button', { name: 'Allow', exact: true }).click()
-  await expect.poll(overrides).toEqual(['allow'])
-  await client.getByRole('button', { name: 'Off', exact: true }).click()
-  await expect.poll(overrides).toEqual([])
+  await expect(page.locator('main')).not.toContainText('Agent')
 
   await page.getByRole('button', { name: 'Lock now' }).click()
   await expect(status).toContainText('Locked')

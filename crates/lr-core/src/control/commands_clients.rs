@@ -2472,19 +2472,6 @@ pub(crate) fn reevaluate_pending_approvals(
                 }
                 // No MCP server has such an id, so no permission is known
                 own if own.starts_with('_') => continue,
-                manager if config.password_manager(manager).is_some() => {
-                    let tool = own_tool_name(info);
-                    let reveals = crate::passwords::reveals(tool);
-                    let permission = client
-                        .mcp_permissions
-                        .resolve_password_tool(manager, tool, reveals);
-                    let result = match permission {
-                        PermissionState::Allow => FirewallCheckResult::Allow,
-                        PermissionState::Ask => FirewallCheckResult::Ask,
-                        PermissionState::Off => FirewallCheckResult::Deny,
-                    };
-                    (result, Some(InterceptCategory::Mcp))
-                }
                 server_id => {
                     let result = check_needs_approval(&FirewallCheckContext::McpTool {
                         permissions: &client.mcp_permissions,
@@ -3479,7 +3466,6 @@ pub async fn set_client_model_permission(
 /// Clear child MCP permissions for a client
 /// If server_id is provided, only clears children of that server (tools, resources, prompts)
 /// If server_id is None, clears all children (servers, tools, resources, prompts).
-/// Access to a password manager does not follow from that to all servers, so it stays.
 #[command]
 pub async fn clear_client_mcp_child_permissions(
     client_id: String,
@@ -3496,11 +3482,6 @@ pub async fn clear_client_mcp_child_permissions(
     let mut found = false;
     config_manager
         .update(|cfg| {
-            let managers: std::collections::HashSet<_> = cfg
-                .password_managers
-                .iter()
-                .map(|m| m.id.as_str())
-                .collect();
             if let Some(client) = cfg.clients.iter_mut().find(|c| c.id == client_id) {
                 if let Some(ref sid) = server_id {
                     // Only clear children of the specific server
@@ -3519,11 +3500,8 @@ pub async fn clear_client_mcp_child_permissions(
                         .retain(|k, _| !k.starts_with(&prefix));
                 } else {
                     // Clear all children
-                    let of_manager = |key: &str| {
-                        managers.contains(key.split_once("__").map_or(key, |(id, _)| id))
-                    };
-                    client.mcp_permissions.servers.retain(|k, _| of_manager(k));
-                    client.mcp_permissions.tools.retain(|k, _| of_manager(k));
+                    client.mcp_permissions.servers.clear();
+                    client.mcp_permissions.tools.clear();
                     client.mcp_permissions.resources.clear();
                     client.mcp_permissions.prompts.clear();
                 }

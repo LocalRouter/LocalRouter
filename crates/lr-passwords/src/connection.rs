@@ -615,6 +615,14 @@ impl Connection {
         updated
     }
 
+    pub async fn delete(&self, requester: &Requester, id: &str) -> Result<()> {
+        let deleted = self
+            .with_vault(requester, |manager| async move { manager.delete(id).await })
+            .await;
+        *self.items.lock() = None;
+        deleted
+    }
+
     /// Every secret of the vault, if it is unlocked. Nobody is asked.
     pub async fn secrets(&self) -> Result<Vec<VaultSecret>> {
         if !self.is_unlocked() {

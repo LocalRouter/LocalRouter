@@ -4,7 +4,7 @@ use std::any::Any;
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
-use lr_config::{Client, ConfigManager, LlmMode, McpMode, McpPermissions, PermissionState};
+use lr_config::{Client, McpPermissions, PermissionState};
 use lr_mcp::gateway::access_control::FirewallCheckResult;
 use lr_mcp::gateway::virtual_server::*;
 use lr_mcp::protocol::McpTool;
@@ -18,10 +18,11 @@ use super::answer::{Redactor, References};
 
 const STATUS: &str = "status";
 const SEARCH: &str = "search";
-const GET_ITEM: &str = "get_item";
+pub(super) const GET_ITEM: &str = "get_item";
 const GET_TOTP: &str = "get_totp";
 const CREATE_ITEM: &str = "create_item";
 const UPDATE_ITEM: &str = "update_item";
+const DELETE_ITEM: &str = "delete_item";
 
 /// A tool, whatever the name of the password manager.
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -29,64 +30,50 @@ pub struct Tool {
     /// Part of settings.
     pub name: &'static str,
     pub description: &'static str,
-    /// Answers with secrets: with "Ask" for the password manager, it asks.
-    pub reveals: bool,
-    /// What the password manager has to be able to do. A tool that writes
-    /// asks each time, whatever its permission.
+    /// What the password manager has to be able to do.
     pub writes: Writes,
 }
 
-const fn tool(
-    name: &'static str,
-    reveals: bool,
-    writes: Writes,
-    description: &'static str,
-) -> Tool {
+const fn tool(name: &'static str, writes: Writes, description: &'static str) -> Tool {
     Tool {
         name,
         description,
-        reveals,
         writes,
     }
 }
 
-pub(crate) const TOOLS: [Tool; 6] = [
+pub(crate) const TOOLS: [Tool; 7] = [
     tool(
         STATUS,
-        false,
         Writes::Nothing,
         "Whether it is locked, and which account it is",
     ),
     tool(
         SEARCH,
-        false,
         Writes::Nothing,
         "Find items by name, user name, address or folder",
     ),
     tool(
         GET_ITEM,
-        true,
         Writes::Nothing,
         "Read an item. Its secrets come as references",
     ),
     tool(
         GET_TOTP,
-        true,
         Writes::Nothing,
         "The current one-time code of an item, as a reference",
     ),
     tool(
         CREATE_ITEM,
-        true,
         Writes::NewItems,
-        "Add a login or a note. You are asked each time",
+        "Add a login or a note, also from a file on this machine",
     ),
     tool(
         UPDATE_ITEM,
-        true,
         Writes::Everything,
-        "Change an item. You are asked each time",
+        "Change an item, also with the content of a file on this machine",
     ),
+    tool(DELETE_ITEM, Writes::NewItems, "Delete an item"),
 ];
 
 /// The tools of a kind of password manager.
@@ -96,15 +83,10 @@ pub(crate) fn tools(kind: &str) -> Vec<Tool> {
     tools.filter(|tool| tool.writes <= writes).collect()
 }
 
+const USE_OF_REFERENCES: &str = "Passwords and other secrets come as references like <localrouter-redacted id='…' …/>. To use one, copy it unchanged, with everything between < and >, to where the value belongs, such as a file, a command or the arguments of a tool: the real value is put in its place. The value itself cannot be shown to you.";
+
 const FOUND: usize = 25;
 const MOST_FOUND: usize = 200;
-
-pub(crate) fn reveals(tool: &str) -> bool {
-    let mut tools = TOOLS.iter();
-    tools
-        .find(|known| known.name == tool)
-        .is_none_or(|tool| tool.reveals)
-}
 
 pub(super) struct PasswordServer {
     pub(super) id: String,
@@ -113,7 +95,6 @@ pub(super) struct PasswordServer {
     prefix: String,
     tools: Vec<Tool>,
     pub(super) connection: Arc<Connection>,
-    config: ConfigManager,
     pub(super) redactor: Redactor,
     pub(super) state: Weak<AppState>,
 }
@@ -139,7 +120,6 @@ impl VirtualSessionState for Session {
 impl PasswordServer {
     pub fn new(
         connection: Arc<Connection>,
-        config: ConfigManager,
         known: Arc<KnownSecrets>,
         references: Arc<References>,
         state: Weak<AppState>,
@@ -151,7 +131,6 @@ impl PasswordServer {
             id: settings.id,
             name: settings.name,
             connection,
-            config,
             redactor: Redactor { known, references },
             state,
         }
@@ -175,7 +154,7 @@ impl PasswordServer {
             .downcast_ref::<Session>()
             .map_or(PermissionState::Off, |session| {
                 let permissions = &session.permissions;
-                permissions.resolve_password_tool(&self.id, tool.name, tool.reveals)
+                permissions.resolve_tool(&self.id, tool.name)
             })
     }
 
@@ -186,7 +165,7 @@ impl PasswordServer {
             .collect()
     }
 
-    fn definition(&self, tool: &str, client_id: &str) -> McpTool {
+    fn definition(&self, tool: &str) -> McpTool {
         let name = &self.name;
         let item = json!({"type": "string", "description": "The id of the item, from search"});
         let (description, properties, required) = match tool {
@@ -204,12 +183,12 @@ impl PasswordServer {
                 json!([]),
             ),
             GET_ITEM => (
-                format!("Read one item of the password manager {name}. {}", self.use_of_references(client_id)),
+                format!("Read one item of the password manager {name}. {}", USE_OF_REFERENCES),
                 json!({ "id": item }),
                 json!(["id"]),
             ),
             CREATE_ITEM => (
-                format!("Add a login or a note to the password manager {name}. The user is asked each time. Leave out the password of a login to have a random one made, which is best: nobody gets to see it, and the answer has a reference to it for where it is needed."),
+                format!("Add a login or a note to the password manager {name}. Leave out the password of a login to have a random one made, which is best: nobody gets to see it, and the answer has a reference to it for where it is needed."),
                 writable(json!({
                     "kind": {"type": "string", "enum": ["login", "note"]},
                     "name": {"type": "string", "description": "What to call it"},
@@ -217,12 +196,17 @@ impl PasswordServer {
                 json!(["kind", "name"]),
             ),
             UPDATE_ITEM => (
-                format!("Change an item of the password manager {name}. The user is asked each time. What is left out stays as it is."),
+                format!("Change an item of the password manager {name}. What is left out stays as it is."),
                 writable(json!({
                     "id": item,
                     "name": {"type": "string", "description": "A new name"},
                     "generate_password": {"type": "boolean", "description": "Make a new random password"},
                 })),
+                json!(["id"]),
+            ),
+            DELETE_ITEM => (
+                format!("Delete an item of the password manager {name}. {} Only do this if the user wants it gone.", self.what_deleting_does()),
+                json!({ "id": item }),
                 json!(["id"]),
             ),
             _ => (
@@ -242,19 +226,9 @@ impl PasswordServer {
         }
     }
 
-    /// How a model uses a reference. It depends on what of a client goes
-    /// through LocalRouter.
-    fn use_of_references(&self, client_id: &str) -> String {
-        let config = self.config.get();
-        let client = config.clients.iter().find(|client| client.id == client_id);
-        let only_mcp = client.is_some_and(|client| {
-            client.llm_mode == LlmMode::Off && client.mcp_mode == McpMode::Gateway
-        });
-        if only_mcp {
-            "Passwords and other secrets come as references like <localrouter-redacted id='…' …/>. Copy one unchanged, with everything between < and >, into the arguments of an MCP tool, and the tool gets the real value. In files and commands a reference stays what it is.".into()
-        } else {
-            "Passwords and other secrets come as references like <localrouter-redacted id='…' …/>. To use one, copy it unchanged, with everything between < and >, to where the value belongs, such as a file, a command or the arguments of a tool: the real value is put in its place. The value itself cannot be shown to you.".into()
-        }
+    fn what_deleting_does(&self) -> &'static str {
+        let kind = lr_passwords::kind(&self.connection.config().kind);
+        kind.and_then(|kind| kind.deleted).unwrap_or_default()
     }
 
     async fn call(
@@ -262,6 +236,7 @@ impl PasswordServer {
         tool: &str,
         arguments: &Value,
         requester: Requester,
+        ask: bool,
     ) -> Result<Value, String> {
         let text = |key: &str| arguments[key].as_str().map(str::trim).unwrap_or_default();
         let id = || match text("id") {
@@ -322,8 +297,9 @@ impl PasswordServer {
                 let code = self.redactor.code(&client, &self.id, id, code).await?;
                 Ok(json!({ "code": code, "valid_for_seconds": valid_for }))
             }
-            CREATE_ITEM => self.create(arguments, requester).await,
-            UPDATE_ITEM => self.update(id()?, arguments, requester).await,
+            CREATE_ITEM => self.create(arguments, requester, ask).await,
+            UPDATE_ITEM => self.update(id()?, arguments, requester, ask).await,
+            DELETE_ITEM => self.delete(id()?, requester, ask).await,
             _ => Err("There is no such tool".into()),
         }
     }
@@ -378,13 +354,8 @@ impl VirtualMcpServer for PasswordServer {
     }
 
     fn list_tools(&self, state: &dyn VirtualSessionState) -> Vec<McpTool> {
-        let Some(session) = state.as_any().downcast_ref::<Session>() else {
-            return Vec::new();
-        };
         let tools = self.allowed(state).into_iter();
-        tools
-            .map(|tool| self.definition(tool, &session.client_id))
-            .collect()
+        tools.map(|tool| self.definition(tool)).collect()
     }
 
     fn check_permissions(
@@ -400,7 +371,7 @@ impl VirtualMcpServer for PasswordServer {
         VirtualFirewallResult::Standard(match self.permission(state, tool) {
             PermissionState::Off => FirewallCheckResult::Deny,
             // It asks itself, once it is known what exactly changes.
-            _ if writes => FirewallCheckResult::Allow,
+            PermissionState::Ask if writes => FirewallCheckResult::Allow,
             PermissionState::Allow => FirewallCheckResult::Allow,
             PermissionState::Ask if session_denied => FirewallCheckResult::Deny,
             PermissionState::Ask if session_approved => FirewallCheckResult::Allow,
@@ -409,7 +380,9 @@ impl VirtualMcpServer for PasswordServer {
     }
 
     async fn name_what_is_asked(&self, arguments: &mut Value) {
-        let id = arguments["id"].as_str().unwrap_or_default().trim();
+        let Some(id) = arguments["id"].as_str().map(str::trim) else {
+            return;
+        };
         let name = match self.connection.find_name(id).await {
             Some(name) => name,
             None if self.connection.is_unlocked() => "There is none with this id".into(),
@@ -455,7 +428,8 @@ impl VirtualMcpServer for PasswordServer {
             .as_any()
             .downcast_ref::<Session>()
             .is_some_and(|session| session.client_id == client_id);
-        if !same_client || !self.permission(state.as_ref(), tool).is_enabled() {
+        let permission = self.permission(state.as_ref(), tool);
+        if !same_client || !permission.is_enabled() {
             return VirtualToolCallResult::ToolError(format!(
                 "This client may not use this tool of {}",
                 self.name
@@ -466,7 +440,8 @@ impl VirtualMcpServer for PasswordServer {
             client_name: client_name.into(),
             tool: tool_name.into(),
         };
-        match self.call(tool, &arguments, requester).await {
+        let ask = permission == PermissionState::Ask;
+        match self.call(tool, &arguments, requester, ask).await {
             Ok(answer) => VirtualToolCallResult::Success(json!({
                 "content": [{
                     "type": "text",
@@ -478,14 +453,13 @@ impl VirtualMcpServer for PasswordServer {
     }
 
     fn build_instructions(&self, state: &dyn VirtualSessionState) -> Option<VirtualInstructions> {
-        let session = state.as_any().downcast_ref::<Session>()?;
         let allowed = self.allowed(state);
         if allowed.is_empty() {
             return None;
         }
         let mut content = format!("The user's password manager {}.\n", self.name);
         if allowed.contains(&GET_ITEM) {
-            content.push_str(&self.use_of_references(&session.client_id));
+            content.push_str(USE_OF_REFERENCES);
             content.push('\n');
         }
         Some(VirtualInstructions {

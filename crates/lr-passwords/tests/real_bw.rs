@@ -252,6 +252,10 @@ async fn items_are_added_and_changed() {
     expected[old + 1].0 = "old_password (2)".into();
     assert_eq!(all(&after), expected);
 
+    bw.delete(&id).await.unwrap();
+    let items = bw.items().await.unwrap();
+    assert!(items.iter().all(|item| item.id != id));
+
     // The server got none of it in the clear.
     let sent = std::fs::read_to_string(w.dir.path().join("requests")).unwrap();
     assert_eq!(sent.lines().count(), 3);

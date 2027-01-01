@@ -64,6 +64,7 @@ pub fn kind() -> Kind {
         // An item changed with JSON loses its passkey, and what `op` is given as
         // arguments can be read by other programs.
         writes: Writes::NewItems,
+        deleted: Some("It stays under \"Recently Deleted\" in 1Password for 30 days."),
         lock_note: Some("The 1Password app has a lock of its own. It asks you again after 10 minutes without use, and after the app was locked. A service account has no such lock, but its token has to be entered each time it is unlocked."),
     }
 }
@@ -153,12 +154,15 @@ impl OnePassword {
     }
 
     async fn read_with(&self, args: &[&str], stdin: Option<&str>) -> Result<Value> {
+        parse(&self.ask(args, stdin).await?.stdout)
+    }
+
+    async fn ask(&self, args: &[&str], stdin: Option<&str>) -> Result<Output> {
         let token = self.token.lock().clone();
         if !self.is_unlocked() {
             return Err(Error::Locked);
         }
-        let output = self.run(args, token, stdin, LIMIT).await?;
-        parse(&output.stdout)
+        self.run(args, token, stdin, LIMIT).await
     }
 
     /// The accounts `op` knows, without asking anyone.
@@ -289,6 +293,13 @@ fn problem(output: &Output) -> Error {
     }
 }
 
+/// The vault and the item of an id. `op` also takes names, links and options.
+fn ids(id: &str) -> Result<(&str, &str)> {
+    id.split_once('/')
+        .filter(|(vault, item)| items::is_plain(vault) && items::is_plain(item))
+        .ok_or_else(|| Error::NotFound("There is no such item".into()))
+}
+
 #[async_trait]
 impl PasswordManager for OnePassword {
     async fn account(&self) -> Result<Account> {
@@ -381,11 +392,7 @@ impl PasswordManager for OnePassword {
     }
 
     async fn item(&self, id: &str) -> Result<Item> {
-        // `op` also takes names, links and options.
-        let (vault, item) = id
-            .split_once('/')
-            .filter(|(vault, item)| items::is_plain(vault) && items::is_plain(item))
-            .ok_or_else(|| Error::NotFound("There is no such item".into()))?;
+        let (vault, item) = ids(id)?;
         let vault = format!("--vault={vault}");
         let item = self
             .read(&["item", "get", item, &vault, "--reveal"])
@@ -416,6 +423,14 @@ impl PasswordManager for OnePassword {
             ));
         }
         Ok(id)
+    }
+
+    async fn delete(&self, id: &str) -> Result<()> {
+        let (vault, item) = ids(id)?;
+        // It answers with nothing.
+        let args = ["item", "delete", item, &format!("--vault={vault}")];
+        self.ask(&args, None).await?;
+        Ok(())
     }
 
     async fn secrets(&self) -> Result<Vec<VaultSecret>> {

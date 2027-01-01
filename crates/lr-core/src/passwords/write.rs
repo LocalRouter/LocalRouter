@@ -1,14 +1,16 @@
 //! Writing to a password manager: what a client asks for, and the question to
-//! the user that comes before it each time.
+//! the user that comes before it, unless the client may do it without.
 
 use std::path::{Path, PathBuf};
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use lr_mcp::gateway::firewall::{PasswordSource, PasswordWriteDetails};
 use lr_passwords::{
-    generate_password, Connection, Draft, ItemKind, Requester, SecretField, PASSWORD_LENGTH,
+    generate_password, Connection, Draft, ItemKind, ItemSummary, Requester, SecretField,
+    PASSWORD_LENGTH,
 };
 use lr_secret_scanner::placeholders::TAG;
+use lr_server::state::AppState;
 use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
 use zeroize::Zeroizing;
@@ -208,6 +210,14 @@ fn show(path: &Path) -> String {
     visible(path.strip_prefix(r"\\?\").unwrap_or(&path))
 }
 
+/// An item as the user knows it.
+fn named(item: &ItemSummary) -> String {
+    match &item.username {
+        Some(username) => format!("{} ({username})", item.name),
+        None => item.name.clone(),
+    }
+}
+
 impl PasswordServer {
     /// A name, user name or address everybody may see. A password in it, put
     /// there by mistake or to get to see it, is not written.
@@ -236,6 +246,7 @@ impl PasswordServer {
             name: config.name,
             kind: config.kind,
             new: existing.is_none(),
+            delete: false,
             note: kind == ItemKind::Note,
             item: existing
                 .map(visible)
@@ -248,6 +259,15 @@ impl PasswordServer {
             notes: draft.notes.is_some() && wanted.file.is_none(),
             file: wanted.file.clone(),
         };
+        self.ask(&state, requester, details).await
+    }
+
+    async fn ask(
+        &self,
+        state: &AppState,
+        requester: &Requester,
+        details: PasswordWriteDetails,
+    ) -> Result<(), String> {
         let firewall = state.mcp_gateway.firewall_manager.clone();
         let allowed = firewall
             .request_password_write(
@@ -261,10 +281,47 @@ impl PasswordServer {
         allowed.then_some(()).ok_or_else(|| REFUSED.into())
     }
 
+    pub(super) async fn delete(
+        &self,
+        id: &str,
+        requester: Requester,
+        ask: bool,
+    ) -> Result<Value, String> {
+        // What it is called in the vault, which also says that it is there.
+        let open = self.connection.keep_open();
+        let item = self.connection.item(&requester, id).await;
+        let found = item.map_err(|e| self.explain(e))?.summary;
+        if ask {
+            let state = self.state.upgrade().ok_or(REFUSED)?;
+            let config = self.connection.config();
+            let details = PasswordWriteDetails {
+                id: config.id,
+                name: config.name,
+                kind: config.kind,
+                new: false,
+                delete: true,
+                note: found.kind == ItemKind::Note,
+                item: visible(&named(&found)),
+                renamed: None,
+                username: None,
+                url: None,
+                password: None,
+                notes: false,
+                file: None,
+            };
+            self.ask(&state, &requester, details).await?;
+        }
+        drop(open);
+        let deleted = self.connection.delete(&requester, id).await;
+        deleted.map_err(|e| self.explain(e))?;
+        Ok(json!({ "deleted": true, "id": id, "name": found.name }))
+    }
+
     pub(super) async fn create(
         &self,
         arguments: &Value,
         requester: Requester,
+        ask: bool,
     ) -> Result<Value, String> {
         let kind = match text(arguments, "kind")? {
             Some("login") => ItemKind::Login,
@@ -286,7 +343,9 @@ impl PasswordServer {
             }
         }
         self.refuse_secrets(draft)?;
-        self.ask_to_write(&requester, &wanted, kind, None).await?;
+        if ask {
+            self.ask_to_write(&requester, &wanted, kind, None).await?;
+        }
         let created = self.connection.create(&requester, kind, draft).await;
         let id = match created {
             Ok(id) => id,
@@ -306,6 +365,7 @@ impl PasswordServer {
         id: &str,
         arguments: &Value,
         requester: Requester,
+        ask: bool,
     ) -> Result<Value, String> {
         check_references(arguments)?;
         let wanted = wanted(arguments, None).await?;
@@ -321,12 +381,11 @@ impl PasswordServer {
         if found.kind != ItemKind::Login && draft.is_for_login() {
             return Err("Only a login has a user name, an address and a password".into());
         }
-        let name = match &found.username {
-            Some(username) => format!("{} ({username})", found.name),
-            None => found.name.clone(),
-        };
-        self.ask_to_write(&requester, &wanted, found.kind, Some(&name))
-            .await?;
+        if ask {
+            let name = named(&found);
+            self.ask_to_write(&requester, &wanted, found.kind, Some(&name))
+                .await?;
+        }
         drop(open);
         let updated = self.connection.update(&requester, id, draft).await;
         if let Err(error) = updated {

@@ -1869,6 +1869,8 @@ export interface PasswordWriteDetails {
   kind: string
   /** A new item, or a change of one there is */
   new: boolean
+  /** It is deleted, and nothing else here is about it but its name */
+  delete: boolean
   note: boolean
   /** What the item is called, as the vault has it if it is there already */
   item: string
@@ -5908,6 +5910,8 @@ export interface PasswordManagerKind {
   app_unlock: string | null
   /** What clients can change in it */
   writes: PasswordManagerWrites
+  /** What becomes of an item that is deleted, if that is possible */
+  deleted: string | null
   /** What is different about locking this one */
   lock_note: string | null
   installed: boolean
@@ -5918,9 +5922,7 @@ export type PasswordManagerWrites = 'nothing' | 'new_items' | 'everything'
 export interface PasswordManagerTool {
   name: string
   description: string
-  /** Answers with secrets: with "Ask" for the password manager, it asks */
-  reveals: boolean
-  /** What it has to be able to change. If anything, the tool asks each time */
+  /** What the password manager has to be able to do */
   writes: PasswordManagerWrites
 }
 /** Rust: crates/lr-config/src/password_managers.rs - PasswordLockAfter enum */

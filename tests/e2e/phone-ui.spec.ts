@@ -343,7 +343,7 @@ test('an item is written after the user agrees', async ({ page }, testInfo) => {
     get_firewall_approval_details: {
       ...approval('one'), server_name: '_password_write', arguments_preview: '',
       password_write: {
-        id: 'vault', name: 'Bitwarden', kind: 'bitwarden', new: true, note: false, item: 'Android signing key', renamed: null,
+        id: 'vault', name: 'Bitwarden', kind: 'bitwarden', new: true, delete: false, note: false, item: 'Android signing key', renamed: null,
         username: 'release', url: 'https://example.com', password: 'generated', notes: false, file: '/Users/me/keys/release.jks',
       },
     },
@@ -359,6 +359,23 @@ test('an item is written after the user agrees', async ({ page }, testInfo) => {
   await card.getByRole('button', { name: 'Allow Once' }).click()
   await expect(card).toBeHidden()
   expect(await answers()).toEqual([['submit_firewall_approval', expect.objectContaining({ requestId: 'one', action: 'allow_once' })]])
+})
+
+test('an item is deleted after the user agrees', async ({ page }) => {
+  await asPhoneApp(page, {
+    list_pending_approvals: [{ kind: 'firewall', request_id: 'one', notify_only: false }],
+    get_firewall_approval_details: {
+      ...approval('one'), server_name: '_password_write', arguments_preview: '',
+      password_write: {
+        id: 'vault', name: 'Bitwarden', kind: 'bitwarden', new: false, delete: true, note: false, item: 'Old account (me)', renamed: null,
+        username: null, url: null, password: null, notes: false, file: null,
+      },
+    },
+  })
+  await page.goto('/demo')
+  const card = page.getByRole('alertdialog', { name: 'Approval required' })
+  await expect(card).toContainText('Delete:')
+  await expect(card).toContainText('Old account (me)')
 })
 
 test('a tapped notification opens its approval first', async ({ page }) => {
