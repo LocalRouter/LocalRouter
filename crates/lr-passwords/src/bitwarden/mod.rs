@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-use crate::program::{Input, Output, Program};
+use crate::program::{create_private, Input, Output, Program};
 use crate::{
     Account, Error, Field, FormValues, Item, ItemSummary, Kind, PasswordManager, Result,
     SignInStep, Unlock, VaultSecret,
@@ -104,6 +104,7 @@ impl Bitwarden {
         let input = Input {
             args: &args,
             env: self.env()?,
+            unset: &[],
             stdin: None,
         };
         answer(&self.program.run(input, LIMIT).await?)
@@ -130,6 +131,7 @@ impl Bitwarden {
         let input = Input {
             args: &["unlock", "--response"],
             env: self.env()?,
+            unset: &[],
             stdin: None,
         };
         let output = self.program.run(input, APP_LIMIT).await?;
@@ -215,17 +217,6 @@ fn answer(output: &Output) -> Result<Value> {
     )
 }
 
-pub(crate) fn create_private(dir: &std::path::Path) -> Result<()> {
-    let failed = |e: std::io::Error| Error::Failed(format!("{}: {e}", dir.display()));
-    std::fs::create_dir_all(dir).map_err(failed)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(failed)?;
-    }
-    Ok(())
-}
-
 #[async_trait]
 impl PasswordManager for Bitwarden {
     async fn account(&self) -> Result<Account> {
@@ -265,6 +256,7 @@ impl PasswordManager for Bitwarden {
                 "--nointeraction",
             ],
             env,
+            unset: &[],
             stdin: None,
         };
         let output = self.program.run(input, LIMIT).await?;
@@ -342,16 +334,8 @@ impl PasswordManager for Bitwarden {
     async fn secrets(&self) -> Result<Vec<VaultSecret>> {
         let none = BTreeMap::new();
         let items = self.all_items().await?;
-        Ok(items
-            .iter()
-            .map(|item| items::item(item, &none))
-            .flat_map(|item| {
-                let of = |(name, secret): (&str, &crate::SecretField)| {
-                    (item.summary.id.clone(), name.to_string(), secret.clone())
-                };
-                item.secrets().map(of).collect::<Vec<_>>()
-            })
-            .collect())
+        let items = items.iter().map(|item| items::item(item, &none));
+        Ok(crate::model::all_secrets(items))
     }
 
     fn is_unlocked(&self) -> bool {

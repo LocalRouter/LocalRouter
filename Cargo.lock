@@ -6128,6 +6128,7 @@ dependencies = [
  "lr-config",
  "lr-utils",
  "parking_lot",
+ "ring",
  "serde",
  "serde_json",
  "sha1",

@@ -11,13 +11,17 @@
 mod bitwarden;
 mod connection;
 mod keepass;
+mod keeper;
 mod kinds;
+mod lastpass;
 mod manager;
 mod model;
 mod onepassword;
 mod program;
+mod protonpass;
 mod search;
 mod secret;
+mod stored;
 mod system;
 mod totp;
 

@@ -5865,6 +5865,8 @@ export interface PasswordManagerForm {
   title: string
   description: string
   fields: PasswordManagerField[]
+  /** A page to open first, for signing in there */
+  url: string | null
 }
 /** Rust: crates/lr-core/src/control/commands_passwords.rs - PasswordManagerKind struct */
 export interface PasswordManagerKind {

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react"
 import { invoke } from "@tauri-apps/api/core"
-import { Loader2 } from "lucide-react"
+import { ExternalLink, Loader2 } from "lucide-react"
 import { Button } from "@/components/ui/Button"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import type {
@@ -10,6 +10,7 @@ import type {
   PasswordManagerSignInParams,
   PasswordManagerSignInStep,
 } from "@/types/tauri-commands"
+import { openLink } from "@/lib/open-link"
 import { errorMessage } from "@/utils/errors"
 import { missingFields, startValues } from "@/utils/password-managers"
 import { FormFields } from "./FormFields"
@@ -37,6 +38,10 @@ export function SignIn({ id, kind, onDone }: SignInProps) {
   }
   useEffect(() => () => { if (waiting.current) cancel() }, [id])
 
+  const openPage = (url: string) => {
+    openLink(url).catch((error) => setError(errorMessage(error)))
+  }
+
   const form = step ?? kind.sign_in.find((form) => form.id === first)
   if (!form) return null
 
@@ -54,6 +59,8 @@ export function SignIn({ id, kind, onDone }: SignInProps) {
       setValues({})
       setStep(next.step === "form" ? next : null)
       if (next.step === "done") onDone()
+      // Not again for a sign-in that still waits for the same page.
+      else if (next.url && next.url !== step?.url) openPage(next.url)
     } catch (error) {
       setError(errorMessage(error))
       // A later step that failed has ended the sign-in.
@@ -80,6 +87,12 @@ export function SignIn({ id, kind, onDone }: SignInProps) {
         </Tabs>
       )}
       {form.description && <p className="text-sm text-muted-foreground">{form.description}</p>}
+      {form.url && (
+        <Button type="button" variant="outline" onClick={() => openPage(form.url!)}>
+          <ExternalLink className="h-4 w-4 mr-2" />
+          Open the page
+        </Button>
+      )}
       <FormFields key={form.id} id={`sign-in-${form.id}`} fields={form.fields} values={values} disabled={busy} onChange={setValues} />
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
       <div className="flex gap-2">

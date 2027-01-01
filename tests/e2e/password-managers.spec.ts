@@ -112,6 +112,19 @@ test('each one is unlocked in its own way', async ({ page }, testInfo) => {
   await expect(page.getByRole('button', { name: 'Unlock with the 1Password app' })).toBeVisible()
   await expect(page.locator('main input[type=password]')).toHaveCount(0)
   await page.screenshot({ path: testInfo.outputPath('1password-locked.png') })
+
+  // In the browser, while the app waits.
+  await page.getByRole('button', { name: 'Back to password managers' }).click()
+  await connect('Proton Pass', async () => {})
+  const proton = page.getByRole('form', { name: 'Sign in to Proton Pass' })
+  await proton.getByLabel('New passcode').fill('made up')
+  await page.screenshot({ path: testInfo.outputPath('proton-sign-in.png') })
+  await proton.getByRole('button', { name: 'Sign in' }).click()
+  await expect(proton.getByRole('button', { name: 'Open the page' })).toBeVisible()
+  await page.screenshot({ path: testInfo.outputPath('proton-browser.png') })
+  await proton.getByRole('button', { name: 'Continue' }).click()
+  await page.getByRole('button', { name: 'Lock now' }).click()
+  await expect(page.getByLabel('Passcode you chose for LocalRouter')).toBeVisible()
 })
 
 test('a read password is listed under its password manager', async ({ page }) => {

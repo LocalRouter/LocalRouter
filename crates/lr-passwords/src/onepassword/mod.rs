@@ -60,6 +60,7 @@ pub fn kind() -> Kind {
             title: "Use the 1Password app".into(),
             description: "In the 1Password app, turn on \"Integrate with 1Password CLI\" under Settings, Developer. The app then asks you whether LocalRouter may read your items.".into(),
             fields: Vec::new(),
+            url: None,
         }],
         app_unlock: Some("the 1Password app"),
         lock_note: Some("The 1Password app has a lock of its own. It asks you again after 10 minutes without use, and after the app was locked. A service account has no such lock, but its token has to be entered each time it is unlocked."),
@@ -134,6 +135,7 @@ impl OnePassword {
         let input = Input {
             args,
             env: self.env(token),
+            unset: &[],
             stdin,
         };
         let output = self.program.run(input, limit).await?;

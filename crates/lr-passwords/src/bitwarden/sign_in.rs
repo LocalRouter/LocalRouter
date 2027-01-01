@@ -11,7 +11,7 @@ use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
 use super::{answer, Bitwarden, LIMIT};
-use crate::program::{Input, Output};
+use crate::program::{take, Input, Output};
 use crate::{Error, Field, Form, FormValues, PasswordManager, Result, SignInStep, Unlock};
 
 const PASSWORD_FORM: &str = "password";
@@ -40,6 +40,7 @@ pub fn forms() -> Vec<Form> {
                 Field::text("email", "Email").placeholder("you@example.com"),
                 Field::secret("password", "Master password"),
             ],
+            url: None,
         },
         Form {
             id: API_KEY_FORM,
@@ -51,6 +52,7 @@ pub fn forms() -> Vec<Form> {
                 Field::secret("client_secret", "client_secret"),
                 Field::secret("password", "Master password"),
             ],
+            url: None,
         },
     ]
 }
@@ -83,6 +85,7 @@ fn question(shown: &str, answered: &[Question]) -> Option<(Question, Form)> {
         title: title.into(),
         description: description.into(),
         fields: vec![Field::text("code", "Code")],
+        url: None,
     };
     if open(Question::NewDevice, "New device verification required").is_some() {
         let form = code(
@@ -112,6 +115,7 @@ fn question(shown: &str, answered: &[Question]) -> Option<(Question, Form)> {
                     choices,
                     ..Field::text("method", "Method")
                 }],
+                url: None,
             };
             (Question::Method, form)
         })
@@ -219,10 +223,6 @@ impl Running {
     }
 }
 
-fn take(values: &mut FormValues, key: &str) -> Option<Zeroizing<String>> {
-    values.remove(key).filter(|value| !value.trim().is_empty())
-}
-
 fn required(values: &mut FormValues, key: &str, label: &str) -> Result<Zeroizing<String>> {
     take(values, key).ok_or_else(|| Error::Failed(format!("{label} is missing")))
 }
@@ -273,6 +273,7 @@ impl Bitwarden {
                 let input = Input {
                     args: &["login", email, "--passwordenv", PASSWORD, "--response"],
                     env,
+                    unset: &[],
                     stdin: None,
                 };
                 Running::new(self.program.spawn(&input).await?)
@@ -346,6 +347,7 @@ impl Bitwarden {
         let input = Input {
             args: &["login", "--apikey", "--response", "--nointeraction"],
             env,
+            unset: &[],
             stdin: None,
         };
         answer(&self.program.run(input, LIMIT).await?)?;

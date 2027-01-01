@@ -47,12 +47,15 @@ Object.assign(connect(DEMO_PASSWORD_MANAGER, 'bitwarden', 'Bitwarden', {}), {
 }).info.unlocked = true
 
 /** Whether a secret is typed in to unlock it, and not its own app asked. */
-const byToken = ({ options }: PasswordManagerInfo) => options?.login === 'service_account'
+const byToken = ({ options }: PasswordManagerInfo) => ['service_account', 'token'].includes(options?.login ?? '')
 
 function unlockedWith(info: PasswordManagerInfo): string | null {
   switch (info.type) {
     case 'onepassword': return byToken(info) ? 'Service account token' : null
-    case 'keepass': return 'Master password'
+    case 'keepass':
+    case 'lastpass':
+    case 'keeper': return 'Master password'
+    case 'protonpass': return byToken(info) ? 'Personal access token' : 'Passcode you chose for LocalRouter'
     default: return 'Password of the vault'
   }
 }
@@ -104,7 +107,14 @@ export const mockPasswordManagers = {
   },
   'password_manager_sign_in': (args?: PasswordManagerSignInParams): PasswordManagerSignInStep => {
     const connection = find(args)
-    const { values } = args!
+    const { form, values } = args!
+    if (form === 'browser') {
+      return {
+        step: 'form', id: 'wait', title: 'Sign in to Proton', fields: [],
+        description: 'Open the page, sign in there, and come back.',
+        url: 'https://account.proton.me/',
+      }
+    }
     connection.account = values.email || values.client_id || connection.info.name
     connection.server = values.server || null
     connection.info.unlocked = true

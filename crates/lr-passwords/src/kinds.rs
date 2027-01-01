@@ -7,8 +7,8 @@ use std::sync::Arc;
 use serde::Serialize;
 
 use crate::{
-    bitwarden::Bitwarden, keepass::KeePass, onepassword::OnePassword, Error, PasswordManager,
-    Result,
+    bitwarden::Bitwarden, keepass::KeePass, keeper::Keeper, lastpass::LastPass,
+    onepassword::OnePassword, protonpass::ProtonPass, Error, PasswordManager, Result,
 };
 
 /// One thing to fill in.
@@ -67,6 +67,8 @@ pub struct Form {
     pub title: String,
     pub description: String,
     pub fields: Vec<Field>,
+    /// A page to open first, for signing in there.
+    pub url: Option<String>,
 }
 
 /// A password manager LocalRouter can work with.
@@ -94,6 +96,9 @@ pub fn kinds() -> Vec<Kind> {
         crate::bitwarden::kind(),
         crate::onepassword::kind(),
         crate::keepass::kind(),
+        crate::lastpass::kind(),
+        crate::protonpass::kind(),
+        crate::keeper::kind(),
     ]
 }
 
@@ -111,6 +116,9 @@ pub fn create(
         "bitwarden" => Ok(Arc::new(Bitwarden::new(options, own_dir))),
         "onepassword" => Ok(Arc::new(OnePassword::new(options))),
         "keepass" => Ok(Arc::new(KeePass::new(options))),
+        "lastpass" => Ok(Arc::new(LastPass::new(options, own_dir))),
+        "protonpass" => Ok(Arc::new(ProtonPass::new(options, own_dir))),
+        "keeper" => Ok(Arc::new(Keeper::new(options, own_dir))),
         _ => Err(Error::Failed(format!(
             "This version of LocalRouter does not know the password manager \"{kind}\""
         ))),

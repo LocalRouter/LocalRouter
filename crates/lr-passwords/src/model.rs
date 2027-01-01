@@ -121,6 +121,17 @@ impl Item {
     }
 }
 
+/// The secrets of these items, each with its item and field.
+pub(crate) fn all_secrets(items: impl Iterator<Item = Item>) -> Vec<crate::VaultSecret> {
+    let mut all = Vec::new();
+    for item in items {
+        let id = &item.summary.id;
+        let secrets = item.secrets();
+        all.extend(secrets.map(|(name, secret)| (id.clone(), name.into(), secret.clone())));
+    }
+    all
+}
+
 /// Whether a field of this name is likely to hold a secret.
 pub fn sounds_secret(name: &str) -> bool {
     const WORDS: &[&str] = &[

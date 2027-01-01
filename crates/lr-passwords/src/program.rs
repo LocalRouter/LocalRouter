@@ -9,7 +9,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use zeroize::Zeroizing;
 
-use crate::{Error, Result};
+use crate::{Error, FormValues, Result};
 
 /// More than any vault; a program that goes on without end is stopped.
 const MAX_OUTPUT: u64 = 256 * 1024 * 1024;
@@ -47,6 +47,8 @@ impl Output {
 pub struct Input<'a> {
     pub args: &'a [&'a str],
     pub env: Vec<(&'a str, Zeroizing<String>)>,
+    /// Variables of the user's that would get in the way, unless given above.
+    pub unset: &'a [&'a str],
     pub stdin: Option<&'a str>,
 }
 
@@ -81,6 +83,11 @@ impl Program {
             tokio::task::spawn_blocking(lr_utils::binary::shell_env)
                 .await
                 .unwrap_or_default();
+        let given = |name: &str| input.env.iter().any(|(given, _)| *given == name);
+        let unset = || input.unset.iter().filter(|name| !given(name));
+        for name in unset() {
+            env.remove(*name);
+        }
         for (name, value) in &input.env {
             env.insert((*name).into(), value.to_string());
         }
@@ -92,6 +99,10 @@ impl Program {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             command.creation_flags(CREATE_NO_WINDOW);
+        }
+        // It gets those of LocalRouter as well.
+        for name in unset() {
+            command.env_remove(name);
         }
         let mut command = Command::from(command);
         command
@@ -142,6 +153,23 @@ impl Program {
     }
 }
 
+/// A directory only this user can look into.
+pub(crate) fn create_private(dir: &std::path::Path) -> Result<()> {
+    let failed = |e: std::io::Error| Error::Failed(format!("{}: {e}", dir.display()));
+    std::fs::create_dir_all(dir).map_err(failed)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(failed)?;
+    }
+    Ok(())
+}
+
+/// What was filled in for `key`, unless that is empty.
+pub(crate) fn take(values: &mut FormValues, key: &str) -> Option<Zeroizing<String>> {
+    values.remove(key).filter(|value| !value.trim().is_empty())
+}
+
 async fn read(from: impl tokio::io::AsyncRead + Unpin) -> Result<Zeroizing<String>> {
     let mut bytes = Zeroizing::new(Vec::new());
     from.take(MAX_OUTPUT)
@@ -155,8 +183,48 @@ async fn read(from: impl tokio::io::AsyncRead + Unpin) -> Result<Zeroizing<Strin
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A script in place of the program of a password manager. What it does is
+    /// told through files next to it.
+    pub(crate) struct Fake {
+        dir: tempfile::TempDir,
+        name: &'static str,
+    }
+
+    impl Fake {
+        pub(crate) fn new(name: &'static str, script: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let program = dir.path().join(name);
+            std::fs::write(&program, script).unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+            Self { dir, name }
+        }
+        /// The options of a connection that uses it.
+        pub(crate) fn options(
+            &self,
+            more: &[(&str, &str)],
+        ) -> std::collections::BTreeMap<String, String> {
+            let program = self.dir.path().join(self.name);
+            let program = program.to_string_lossy().into_owned();
+            let more = more.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+            [("program".to_string(), program)]
+                .into_iter()
+                .chain(more)
+                .collect()
+        }
+        pub(crate) fn own_dir(&self) -> PathBuf {
+            self.dir.path().join("own")
+        }
+        pub(crate) fn set(&self, file: &str, text: &str) {
+            std::fs::write(self.dir.path().join(file), text).unwrap();
+        }
+        pub(crate) fn read(&self, file: &str) -> String {
+            std::fs::read_to_string(self.dir.path().join(file)).unwrap_or_default()
+        }
+    }
 
     const LIMIT: Duration = Duration::from_secs(10);
 
@@ -169,9 +237,10 @@ mod tests {
         let input = Input {
             args: &[
                 "-c",
-                "read line; echo \"$line $LR_TEST\"; echo problem >&2; exit 3",
+                "read line; echo \"$line $LR_TEST${HOME+home}\"; echo problem >&2; exit 3",
             ],
             env: vec![("LR_TEST", Zeroizing::new("there".into()))],
+            unset: &["HOME", "LR_TEST"],
             stdin: Some("hello\n"),
         };
         let output = sh().run(input, LIMIT).await.unwrap();

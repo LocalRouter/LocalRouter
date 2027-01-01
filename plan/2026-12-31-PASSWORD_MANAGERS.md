@@ -1,6 +1,6 @@
 # Password managers as built-in MCP servers
 
-Status: in progress. Phases 1 to 3 are done.
+Status: in progress. Phases 1 to 4 are done.
 
 ## Goal
 
@@ -170,13 +170,17 @@ or an open file format.
 | Bitwarden, self-hosted, Vaultwarden | `bw` | Touch ID through its app, master password | 2 |
 | 1Password | `op` | Its app: fingerprint or password. Service account token without the app | 3 |
 | KeePass, KeePassXC | The `.kdbx` file, read only, `keepass` crate (MIT) | Master password, key file | 3 |
-| LastPass | `lpass show --json` | Master password, asked through `LPASS_ASKPASS` | 4 |
-| Proton Pass | `pass-cli … --output json` | Sign-in in the browser, or an access token | 4 |
-| Keeper | Commander (MIT), `get --format json` | Touch ID or Windows Hello once registered, master password | 4 |
+| LastPass | `lpass show --json` | Master password, given on its standard input for each call | 4 |
+| Proton Pass | `pass-cli … --output json` | Sign-in in the browser with a passcode for LocalRouter, or an access token | 4 |
+| Keeper | Commander (MIT), `get --format json` | Master password; Touch ID too, once registered in Commander | 4 |
 
-Notes on Keeper: "never lock" needs its "Stay logged in", which then applies to all of
-the user's Keeper devices. The page says so before it turns it on. `--unmask` is needed
-for hidden fields.
+Notes on Keeper: Commander asks for codes and approvals only in a terminal, so the user
+runs `keeper login` there once. It can be set to sign in without a password, so only its
+shell, told to sign in anew, can check one. `--unmask` is needed for hidden fields.
+
+Notes on Proton Pass: its own session lock ends after 15 minutes at most. Instead, the
+key that encrypts the session comes from a passcode the user chooses, and LocalRouter
+has it only while the vault is unlocked.
 
 **Later:** the ones built into phones and browsers, then Dashlane (`dcli`, official).
 One estimate gives Apple, Google and Microsoft about 55% of all users, but none has an

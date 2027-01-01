@@ -9,6 +9,9 @@ Every password that was read once is recognised from then on and redacted in the
 | Bitwarden, self-hosted Bitwarden, Vaultwarden | `bw`, the official command line program | Touch ID, Windows Hello or the Bitwarden app; master password |
 | 1Password | `op`, the official command line program | The 1Password app; service account token |
 | KeePass, KeePassXC and other apps with `.kdbx` files | The file itself, which LocalRouter only reads | Master password, with a key file if there is one |
+| LastPass, on macOS and Linux | `lpass`, the official command line program | Master password |
+| Proton Pass | `pass-cli`, the official command line program | A passcode you choose; personal access token |
+| Keeper | `keeper`, the official command line program | Master password |
 
 <!-- @entry password-managers-setup -->
 
@@ -33,6 +36,25 @@ A password you type in to unlock a vault is not stored, unless the vault is set 
 - Enter the path of the file on the machine LocalRouter runs on. Changes that KeePass, KeePassXC or a sync program write to it are read right away.
 - A key file is supported together with a master password. Files that open with only a key file, a YubiKey or a Windows account are not.
 - With **never**, LocalRouter keeps a hash of the master password in the credential store of the system. It is enough to open the file.
+
+**LastPass**
+
+- The sign-in is one of its own, so `lpass` in the terminal stays as it is. A code of your authenticator is asked for, or you agree to the sign-in on your phone. LastPass may first send an email to allow the new device.
+- Accounts that sign in through a company are not supported by `lpass`, and there is no `lpass` for Windows.
+- With **never**, LocalRouter keeps the master password in the credential store of the system.
+
+**Proton Pass**
+
+- You sign in on a page of Proton in the browser. Before that, you choose a passcode. It encrypts the sign-in on this machine and unlocks Proton Pass in LocalRouter. Proton does not know it. If you forget it, sign out and in again.
+- To offer only some vaults, choose **A personal access token** and create one in Proton Pass. LocalRouter asks for it when it is unlocked.
+- The program is part of paid Proton plans.
+- Searches find items by name and folder only, because `pass-cli` lists nothing else.
+
+**Keeper**
+
+- First run `keeper login` in a terminal once. Keeper asks there for the approval of the device and for your two-step code. Let it remember the code for as long as possible.
+- Keeper loads the whole vault for every call, so an answer takes some seconds.
+- With **never**, LocalRouter keeps the master password in the credential store of the system. Signing out in LocalRouter leaves `keeper` in the terminal signed in.
 
 <!-- @entry password-managers-clients -->
 
