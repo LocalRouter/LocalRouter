@@ -40,7 +40,11 @@ closed and after a restart of the phone.
 
 - **Connected servers (always shown)**: a permanent notification for each server
   that is on. Android asks for it as long as the app keeps a connection. It says
-  whether the server can be reached; expand it for details. Minimize this category
+  whether the server can be reached and how much of your subscriptions' limits is
+  used, such as `Claude 45% · Codex 10%`, each at the limit it is closest to.
+  Expand it for every limit and when it renews. Like the menu bar of the server, it
+  shows what is left instead if you chose that there. The usage is at most about five
+  minutes old, and new when you turn the screen on. Minimize this category
   in the system's settings if it is in the way; the others stay as they are.
 - **Problems**: appears when a provider or MCP server is down, the gateway stopped
   or the server could not be reached, for a minute, or at once when it rejects
@@ -60,8 +64,8 @@ it is answered or expires. A problem stays away until something else breaks, or 
 is solved and comes again. The permanent notification returns when you open the
 app or switch servers.
 
-The access token needs **Intercept** for approvals. Without it you only get the
-status.
+The access token needs **Intercept** for approvals and **Monitor** for the usage.
+Without them you only get the status.
 
 Turn a server off with **Turn off** in its notification, or in the app under
 **Settings → Servers**. The phone then no longer connects to it, and the switcher

@@ -28,7 +28,7 @@ use tracing::{info, warn};
 
 use crate::backend::{target, ServerEntry, ServerKind, ServerStore};
 pub use cards::{ApprovalCard, Message};
-use cards::{Health, ProblemCard, ServerCard, State};
+use cards::{Health, ProblemCard, ServerCard, State, Usage};
 
 const HEALTH_CHANGED: &str = "health-status-changed";
 
@@ -44,6 +44,11 @@ const EVENTS: EventOptions = EventOptions {
     heartbeat_secs: 60,
 };
 
+/// How old the usage may become. It changes with every request, so a server
+/// that said so each time would keep the phone awake.
+const USAGE_AGE: Duration = Duration::from_secs(300);
+/// The same when the user may be looking, as the screen was just turned on.
+const USAGE_AGE_SEEN: Duration = Duration::from_secs(30);
 /// Pause before reconnecting, doubled up to the second value.
 const RETRY: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(120));
 /// What is down for less long is not worth an interruption.
@@ -85,7 +90,8 @@ pub struct Watcher {
     states: Mutex<HashMap<String, ServerCard>>,
     /// The problems shown of each server.
     problems: Mutex<HashMap<String, ProblemCard>>,
-    /// Connections that wait to try again do so now.
+    /// Connections that wait to try again do so now, and the others ask for the
+    /// usage.
     retry: Notify,
     /// All connections start anew.
     anew: Notify,
@@ -196,7 +202,7 @@ impl Watcher {
         self.retry.notify_waiters();
     }
 
-    /// Try again now. `anew`: also where the connection seems fine, as after a
+    /// Try again now, and look at the usage again. `anew`: also where the connection seems fine, as after a
     /// change of the network.
     pub fn retry(&self, anew: bool) {
         if anew {
@@ -279,6 +285,9 @@ impl Watcher {
             }
         });
         let show = async {
+            // Approvals do not wait for it.
+            let mut usage = None;
+            let mut asked = None;
             loop {
                 let expiry = self.next_expiry(&server.entry.id);
                 let settled = state.settles_in(SystemTime::now());
@@ -295,6 +304,23 @@ impl Watcher {
                         self.show_connected(server, state);
                         continue;
                     }
+                    answer = async { usage.as_mut().expect("it is there").await }, if usage.is_some() => {
+                        usage = None;
+                        match answer {
+                            Ok(usage) => state.usage = usage,
+                            // Also when the token does not include it.
+                            Err(e) => info!("No usage from {}: {e}", server.entry.name),
+                        }
+                        self.show_connected(server, state);
+                        continue;
+                    }
+                    () = self.retry.notified(), if *attached => {
+                        if is_older(asked, USAGE_AGE_SEEN) {
+                            asked = Some(SystemTime::now());
+                            usage = Some(Box::pin(load_usage(&client)));
+                        }
+                        continue;
+                    }
                 };
                 let load = !*attached || event.event == RESYNC_EVENT;
                 *attached = true;
@@ -308,6 +334,10 @@ impl Watcher {
                 }
                 // Also with a heartbeat: while the phone sleeps, no timer runs.
                 self.show_connected(server, state);
+                if load || is_older(asked, USAGE_AGE) {
+                    asked = Some(SystemTime::now());
+                    usage = Some(Box::pin(load_usage(&client)));
+                }
             }
         };
         tokio::select! {
@@ -565,6 +595,25 @@ async fn call<T: serde::de::DeserializeOwned>(
         InvokeError::Client(e) => e.to_string(),
     })?;
     serde_json::from_str(&json).map_err(|e| format!("Unexpected answer to {command}: {e}"))
+}
+
+/// Whether `time` is longer ago than `age`, also counting the phone's sleep.
+fn is_older(time: Option<SystemTime>, age: Duration) -> bool {
+    // The clock may have been set back.
+    let passed = time.and_then(|time| time.elapsed().ok());
+    passed.is_none_or(|passed| passed >= age)
+}
+
+async fn load_usage(client: &Client) -> Result<Usage, String> {
+    let (usage, settings) = tokio::join!(
+        call::<Usage>(client, "get_usage_limits", Value::Null),
+        call::<Value>(client, "get_tray_stats_settings", Value::Null),
+    );
+    let shows = settings.map(|settings| settings["config"]["usage_shows"].clone());
+    let shows = shows.map(serde_json::from_value);
+    let mut usage = usage?;
+    usage.shows = shows.ok().and_then(Result::ok).unwrap_or_default();
+    Ok(usage)
 }
 
 /// What a request is about, or `None` if it no longer waits.

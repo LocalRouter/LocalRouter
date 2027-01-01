@@ -178,15 +178,21 @@ pub fn menu_accounts(snapshot: &UsageSnapshot) -> Vec<&UsageAccountView> {
         .collect()
 }
 
+/// What a provider's subscriptions are called for short: `Claude`, `Codex`,
+/// `Copilot`, else the provider's `label`.
+pub fn family_name<'a>(provider: &str, label: &'a str) -> &'a str {
+    match provider {
+        "anthropic" => "Claude",
+        "openai" => "Codex",
+        "github-copilot" => "Copilot",
+        _ => label,
+    }
+}
+
 /// The short name an account goes by in the Usage row (`Claude`, `Codex`,
 /// `Copilot`), with its login when the family has several.
 pub fn short_name(account: &UsageAccountView, accounts: &[&UsageAccountView]) -> String {
-    let base = match account.provider.as_str() {
-        "anthropic" => "Claude".to_string(),
-        "openai" => "Codex".to_string(),
-        "github-copilot" => "Copilot".to_string(),
-        _ => account.provider_label.clone(),
-    };
+    let base = family_name(&account.provider, &account.provider_label);
     let shared = accounts
         .iter()
         .filter(|a| a.provider == account.provider)
@@ -194,7 +200,7 @@ pub fn short_name(account: &UsageAccountView, accounts: &[&UsageAccountView]) ->
         > 1;
     match (&account.login_label, shared) {
         (Some(login), true) => format!("{base} ({login})"),
-        _ => base,
+        _ => base.to_string(),
     }
 }
 
@@ -263,7 +269,7 @@ fn capitalized(phrase: &str) -> String {
 
 /// A day and time for a menu line: `Tue 09:00` within six days (a weekday
 /// alone is unambiguous), else `Mar 8`.
-fn short_date(t: i64, now: i64) -> String {
+pub fn short_date(t: i64, now: i64) -> String {
     match chrono::Local.timestamp_opt(t, 0).single() {
         Some(d) if t - now < 6 * 86_400 => d.format("%a %H:%M").to_string(),
         Some(d) => d.format("%b %-d").to_string(),

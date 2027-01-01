@@ -5,8 +5,10 @@ use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
 
 use chrono::Utc;
+use lr_config::TrayUsageShows;
 use lr_control::ClientError;
 use lr_core::control::approvals::{ApprovalKind, ApprovalRequest};
+use lr_core::control::tray_usage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -56,6 +58,8 @@ pub struct ServerCard {
     pub name: String,
     pub tone: Tone,
     pub text: String,
+    /// Shown instead of `text` until the notification is expanded.
+    pub brief: Option<String>,
     /// Shown when the notification is expanded.
     pub lines: Vec<String>,
     /// Milliseconds since 1970, when the server went down.
@@ -193,6 +197,92 @@ impl Item {
     }
 }
 
+/// Part of `UsageSnapshot`, as servers of other versions send it too.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Usage {
+    enabled: bool,
+    accounts: Vec<Account>,
+    /// As the server's menu bar shows it.
+    #[serde(skip)]
+    pub shows: TrayUsageShows,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct Account {
+    provider: String,
+    provider_label: String,
+    kind: String,
+    login_label: Option<String>,
+    hidden: bool,
+    windows: Vec<Window>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct Window {
+    label: String,
+    used_percent: f64,
+    resets_at: Option<i64>,
+    limit_eta: Option<i64>,
+    stale: bool,
+}
+
+impl Usage {
+    /// Subscriptions with the limits known now, and their names. The same ones
+    /// as in the menu bar (`tray_usage::menu_accounts`).
+    fn subscriptions(&self) -> Vec<(String, Vec<&Window>)> {
+        let shown = |a: &&Account| {
+            self.enabled
+                && a.kind == "subscription"
+                && !a.hidden
+                && a.windows.iter().any(|window| !window.stale)
+        };
+        let accounts: Vec<&Account> = self.accounts.iter().filter(shown).collect();
+        let named = accounts.iter().map(|account| {
+            let name = tray_usage::family_name(&account.provider, &account.provider_label);
+            let same = accounts.iter().filter(|a| a.provider == account.provider);
+            let name = match &account.login_label {
+                Some(login) if same.count() > 1 => format!("{name} ({login})"),
+                _ => name.to_string(),
+            };
+            let windows = account.windows.iter().filter(|window| !window.stale);
+            (name, windows.collect())
+        });
+        named.collect()
+    }
+
+    /// Each subscription at the limit it is closest to: `Claude 45% · Codex 10%`.
+    fn brief(&self) -> Option<String> {
+        let parts = self.subscriptions().into_iter().map(|(name, windows)| {
+            let used = windows.iter().map(|window| window.used_percent);
+            let used = used.fold(0.0, f64::max);
+            format!("{name} {}", tray_usage::share(used, self.shows))
+        });
+        let parts: Vec<String> = parts.collect();
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+
+    /// One for each limit: `Claude Weekly 45% · renews Tue 09:00`.
+    fn lines(&self, now: i64) -> Vec<String> {
+        let line = |name: &str, window: &Window| {
+            let label = window.label.replace(" · ", " ");
+            let share = tray_usage::share(window.used_percent, self.shows);
+            let date = |at| tray_usage::short_date(at, now);
+            let renews = window.resets_at.map(|at| format!("renews {}", date(at)));
+            let ends = window.limit_eta.map(|at| format!("runs out ~{}", date(at)));
+            let parts = [Some(format!("{name} {label} {share}")), renews, ends];
+            parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
+        };
+        let subscriptions = self.subscriptions();
+        let lines = subscriptions
+            .iter()
+            .flat_map(|(name, windows)| windows.iter().map(|window| line(name, window)));
+        limited(lines.collect())
+    }
+}
+
 /// The gateway of the server, among the keys of its problems.
 const GATEWAY: &str = "gateway";
 
@@ -211,6 +301,7 @@ struct Verdict {
 #[derive(Debug, Default)]
 pub struct State {
     health: Option<Health>,
+    pub usage: Usage,
     /// A change counts once it lasted this long: a server that restarts or
     /// connects anew is no news.
     grace: Duration,
@@ -323,6 +414,7 @@ fn card(entry: &ServerEntry, tone: Tone, text: String, lines: Vec<String>) -> Se
         name: name(entry),
         tone,
         text,
+        brief: None,
         lines,
         since: (tone == Tone::Down).then(|| Utc::now().timestamp_millis()),
     }
@@ -450,8 +542,15 @@ pub fn connected(entry: &ServerEntry, state: &State, waiting: usize) -> ServerCa
         Some(approvals) => format!("{approvals} · {text}"),
         None => text,
     };
+    let with_usage = |text: String, problems: Vec<String>| {
+        let lines = [state.usage.lines(Utc::now().timestamp()), problems].concat();
+        ServerCard {
+            brief: state.usage.brief().map(with_approvals),
+            ..card(entry, Tone::Ok, with_approvals(text), lines)
+        }
+    };
     let Some(health) = &state.health else {
-        return card(entry, Tone::Ok, with_approvals("Connected".into()), vec![]);
+        return with_usage("Connected".into(), vec![]);
     };
     if !health.server_running {
         let lines = health.server_error.iter().cloned().collect();
@@ -479,8 +578,7 @@ pub fn connected(entry: &ServerEntry, state: &State, waiting: usize) -> ServerCa
     let mut problems: Vec<Item> = all.filter(Item::is_problem).collect();
     // What is down first: "unhealthy" comes after "degraded".
     problems.sort_by(|a, b| (&b.status, &a.name).cmp(&(&a.status, &b.name)));
-    let lines = limited(problems.iter().map(Item::line).collect());
-    card(entry, Tone::Ok, with_approvals(text), lines)
+    with_usage(text, limited(problems.iter().map(Item::line).collect()))
 }
 
 fn first_line(text: &str) -> &str {

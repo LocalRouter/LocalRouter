@@ -32,7 +32,7 @@ import org.json.JSONObject
 
 /**
  * Shows what `src-tauri/src/watch.rs` says about the servers that are on: a
- * lasting notification with the state of each, and one for each request that
+ * lasting notification with the state and usage of each, and one for each request that
  * waits for an approval. In a process of its own (`:watch`), which stays when
  * the app is closed.
  */
@@ -433,6 +433,7 @@ class WatchService : Service() {
   private fun state(card: JSONObject): Notification {
     val server = card.getString("id")
     val text = card.getString("text")
+    val brief = if (card.isNull("brief")) text else card.getString("brief")
     val lines = card.getJSONArray("lines").strings()
     val since = card.optLong("since")
     val look =
@@ -446,7 +447,7 @@ class WatchService : Service() {
       NotificationCompat.Builder(this, STATUS_CHANNEL)
         .setSmallIcon(look.icon)
         .setContentTitle(card.getString("name"))
-        .setContentText(text)
+        .setContentText(brief)
         .setStyle(NotificationCompat.BigTextStyle().bigText((listOf(text) + lines).joinToString("\n")))
         .setColor(look.color.toInt())
         .setContentIntent(open(server))

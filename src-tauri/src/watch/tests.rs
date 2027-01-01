@@ -8,6 +8,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use lr_config::TrayUsageShows;
 use tokio::sync::broadcast;
 
 use super::cards::{connected, problems, unreachable, State, Tone};
@@ -800,4 +801,147 @@ async fn a_rejected_token_is_said_at_once() {
     let mut phone = Phone::new();
     phone.add("Home", &url);
     assert!(phone.problems().await.down);
+}
+
+fn limits() -> Value {
+    let window = |label: &str, used: f64, more: Value| {
+        let mut window = json!({ "id": label, "label": label, "used_percent": used });
+        window
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        window
+    };
+    json!({
+        "enabled": true,
+        "generated_at": 1,
+        "accounts": [
+            {
+                "provider": "anthropic", "kind": "subscription",
+                "windows": [
+                    window("5-hour", 12.0, json!({ "limit_eta": null })),
+                    window("Weekly · Fable", 45.9, json!({ "stale": false })),
+                    // Of a period that is over.
+                    window("Weekly", 99.0, json!({ "stale": true })),
+                ],
+            },
+            { "provider": "openai", "kind": "subscription", "windows": [window("Weekly", 3.0, json!({}))] },
+            { "provider": "openai", "kind": "api_key", "windows": [window("Monthly", 50.0, json!({}))] },
+            { "provider": "x", "kind": "subscription", "hidden": true, "windows": [window("W", 5.0, json!({}))] },
+            { "provider": "y", "kind": "subscription", "windows": [window("W", 5.0, json!({ "stale": true }))] },
+        ],
+    })
+}
+
+#[test]
+fn a_state_says_how_much_is_used() {
+    let dir = tempfile::tempdir().unwrap();
+    let entry = test_store(dir.path()).builtin();
+    let card = |usage: Value, shows, waiting| {
+        let mut state = State::default();
+        state.update(serde_json::from_value(health(Some("timeout"))).unwrap());
+        state.usage = serde_json::from_value(usage).unwrap();
+        state.usage.shows = shows;
+        connected(&entry, &state, waiting)
+    };
+    let (used, left) = (TrayUsageShows::Used, TrayUsageShows::Remaining);
+
+    let shown = card(limits(), used, 0);
+    assert_eq!(shown.brief.as_deref(), Some("Claude 45% · Codex 3%"));
+    assert_eq!(shown.text, FINE);
+    let lines = [
+        "Claude 5-hour 12%",
+        "Claude Weekly Fable 45%",
+        "Codex Weekly 3%",
+        "GitHub: down – timeout",
+    ];
+    assert_eq!(shown.lines, lines);
+
+    let shown = card(limits(), left, 1);
+    let brief = "1 approval waiting · Claude 55% left · Codex 97% left";
+    assert_eq!(shown.brief.as_deref(), Some(brief));
+    assert_eq!(shown.lines[0], "Claude 5-hour 88% left");
+
+    // When it renews, and when it is used up before that.
+    let mut dated = limits();
+    let at = |hours: i64| chrono::Utc::now().timestamp() + hours * 3600;
+    let clock = |time: i64| {
+        let time = chrono::DateTime::from_timestamp(time, 0).unwrap();
+        time.with_timezone(&chrono::Local).format("%a %H:%M")
+    };
+    let (renews, ends) = (at(30), at(20));
+    dated["accounts"][1]["windows"][0]["resets_at"] = json!(renews);
+    dated["accounts"][1]["windows"][0]["limit_eta"] = json!(ends);
+    let line = format!(
+        "Codex Weekly 3% · renews {} · runs out ~{}",
+        clock(renews),
+        clock(ends)
+    );
+    assert_eq!(card(dated, used, 0).lines[2], line);
+
+    // Two logins are told apart.
+    let mut twins = limits();
+    twins["accounts"][0]["provider"] = json!("openai");
+    twins["accounts"][0]["login_label"] = json!("work");
+    twins["accounts"][1]["login_label"] = json!("home");
+    let brief = card(twins, used, 0).brief;
+    assert_eq!(brief.as_deref(), Some("Codex (work) 45% · Codex (home) 3%"));
+
+    // Nothing is made up where nothing is known.
+    for nothing in [json!({}), json!({ "enabled": true, "accounts": [] })] {
+        assert_eq!(card(nothing, used, 0).brief, None);
+    }
+    let mut off = limits();
+    off["enabled"] = json!(false);
+    assert_eq!(card(off, used, 0).brief, None);
+
+    // A gateway that stopped is what matters.
+    let mut state = State::default();
+    state.update(serde_json::from_value(json!({ "server_running": false })).unwrap());
+    state.usage = serde_json::from_value(limits()).unwrap();
+    let card = connected(&entry, &state, 0);
+    assert_eq!((&*card.text, card.brief), ("Gateway stopped", None));
+}
+
+#[tokio::test]
+async fn the_usage_follows_without_holding_up_the_state() {
+    let (fake, url) = Fake::start().await;
+    fake.set("get_health_cache", Ok(health(None)));
+    fake.set("get_usage_limits", Ok(limits()));
+    let settings = json!({ "config": { "usage_shows": "remaining" } });
+    fake.set("get_tray_stats_settings", Ok(settings));
+    let mut phone = Phone::new();
+    phone.add("Home", &url);
+    assert_eq!(phone.state(FINE).await.brief, None);
+    let card = phone.state(FINE).await;
+    let brief = "Claude 55% left · Codex 97% left";
+    assert_eq!(card.brief.as_deref(), Some(brief));
+
+    // Asked for once, whatever happens and however often the screen is on.
+    for _ in 0..3 {
+        fake.emit(HEARTBEAT_EVENT, Value::Null);
+        phone.watcher.retry(false);
+    }
+    fake.emit(HEALTH_CHANGED, health(Some("timeout")));
+    let card = phone.state(FINE).await;
+    assert_eq!(card.lines.last().unwrap(), "GitHub: down – timeout");
+    assert_eq!(card.brief.as_deref(), Some(brief));
+    assert_eq!(fake.asked("get_usage_limits").len(), 1);
+
+    // A new connection asks again. What it does not get stays as it was.
+    fake.set("get_usage_limits", Err(json!("busy")));
+    fake.emit(RESYNC_EVENT, Value::Null);
+    fake.emit(HEALTH_CHANGED, health(None));
+    assert_eq!(phone.state(FINE).await.brief.as_deref(), Some(brief));
+}
+
+#[test]
+fn the_age_of_the_usage_survives_a_changed_clock() {
+    let ago = |secs| Some(SystemTime::now() - Duration::from_secs(secs));
+    assert!(is_older(None, USAGE_AGE));
+    assert!(is_older(ago(301), USAGE_AGE));
+    assert!(!is_older(ago(200), USAGE_AGE));
+    assert!(is_older(ago(200), USAGE_AGE_SEEN));
+    let ahead = SystemTime::now() + Duration::from_secs(3600);
+    assert!(is_older(Some(ahead), USAGE_AGE));
 }
