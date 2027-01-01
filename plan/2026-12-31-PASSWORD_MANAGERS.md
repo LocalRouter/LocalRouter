@@ -36,11 +36,14 @@ New module `lr-secret-scanner/src/known.rs`, stored in `known-secrets.db`
   from, and the dates it was added and last seen. No value, no preview.
 - Without the key the database says nothing about a password, not even a weak one.
   A plain or only salted hash would not do that: short passwords can be guessed.
-- Searching: one pass over the text with a keyed rolling hash of 8 bytes finds
-  candidates by their tag. Each candidate is checked with the HMAC for the lengths
-  stored under that tag. The cost does not grow with the number of passwords in a
-  noticeable way. Target: under 10 ms per MB with 5,000 entries; a benchmark
-  decides, before anything is built on it.
+- Searching does not hash every part of a text. Every password is found by its first
+  8 characters: one pass over the text keeps a rolling hash of the last 8, which
+  takes one step per character, and looks it up in a bitmap of the tags. Only where
+  that hits is the full HMAC calculated, for the lengths stored under that tag.
+- Measured with a prototype on an M-series Mac, in one thread, while it was also
+  compiling: 16 MB of source text against 5,000 passwords takes 36 ms, with 1,605
+  full hashes instead of hundreds of millions. All 100 planted passwords were found
+  and nothing else.
 - A match gives the value from the text itself, so it goes through the existing
   `Vault` and gets an ordinary reference.
 - It is one more finder in `SecretScanEngine`, next to the rules. The gateway,
@@ -68,25 +71,32 @@ New module `lr-secret-scanner/src/known.rs`, stored in `known-secrets.db`
 - `/mcp` requests get the client's `SecretContext`, as LLM requests have now.
   References in the arguments of any tool are restored before the tool runs, and
   results are redacted again.
-- **For other MCP servers** there is a switch "Returns passwords": fields such as
-  `password`, `totp`, `privateKey` and `notes` in its results are treated the same.
-  This protects a Bitwarden MCP server that is already set up, before phase 3.
+- **MCP servers that are not built in** answer LocalRouter with the plain password.
+  With the switch "Contains passwords" on such a server, fields such as `password`,
+  `totp`, `privateKey` and `notes` in its results are treated the same before they go
+  on to the client. This protects a Bitwarden MCP server that is already set up,
+  before phase 3.
 
-### 3. Where a password may go
+### 3. Where a password is revealed
 
-A reference is only worth something if it can be used, and then a manipulated model
-could ask to send it elsewhere. Passwords from a password manager therefore have a
-rule of their own when they are restored:
+    password manager → LocalRouter → client → LocalRouter → model
+                       (redacts)     has the reference      sees the reference
 
-| Use | Default |
-| --- | --- |
-| Reference in an argument of an MCP tool | Ask: "Use the password of *GitHub* in *tool* of *server*?" Once, this session, or always for this item and tool |
-| Reference in a tool call the client runs itself (shell, file) | Ask once per item and client |
-| Reference in plain response text | Not restored |
+    model: write_file("….env", "TOKEN=<reference>") → LocalRouter → client writes the file
+                                                      (restores)
 
-It uses the existing approval dialog with a new type, which then also works on the
-phone. URLs in the arguments are shown next to the item's own web address, with a
-warning if they do not match.
+The MCP server always answers with the reference. The original is put back only when
+the model's own answer uses that reference, such as in a file to write, a command, or
+the arguments of another MCP tool. This is what the existing redaction does for
+detected secrets, and it stays the same.
+
+- A client that uses LocalRouter for its model and for MCP needs nothing else.
+- For a client that uses LocalRouter only for MCP, LocalRouter does not see the
+  model's answer. References then work in the arguments of MCP tools, not in files or
+  commands. Setup says so.
+- Option "Ask before a password is used", off by default: an approval for each item
+  and tool, once, for the session or always. It is for models that read untrusted
+  content, which could tell them to send a reference to someone else.
 
 ### 4. The MCP servers
 
@@ -132,8 +142,14 @@ The first version only reads. See phase 6 for writing.
   another account.
 - Master passwords are typed into LocalRouter's window or the manager's own prompt,
   handed to the program through its environment or standard input, and never saved.
-- Sessions are only in memory. Lock after a time, when the screen locks, when the
-  computer sleeps, after each use, or never. Default: 15 minutes, screen lock, sleep.
+- When it locks is set for each connection, with Bitwarden's choices: immediately,
+  after 1, 5, 15 or 30 minutes, 1 or 4 hours or a time of your own, when the computer is
+  idle, when it sleeps, when the screen locks, **when LocalRouter restarts**, or
+  **never**. Default: 15 minutes, screen lock, sleep.
+- Until it locks, the session is only in memory, so a restart always locks it. Only
+  "never" keeps the session key in the OS credential store to survive a restart.
+- Managers whose own app decides, as 1Password's does, may ask again sooner. The page
+  says so there.
 - A tool call on a locked manager brings up the unlock prompt. With a remote server
   it appears in the connected UI; fingerprints only work on the server's machine.
 - On phones the page is left out: they cannot start other programs.
@@ -165,8 +181,8 @@ Each one can be released by itself.
    under Secret Scanning: number of entries by origin, remove one, remove all.
    "Always redact this secret" uses it too, which fixes that it misses values the
    rules do not find. Existing entries stay valid as they are.
-2. **MCP boundary.** `SecretContext` for `/mcp`, restoring and redacting, "Returns
-   passwords" for other servers, the new approval.
+2. **MCP boundary.** `SecretContext` for `/mcp`, restoring and redacting, "Contains
+   passwords" for other servers, the option to ask.
 3. **Bitwarden**, with the crate, the gateway changes, the page, setup, locking.
 4. **1Password and KeePass.**
 5. **Proton Pass, Dashlane, NordPass, LastPass, Keeper**, one at a time. One that
@@ -188,9 +204,9 @@ control API.
   streams, short and common values, a lost key, 5,000 entries on 16 MB.
 - The same password is redacted in a later conversation, by another client, after a
   restart, and with scanning off.
-- Restoring: denied, allowed once, another web address, a reference of another
-  client.
-- Locking: time, screen lock, sleep, two clients at once, the program crashes, the
+- Restoring: in files, commands and MCP arguments, a reference of another client, and
+  with asking on: denied, allowed once.
+- Locking: time, screen lock, sleep, restart, never, two clients at once, the program crashes, the
   account was changed elsewhere.
 - By hand with a real account for each manager before it is called supported.
 
@@ -208,14 +224,15 @@ control API.
 
 ## Decisions
 
-Recommended answers are what the plan above assumes.
+What is not marked as decided is a recommendation, and what the plan assumes.
 
-1. Ask before a password is used, the first time for each item and place.
-   Alternative: restore without asking, as detected secrets are today.
+1. Decided: a reference is restored when the model's answer uses it, without asking.
+   Asking is an option.
 2. The index covers every client, also those with secret scanning off.
 3. Only fetched passwords are added. An option "Protect the whole vault" adds all
    of them right after unlocking; off by default.
 4. Read only first, writing in phase 6.
+5. Decided: locking as in Bitwarden, with "when LocalRouter restarts" and "never".
 
 ## Steps for the work itself
 
