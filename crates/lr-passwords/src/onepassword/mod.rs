@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 use crate::program::{Input, Output, Program};
 use crate::{
     Account, Draft, Error, Field, Form, FormValues, Item, ItemKind, ItemSummary, Kind,
-    PasswordManager, Result, SignInStep, Unlock, VaultSecret, Writes,
+    PasswordManager, Result, SignInStep, Unlock, Writes,
 };
 
 mod items;
@@ -26,8 +26,6 @@ const TOKEN_LOGIN: &str = "service_account";
 const TOKEN: &str = "OP_SERVICE_ACCOUNT_TOKEN";
 /// The app may ask the user during any call.
 const LIMIT: Duration = Duration::from_secs(120);
-/// Reading every item, each of which is a request.
-const ALL_LIMIT: Duration = Duration::from_secs(15 * 60);
 /// What [`PasswordManager::session`] has if the app decides.
 const APP_SESSION: &str = "app";
 
@@ -431,36 +429,6 @@ impl PasswordManager for OnePassword {
         let args = ["item", "delete", item, &format!("--vault={vault}")];
         self.ask(&args, None).await?;
         Ok(())
-    }
-
-    async fn secrets(&self) -> Result<Vec<VaultSecret>> {
-        let token = self.token.lock().clone();
-        let all = self.read(&["item", "list"]).await?;
-        if all.as_array().is_none_or(Vec::is_empty) {
-            return Ok(Vec::new());
-        }
-        let args = ["item", "get", "-", "--reveal"];
-        let output = self
-            .run(&args, token, Some(&all.to_string()), ALL_LIMIT)
-            .await?;
-        // One document after the other, or one list of them.
-        let mut secrets = Vec::new();
-        for document in serde_json::Deserializer::from_str(&output.stdout).into_iter::<Value>() {
-            let document = document
-                .map_err(|_| Error::Failed("\"op\" gave an answer of another form".into()))?;
-            let items = match document {
-                Value::Array(items) => items,
-                item => vec![item],
-            };
-            for item in items.iter().map(items::item) {
-                let id = &item.summary.id;
-                let of = |(name, secret): (&str, &crate::SecretField)| {
-                    (id.clone(), name.to_string(), secret.clone())
-                };
-                secrets.extend(item.secrets().map(of));
-            }
-        }
-        Ok(secrets)
     }
 
     fn is_unlocked(&self) -> bool {

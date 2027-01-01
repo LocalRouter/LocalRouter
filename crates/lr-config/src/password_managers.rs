@@ -23,12 +23,6 @@ pub struct PasswordManagerConfig {
     pub options: BTreeMap<String, String>,
     #[serde(default)]
     pub lock: PasswordLockConfig,
-    /// Always redact every password of the vault, not only fetched ones.
-    #[serde(default)]
-    pub protect_all: bool,
-    /// Ask each time a password of this vault is put in for its reference.
-    #[serde(default)]
-    pub ask_before_use: bool,
 }
 
 /// When an unlocked vault locks again. The choices are those of Bitwarden's
@@ -114,8 +108,6 @@ mod tests {
             kind: "bitwarden".into(),
             options: BTreeMap::new(),
             lock: PasswordLockConfig::default(),
-            protect_all: false,
-            ask_before_use: false,
         }
     }
 
@@ -124,6 +116,10 @@ mod tests {
         let read: PasswordManagerConfig =
             serde_yaml::from_str("{id: a, name: Work, type: bitwarden}").unwrap();
         assert_eq!(read, manager("a", "Work"));
+        // Settings there are no more do not get in the way.
+        let old = "{id: a, name: Work, type: bitwarden, protect_all: true, ask_before_use: true}";
+        let old: PasswordManagerConfig = serde_yaml::from_str(old).unwrap();
+        assert_eq!(old, read);
         assert_eq!(read.lock.after, PasswordLockAfter::Minutes(15));
         assert!(read.lock.on_sleep && read.lock.on_screen_lock && !read.lock.on_idle);
 

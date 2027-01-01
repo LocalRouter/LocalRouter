@@ -1,8 +1,8 @@
 /** What an approval is about and what it shows, without a UI. */
 
-import type { McpItem, PasswordUnlockDetails, PasswordUseDetails, PasswordWriteDetails } from "@/types/tauri-commands"
+import type { McpItem, PasswordUnlockDetails, PasswordWriteDetails } from "@/types/tauri-commands"
 
-export type RequestType = "marketplace" | "skill" | "model" | "tool" | McpItem["kind"] | "guardrail" | "free_tier_fallback" | "auto_router" | "secret_scan" | "push_event" | "password_unlock" | "password_use" | "password_write"
+export type RequestType = "marketplace" | "skill" | "model" | "tool" | McpItem["kind"] | "guardrail" | "free_tier_fallback" | "auto_router" | "secret_scan" | "push_event" | "password_unlock" | "password_write"
 
 /** `server_name` of a tool that LocalRouter offers itself. That of an MCP
  *  server is its id, which it cannot choose, unlike the names of its tools.
@@ -22,11 +22,9 @@ export function getRequestType(details: {
   is_push_event_request?: boolean
   mcp_item?: McpItem | null
   password_unlock?: PasswordUnlockDetails | null
-  password_use?: PasswordUseDetails | null
   password_write?: PasswordWriteDetails | null
 }): RequestType {
   if (details.password_unlock) return "password_unlock"
-  if (details.password_use) return "password_use"
   if (details.password_write) return "password_write"
   if (details.is_push_event_request) return "push_event"
   if (details.is_secret_scan_request) return "secret_scan"

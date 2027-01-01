@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 use crate::program::{create_private, Input, Output, Program};
 use crate::{
     Account, Draft, Error, Field, FormValues, Item, ItemKind, ItemSummary, Kind, PasswordManager,
-    Result, SignInStep, Unlock, VaultSecret, Writes,
+    Result, SignInStep, Unlock, Writes,
 };
 
 const LABEL: &str = "The Bitwarden program \"bw\"";
@@ -369,13 +369,6 @@ impl PasswordManager for Bitwarden {
         // Without `--permanent`, it goes to the trash.
         self.bw(&["delete", "item", id]).await?;
         Ok(())
-    }
-
-    async fn secrets(&self) -> Result<Vec<VaultSecret>> {
-        let none = BTreeMap::new();
-        let items = self.all_items().await?;
-        let items = items.iter().map(|item| items::item(item, &none));
-        Ok(crate::model::all_secrets(items))
     }
 
     fn is_unlocked(&self) -> bool {

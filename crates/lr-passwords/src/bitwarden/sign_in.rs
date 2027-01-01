@@ -11,7 +11,7 @@ use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
 use super::{answer, Bitwarden, LIMIT};
-use crate::program::{take, Input, Output};
+use crate::program::{take, without_escapes, Input, Output};
 use crate::{Error, Field, Form, FormValues, PasswordManager, Result, SignInStep, Unlock};
 
 const PASSWORD_FORM: &str = "password";
@@ -139,20 +139,6 @@ fn methods(shown: &str) -> Vec<String> {
         }
     }
     Vec::new()
-}
-
-/// Terminal control sequences, such as `ESC [ 2 K`.
-fn without_escapes(text: &str) -> String {
-    let mut plain = String::new();
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c != '\u{1b}' {
-            plain.push(c);
-        } else if chars.next() == Some('[') {
-            chars.by_ref().find(|c| ('@'..='~').contains(c));
-        }
-    }
-    plain
 }
 
 impl Running {

@@ -123,7 +123,11 @@ async fn an_account_from_signing_in_to_signing_out() {
     assert_eq!(mail.urls, ["https://mail.example.com"]);
     let mail = bw.item(&mail.id).await.unwrap();
     assert!(mail.totp.is_some());
-    let secrets = bw.secrets().await.unwrap();
+    let mut secrets = Vec::new();
+    for item in &items {
+        let item = bw.item(&item.id).await.unwrap();
+        secrets.extend(item.secrets().map(|(_, secret)| secret.clone()));
+    }
     for secret in [
         "Tr0ub4dor&3-made-up",
         "JBSWY3DPEHPK3PXP",
@@ -134,12 +138,12 @@ async fn an_account_from_signing_in_to_signing_out() {
         "4111111111111111",
         "123",
     ] {
-        let found = |(_, _, value): &lr_passwords::VaultSecret| value.expose_to_redact() == secret;
+        let found = |value: &lr_passwords::SecretField| value.expose_to_redact() == secret;
         assert!(secrets.iter().any(found), "{secret}");
     }
     assert!(secrets
         .iter()
-        .any(|(_, _, value)| value.expose_to_redact().contains("OPENSSH PRIVATE KEY")));
+        .any(|value| value.expose_to_redact().contains("OPENSSH PRIVATE KEY")));
 
     // Another program can go on with the session, and locking ends it.
     let session = bw.session().unwrap();

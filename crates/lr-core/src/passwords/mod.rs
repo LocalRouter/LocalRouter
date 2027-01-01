@@ -4,8 +4,8 @@
 //! configuration and offers it to clients as a virtual MCP server.
 
 mod answer;
-mod guard;
 mod server;
+mod sharing;
 mod write;
 
 use std::collections::{BTreeMap, HashSet};
@@ -72,9 +72,10 @@ pub(crate) fn start(app: &AppHandle, state: &Arc<AppState>, config: ConfigManage
         lr_api_keys::keychain_trait::lazy_credential_storage(),
     );
     app.manage(managers.clone());
-    let _ = state
-        .password_use
-        .set(Arc::new(guard::Guard::new(&managers, state)));
+    let _ = state.password_sharing.set(Arc::new(sharing::ByPermission {
+        config: managers.config.clone(),
+        known: state.known_secrets.clone(),
+    }));
     managers.run();
 }
 
@@ -186,8 +187,6 @@ impl PasswordManagers {
                     connection.set_config(config.clone());
                     if before.enabled && !config.enabled {
                         ended.push((connection.clone(), false));
-                    } else if config.protect_all && !before.protect_all {
-                        self.protect_all(connection.clone());
                     }
                     self.offer(connection.clone());
                     continue;
@@ -302,35 +301,6 @@ impl PasswordManagers {
             tracing::error!("Failed to announce a change of a password manager: {error}");
         }
     }
-
-    /// Add every secret of an unlocked vault to those that are always
-    /// redacted.
-    fn protect_all(&self, connection: Arc<Connection>) {
-        let Some(state) = self.state.upgrade() else {
-            return;
-        };
-        let known = state.known_secrets.clone();
-        self.app.runtime().spawn(async move {
-            let config = connection.config();
-            let result = match connection.secrets().await {
-                Ok(secrets) => tokio::task::spawn_blocking(move || {
-                    let secrets = secrets.iter();
-                    let secrets = secrets.map(|(item, field, secret)| (item, field, secret));
-                    answer::remember_all(&known, &config.id, secrets)
-                })
-                .await
-                .unwrap_or_else(|e| Err(e.to_string())),
-                Err(error) => Err(error.to_string()),
-            };
-            let name = connection.config().name;
-            match result {
-                Ok(count) => tracing::info!("{count} secrets of {name} are always redacted"),
-                Err(error) => {
-                    tracing::warn!("Not every secret of {name} is known for redaction: {error}")
-                }
-            }
-        });
-    }
 }
 
 struct CoreHost {
@@ -396,15 +366,9 @@ impl Host for CoreHost {
         .map_err(|e| e.to_string())
     }
 
-    fn changed(&self, id: &str) {
-        let Some(managers) = self.managers.upgrade() else {
-            return;
-        };
-        managers.announce();
-        if let Ok(connection) = managers.get(id) {
-            if connection.config().protect_all && connection.is_unlocked() {
-                managers.protect_all(connection);
-            }
+    fn changed(&self, _id: &str) {
+        if let Some(managers) = self.managers.upgrade() {
+            managers.announce();
         }
     }
 }

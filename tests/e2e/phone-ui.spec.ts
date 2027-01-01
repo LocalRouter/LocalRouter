@@ -270,8 +270,8 @@ test('approvals are answered on the page, one after the other', async ({ page },
 })
 
 /** What the page answers with, in the place of the demo. */
-async function recordAnswers(page: Page, commands: string[], fail?: string) {
-  await page.evaluate(([commands, fail]) => {
+async function recordAnswers(page: Page, commands: string[], fail?: string, steps: Record<string, unknown[]> = {}) {
+  await page.evaluate(([commands, fail, steps]) => {
     const w = window as unknown as { __TAURI_IPC_HANDLER__: (cmd: string, args: unknown) => unknown; answers: unknown[] }
     const handler = w.__TAURI_IPC_HANDLER__
     w.answers = []
@@ -280,10 +280,10 @@ async function recordAnswers(page: Page, commands: string[], fail?: string) {
         if (!commands.includes(cmd)) return handler(cmd, args)
         w.answers.push([cmd, args])
         if (fail && args.password === fail) throw 'Wrong password'
-        return null
+        return steps[cmd]?.shift() ?? null
       },
     })
-  }, [commands, fail] as const)
+  }, [commands, fail, steps] as const)
   return () => page.evaluate(() => (window as unknown as { answers: unknown[] }).answers)
 }
 
@@ -316,25 +316,41 @@ test('a locked vault is unlocked where a client waits for it', async ({ page }, 
   expect(await answers()).toEqual(['wrong', 'right'].map((password) => ['unlock_password_manager', { id: 'vault', password }]))
 })
 
-test('a password is used after the user agrees', async ({ page }, testInfo) => {
+test('a locked vault that wants a code is unlocked too', async ({ page }, testInfo) => {
   await asPhoneApp(page, {
     list_pending_approvals: [{ kind: 'firewall', request_id: 'one', notify_only: false }],
     get_firewall_approval_details: {
-      ...approval('one'), server_name: '_password_use', arguments_preview: '{"text":"login <localrouter-redacted id=\'1\'/>"}',
-      password_use: { id: 'vault', name: 'Bitwarden', kind: 'bitwarden', item: 'Mail', field: 'password' },
+      ...approval('one'), tool_name: '', arguments_preview: '', server_name: '_password_unlock',
+      password_unlock: {
+        id: 'vault', name: 'Keeper', kind: 'keeper', account: 'me@example.com', server: null,
+        app: null, password: 'Master password', note: null,
+      },
     },
   })
   await page.goto('/demo')
   const card = page.getByRole('alertdialog', { name: 'Approval required' })
-  await expect(card).toContainText('Mail · password')
-  await expect(card).toContainText('send_mail')
-  await expect(card).toContainText('localrouter-redacted')
-  await page.screenshot({ path: testInfo.outputPath('use.png') })
-  const answers = await recordAnswers(page, ['submit_firewall_approval'])
-  await card.getByRole('button', { name: 'More allow options' }).click()
-  await page.getByRole('menuitem', { name: 'Allow this item for 1 hour' }).click()
+  await expect(card).toContainText('me@example.com')
+  const code = {
+    step: 'form', id: 'code', title: 'Two-step login', description: 'Enter the code of your two-step login.', url: null,
+    fields: [{ key: 'code', label: 'Code', secret: false, optional: false, placeholder: '', help: '', choices: [] }],
+  }
+  const commands = ['unlock_password_manager', 'continue_password_manager_unlock', 'password_manager_cancel_sign_in']
+  const answers = await recordAnswers(page, commands, undefined, {
+    unlock_password_manager: [code],
+    continue_password_manager_unlock: [{ ...code, description: 'The code is not correct.' }, { step: 'done' }],
+  })
+  await card.getByLabel('Master password').fill('right')
+  await card.getByRole('button', { name: 'Unlock', exact: true }).click()
+  await card.getByLabel('Code').fill('111111')
+  await page.screenshot({ path: testInfo.outputPath('code.png') })
+  await card.getByRole('button', { name: 'Continue' }).click()
+  await expect(card).toContainText('The code is not correct.')
+  await expect(card.getByLabel('Code')).toHaveValue('')
+  await card.getByLabel('Code').fill('424242')
+  await card.getByRole('button', { name: 'Continue' }).click()
   await expect(card).toBeHidden()
-  expect(await answers()).toEqual([['submit_firewall_approval', expect.objectContaining({ requestId: 'one', action: 'allow_1_hour' })]])
+  const next = (code: string) => ['continue_password_manager_unlock', { id: 'vault', form: 'code', values: { code } }]
+  expect(await answers()).toEqual([['unlock_password_manager', { id: 'vault', password: 'right' }], next('111111'), next('424242')])
 })
 
 test('an item is written after the user agrees', async ({ page }, testInfo) => {

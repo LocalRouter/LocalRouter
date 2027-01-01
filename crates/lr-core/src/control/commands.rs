@@ -3172,7 +3172,6 @@ pub async fn debug_trigger_firewall_popup(
             request_preview: None,
             mcp_item: None,
             password_unlock: None,
-            password_use: None,
             password_write: None,
         };
 

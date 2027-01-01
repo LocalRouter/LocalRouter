@@ -19,19 +19,15 @@ import { FormFields } from "./FormFields"
 interface SettingProps {
   id: string
   label: string
-  help?: string
   checked: boolean
   disabled?: boolean
   onChange: (checked: boolean) => void
 }
 
-function Setting({ id, label, help, checked, disabled, onChange }: SettingProps) {
+function Setting({ id, label, checked, disabled, onChange }: SettingProps) {
   return (
     <div className="flex items-start justify-between gap-4">
-      <div className="space-y-0.5">
-        <Label htmlFor={id}>{label}</Label>
-        {help && <p className="text-xs text-muted-foreground">{help}</p>}
-      </div>
+      <Label htmlFor={id}>{label}</Label>
       <Switch id={id} checked={checked} disabled={disabled} onCheckedChange={onChange} />
     </div>
   )
@@ -151,27 +147,11 @@ export function ManagerDetails({ manager, kind, onChanged, onRemoved, onOpenKnow
 
       <Card>
         <CardHeader><CardTitle className="text-sm">Protection</CardTitle></CardHeader>
-        <CardContent className="space-y-4">
+        <CardContent>
           <p className="text-sm text-muted-foreground">
             Clients and models only ever get a reference in place of a password. LocalRouter puts the password in when the model uses the reference, such as in a file it writes, a command, or a tool of another MCP server. Every password that was read once stays redacted for good.{" "}
             <button type="button" className="underline hover:text-foreground" onClick={onOpenKnownSecrets}>See what is always redacted</button>
           </p>
-          <Setting
-            id="protect-all"
-            label="Redact every password of this vault"
-            help="Also those that no client has read, for example when one is in a file the model sees. They are added the next time the vault is unlocked. LocalRouter keeps a keyed fingerprint of each, not the password."
-            checked={draft.protect_all}
-            disabled={saving}
-            onChange={(protect_all) => void save({ ...draft, protect_all })}
-          />
-          <Setting
-            id="ask-before-use"
-            label="Ask before a password is used"
-            help="You are asked each time before the password replaces its reference. Useful for models that read content of others, which could tell them to send a reference somewhere."
-            checked={draft.ask_before_use}
-            disabled={saving}
-            onChange={(ask_before_use) => void save({ ...draft, ask_before_use })}
-          />
         </CardContent>
       </Card>
 

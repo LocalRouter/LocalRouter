@@ -134,10 +134,6 @@ async fn with_a_token() {
     fake.set("expired", "");
     assert_eq!(proton.items().await.unwrap().len(), 4);
     assert_eq!(proton.session().unwrap().as_str(), "pst_right::key");
-
-    let all = proton.secrets().await.unwrap().len();
-    fake.set("agent", "");
-    assert_eq!(proton.secrets().await.unwrap().len(), all);
     proton.lock().await.unwrap();
     assert!(!proton.is_unlocked() && proton.session().is_none());
     assert!(!fake.read("calls").contains("pst_right"));
@@ -225,7 +221,6 @@ async fn items_and_their_secrets() {
         assert!(matches!(error, Error::NotFound(_)), "{id}: {error}");
     }
     assert!(!fake.read("calls").contains("--help"));
-    assert_eq!(proton.secrets().await.unwrap().len(), 11);
 }
 
 #[tokio::test]

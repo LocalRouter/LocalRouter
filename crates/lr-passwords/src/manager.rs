@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use serde::Serialize;
 use zeroize::Zeroizing;
 
-use crate::{Draft, Form, Item, ItemKind, ItemSummary, SecretField};
+use crate::{Draft, Form, Item, ItemKind, ItemSummary};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
@@ -55,9 +55,6 @@ pub enum SignInStep {
     Form(Form),
 }
 
-/// A secret in the whole vault: item, field, value.
-pub type VaultSecret = (String, String, SecretField);
-
 /// One account of a password manager. It does not decide when it locks.
 #[async_trait]
 pub trait PasswordManager: Send + Sync {
@@ -74,6 +71,11 @@ pub trait PasswordManager: Send + Sync {
         Some("Password of the vault")
     }
     async fn unlock(&self, how: Unlock) -> Result<()>;
+    /// Unlock it for a user who can answer more than that, such as with a
+    /// code. The answers go to [`sign_in`](Self::sign_in).
+    async fn start_unlock(&self, how: Unlock) -> Result<SignInStep> {
+        self.unlock(how).await.map(|()| SignInStep::Done)
+    }
     /// Forget everything that was needed to read the vault.
     async fn lock(&self) -> Result<()>;
 
@@ -112,9 +114,6 @@ pub trait PasswordManager: Send + Sync {
     async fn delete(&self, _id: &str) -> Result<()> {
         Err(Error::Failed("Items cannot be deleted here".into()))
     }
-
-    /// Every secret there is, for the option to redact all of them.
-    async fn secrets(&self) -> Result<Vec<VaultSecret>>;
 
     /// Whether the vault is open. Only it knows if another program ended the
     /// session, so this is what was last seen.

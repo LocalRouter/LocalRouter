@@ -13,7 +13,8 @@ import {
   type ApprovalAction,
   type MarketplaceListingInfo,
 } from "@/components/shared/FirewallApprovalCard"
-import { PasswordUnlockCard, PasswordUseCard, PasswordWriteCard } from "@/components/shared/PasswordApprovalCards"
+import { PasswordUnlockCard, PasswordWriteCard } from "@/components/shared/PasswordApprovalCards"
+import { NextStep } from "@/views/password-managers/NextStep"
 import {
   CODING_AGENTS_SERVER,
   MARKETPLACE_SERVER,
@@ -33,7 +34,7 @@ import {
   type ArgumentField,
   type MessageField,
 } from "@/utils/firewall-edit"
-import type { HealthCacheState, DecodedSecretJwt, DecodeSecretScanJwtParams, ModelInfo, ClientInfo, ModelPermissions, SafetyVerdict, CategoryActionRequired, McpServerListing, SkillListing, SecretFindingSummary, RedactSecretPermanentlyParams, PushEventApprovalDetails, RequestPreview, PendingPushApproval, ListPendingPushApprovalsParams, SubmitPushApprovalParams, McpItem, PasswordUnlockDetails, PasswordUseDetails, PasswordWriteDetails, UnlockPasswordManagerParams } from "@/types/tauri-commands"
+import type { HealthCacheState, DecodedSecretJwt, DecodeSecretScanJwtParams, ModelInfo, ClientInfo, ModelPermissions, SafetyVerdict, CategoryActionRequired, McpServerListing, SkillListing, SecretFindingSummary, RedactSecretPermanentlyParams, PushEventApprovalDetails, RequestPreview, PendingPushApproval, ListPendingPushApprovalsParams, SubmitPushApprovalParams, McpItem, PasswordUnlockDetails, PasswordWriteDetails, UnlockPasswordManagerParams, ContinuePasswordManagerUnlockParams, PasswordManagerForm, PasswordManagerSignInStep } from "@/types/tauri-commands"
 
 interface ApprovalDetails {
   request_id: string
@@ -73,7 +74,6 @@ interface ApprovalDetails {
   request_preview?: RequestPreview | null
   mcp_item?: McpItem | null
   password_unlock?: PasswordUnlockDetails | null
-  password_use?: PasswordUseDetails | null
   password_write?: PasswordWriteDetails | null
 }
 
@@ -104,7 +104,6 @@ function popupSize(details: ApprovalDetails): LogicalSize | null {
     const { app, password, note, server } = details.password_unlock
     return new LogicalSize(420, 220 + (note ? 56 : 0) + (password ? 48 : 0) + (app ? 48 : 0) + (server ? 20 : 0))
   }
-  if (type === "password_use") return new LogicalSize(440, 360)
   if (type === "password_write") return new LogicalSize(440, 340)
   if (type === "marketplace") return new LogicalSize(440, 380)
   if (type === "free_tier_fallback") return new LogicalSize(400, 280)
@@ -161,6 +160,8 @@ export function FirewallApproval() {
   const [submitting, setSubmitting] = useState(false)
   const submittingRef = useRef(false)
   const [inactive, setInactive] = useState(false)
+  /** What unlocking asks for after the password, such as a code. */
+  const [unlockStep, setUnlockStep] = useState<PasswordManagerForm | null>(null)
   const [decisionAccepted, setDecisionAccepted] = useState(false)
   const inactiveRef = useRef(false)
   const [error, setError] = useState<string | null>(null)
@@ -634,13 +635,25 @@ export function FirewallApproval() {
     setSubmitting(true)
     setError(null)
     try {
-      await invoke<void>("unlock_password_manager", { id: vault.id, password } satisfies UnlockPasswordManagerParams)
+      const next = await invoke<PasswordManagerSignInStep | null>("unlock_password_manager", { id: vault.id, password } satisfies UnlockPasswordManagerParams)
+      // Older servers answer nothing.
+      if (next?.step === "form") {
+        setUnlockStep(next)
+        submittingRef.current = false
+        setSubmitting(false)
+        approvalWindow.setSize(new LogicalSize(440, 400)).catch(() => {})
+        return
+      }
     } catch (err) {
       setError(typeof err === "string" ? err : "It could not be unlocked")
       submittingRef.current = false
       setSubmitting(false)
       return
     }
+    await closeUnlocked()
+  }
+
+  const closeUnlocked = async () => {
     setDecisionAccepted(true)
     try {
       await approvalWindow.close()
@@ -996,7 +1009,7 @@ export function FirewallApproval() {
     : details.server_name === CODING_AGENTS_SERVER ? "Coding Agents"
     : details.server_label ?? mcpServerName
 
-  if (details.password_unlock || details.password_use || details.password_write) {
+  if (details.password_unlock || details.password_write) {
     const common = {
       className: "flex flex-col flex-1 p-4 overflow-hidden",
       clientName: details.client_name,
@@ -1007,20 +1020,24 @@ export function FirewallApproval() {
     return (
       <div className="flex flex-col h-full bg-background overflow-hidden">
         {submissionError}
-        {details.password_unlock ? (
+        {details.password_unlock && unlockStep ? (
+          <div className="flex-1 overflow-auto p-4">
+            <p className="mb-3 text-xs text-muted-foreground">Unlock {details.password_unlock.name}</p>
+            <NextStep
+              id={details.password_unlock.id}
+              form={unlockStep}
+              label={`Unlock ${details.password_unlock.name}`}
+              send={(form, values) => invoke<PasswordManagerSignInStep>("continue_password_manager_unlock", { id: details.password_unlock!.id, form, values } satisfies ContinuePasswordManagerUnlockParams)}
+              onDone={() => void closeUnlocked()}
+              onEnded={(error) => { setUnlockStep(null); setError(error) }}
+            />
+          </div>
+        ) : details.password_unlock ? (
           <PasswordUnlockCard
             {...common}
             details={details.password_unlock}
             onUnlock={buttonsReady ? handleUnlock : undefined}
             onDeny={buttonsReady ? () => handleAction("deny") : undefined}
-          />
-        ) : details.password_use ? (
-          <PasswordUseCard
-            {...common}
-            details={details.password_use}
-            toolName={details.tool_name}
-            context={details.arguments_preview}
-            onAction={buttonsReady ? handleAction : undefined}
           />
         ) : details.password_write ? (
           <PasswordWriteCard

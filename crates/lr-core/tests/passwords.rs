@@ -718,81 +718,9 @@ fn passwords_reach_only_who_they_are_for() {
         assert!(waiting.join().unwrap().contains(&reference));
     });
 
-    // Asked before it is used: by a tool, and by what the model writes.
-    let asks = |ask: bool| {
-        let mut changes = call(&core, "list_password_managers", json!({}))[0].clone();
-        changes["ask_before_use"] = json!(ask);
-        let args = json!({ "id": world.id, "changes": changes });
-        call(&core, "update_password_manager", args);
-    };
-    let answer_prompt = |action: &str| {
-        let prompt = world.prompt();
-        let args = json!({
-            "requestId": prompt["request_id"], "action": action, "editedArguments": null,
-        });
-        call(&core, "submit_firewall_approval", args);
-        prompt
-    };
-    // Also for what the user does not want to be redacted any more.
-    let third = world.client("Third");
-    world.allow(&third, "allow");
-    let read = world.tool(&third, "bitwarden__get_item", item.clone());
-    let read: Value = serde_json::from_str(&read).unwrap();
-    let all = json!({ "id": null, "source": null });
-    assert_ne!(call(&core, "remove_known_secrets", all), 0);
-    asks(true);
-    std::thread::scope(|scope| {
-        let used = json!({ "text": read["fields"]["password"] });
-        let waiting = scope.spawn(|| world.tool(&third, "echo", used));
-        answer_prompt("deny");
-        waiting.join().unwrap();
-    });
-    let text = echo.0.lock().unwrap().pop().unwrap()["text"].clone();
-    assert_eq!(text, read["fields"]["password"]);
-    world.tool(&third, "bitwarden__get_item", item.clone());
-    let used = json!({ "text": reference });
-    std::thread::scope(|scope| {
-        let waiting = scope.spawn(|| world.tool(&client, "echo", used.clone()));
-        let prompt = answer_prompt("allow_once");
-        let details = &prompt["password_use"];
-        assert_eq!(details["item"], "First (me)");
-        assert_eq!(details["field"], "password");
-        assert_eq!(prompt["tool_name"], "echo");
-        let context = prompt["arguments_preview"].as_str().unwrap();
-        assert!(context.contains("localrouter-redacted") && !context.contains(PASSWORD));
-        waiting.join().unwrap();
-    });
-    assert_eq!(echo.0.lock().unwrap().pop().unwrap()["text"], PASSWORD);
-    std::thread::scope(|scope| {
-        let waiting = scope.spawn(|| world.chat(&client, &format!("X={reference}")));
-        let prompt = answer_prompt("deny");
-        assert_eq!(prompt["tool_name"], "");
-        assert_eq!(waiting.join().unwrap(), format!("X={reference}"));
-    });
-    // Nobody is asked again at once.
-    world.tool(&client, "echo", used.clone());
-    assert_eq!(echo.0.lock().unwrap().pop().unwrap()["text"], reference);
-    // Another client is not the same question, and an hour is remembered.
-    std::thread::scope(|scope| {
-        let waiting = scope.spawn(|| world.chat(&other, &format!("Y={PASSWORD}")));
-        answer_prompt("allow_1_hour");
-        assert_eq!(waiting.join().unwrap(), format!("Y={PASSWORD}"));
-    });
-    assert_eq!(world.chat(&other, PASSWORD), PASSWORD);
-    asks(false);
-    world.tool(&client, "echo", used);
-    assert_eq!(echo.0.lock().unwrap().pop().unwrap()["text"], PASSWORD);
-
     write_items(&world, &client, &echo, &home);
 
-    // Every secret at once.
-    let known = || {
-        let known = call(&core, "get_known_secrets", json!({}));
-        known["entries"].as_array().unwrap().len()
-    };
-    let before = known();
     let mut changes = call(&core, "list_password_managers", json!({}))[0].clone();
-    changes["protect_all"] = json!(true);
     changes["name"] = json!("Work");
     let changed = call(
         &core,
@@ -800,11 +728,6 @@ fn passwords_reach_only_who_they_are_for() {
         json!({ "id": world.id, "changes": changes }),
     );
     assert_eq!(changed["slug"], "work");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while known() <= before {
-        assert!(Instant::now() < deadline, "the vault is not protected");
-        std::thread::sleep(Duration::from_millis(20));
-    }
     assert!(world.tools(&client).contains(&"work__search".into()));
 
     // It is nowhere else.
@@ -817,6 +740,20 @@ fn passwords_reach_only_who_they_are_for() {
             assert!(!detail.contains(secret), "{detail}");
         }
     }
+
+    // What the user does not want to be redacted any more is still put in, also
+    // for a client that did not get the reference itself.
+    let all = json!({ "id": null, "source": null });
+    assert_ne!(call(&core, "remove_known_secrets", all), 0);
+    let third = world.client("Third");
+    world.allow(&third, "allow");
+    for client in [&client, &third] {
+        world.tool(client, "echo", json!({ "text": reference }));
+        let text = echo.0.lock().unwrap().pop().unwrap()["text"].clone();
+        assert_eq!(text, PASSWORD);
+    }
+    // Read again, it is redacted again.
+    world.tool(&third, "work__get_item", item.clone());
 
     // Removed, its tools and permissions go, and its passwords stay unseen.
     call(&core, "delete_password_manager", id());

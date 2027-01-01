@@ -95,7 +95,6 @@ async fn signing_in_reading_and_locking() {
         let result = bw.item(bad).await;
         assert!(matches!(result, Err(Error::NotFound(_))), "{bad}");
     }
-    assert_eq!(bw.secrets().await.unwrap().len(), 4);
 
     // Another LocalRouter with the same session.
     let session = bw.session().unwrap();

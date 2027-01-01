@@ -26,7 +26,7 @@ use zeroize::Zeroizing;
 use crate::program::{create_private, take, Input, Output, Program};
 use crate::{
     stored, Account, Draft, Error, Field, Form, FormValues, Item, ItemKind, ItemSummary, Kind,
-    PasswordManager, Result, SignInStep, Unlock, VaultSecret, Writes,
+    PasswordManager, Result, SignInStep, Unlock, Writes,
 };
 
 mod items;
@@ -36,8 +36,6 @@ const LABEL: &str = "Proton Pass CLI (\"pass-cli\")";
 const ACCOUNT_LOGIN: &str = "account";
 const TOKEN_LOGIN: &str = "token";
 const LIMIT: Duration = Duration::from_secs(60);
-/// Every item with its content.
-const ALL_LIMIT: Duration = Duration::from_secs(5 * 60);
 /// How long one "Continue" waits for the browser.
 const BROWSER_LIMIT: Duration = Duration::from_secs(90);
 const BROWSER: &str = "browser";
@@ -411,20 +409,16 @@ impl ProtonPass {
             .collect())
     }
 
-    async fn list(&self, share: &str, whole: bool) -> Result<Value> {
+    async fn list(&self, share: &str) -> Result<Value> {
         let share = format!("--share-id={share}");
-        let mut args = vec![
+        let args = [
             "item",
             "list",
             &share,
             "--filter-state=active",
             "--output=json",
         ];
-        if whole {
-            args.push("--show-secrets");
-        }
-        self.read(&args, if whole { ALL_LIMIT } else { LIMIT })
-            .await
+        self.read(&args, LIMIT).await
     }
 
     async fn view(&self, id: &str) -> Result<Value> {
@@ -563,7 +557,7 @@ impl PasswordManager for ProtonPass {
     async fn items(&self) -> Result<Vec<ItemSummary>> {
         let mut all = Vec::new();
         for (vault, share) in self.vaults().await? {
-            let answer = self.list(&share, false).await?;
+            let answer = self.list(&share).await?;
             all.extend(items::summaries(&vault, &share, &answer));
         }
         Ok(all)
@@ -599,27 +593,6 @@ impl PasswordManager for ProtonPass {
         self.ask(&["item", "delete", &share, &item], None, LIMIT)
             .await?;
         Ok(())
-    }
-
-    async fn secrets(&self) -> Result<Vec<VaultSecret>> {
-        let mut all = Vec::new();
-        for (_, share) in self.vaults().await? {
-            let whole = match self.list(&share, true).await {
-                Ok(answer) => answer["items"].as_array().cloned().unwrap_or_default(),
-                // A token for agents gets them one by one.
-                Err(Error::Failed(text)) if text.contains("agent session") => {
-                    let answer = self.list(&share, false).await?;
-                    let mut whole = Vec::new();
-                    for item in items::summaries("", &share, &answer) {
-                        whole.push(self.view(&item.id).await?);
-                    }
-                    whole
-                }
-                Err(error) => return Err(error),
-            };
-            all.extend(crate::model::all_secrets(whole.iter().map(items::item)));
-        }
-        Ok(all)
     }
 
     fn is_unlocked(&self) -> bool {

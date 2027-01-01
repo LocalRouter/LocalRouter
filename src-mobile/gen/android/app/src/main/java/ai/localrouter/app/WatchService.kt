@@ -619,7 +619,6 @@ private fun lookOf(topic: String?): Look =
     "free_tier_fallback" -> Look(R.drawable.ic_coins, 0xFFF59E0B)
     "guardrail" -> Look(R.drawable.ic_shield, 0xFFEF4444)
     "password_unlock",
-    "password_use",
     "password_write" -> Look(R.drawable.ic_vault, 0xFF6366F1)
     "secret_scan",
     "secret_notice" -> Look(R.drawable.ic_key, 0xFFF97316)

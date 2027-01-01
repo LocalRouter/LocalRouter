@@ -349,7 +349,7 @@ fn a_long_row_of_one_character_does_not_hash_everything() {
 /// Known secrets in the requests of a client, whatever its scanning setting.
 mod requests {
     use super::*;
-    use crate::placeholders::{Use, UseGuard, Vault};
+    use crate::placeholders::{Sharing, Vault};
     use lr_types::secret_context::SecretContext;
     use serde_json::{json, Value};
 
@@ -444,20 +444,10 @@ mod requests {
     }
 
     struct Shares(bool);
-    #[async_trait::async_trait]
-    impl UseGuard for Shares {
-        fn active(&self) -> bool {
-            false
-        }
-        fn check(&self, _: &str, _: &str) -> Use {
-            Use::Allowed
-        }
+    impl Sharing for Shares {
         fn shares(&self, client: &str, secret: &str) -> bool {
             assert_eq!((client, secret), ("b", SECRET));
             self.0
-        }
-        async fn ask(&self, _: &str, _: &str, _: &str, _: &str) -> bool {
-            true
         }
     }
 
@@ -471,7 +461,7 @@ mod requests {
         let text = format!("X={reference}");
         for (shared, expected) in [(false, text.clone()), (true, format!("X={SECRET}"))] {
             let b = client.vault("b", true);
-            b.set_guard(Arc::new(Shares(shared)));
+            b.set_sharing(Arc::new(Shares(shared)));
             assert_eq!(b.restore_text(&text, false).unwrap(), expected);
             let mut answer = json!({ "content": [{ "text": text }] });
             b.restore(&mut answer, false).unwrap();
@@ -480,7 +470,7 @@ mod requests {
         // Forgotten for the client that got it, it is for the others too.
         Vault::purge_client(client.storage.clone(), "a", None).unwrap();
         let b = client.vault("b", true);
-        b.set_guard(Arc::new(Shares(true)));
+        b.set_sharing(Arc::new(Shares(true)));
         assert_eq!(b.restore_text(&text, false).unwrap(), text);
     }
 
@@ -659,8 +649,8 @@ fn ordinary_text_is_told_from_secrets() {
     }
 }
 
-/// Someone who wants to be asked before a password is used must not lose
-/// that because the index cannot say whose it is.
+/// Whether another client may use a reference depends on whose password it
+/// is, so "nobody's" must not stand for "the index cannot say".
 #[test]
 fn an_origin_that_is_unknown_is_told_from_none() {
     let fixture = Fixture::new();

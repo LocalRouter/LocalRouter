@@ -5,10 +5,11 @@ import { Button } from "@/components/ui/Button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/Card"
 import { Input } from "@/components/ui/Input"
 import { listenSafe } from "@/hooks/useTauriListener"
-import type { PasswordManagerInfo, PasswordManagerKind, PasswordManagerParams, PasswordManagerStatus, UnlockPasswordManagerParams } from "@/types/tauri-commands"
+import type { ContinuePasswordManagerUnlockParams, PasswordManagerForm, PasswordManagerInfo, PasswordManagerKind, PasswordManagerParams, PasswordManagerSignInStep, PasswordManagerStatus, UnlockPasswordManagerParams } from "@/types/tauri-commands"
 import { errorMessage } from "@/utils/errors"
 import { statusText } from "@/utils/password-managers"
 import { InstallHelp } from "./InstallHelp"
+import { NextStep } from "./NextStep"
 import { SignIn } from "./SignIn"
 
 interface AccountCardProps {
@@ -24,6 +25,8 @@ export function AccountCard({ manager, kind, onCheckInstalled }: AccountCardProp
   const [password, setPassword] = useState("")
   const [busy, setBusy] = useState<"app" | "password" | "lock" | "sign_out" | null>(null)
   const [error, setError] = useState<string | null>(null)
+  /** What it asks for after the password, such as a code. */
+  const [more, setMore] = useState<PasswordManagerForm | null>(null)
 
   const load = useCallback(async () => {
     try {
@@ -58,8 +61,16 @@ export function AccountCard({ manager, kind, onCheckInstalled }: AccountCardProp
     }
   }
   const unlock = (password: string | null) =>
-    run(password === null ? "app" : "password", () =>
-      invoke<void>("unlock_password_manager", { id, password } satisfies UnlockPasswordManagerParams))
+    run(password === null ? "app" : "password", async () => {
+      const next = await invoke<PasswordManagerSignInStep | null>("unlock_password_manager", { id, password } satisfies UnlockPasswordManagerParams)
+      // Older servers answer nothing.
+      if (next?.step === "form") setMore(next)
+    })
+  const ended = (error: string | null) => {
+    setMore(null)
+    setError(error)
+    void load()
+  }
   const submit = (event: FormEvent) => {
     event.preventDefault()
     if (password) void unlock(password)
@@ -101,7 +112,17 @@ export function AccountCard({ manager, kind, onCheckInstalled }: AccountCardProp
         )}
         {state === "not_installed" && <InstallHelp kind={kind} onCheck={() => { onCheckInstalled(); void load() }} />}
         {state === "signed_out" && manager.enabled && <SignIn id={id} kind={kind} onDone={() => void load()} />}
-        {status?.state === "locked" && manager.enabled && (
+        {state === "locked" && manager.enabled && more && (
+          <NextStep
+            id={id}
+            form={more}
+            label={`Unlock ${manager.name}`}
+            send={(form, values) => invoke<PasswordManagerSignInStep>("continue_password_manager_unlock", { id, form, values } satisfies ContinuePasswordManagerUnlockParams)}
+            onDone={() => ended(null)}
+            onEnded={ended}
+          />
+        )}
+        {status?.state === "locked" && manager.enabled && !more && (
           <form className="flex flex-wrap items-center gap-2" onSubmit={submit}>
             {status.app && kind.app_unlock && (
               <Button type="button" variant="outline" disabled={busy !== null} onClick={() => void unlock(null)}>

@@ -216,18 +216,6 @@ pub struct PasswordUnlockDetails {
     pub note: Option<String>,
 }
 
-/// A password that is about to be put in for its reference.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PasswordUseDetails {
-    /// The id of the password manager in the configuration.
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub item: String,
-    /// Which part of the item, such as `password`.
-    pub field: String,
-}
-
 /// Something that is about to be written to a password manager. It never has
 /// what is secret, only where that comes from.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -383,8 +371,7 @@ pub struct FirewallApprovalSession {
     /// Set if this asks to unlock a password manager
     pub password_unlock: Option<PasswordUnlockDetails>,
 
-    /// Set if this asks whether a password may be used
-    pub password_use: Option<PasswordUseDetails>,
+    /// Set if this asks whether a password manager may be changed
     pub password_write: Option<PasswordWriteDetails>,
 }
 
@@ -455,9 +442,8 @@ pub struct PendingApprovalInfo {
     /// Set if this asks to unlock a password manager
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password_unlock: Option<PasswordUnlockDetails>,
-    /// Set if this asks whether a password may be used
+    /// Set if this asks whether a password manager may be changed
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub password_use: Option<PasswordUseDetails>,
     pub password_write: Option<PasswordWriteDetails>,
 }
 
@@ -507,9 +493,6 @@ pub const CODING_AGENT_TOOLS_ID: &str = "_coding_agent_tools";
 /// Reserved server name for a password manager that has to be unlocked.
 pub const PASSWORD_UNLOCK_ID: &str = "_password_unlock";
 
-/// Reserved server name for the use of a password of a password manager.
-pub const PASSWORD_USE_ID: &str = "_password_use";
-
 /// Reserved server name for writing to a password manager.
 pub const PASSWORD_WRITE_ID: &str = "_password_write";
 
@@ -545,7 +528,6 @@ fn password_session(
         request_preview: None,
         mcp_item: None,
         password_unlock: None,
-        password_use: None,
         password_write: None,
     }
 }
@@ -555,11 +537,7 @@ fn password_session(
 pub fn is_one_shot(server_name: &str) -> bool {
     matches!(
         server_name,
-        ADMIN_MCP_SERVER_ID
-            | CODING_AGENT_TOOLS_ID
-            | PASSWORD_UNLOCK_ID
-            | PASSWORD_USE_ID
-            | PASSWORD_WRITE_ID
+        ADMIN_MCP_SERVER_ID | CODING_AGENT_TOOLS_ID | PASSWORD_UNLOCK_ID | PASSWORD_WRITE_ID
     )
 }
 
@@ -810,7 +788,6 @@ impl FirewallManager {
             request_preview: None,
             mcp_item: None,
             password_unlock: None,
-            password_use: None,
             password_write: None,
         };
         self.pending.insert(request_id.clone(), session);
@@ -863,27 +840,6 @@ impl FirewallManager {
         let session = password_session(PASSWORD_UNLOCK_ID, client_id, client_name, tool_name);
         let session = FirewallApprovalSession {
             password_unlock: Some(details),
-            ..session
-        };
-        self.ask_about_password(session, timeout).await
-    }
-
-    /// Ask whether a password may be put in for its reference. `tool` is
-    /// empty if the model wrote the reference into its answer, and `context`
-    /// is what it is part of.
-    pub async fn request_password_use(
-        &self,
-        client_id: String,
-        client_name: String,
-        tool: String,
-        context: String,
-        details: PasswordUseDetails,
-        timeout: Duration,
-    ) -> FirewallApprovalAction {
-        let session = password_session(PASSWORD_USE_ID, client_id, client_name, tool);
-        let session = FirewallApprovalSession {
-            arguments_preview: context,
-            password_use: Some(details),
             ..session
         };
         self.ask_about_password(session, timeout).await
@@ -1159,7 +1115,6 @@ impl FirewallManager {
             request_preview: None,
             mcp_item: None,
             password_unlock: None,
-            password_use: None,
             password_write: None,
         };
         self.pending.insert(request_id.clone(), session);
@@ -1339,7 +1294,6 @@ impl FirewallManager {
             request_preview,
             mcp_item,
             password_unlock: None,
-            password_use: None,
             password_write: None,
         };
 
@@ -1515,7 +1469,6 @@ impl FirewallManager {
                     request_preview: session.request_preview.clone(),
                     mcp_item: session.mcp_item.clone(),
                     password_unlock: session.password_unlock.clone(),
-                    password_use: session.password_use.clone(),
                     password_write: session.password_write.clone(),
                 }
             })
@@ -2089,7 +2042,6 @@ mod tests {
             request_preview: None,
             mcp_item: None,
             password_unlock: None,
-            password_use: None,
             password_write: None,
         };
         assert!(session.is_expired());
@@ -2122,7 +2074,6 @@ mod tests {
             request_preview: None,
             mcp_item: None,
             password_unlock: None,
-            password_use: None,
             password_write: None,
         };
         assert!(!session.is_expired());

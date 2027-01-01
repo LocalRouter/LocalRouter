@@ -1,7 +1,7 @@
 #!/bin/sh
 # Answers like `pass-cli`, the Proton Pass program, for the tests. The state is
 # in files next to it: "browser" (the user has signed in there), "expired"
-# (the session has ended), "agent" (the token is one for agents), "no_plan".
+# (the session has ended), "no_plan".
 dir=$(dirname "$0")
 session=$PROTON_PASS_SESSION_DIR/session
 echo "$* key=$PROTON_PASS_ENCRYPTION_KEY token=${PROTON_PASS_PERSONAL_ACCESS_TOKEN+set} $PROTON_PASS_KEY_PROVIDER $PROTON_PASS_DISABLE_TELEMETRY" >> "$dir/calls"
@@ -47,12 +47,6 @@ folders='"folders":[{"folder_id":"f1","folder_name":"Work","parent_id":null},{"f
 
 case "$*" in
   "vault list"*) echo '{"vaults":[{"name":"Personal","vault_id":"v1","share_id":"share1=="},{"name":"Shared","vault_id":"v2","share_id":"share2"}]}' ;;
-  "item list"*show-secrets*)
-    [ -e "$dir/agent" ] && fail "--show-secrets is not allowed with an agent session"
-    case "$*" in
-      *share1*) echo "{\"items\":[$mail,$note],$folders}" ;;
-      *) echo "{\"items\":[$card,$key],\"folders\":[]}" ;;
-    esac ;;
   "item list --share-id=share1"*) echo "{\"items\":[{\"id\":\"item1==\",\"share_id\":\"share1==\",\"folder_id\":\"f2\",\"title\":\"Mail\",\"item_type\":\"login\"},{\"id\":\"item2\",\"share_id\":\"share1==\",\"title\":\"Plain\",\"item_type\":\"note\"}],$folders}" ;;
   "item list"*) echo '{"items":[{"id":"item3","share_id":"share2","title":"Visa","item_type":"credit_card"},{"id":"item4","share_id":"share2","title":"Server","item_type":"ssh_key"}],"folders":[]}' ;;
   "item create login --from-template=- --share-id=share1=="|"item create note --from-template=- --share-id=share1==") cat > "$dir/created"; echo "item5==" ;;

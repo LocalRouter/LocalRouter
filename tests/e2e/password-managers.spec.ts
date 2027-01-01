@@ -44,9 +44,6 @@ test('a password manager is unlocked, locked and set up', async ({ page }, testI
   await lockAfter.click()
   await page.getByRole('option', { name: 'Never', exact: true }).click()
   await expect(page.locator('main')).toContainText('It stays unlocked after a restart too')
-  await expect(page.getByRole('switch', { name: 'Ask before a password is used' })).not.toBeChecked()
-  await page.getByRole('switch', { name: 'Ask before a password is used' }).click()
-  await expect(page.getByRole('switch', { name: 'Ask before a password is used' })).toBeChecked()
 
   // Who may use it is set on the page of a client, as for every other server.
   await expect(page.locator('main')).not.toContainText('Claude Code')
@@ -137,7 +134,27 @@ test('a missing program is installed with a click', async ({ page }, testInfo) =
   await expect(connect).toBeEnabled()
   await expect(dialog).not.toContainText('needs its official program')
   await connect.click()
-  await expect(page.getByRole('form', { name: 'Sign in to Keeper' })).toBeVisible()
+
+  // Keeper asks for more than the password.
+  const form = page.getByRole('form', { name: 'Sign in to Keeper' })
+  const signIn = async () => {
+    await form.getByLabel('Email').fill('me@example.com')
+    await form.getByLabel('Master password').fill('made up')
+    await form.getByRole('button', { name: 'Sign in' }).click()
+    await expect(form).toContainText('Approve this computer')
+  }
+  await signIn()
+  await page.screenshot({ path: testInfo.outputPath('approve.png') })
+  await form.getByRole('button', { name: 'Cancel' }).click()
+  await expect(form.getByLabel('Master password')).toHaveValue('')
+  await signIn()
+  await expect(form.getByRole('combobox', { name: 'Approve it with' })).toContainText('Email')
+  await form.getByRole('button', { name: 'Continue' }).click()
+  await expect(form).toContainText('Keeper sent an email to me@example.com')
+  await form.getByLabel('Code').fill('123456')
+  await page.screenshot({ path: testInfo.outputPath('code.png') })
+  await form.getByRole('button', { name: 'Continue' }).click()
+  await expect(page.getByRole('status').filter({ hasText: 'me@example.com' })).toContainText('Unlocked')
 })
 
 test('a read password is listed under its password manager', async ({ page }) => {

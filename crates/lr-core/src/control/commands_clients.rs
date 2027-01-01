@@ -1885,17 +1885,12 @@ async fn answer_firewall_approval(
     );
 
     let pending = state.mcp_gateway.firewall_manager.list_pending();
-    let one_shot = pending.iter().find(|pending| {
+    let one_shot = pending.iter().any(|pending| {
         pending.request_id == request_id
             && lr_mcp::gateway::firewall::is_one_shot(&pending.server_name)
     });
-    if let Some(pending) = one_shot {
-        // Whoever asked about a password remembers these for its item.
-        let remembered = matches!(
-            action,
-            FirewallApprovalAction::Allow1Hour | FirewallApprovalAction::AllowSession
-        ) && pending.password_use.is_some();
-        let allowed = action == FirewallApprovalAction::AllowOnce || remembered;
+    if one_shot {
+        let allowed = action == FirewallApprovalAction::AllowOnce;
         let action = if allowed && edited_arguments.is_none() {
             action
         } else {
@@ -4845,7 +4840,6 @@ mod tests {
             request_preview: None,
             mcp_item: None,
             password_unlock: None,
-            password_use: None,
             password_write: None,
             server_label: None,
         }

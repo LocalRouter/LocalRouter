@@ -46,8 +46,8 @@ export function lockChoices(after: PasswordLockAfter): [value: string, label: st
 }
 
 export function changesOf(manager: PasswordManagerInfo): PasswordManagerChanges {
-  const { name, enabled, options, lock, protect_all, ask_before_use } = manager
-  return { name, enabled, options: options ?? {}, lock, protect_all, ask_before_use }
+  const { name, enabled, options, lock } = manager
+  return { name, enabled, options: options ?? {}, lock }
 }
 
 /** What is still missing in a form; empty if it can be sent. */
@@ -75,4 +75,11 @@ export function statusText({ state, locks_in }: PasswordManagerStatus): string {
       return `Unlocked · locks in ${left === 1 ? "1 minute" : `${left} minutes`} if it is not used`
     }
   }
+}
+
+/** What is sent for a form: everything that was filled in. */
+export function givenValues(fields: PasswordManagerField[], values: Record<string, string>): Record<string, string> {
+  const filled = { ...startValues(fields), ...values }
+  const given = fields.filter((field) => filled[field.key]).map((field) => [field.key, filled[field.key]])
+  return Object.fromEntries(given)
 }

@@ -1,4 +1,5 @@
 import type {
+  ContinuePasswordManagerUnlockParams,
   CreatePasswordManagerParams,
   PasswordManagerInfo,
   PasswordManagerKind,
@@ -42,7 +43,7 @@ function connect(id: string, kind: string, name: string, options: Record<string,
     info: {
       id, type: kind, name, options, slug: slug(name), enabled: true, unlocked: false,
       lock: { after: { minutes: 15 }, on_idle: false, on_sleep: true, on_screen_lock: true },
-      protect_all: false, ask_before_use: false, tools: toolsOf(kind),
+      tools: toolsOf(kind),
     },
     // A file is opened without signing in.
     account: kinds.find(({ id }) => id === kind)?.sign_in.length ? null : options.file || name,
@@ -126,6 +127,32 @@ export const mockPasswordManagers = {
         url: 'https://account.proton.me/',
       }
     }
+    // Keeper does not know the computer yet.
+    if (connection.info.type === 'keeper' && form === 'password') {
+      connection.server = values.email
+      return {
+        step: 'form', id: 'approve', title: 'Approve this computer', url: null,
+        description: 'Keeper does not know this computer yet, or wants it approved again. Choose how to approve it.',
+        fields: [{
+          key: 'method', label: 'Approve it with', secret: false, optional: false, placeholder: '', help: '',
+          choices: [['1', 'Email with a link and a code'], ['2', 'Notification on another device with Keeper'], ['3', 'Two-step code']],
+        }],
+      }
+    }
+    if (form === 'approve') {
+      return {
+        step: 'form', id: 'approved', title: 'Approve this computer', url: null,
+        description: `Keeper sent an email to ${connection.server}. Open the link in it, or enter its code here. Then continue.`,
+        fields: [{ key: 'code', label: 'Code', secret: false, optional: true, placeholder: '', help: '', choices: [] }],
+      }
+    }
+    if (form === 'approved') {
+      connection.account = connection.server
+      connection.server = null
+      connection.info.unlocked = true
+      changed()
+      return { step: 'done' }
+    }
     connection.account = values.email || values.client_id || connection.info.name
     connection.server = values.server || null
     connection.info.unlocked = true
@@ -139,9 +166,15 @@ export const mockPasswordManagers = {
     connection.info.unlocked = false
     changed()
   },
-  'unlock_password_manager': (args?: UnlockPasswordManagerParams): void => {
+  'unlock_password_manager': (args?: UnlockPasswordManagerParams): PasswordManagerSignInStep => {
     find(args).info.unlocked = true
     changed()
+    return { step: 'done' }
+  },
+  'continue_password_manager_unlock': (args?: ContinuePasswordManagerUnlockParams): PasswordManagerSignInStep => {
+    find(args).info.unlocked = true
+    changed()
+    return { step: 'done' }
   },
   'lock_password_manager': (args?: PasswordManagerParams): void => {
     find(args).info.unlocked = false

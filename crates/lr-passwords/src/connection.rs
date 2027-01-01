@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 use crate::search::search;
 use crate::{
     Account, Draft, Error, FormValues, Item, ItemKind, ItemSummary, PasswordManager, Result,
-    SecretField, SignInStep, System, Unlock, VaultSecret,
+    SecretField, SignInStep, System, Unlock,
 };
 
 /// After the user said no, calls do not ask again for this long.
@@ -288,6 +288,31 @@ impl Connection {
         Ok(step)
     }
 
+    /// Unlock on the user's own account, whoever else waits for it. More may be
+    /// needed, for [`continue_unlock`](Self::continue_unlock).
+    pub async fn start_unlock(&self, how: Unlock) -> Result<SignInStep> {
+        let _changing = self.changing.lock().await;
+        if self.is_unlocked() {
+            return Ok(SignInStep::Done);
+        }
+        let step = self.manager.start_unlock(how).await?;
+        if step == SignInStep::Done {
+            self.set_unlocked();
+            self.keep_session();
+        }
+        Ok(step)
+    }
+
+    /// The next step of an unlock. It cannot sign in to another account.
+    pub async fn continue_unlock(&self, form: &str, values: FormValues) -> Result<SignInStep> {
+        let kind = crate::kind(&self.config.read().kind);
+        let first = |kind: crate::Kind| kind.sign_in.iter().any(|first| first.id == form);
+        if kind.is_some_and(first) {
+            return Err(Error::Failed("There is no such step".into()));
+        }
+        self.sign_in(form, values).await
+    }
+
     pub async fn cancel_sign_in(&self) {
         self.manager.cancel_sign_in().await;
     }
@@ -301,8 +326,8 @@ impl Connection {
         result
     }
 
-    /// Unlock on the user's own account, whoever else waits for it.
-    pub async fn unlock(&self, how: Unlock) -> Result<()> {
+    /// Unlock it without asking for more than that.
+    async fn unlock(&self, how: Unlock) -> Result<()> {
         let _changing = self.changing.lock().await;
         if self.is_unlocked() {
             return Ok(());
@@ -621,20 +646,6 @@ impl Connection {
             .await;
         *self.items.lock() = None;
         deleted
-    }
-
-    /// Every secret of the vault, if it is unlocked. Nobody is asked.
-    pub async fn secrets(&self) -> Result<Vec<VaultSecret>> {
-        if !self.is_unlocked() {
-            return Err(Error::Locked);
-        }
-        let last_used = self.lock.lock().last_used;
-        let in_use = self.keep_open();
-        let secrets = self.manager.secrets().await;
-        drop(in_use);
-        // That was no use by anybody.
-        self.lock.lock().last_used = last_used;
-        secrets
     }
 
     /// How long a person may take to answer.

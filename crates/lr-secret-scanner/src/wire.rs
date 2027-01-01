@@ -69,7 +69,7 @@ pub fn frame_end(bytes: &[u8]) -> Option<(usize, usize)> {
 }
 /// Each channel retains only a partial reference or JSON escape, rather than
 /// the complete generated JSON document or function arguments.
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct ContentStream {
     text: TextStream,
     json: crate::json_stream::JsonStream,
@@ -127,7 +127,7 @@ impl ContentStream {
         Ok(output)
     }
 }
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct Events {
     pub done: bool,
     text: BTreeMap<String, (ContentStream, Value, String)>,
@@ -586,7 +586,6 @@ fn collect_deltas(value: &Value, path: &str, out: &mut Vec<(String, bool)>) {
 }
 
 /// Holds the authorization capability until the response finishes or is dropped.
-#[derive(Clone)]
 pub struct ResponseRestorer {
     vault: Arc<Vault>,
     context: Arc<dyn SecretContext>,
@@ -607,9 +606,6 @@ impl ResponseRestorer {
             held_bytes: 0,
             passthrough: false,
         }
-    }
-    pub fn vault(&self) -> &Arc<Vault> {
-        &self.vault
     }
     fn bind(&self, value: &Value) -> lr_types::AppResult<()> {
         if self.vault.client_scoped() {
@@ -878,16 +874,9 @@ where
                 };
                 if valid > 0 {
                     let text = std::str::from_utf8(&pending[..valid]).expect("validated prefix");
-                    let output = loop {
-                        let before = vault.asks().then(|| json.clone());
-                        let output = match json.push(text, false, &context) {
-                            Ok(output) => output,
-                            Err(_) => { let mut original = json.abandon_raw(); original.push_str(text); passthrough = true; vault.diagnostic("JSON string adaptation unavailable; original content delivered"); original }
-                        };
-                        match before {
-                            Some(before) if vault.decide("", None).await => { json = before; passthrough = false; }
-                            _ => break output,
-                        }
+                    let output = match json.push(text, false, &context) {
+                        Ok(output) => output,
+                        Err(_) => { let mut original = json.abandon_raw(); original.push_str(text); passthrough = true; vault.diagnostic("JSON string adaptation unavailable; original content delivered"); original }
                     };
                     pending.drain(..valid);
                     if json.complete { completed.store(true,std::sync::atomic::Ordering::Release); }
@@ -902,16 +891,9 @@ where
                     for frame in codec.abandon("Unsupported response bytes; original content delivered") { yield Ok(encode(frame, effective_mode.unwrap_or(mode))); }
                     yield Ok(Bytes::from(std::mem::take(&mut pending))); passthrough=true; break;
                 };
-                let output: Vec<String> = loop {
-                    let before = vault.asks().then(|| codec.clone());
-                    let output = if matches!(mode,StreamMode::Ndjson) {
-                        if frame.trim().is_empty() { vec![frame.to_owned()] } else { codec.message(frame.strip_suffix('\n').unwrap_or(frame)).unwrap_or_else(|_|vec![frame.into()]).into_iter().map(|s|format!("{s}\n")).collect() }
-                    } else { codec.frame(frame).unwrap_or_else(|_|vec![frame.into()]) };
-                    match before {
-                        Some(before) if vault.decide("", None).await => codec = before,
-                        _ => break output,
-                    }
-                };
+                let output=if matches!(mode,StreamMode::Ndjson) {
+                    if frame.trim().is_empty() { vec![frame.to_owned()] } else { codec.message(frame.strip_suffix('\n').unwrap_or(frame)).unwrap_or_else(|_|vec![frame.into()]).into_iter().map(|s|format!("{s}\n")).collect() }
+                } else { codec.frame(frame).unwrap_or_else(|_|vec![frame.into()]) };
                 pending.drain(..end+sep); scanned=0;
                 let last=output.len().saturating_sub(1);
                 for (i,output)in output.into_iter().enumerate() {
@@ -922,14 +904,7 @@ where
         }
         if !passthrough {
             if matches!(effective_mode.unwrap_or(mode),StreamMode::Json) {
-                let mut result = loop {
-                    let before = vault.asks().then(|| json.clone());
-                    let output = json.push("", true, &context).unwrap_or_else(|_| json.abandon_raw());
-                    match before {
-                        Some(before) if vault.decide("", None).await => json = before,
-                        _ => break output.into_bytes(),
-                    }
-                };
+                let mut result = json.push("", true, &context).unwrap_or_else(|_| json.abandon_raw()).into_bytes();
                 result.extend_from_slice(&pending);
                 completed.store(true,std::sync::atomic::Ordering::Release);
                 if !result.is_empty() {yield Ok(Bytes::from(result));}
@@ -958,87 +933,6 @@ mod tests {
         let mut value = json!({"content":secret});
         vault.protect(&mut value).unwrap();
         (vault, value["content"].as_str().unwrap().into(), secret)
-    }
-    /// Says what it was told to, and counts how often it was asked.
-    struct Asked(bool, std::sync::atomic::AtomicUsize);
-    #[async_trait::async_trait]
-    impl crate::placeholders::UseGuard for Asked {
-        fn shares(&self, _: &str, _: &str) -> bool {
-            false
-        }
-        fn active(&self) -> bool {
-            true
-        }
-        fn check(&self, _: &str, _: &str) -> crate::placeholders::Use {
-            crate::placeholders::Use::Ask
-        }
-        async fn ask(&self, _: &str, _: &str, tool: &str, context: &str) -> bool {
-            assert_eq!(tool, "");
-            assert!(!context.contains("synthetic"), "{context}");
-            tokio::task::yield_now().await;
-            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.0
-        }
-    }
-    #[tokio::test]
-    async fn a_stream_waits_for_the_user_wherever_it_is_cut() {
-        use futures::StreamExt;
-        for allowed in [true, false] {
-            for cut in (0..60).step_by(7) {
-                for size in [1, 13, usize::MAX] {
-                    for mode in [StreamMode::Sse, StreamMode::Json] {
-                        let (vault, tag, secret) = fixture();
-                        let guard = Arc::new(Asked(allowed, Default::default()));
-                        vault.set_guard(guard.clone());
-                        let body = asked_body(mode, &tag, cut.min(tag.len()));
-                        let chunks: Vec<_> = body
-                            .as_bytes()
-                            .chunks(size)
-                            .map(|c| Ok::<_, std::io::Error>(bytes::Bytes::copy_from_slice(c)))
-                            .collect();
-                        let source = futures::stream::iter(chunks);
-                        let restored: Vec<_> = restore_stream(source, vault, mode, Arc::default())
-                            .map(|chunk| chunk.unwrap().to_vec())
-                            .collect()
-                            .await;
-                        let restored = String::from_utf8(restored.concat()).unwrap();
-                        let shown = if allowed { &secret } else { &tag };
-                        assert_eq!(asked_text(mode, &restored), format!("a {shown} b {shown}"));
-                        // Twice in the answer, which is asked about once.
-                        assert_eq!(guard.1.load(std::sync::atomic::Ordering::SeqCst), 1);
-                    }
-                }
-            }
-        }
-    }
-    fn asked_body(mode: StreamMode, tag: &str, cut: usize) -> String {
-        if matches!(mode, StreamMode::Json) {
-            let text = format!("a {tag} b {tag}");
-            return json!({"choices": [{"message": {"content": text}}]}).to_string();
-        }
-        let delta = |text: &str| {
-            let value = json!({"choices": [{"index": 0, "delta": {"content": text}}]});
-            format!("data: {value}\n\n")
-        };
-        let (start, end) = tag.split_at(cut);
-        let stop = json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]});
-        [
-            delta(&format!("a {start}")),
-            delta(&format!("{end} b {tag}")),
-            format!("data: {stop}\n\ndata: [DONE]\n\n"),
-        ]
-        .concat()
-    }
-    fn asked_text(mode: StreamMode, restored: &str) -> String {
-        if matches!(mode, StreamMode::Json) {
-            let value: Value = serde_json::from_str(restored).unwrap();
-            let text = &value["choices"][0]["message"]["content"];
-            return text.as_str().unwrap().into();
-        }
-        values(restored.split("\n\n").map(String::from).collect())
-            .iter()
-            .filter_map(|v| v["choices"][0]["delta"]["content"].as_str())
-            .collect()
     }
     fn values(frames: Vec<String>) -> Vec<Value> {
         frames

@@ -24,6 +24,12 @@ mod search;
 mod secret;
 mod stored;
 mod system;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod terminal;
+/// Phones start no other programs.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+#[path = "no_terminal.rs"]
+mod terminal;
 mod totp;
 
 pub use connection::{
@@ -31,9 +37,7 @@ pub use connection::{
 };
 pub use draft::{generate_password, Draft, Writes, PASSWORD_LENGTH, PASSWORD_LENGTHS};
 pub use kinds::{create, kind, kinds, Field, Form, Kind};
-pub use manager::{
-    Account, Error, FormValues, PasswordManager, Result, SignInStep, Unlock, VaultSecret,
-};
+pub use manager::{Account, Error, FormValues, PasswordManager, Result, SignInStep, Unlock};
 pub use model::{FieldValue, Item, ItemField, ItemKind, ItemSummary};
 pub use secret::SecretField;
 pub use system::{RealSystem, System};

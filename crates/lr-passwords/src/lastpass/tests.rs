@@ -168,5 +168,4 @@ async fn items_and_their_secrets() {
         assert!(matches!(error, Error::NotFound(_)), "{id}: {error}");
     }
     assert!(!fake.read("calls").contains("--all"));
-    assert_eq!(lastpass.secrets().await.unwrap().len(), 8);
 }

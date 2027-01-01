@@ -315,6 +315,8 @@ pub static TABLE: &[CommandSpec] = command_table! {
     Intercept {
         // As an answer to a tool that waits for it.
         crate::control::commands_passwords::unlock_password_manager,
+        crate::control::commands_passwords::continue_password_manager_unlock,
+        crate::control::commands_passwords::password_manager_cancel_sign_in,
         crate::control::commands_passwords::lock_password_manager,
         crate::control::commands::submit_firewall_approval,
         crate::control::commands::dismiss_firewall_notification,
@@ -337,7 +339,6 @@ pub static TABLE: &[CommandSpec] = command_table! {
         crate::control::commands_passwords::update_password_manager,
         crate::control::commands_passwords::delete_password_manager,
         crate::control::commands_passwords::password_manager_sign_in,
-        crate::control::commands_passwords::password_manager_cancel_sign_in,
         crate::control::commands_passwords::password_manager_sign_out,
         crate::api::settings::get_control_settings,
         crate::api::settings::update_control_settings,

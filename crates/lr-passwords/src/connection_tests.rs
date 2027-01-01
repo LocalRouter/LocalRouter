@@ -11,6 +11,8 @@ const PASSWORD: &str = "right";
 struct Fake {
     session: Mutex<Option<Zeroizing<String>>>,
     signed_out: AtomicBool,
+    /// The password is not enough.
+    wants_code: AtomicBool,
     /// The app says yes.
     app: AtomicBool,
     app_asked: AtomicUsize,
@@ -83,6 +85,12 @@ impl PasswordManager for Fake {
         }
         self.open()
     }
+    async fn start_unlock(&self, how: Unlock) -> Result<SignInStep> {
+        if self.wants_code.load(Ordering::SeqCst) {
+            return Ok(SignInStep::Form(code_form()));
+        }
+        self.unlock(how).await.map(|()| SignInStep::Done)
+    }
     async fn sign_in(&self, _: &str, _: FormValues) -> Result<SignInStep> {
         self.signed_out.store(false, Ordering::SeqCst);
         self.open()?;
@@ -115,9 +123,6 @@ impl PasswordManager for Fake {
             item.set_totp(Some("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"));
         }
         Ok(item)
-    }
-    async fn secrets(&self) -> Result<Vec<VaultSecret>> {
-        Ok(vec![("1".into(), "password".into(), SecretField::new("x"))])
     }
     async fn create(&self, _: ItemKind, _: &Draft) -> Result<String> {
         self.session.lock().as_ref().ok_or(Error::Locked)?;
@@ -194,8 +199,6 @@ fn config(after: PasswordLockAfter) -> PasswordManagerConfig {
             after,
             ..Default::default()
         },
-        protect_all: false,
-        ask_before_use: false,
     }
 }
 
@@ -207,6 +210,16 @@ fn setup(after: PasswordLockAfter) -> Setup {
         fake,
         world,
         connection: Arc::new(connection),
+    }
+}
+
+fn code_form() -> crate::Form {
+    crate::Form {
+        id: "code",
+        title: "Code".into(),
+        description: String::new(),
+        fields: Vec::new(),
+        url: None,
     }
 }
 
@@ -271,6 +284,29 @@ async fn the_app_is_asked_first_and_then_the_user() {
     assert!(!waiting.is_finished());
     s.unlock().await;
     assert!(waiting.await.unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn unlocking_takes_a_code() {
+    let s = setup(PasswordLockAfter::Minutes(15));
+    let mut config = s.connection.config();
+    config.kind = "keeper".into();
+    s.connection.set_config(config);
+    s.fake.wants_code.store(true, Ordering::SeqCst);
+    let connection = s.connection.clone();
+    let waiting = tokio::spawn(async move { connection.item(&me(), "1").await });
+    let password = || Unlock::Password(Zeroizing::new(PASSWORD.into()));
+    let step = s.connection.start_unlock(password()).await.unwrap();
+    assert_eq!(step, SignInStep::Form(code_form()));
+    assert!(!s.open());
+    // Who may unlock it may not sign in to another account.
+    let other = s.connection.continue_unlock("password", FormValues::new());
+    assert!(other.await.is_err() && !s.open());
+    let step = s.connection.continue_unlock("code", FormValues::new());
+    assert_eq!(step.await, Ok(SignInStep::Done));
+    assert!(waiting.await.unwrap().is_ok());
+    let step = s.connection.start_unlock(password()).await;
+    assert_eq!(step, Ok(SignInStep::Done));
 }
 
 #[tokio::test]
@@ -341,12 +377,9 @@ async fn locks_when_it_was_not_used() {
     s.connection.item(&me(), "1").await.unwrap();
     s.pass(59).await;
     assert!(s.open());
-    // Reading the vault for its own purposes is no use.
-    s.connection.secrets().await.unwrap();
     s.pass(1).await;
     assert!(!s.open());
     assert_eq!(s.fake.locks.load(Ordering::SeqCst), 1);
-    assert_eq!(s.connection.secrets().await, Err(Error::Locked));
 }
 
 #[tokio::test]

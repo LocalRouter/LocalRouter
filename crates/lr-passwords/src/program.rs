@@ -9,6 +9,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use zeroize::Zeroizing;
 
+use crate::terminal::Terminal;
 use crate::{Error, FormValues, Result};
 
 /// More than any vault; a program that goes on without end is stopped.
@@ -100,7 +101,7 @@ impl Program {
             .ok_or_else(missing)
     }
 
-    async fn command(&self, input: &Input<'_>) -> Result<Command> {
+    async fn command(&self, input: &Input<'_>) -> Result<std::process::Command> {
         let path = self.find().await?;
         let mut env: HashMap<String, String> =
             tokio::task::spawn_blocking(lr_utils::binary::shell_env)
@@ -127,18 +128,28 @@ impl Program {
         for name in unset() {
             command.env_remove(name);
         }
-        let mut command = Command::from(command);
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
         Ok(command)
     }
 
+    /// Start it in a terminal, for questions it asks only there.
+    pub(crate) async fn start_in_terminal(&self, args: &[&str]) -> Result<Terminal> {
+        let input = Input {
+            args,
+            env: vec![("TERM", Zeroizing::new("dumb".into()))],
+            ..Default::default()
+        };
+        let command = self.command(&input).await?;
+        tokio::task::spawn_blocking(move || Terminal::start(&command))
+            .await
+            .map_err(|e| Error::Failed(e.to_string()))?
+    }
+
     pub async fn spawn(&self, input: &Input<'_>) -> Result<Child> {
-        self.command(input)
-            .await?
+        Command::from(self.command(input).await?)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
             .spawn()
             .map_err(|e| Error::Failed(format!("Could not start {}: {e}", self.label)))
     }
@@ -174,6 +185,34 @@ impl Program {
             .await
             .map_err(|_| Error::Failed(format!("{} did not answer in time", self.label)))?
     }
+}
+
+/// Text without the control sequences of a terminal, such as `ESC [ 2 K`.
+pub(crate) fn without_escapes(text: &str) -> String {
+    let mut plain = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            plain.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('[') => {
+                chars.by_ref().find(|c| ('@'..='~').contains(c));
+            }
+            // A title, until a bell or `ESC \`.
+            Some(']') => {
+                let mut before = ' ';
+                chars.by_ref().find(|c| {
+                    let end = *c == '\u{7}' || (before == '\u{1b}' && *c == '\\');
+                    before = *c;
+                    end
+                });
+            }
+            _ => {}
+        }
+    }
+    plain
 }
 
 /// A directory only this user can look into.
@@ -261,6 +300,13 @@ pub(crate) mod tests {
             }
             panic!("{} is still there", file.display());
         }
+    }
+
+    #[test]
+    fn control_sequences_are_left_out() {
+        let shown = "\u{1b}]0;title\u{7}\u{1b}[32mSelection\u{1b}[39m (1): \u{1b}[?25h\u{1b}=";
+        assert_eq!(without_escapes(shown), "Selection (1): ");
+        assert_eq!(without_escapes("a\u{1b}]8;;x\u{1b}\\b"), "ab");
     }
 
     const LIMIT: Duration = Duration::from_secs(10);

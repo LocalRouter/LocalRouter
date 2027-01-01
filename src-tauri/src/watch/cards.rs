@@ -702,15 +702,6 @@ fn firewall(request: &ApprovalRequest, details: &Value, state: &State) -> About 
             details: joined(&[text(unlock, "account"), text(unlock, "server")]),
         };
     }
-    let used = &details["password_use"];
-    if used.is_object() {
-        return About {
-            kind: "password_use",
-            subject: text(used, "item").to_string(),
-            text: joined(&[client, text(used, "name"), tool]),
-            details: text(details, "arguments_preview").to_string(),
-        };
-    }
     let written = &details["password_write"];
     if written.is_object() {
         let file = text(written, "file");

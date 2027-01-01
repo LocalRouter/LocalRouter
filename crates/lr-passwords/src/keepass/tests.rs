@@ -117,9 +117,6 @@ async fn reads_everything(keepass: &KeePass) {
     for id in ["", "00000000-0000-0000-0000-000000000014"] {
         assert!(matches!(keepass.item(id).await, Err(Error::NotFound(_))));
     }
-    let all = keepass.secrets().await.unwrap();
-    let found = |text: &str| all.iter().any(|(_, _, s)| s.expose_to_redact() == text);
-    assert!(found("older password") && !found("deleted password"));
 
     keepass.lock().await.unwrap();
     assert_eq!(keepass.item(MAIL).await.unwrap_err(), Error::Locked);

@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 use crate::program::{create_private, take, Input, Output, Program};
 use crate::{
     Account, Error, Field, Form, FormValues, Item, ItemSummary, Kind, PasswordManager, Result,
-    SignInStep, Unlock, VaultSecret, Writes,
+    SignInStep, Unlock, Writes,
 };
 
 mod items;
@@ -318,11 +318,6 @@ impl PasswordManager for LastPass {
         let items = self.show(Some(id)).await?;
         let item = items.iter().find(|item| item["id"] == id);
         item.map(items::item).ok_or_else(missing)
-    }
-
-    async fn secrets(&self) -> Result<Vec<VaultSecret>> {
-        let items = self.show(None).await?;
-        Ok(crate::model::all_secrets(items.iter().map(items::item)))
     }
 
     fn is_unlocked(&self) -> bool {

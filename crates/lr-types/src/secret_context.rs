@@ -43,15 +43,6 @@ pub trait SecretContext: Send + Sync {
         Box::pin(async { Ok(()) })
     }
     fn restore(&self, value: &mut Value, strict: bool) -> AppResult<()>;
-    /// As [`restore`](Self::restore) for the arguments of `tool`, after asking
-    /// the user about what they want to be asked about.
-    fn restore_for_tool<'a>(
-        &'a self,
-        value: &'a mut Value,
-        _tool: &'a str,
-    ) -> std::pin::Pin<Box<dyn Future<Output = AppResult<()>> + Send + 'a>> {
-        Box::pin(async move { self.restore(value, true) })
-    }
     fn restore_text(&self, text: &str, strict: bool) -> AppResult<String>;
     fn restore_text_at(&self, text: &str, strict: bool, _location: &str) -> AppResult<String> {
         self.restore_text(text, strict)

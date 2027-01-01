@@ -52,10 +52,8 @@ async fn sign_in_lock_and_sign_out() {
     keeper.lock().await.unwrap();
     assert!(!keeper.is_unlocked() && keeper.session().is_none());
     assert_eq!(keeper.items().await.unwrap_err(), Error::Locked);
-    // Although Commander needs no password any more.
-    fake.set("persistent", "");
     let error = keeper.unlock(password("no")).await.unwrap_err();
-    assert!(error.to_string().contains("keeper login"), "{error}");
+    assert_eq!(error, Error::WrongPassword);
     assert!(!keeper.is_unlocked());
     keeper.unlock(password(PASSWORD)).await.unwrap();
 
@@ -67,6 +65,177 @@ async fn sign_in_lock_and_sign_out() {
     assert!(!keeper.is_unlocked());
     assert_eq!(keeper.account().await.unwrap_err(), Error::SignedOut);
     assert!(!fake.read("calls").contains("right"));
+}
+
+fn form(step: Result<SignInStep>) -> Form {
+    match step.unwrap() {
+        SignInStep::Form(form) => form,
+        SignInStep::Done => panic!("it asks for nothing"),
+    }
+}
+
+async fn answer(keeper: &Keeper, form: &Form, text: &str) -> Result<SignInStep> {
+    let value = Zeroizing::new(text.to_string());
+    let values = form
+        .fields
+        .iter()
+        .map(|field| (field.key.into(), value.clone()));
+    keeper.sign_in(form.id, values.collect()).await
+}
+
+#[tokio::test]
+async fn approving_the_computer() {
+    let (fake, keeper) = setup();
+    fake.set("device", "123456");
+    let start = || keeper.sign_in("password", values("me@example.com", PASSWORD));
+    let first = form(start().await);
+    assert_eq!(first.id, "approve");
+    let choices: Vec<_> = first.fields[0]
+        .choices
+        .iter()
+        .map(|c| c.0.as_str())
+        .collect();
+    assert_eq!(choices, ["1", "2", "3"]);
+    // Keeper's reason, and another choice.
+    let again = form(answer(&keeper, &first, "2").await);
+    assert_eq!(again.id, "approve");
+    assert!(
+        again.description.starts_with("Too many requests."),
+        "{again:?}"
+    );
+
+    let sent = form(answer(&keeper, &again, "1").await);
+    assert_eq!(sent.id, "approved");
+    assert!(sent
+        .description
+        .starts_with("Keeper sent an email to me@example.com"));
+    assert!(sent.fields[0].optional);
+    let wrong = form(answer(&keeper, &sent, "111111").await);
+    assert!(
+        wrong.description.starts_with("The code is not correct."),
+        "{wrong:?}"
+    );
+    let waiting = form(answer(&keeper, &wrong, "").await);
+    assert!(
+        waiting.description.starts_with("Keeper has not seen"),
+        "{waiting:?}"
+    );
+    assert!(!keeper.is_unlocked());
+    assert_eq!(
+        answer(&keeper, &waiting, "123456").await,
+        Ok(SignInStep::Done)
+    );
+    assert!(keeper.is_unlocked());
+    assert_eq!(fake.read("answers"), "2\n1\nc 111111\n\nc 123456\n");
+
+    // Approved somewhere else, such as with the link. An authenticator app is
+    // sent nothing.
+    for way in ["1", "3"] {
+        fake.set("device", "123456");
+        let first = form(start().await);
+        let next = form(answer(&keeper, &first, way).await);
+        assert_eq!(next.id, "approved");
+        fake.set("approved", "");
+        assert_eq!(answer(&keeper, &next, "").await, Ok(SignInStep::Done));
+        std::fs::remove_file(fake.path("approved")).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn two_step_codes() {
+    let (fake, keeper) = setup();
+    let methods = "TOTP (Google and Microsoft Authenticator)\nWebAuthN (FIDO2 Security Key) k\nSend SMS Code ****12\n";
+    fake.set("two_step", methods);
+    let start = || keeper.sign_in("password", values("me@example.com", PASSWORD));
+    let method = form(start().await);
+    let choice = |key: &str, name: &str| (key.to_string(), name.to_string());
+    let choices = [
+        choice("1", "Authenticator app"),
+        choice("3", "Text message ****12"),
+    ];
+    assert_eq!(method.fields[0].choices, choices);
+    let code = form(answer(&keeper, &method, "3").await);
+    assert_eq!(code.id, "code");
+    let again = form(answer(&keeper, &code, "1").await);
+    assert!(
+        again.description.starts_with("The code is not correct."),
+        "{again:?}"
+    );
+    assert_eq!(
+        answer(&keeper, &again, " 424242 ").await,
+        Ok(SignInStep::Done)
+    );
+    // The method is not asked for twice, and the code is remembered.
+    assert_eq!(fake.read("answers"), "3\n30d\n3\n30d\n");
+    assert!(keeper.is_unlocked());
+
+    // One that can be used is no choice, and none is a problem.
+    fake.set("two_step", "DUO\n");
+    assert_eq!(form(start().await).id, "code");
+    fake.set("two_step", "WebAuthN (FIDO2 Security Key)\n");
+    let error = start().await.unwrap_err().to_string();
+    assert!(error.contains("security key"), "{error}");
+    fake.set("two_step", "DUO\n");
+    fake.set("every_time", "");
+    let error = start().await.unwrap_err().to_string();
+    assert!(error.contains("a code every time"), "{error}");
+}
+
+#[tokio::test]
+async fn a_code_is_wanted_again() {
+    let (fake, keeper) = signed_in().await;
+    fake.set("code_wanted", "");
+    assert_eq!(keeper.items().await.unwrap_err(), Error::Locked);
+    assert!(!keeper.is_unlocked());
+
+    fake.set("two_step", "DUO\n");
+    let error = keeper.unlock(password(PASSWORD)).await.unwrap_err();
+    assert!(error.to_string().contains("Password managers"), "{error}");
+    let code = form(keeper.start_unlock(password(PASSWORD)).await);
+    assert_eq!(answer(&keeper, &code, "424242").await, Ok(SignInStep::Done));
+    assert!(keeper.is_unlocked());
+
+    // Cancelled, or never started.
+    let code = form(keeper.start_unlock(password(PASSWORD)).await);
+    keeper.cancel_sign_in().await;
+    let error = answer(&keeper, &code, "424242").await.unwrap_err();
+    assert!(error.to_string().contains("Start again"), "{error}");
+}
+
+#[tokio::test]
+async fn accounts_that_cannot_be_used() {
+    for (file, reason) in [("company", "company"), ("locked", "locked")] {
+        let (fake, keeper) = setup();
+        fake.set(file, "");
+        let step = keeper.sign_in("password", values("me@example.com", PASSWORD));
+        let error = step.await.unwrap_err().to_string();
+        assert!(error.contains(reason), "{error}");
+        assert!(!keeper.is_unlocked());
+        assert_eq!(keeper.account().await.unwrap_err(), Error::SignedOut);
+    }
+}
+
+/// Keeper answers an address without an account as any other. Run it with
+/// `HOME` set to an empty directory and `KEEPER_CONFIG_STORAGE=file`, so it
+/// does not touch the sign-in of the user.
+#[tokio::test]
+#[ignore = "needs keeper and Keeper's server"]
+async fn with_the_real_program() {
+    assert_eq!(std::env::var("KEEPER_CONFIG_STORAGE").unwrap(), "file");
+    let dir = tempfile::tempdir().unwrap();
+    let keeper = Keeper::new(&BTreeMap::new(), dir.path().into());
+    let step = keeper.sign_in("password", values("nobody@example.com", PASSWORD));
+    let first = form(step.await);
+    assert_eq!(first.id, "approve");
+    let next = form(answer(&keeper, &first, "3").await);
+    eprintln!("{}", next.description);
+    assert_eq!(next.id, "approved");
+    let wrong = form(answer(&keeper, &next, "123456").await);
+    assert!(
+        wrong.description.starts_with("The code is not correct."),
+        "{wrong:?}"
+    );
+    keeper.cancel_sign_in().await;
 }
 
 #[test]
@@ -144,11 +313,6 @@ async fn items_and_their_secrets() {
         let error = keeper.item(id).await.unwrap_err();
         assert!(matches!(error, Error::NotFound(_)), "{id}: {error}");
     }
-    assert_eq!(keeper.secrets().await.unwrap().len(), 12);
-    // Not all of them is worse than an error.
-    fake.set("broken", "");
-    assert!(keeper.secrets().await.is_err());
     fake.set("empty", "");
     assert!(keeper.items().await.unwrap().is_empty());
-    assert!(keeper.secrets().await.unwrap().is_empty());
 }

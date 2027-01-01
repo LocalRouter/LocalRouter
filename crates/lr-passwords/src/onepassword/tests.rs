@@ -115,12 +115,6 @@ async fn items_and_their_secrets() {
         assert!(matches!(error, Error::NotFound(_)), "{id}: {error}");
     }
     assert!(!s.calls().contains("--help"));
-
-    let all = s.op.secrets().await.unwrap();
-    assert_eq!(all.len(), 8);
-    assert!(all.iter().any(|(id, name, secret)| id == "vault2/item2"
-        && name == "number"
-        && secret.expose_to_redact() == "4111111111111111"));
 }
 
 #[tokio::test]
@@ -179,7 +173,7 @@ async fn through_a_service_account() {
     op.lock().await.unwrap();
     assert_eq!(op.items().await.unwrap_err(), Error::Locked);
     op.resume(session).await.unwrap();
-    assert!(!op.secrets().await.unwrap().is_empty());
+    assert!(!op.items().await.unwrap().is_empty());
 }
 
 #[tokio::test]

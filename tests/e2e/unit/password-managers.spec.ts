@@ -30,9 +30,9 @@ test('a form is sent once what it needs is there', () => {
 test('only what can be changed is sent', () => {
   const lock = { after: 'never' as const, on_idle: true, on_sleep: false, on_screen_lock: false }
   const info: PasswordManagerInfo = {
-    id: 'i', type: 'bitwarden', slug: 'b', unlocked: true, tools: [], name: 'B', enabled: true, lock, protect_all: false, ask_before_use: true,
+    id: 'i', type: 'bitwarden', slug: 'b', unlocked: true, tools: [], name: 'B', enabled: true, lock,
   }
-  expect(changesOf(info)).toEqual({ name: 'B', enabled: true, options: {}, lock, protect_all: false, ask_before_use: true })
+  expect(changesOf(info)).toEqual({ name: 'B', enabled: true, options: {}, lock })
 })
 
 test('the status says when it locks', () => {

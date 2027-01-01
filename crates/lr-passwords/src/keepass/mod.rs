@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 use crate::program::{create_private, Input, Output, Program};
 use crate::{
     Account, Error, Field, FormValues, Item, ItemSummary, Kind, PasswordManager, Result,
-    SignInStep, Unlock, VaultSecret, Writes,
+    SignInStep, Unlock, Writes,
 };
 
 mod export;
@@ -254,10 +254,6 @@ impl PasswordManager for KeePass {
     async fn item(&self, id: &str) -> Result<Item> {
         let item = self.vault().await?.item(id);
         item.ok_or_else(|| Error::NotFound("There is no such item".into()))
-    }
-
-    async fn secrets(&self) -> Result<Vec<VaultSecret>> {
-        Ok(crate::model::all_secrets(self.vault().await?.items()))
     }
 
     fn is_unlocked(&self) -> bool {

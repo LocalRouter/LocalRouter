@@ -148,10 +148,6 @@ impl Vault {
         Some(self.content(entry))
     }
 
-    pub fn items(&self) -> impl Iterator<Item = Item> + '_ {
-        self.0.iter().map(|entry| self.content(entry))
-    }
-
     /// The value of a field, and whether it is a secret of another entry. A
     /// whole value may refer to one, as in
     /// `{REF:P@I:46C9B1FFBD4ABC4BBB260C6190BAD20C}`.

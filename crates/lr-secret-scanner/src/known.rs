@@ -844,7 +844,7 @@ impl KnownSecrets {
 
     /// Stop recognising one entry, wherever it came from. That it came from
     /// one of `managers` is still known to [`origins_of`](Self::origins_of):
-    /// a client may have a reference to it, and the user wants to be asked.
+    /// a client may have a reference to it, which others may use as well.
     pub fn remove(&self, id: &str, managers: &[String]) -> Result<bool, String> {
         let Some(digest) = unhex(id) else {
             return Ok(false);

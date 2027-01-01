@@ -272,7 +272,7 @@ pub async fn remove_known_secrets(
     app: AppHandle,
 ) -> Result<usize, String> {
     let known = state.known_secrets.clone();
-    // "Ask before a password is used" goes on for what clients have already.
+    // References to those of a password manager still work in other clients.
     let config = state.config_manager.get();
     let managers = config.password_managers.iter();
     let managers: Vec<_> = managers.map(|manager| manager.id.clone()).collect();

@@ -1,11 +1,12 @@
 //! Keeper through Commander, its official program.
 //!
-//! Commander asks for codes and approvals only in a terminal, so the user
-//! signs in there once. LocalRouter has the master password while the vault
-//! is unlocked, and Commander signs in with it for every call.
+//! LocalRouter has the master password while the vault is unlocked, and
+//! Commander signs in with it for every call. That works once this computer is
+//! approved and the code is remembered, which signing in takes care of.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -17,30 +18,29 @@ use zeroize::Zeroizing;
 use crate::program::{take, Input, Output, Program};
 use crate::{
     stored, Account, Error, Field, Form, FormValues, Item, ItemSummary, Kind, PasswordManager,
-    Result, SignInStep, Unlock, VaultSecret, Writes,
+    Result, SignInStep, Unlock, Writes,
 };
 
 mod items;
+mod sign_in;
 
 const LABEL: &str = "Keeper Commander (\"keeper\")";
 /// It loads the whole vault each time, and may ask for a fingerprint.
 const LIMIT: Duration = Duration::from_secs(120);
-/// Every item, each of which is a request.
-const ALL_LIMIT: Duration = Duration::from_secs(15 * 60);
 
 pub fn kind() -> Kind {
     Kind {
         id: "keeper",
         name: "Keeper",
-        description: "Through Keeper Commander, after you signed in with it once.",
+        description: "Through Keeper Commander, the official command-line program.",
         program: "keeper",
         options: vec![Field::text("program", "Path of \"keeper\"")
             .optional()
             .placeholder("Found automatically")],
         sign_in: vec![Form {
-            id: "password",
+            id: sign_in::PASSWORD_FORM,
             title: "Master password".into(),
-            description: "First run \"keeper login\" in a terminal once: Keeper asks there for the approval of this device and for your code. Let it remember the code for as long as possible. Accounts that sign in through a company and have no master password do not work.".into(),
+            description: "Keeper may then ask you to approve this computer, and for your two-step code. It is asked to remember the code for as long as your account allows. Accounts that sign in through a company do not work.".into(),
             fields: vec![
                 Field::text("email", "Email"),
                 Field::secret("password", "Master password"),
@@ -66,6 +66,7 @@ pub struct Keeper {
     password: Mutex<Option<Zeroizing<String>>>,
     /// Two at once would both renew what Commander stores of the sign-in.
     running: tokio::sync::Mutex<()>,
+    signing_in: Arc<tokio::sync::Mutex<Option<sign_in::Running>>>,
 }
 
 impl Keeper {
@@ -75,6 +76,7 @@ impl Keeper {
             dir: own_dir,
             password: Mutex::default(),
             running: Default::default(),
+            signing_in: Arc::default(),
         }
     }
 
@@ -104,19 +106,6 @@ impl Keeper {
         self.program.run(input, limit).await
     }
 
-    /// Whether Keeper takes this password. Commander may be able to sign in
-    /// without one, and every command would do so. Only its shell can be told
-    /// not to, and it says whether that worked.
-    async fn check(&self, email: &str, password: &Zeroizing<String>) -> Result<()> {
-        let args = ["--new-login", "--skip-scan", "shell"];
-        let output = self.run(&args, email, password, "", LIMIT).await?;
-        if output.stderr.contains("Successfully authenticated") {
-            Ok(())
-        } else {
-            Err(problem(&output))
-        }
-    }
-
     /// Ask Commander about an unlocked vault.
     async fn read(&self, commands: &str, limit: Duration) -> Result<(Vec<Value>, Output)> {
         let password = self.password.lock().clone().ok_or(Error::Locked)?;
@@ -126,7 +115,11 @@ impl Keeper {
         let output = self.run(&args, &email, &password, commands, limit).await?;
         let values = json_values(&output.stdout);
         if values.is_empty() && !output.stderr.to_lowercase().contains("cannot find") {
-            return Err(problem(&output));
+            let problem = problem(&output);
+            if problem == Error::Locked {
+                *self.password.lock() = None;
+            }
+            return Err(problem);
         }
         Ok((values, output))
     }
@@ -153,9 +146,9 @@ fn json_values(text: &str) -> Vec<Value> {
 fn problem(output: &Output) -> Error {
     let text = output.stderr.to_lowercase();
     let has = |part: &str| text.contains(part);
-    // It says the same for a wrong password and for a code it wants.
+    // It wants to ask something, such as for a code. Unlocking does that.
     if has("non-interactive environment") || has("invalid email or password") {
-        Error::Failed("Keeper did not accept the password. If it is correct, run \"keeper login\" in a terminal: Keeper may want your code or the approval of this device again".into())
+        Error::Locked
     } else if has("is locked") {
         Error::Failed("Keeper locked this account or this device".into())
     } else if has("license has expired") {
@@ -180,12 +173,20 @@ impl PasswordManager for Keeper {
     }
 
     async fn unlock(&self, how: Unlock) -> Result<()> {
+        match self.start_unlock(how).await? {
+            SignInStep::Done => Ok(()),
+            SignInStep::Form(_) => {
+                self.cancel_sign_in().await;
+                Err(Error::Failed("Keeper asks for a code or the approval of this computer. Unlock it in LocalRouter, under Password managers".into()))
+            }
+        }
+    }
+
+    async fn start_unlock(&self, how: Unlock) -> Result<SignInStep> {
         let Unlock::Password(password) = how else {
             return Err(Error::Failed("Keeper needs the master password".into()));
         };
-        self.check(&self.email()?, &password).await?;
-        *self.password.lock() = Some(password);
-        Ok(())
+        self.start(&self.email()?, password, false).await
     }
 
     async fn lock(&self) -> Result<()> {
@@ -201,18 +202,25 @@ impl PasswordManager for Keeper {
         self.unlock(Unlock::Password(session)).await
     }
 
-    async fn sign_in(&self, _form: &str, mut values: FormValues) -> Result<SignInStep> {
+    async fn sign_in(&self, form: &str, mut values: FormValues) -> Result<SignInStep> {
+        if form != sign_in::PASSWORD_FORM {
+            return self.answer(form, values).await;
+        }
         let email = take(&mut values, "email").unwrap_or_default();
         let email = email.trim().to_lowercase();
-        if !email.contains('@') || email.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        if !email.contains('@')
+            || email.starts_with('-')
+            || email.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
             return Err(Error::Failed("The email address is not valid".into()));
         }
         let password = take(&mut values, "password")
             .ok_or_else(|| Error::Failed("The master password is missing".into()))?;
-        self.check(&email, &password).await?;
-        stored::write(&self.dir, &Stored { email })?;
-        *self.password.lock() = Some(password);
-        Ok(SignInStep::Done)
+        self.start(&email, password, true).await
+    }
+
+    async fn cancel_sign_in(&self) {
+        *self.signing_in.lock().await = None;
     }
 
     async fn sign_out(&self) -> Result<()> {
@@ -235,30 +243,6 @@ impl PasswordManager for Keeper {
         let (values, _) = self.read(&items::get(id), LIMIT).await?;
         let record = values.iter().find(|value| value["record_uid"] == id);
         record.map(items::item).ok_or_else(missing)
-    }
-
-    async fn secrets(&self) -> Result<Vec<VaultSecret>> {
-        let items = self.items().await?;
-        let commands: String = items.iter().map(|item| items::get(&item.id)).collect();
-        if commands.is_empty() {
-            return Ok(Vec::new());
-        }
-        let (values, output) = self.read(&commands, ALL_LIMIT).await?;
-        let records: Vec<_> = values
-            .iter()
-            .filter(|v| v["record_uid"].is_string())
-            .collect();
-        if records.len() < items.len() {
-            return Err(Error::Failed(format!(
-                "\"keeper\" gave {} of {} items: {}",
-                records.len(),
-                items.len(),
-                output.problem()
-            )));
-        }
-        Ok(crate::model::all_secrets(
-            records.into_iter().map(items::item),
-        ))
     }
 
     fn is_unlocked(&self) -> bool {

@@ -480,11 +480,9 @@ impl McpGateway {
         let mut sent = None;
         if let Some(context) = lr_types::secret_context::current() {
             let params = request.params.as_mut();
-            let tool = params.as_ref().and_then(|p| p["name"].as_str());
-            let tool = tool.unwrap_or_default().to_string();
             if let Some(arguments) = params.and_then(|p| p.get_mut("arguments")) {
                 sent = Some(arguments.clone());
-                context.restore_for_tool(arguments, &tool).await?;
+                context.restore(arguments, true)?;
             }
         }
         let cancellation = self.track_request(&session, request.id.as_ref()).await;
@@ -649,7 +647,7 @@ impl McpGateway {
                 .as_mut()
                 .and_then(|p| p.get_mut("arguments"))
             {
-                context.restore_for_tool(arguments, &tool_name).await?;
+                context.restore(arguments, true)?;
                 if let Some(schema) = &protected_schema {
                     lr_secret_scanner::schema::validate(schema, arguments)?;
                 }
@@ -1391,7 +1389,7 @@ impl McpGateway {
         let mut mon_arguments = sent.unwrap_or_else(|| arguments.clone());
         vs.hide_from_monitor(tool_name, &mut mon_arguments);
         if let Some(context) = lr_types::secret_context::current() {
-            context.restore_for_tool(&mut arguments, tool_name).await?;
+            context.restore(&mut arguments, true)?;
             if let Some(schema) = &protected_schema {
                 lr_secret_scanner::schema::validate(schema, &arguments)?;
             }

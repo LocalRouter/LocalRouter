@@ -1847,18 +1847,6 @@ export interface PasswordUnlockDetails {
 }
 
 /**
- * A password about to be put in for its reference (`password_use` of an approval).
- * Rust: crates/lr-mcp/src/gateway/firewall.rs - PasswordUseDetails struct
- */
-export interface PasswordUseDetails {
-  id: string
-  name: string
-  kind: string
-  item: string
-  field: string
-}
-
-/**
  * What is about to be written to a password manager (`password_write` of an
  * approval). It never has the secrets themselves.
  * Rust: crates/lr-mcp/src/gateway/firewall.rs - PasswordWriteDetails struct
@@ -5940,10 +5928,6 @@ export interface PasswordManagerChanges {
   enabled: boolean
   options: Record<string, string>
   lock: PasswordLockConfig
-  /** Always redact every password of the vault, not only fetched ones */
-  protect_all: boolean
-  /** Ask each time a password of this vault is put in for its reference */
-  ask_before_use: boolean
 }
 /** Rust: crates/lr-core/src/control/commands_passwords.rs - PasswordManagerInfo struct */
 export interface PasswordManagerInfo extends Omit<PasswordManagerChanges, 'options'> {
@@ -5981,5 +5965,7 @@ export interface CreatePasswordManagerParams { kind: string; name: string | null
 export interface UpdatePasswordManagerParams { id: string; changes: PasswordManagerChanges }
 /** Params for password_manager_sign_in */
 export interface PasswordManagerSignInParams { id: string; form: string; values: Record<string, string> }
+/** Params for continue_password_manager_unlock, with the form that unlock_password_manager asked for */
+export type ContinuePasswordManagerUnlockParams = PasswordManagerSignInParams
 /** Params for unlock_password_manager; without a password through its own app */
 export interface UnlockPasswordManagerParams { id: string; password: string | null }

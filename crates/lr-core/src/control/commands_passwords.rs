@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use lr_config::{ConfigManager, PasswordLockConfig, PasswordManagerConfig};
 use lr_core_macros::command;
-use lr_passwords::{Kind, SignInStep, Status, Unlock};
+use lr_passwords::{FormValues, Kind, SignInStep, Status, Unlock};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -40,8 +40,6 @@ pub struct PasswordManagerChanges {
     pub enabled: bool,
     pub options: BTreeMap<String, String>,
     pub lock: PasswordLockConfig,
-    pub protect_all: bool,
-    pub ask_before_use: bool,
 }
 
 fn info(managers: &PasswordManagers, config: PasswordManagerConfig) -> PasswordManagerInfo {
@@ -138,8 +136,6 @@ pub async fn create_password_manager(
         kind: kind.id.into(),
         options,
         lock: PasswordLockConfig::default(),
-        protect_all: false,
-        ask_before_use: false,
     };
     let added = config.clone();
     config_manager
@@ -172,8 +168,6 @@ pub async fn update_password_manager(
     changed.options = known_options(&known_kind(&changed.kind)?, changes.options)?;
     changed.enabled = changes.enabled;
     changed.lock = changes.lock;
-    changed.protect_all = changes.protect_all;
-    changed.ask_before_use = changes.ask_before_use;
     let wanted = changed.clone();
     config_manager
         .update(|cfg| {
@@ -220,6 +214,13 @@ pub async fn delete_password_manager(
     Ok(())
 }
 
+fn secret_values(values: BTreeMap<String, String>) -> FormValues {
+    let values = values.into_iter();
+    values
+        .map(|(key, value)| (key, Zeroizing::new(value)))
+        .collect()
+}
+
 /// Start signing in with a form of the kind, or go on with the form the last
 /// step asked for.
 #[command]
@@ -229,12 +230,8 @@ pub async fn password_manager_sign_in(
     values: BTreeMap<String, String>,
     managers: State<'_, Arc<PasswordManagers>>,
 ) -> Result<SignInStep, String> {
-    let values = values
-        .into_iter()
-        .map(|(key, value)| (key, Zeroizing::new(value)))
-        .collect();
     let connection = managers.get(&id)?;
-    let step = connection.sign_in(&form, values).await;
+    let step = connection.sign_in(&form, secret_values(values)).await;
     step.map_err(|e| e.to_string())
 }
 
@@ -263,14 +260,28 @@ pub async fn unlock_password_manager(
     id: String,
     password: Option<String>,
     managers: State<'_, Arc<PasswordManagers>>,
-) -> Result<(), String> {
+) -> Result<SignInStep, String> {
     let how = match password.map(Zeroizing::new) {
         Some(password) if password.is_empty() => return Err("Enter the password".into()),
         Some(password) => Unlock::Password(password),
         None => Unlock::App,
     };
     let connection = managers.get(&id)?;
-    connection.unlock(how).await.map_err(|e| e.to_string())
+    let step = connection.start_unlock(how).await;
+    step.map_err(|e| e.to_string())
+}
+
+/// Answer what unlocking asked for, such as a code.
+#[command]
+pub async fn continue_password_manager_unlock(
+    id: String,
+    form: String,
+    values: BTreeMap<String, String>,
+    managers: State<'_, Arc<PasswordManagers>>,
+) -> Result<SignInStep, String> {
+    let connection = managers.get(&id)?;
+    let step = connection.continue_unlock(&form, secret_values(values));
+    step.await.map_err(|e| e.to_string())
 }
 
 #[command]

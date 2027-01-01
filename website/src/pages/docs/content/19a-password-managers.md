@@ -55,7 +55,9 @@ A password you type in to unlock a vault is not stored, unless the vault is set 
 
 **Keeper**
 
-- First run `keeper login` in a terminal once. Keeper asks there for the approval of the device and for your two-step code. Let it remember the code for as long as possible.
+- Sign in with your email address and master password. The first time, Keeper wants this computer approved: with an email, on another device with Keeper, or with a two-step code. You choose and answer in LocalRouter.
+- If your account has two-step login, LocalRouter asks for the code too, and tells Keeper to remember it for as long as your account allows. When Keeper wants it again, LocalRouter asks for it the next time you unlock.
+- A security key cannot be used, so the account needs another two-step method as well. Accounts that want a code every time, or that sign in through a company, do not work.
 - Keeper loads the whole vault for every call, so an answer takes some seconds.
 - With **never**, LocalRouter keeps the master password in the credential store of the system. Signing out in LocalRouter leaves `keeper` in the terminal signed in.
 
@@ -100,8 +102,6 @@ A reference is replaced with its password when the answer of the model uses it, 
 
 - A reference works in every client that may read items of that password manager, whichever client got it, and in clients that do not use MCP through LocalRouter. An app whose tools and whose model are two clients in LocalRouter, such as Claude Code, can so use a password from its tools in files and commands.
 - If the model of an app does not go through LocalRouter at all, LocalRouter does not see what it writes. References then work in the arguments of MCP tools, but not in files or commands.
-- **Ask before a password is used** is off by default. When it is on, you see the item and where its password goes before it is put in, and can allow it once, for an hour or until LocalRouter restarts. It is useful for models that read content of others, which could tell them to send a reference somewhere. If you deny it, the reference stays. One-time codes are not asked about. If LocalRouter cannot tell whose password it is, because the key of the list of known secrets is gone from the credential store of the system, the reference stays.
-- **Redact every password of this vault** also recognises passwords that no client has read, for example when one is in a file the model sees.
 
 <!-- @entry password-managers-locking -->
 

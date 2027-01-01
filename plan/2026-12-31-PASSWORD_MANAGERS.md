@@ -58,7 +58,7 @@ New module `lr-secret-scanner/src/known.rs`, stored in `known-secrets.db`
 - Short values: 6 or 7 characters match only as a whole word. 5 or fewer, and the
   most common passwords (`password`, `12345678`), are redacted in the tool's answer
   but not searched for, or ordinary text would be full of references. Where they are
-  from is noted, so that they are asked about too.
+  from is noted, so that a reference to them works in other clients too.
 - A changed password is a new entry. The old one stays, as it may still be in use
   somewhere.
 - If the key is lost, the index cannot be used. LocalRouter says so and fills a new
@@ -95,10 +95,7 @@ detected secrets, and it stays the same.
   every client that may read items of the password manager, and in clients without MCP.
 - If the model of an app does not go through LocalRouter, LocalRouter does not see its
   answer. References then work in the arguments of MCP tools, not in files or commands.
-- Option "Ask before a password is used", off by default: an approval for each client
-  and item, once, for an hour or until LocalRouter restarts ("always" is turning the
-  option off). One-time codes are not asked about. It is for models that read untrusted
-  content, which could tell them to send a reference to someone else.
+- Putting a password in is never asked about, and there is no option for it (decision 1).
 
 ### 4. The MCP servers
 
@@ -132,16 +129,16 @@ notes**, since keys and passwords are often stored there. Attachments are listed
 name only.
 
 Permissions are the usual ones per client and tool. New clients have no access; once
-given, "Ask" allows `search` and asks for `get_item`, and "Allow" allows both.
+given, each tool is Allow, Ask or Off, as for every other MCP server.
 
-Two more tools write, and ask each time, whatever their permission (only "Off"
-counts). The approval shows the client, the item as the vault calls it, and where its
-secrets come from. It can only be allowed once.
+Three more tools write. Set to Ask, their approval shows the client, the item as the
+vault calls it, and where its secrets come from, and can only be allowed once.
 
 | Tool | Does | Where |
 | --- | --- | --- |
 | `create_item` | Adds a login or a note. Without a password, LocalRouter makes one, and the answer has a reference to it | Bitwarden, 1Password, Proton Pass |
 | `update_item` | Changes what is given and nothing else | Bitwarden |
+| `delete_item` | Deletes an item | Bitwarden, 1Password, Proton Pass |
 
 Both take the path of a file instead of notes: LocalRouter reads it, and its content
 becomes the notes. The name, user name and address may not have a known password in
@@ -195,9 +192,13 @@ program.
 | Proton Pass | `pass-cli … --output json` | Sign-in in the browser with a passcode for LocalRouter, or an access token | 4 |
 | Keeper | Commander (MIT), `get --format json` | Master password; Touch ID too, once registered in Commander | 4 |
 
-Notes on Keeper: Commander asks for codes and approvals only in a terminal, so the user
-runs `keeper login` there once. It can be set to sign in without a password, so only its
-shell, told to sign in anew, can check one. `--unmask` is needed for hidden fields.
+Notes on Keeper: Commander asks for codes, approvals and the password only in a
+terminal. LocalRouter runs `keeper login --new-login` in a hidden one
+(`lr-passwords/src/terminal.rs`) and turns each question into a form, for signing in and
+for unlocking. The code is remembered for as long as the account allows, because every
+call signs in again and cannot ask. If Keeper wants one again, the vault counts as
+locked, and unlocking asks for it. It can be set to sign in without a password, so only
+`--new-login` can check one. `--unmask` is needed for hidden fields.
 
 Notes on Proton Pass: its own session lock ends after 15 minutes at most. Instead, the
 key that encrypts the session comes from a passcode the user chooses, and LocalRouter
@@ -236,7 +237,6 @@ Each one can be released by itself.
 4. **LastPass, Proton Pass and Keeper.**
 5. **Writing.** Create an item with a password LocalRouter generates, so that the
    model never has it; store a file's content as a secret by its path; update.
-   Always asks.
 6. **Later:** Dashlane, then the others with an official program.
 
 Every new command also gets its TypeScript types, demo mock and grant: a remote
@@ -252,8 +252,7 @@ control API.
   streams, short and common values, a lost key, 5,000 entries on 16 MB.
 - The same password is redacted in a later conversation, by another client, after a
   restart, and with scanning off.
-- Restoring: in files, commands and MCP arguments, a reference of another client, and
-  with asking on: denied, allowed once.
+- Restoring: in files, commands and MCP arguments, and a reference of another client.
 - Locking: time, screen lock, sleep, restart, never, two clients at once, the program crashes, the
   account was changed elsewhere.
 - By hand with a real account for each manager before it is called supported. Still
@@ -274,8 +273,8 @@ control API.
 
 ## What the security review after phase 5 changed
 
-- "Ask before a password is used" keeps working for entries removed from the index, for
-  longer values that contain a password, and refuses when the key of the index is gone.
+- References of other clients keep working for entries removed from the index and for
+  longer values that contain a password, and do not when the key of the index is gone.
 - The Monitor shows arguments as the client sent them, with references, and never the
   `password` and `notes` of a write.
 - Notifications and requests that MCP servers send by themselves are masked too.
@@ -291,10 +290,10 @@ control API.
 What is not marked as decided is a recommendation, and what the plan assumes.
 
 1. Decided: a reference is restored when the model's answer uses it, without asking.
-   Asking is an option.
+   The user decided against an option to be asked.
 2. The index covers every client, also those with secret scanning off.
-3. Only fetched passwords are added. An option "Protect the whole vault" adds all
-   of them right after unlocking; off by default.
+3. Decided: only fetched passwords are added. The user decided against an option that
+   adds every password of a vault.
 4. Read only first, writing in phase 5.
 5. Decided: locking as in Bitwarden, with "when LocalRouter restarts" and "never".
 6. Decided: no direct reading of vault files, only official command line programs.
