@@ -49,7 +49,8 @@ pub struct UnlockRequest {
     pub requester: Requester,
     /// The app of the password manager can be asked (again).
     pub app: bool,
-    pub password: bool,
+    /// What can be typed in, such as a password.
+    pub password: Option<&'static str>,
     /// Why it is not unlocked yet.
     pub note: Option<String>,
 }
@@ -92,6 +93,10 @@ pub struct Status {
     pub problem: Option<String>,
     /// Seconds until it locks if nobody uses it.
     pub locks_in: Option<u64>,
+    /// The app of the password manager can unlock it.
+    pub app: bool,
+    /// What can be typed in to unlock it, such as a password.
+    pub password: Option<&'static str>,
 }
 
 pub struct SearchResult {
@@ -263,6 +268,8 @@ impl Connection {
             account,
             problem,
             locks_in,
+            app: self.manager.unlocks_with_app(),
+            password: self.manager.asks_for(),
         }
     }
 
@@ -436,7 +443,7 @@ impl Connection {
                 account: account.clone(),
                 requester: requester.clone(),
                 app,
-                password: self.manager.unlocks_with_password(),
+                password: self.manager.asks_for(),
                 note: note.take(),
             };
             let mut unlocked = self.unlocked.subscribe();

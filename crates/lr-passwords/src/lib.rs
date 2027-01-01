@@ -10,9 +10,11 @@
 
 mod bitwarden;
 mod connection;
+mod keepass;
 mod kinds;
 mod manager;
 mod model;
+mod onepassword;
 mod program;
 mod search;
 mod secret;

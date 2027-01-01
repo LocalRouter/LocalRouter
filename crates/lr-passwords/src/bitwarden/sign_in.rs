@@ -202,10 +202,11 @@ impl Running {
             if let Ok(ended) =
                 tokio::time::timeout(Duration::from_millis(100), self.child.wait()).await
             {
-                ended.map_err(|e| Error::Failed(e.to_string()))?;
+                let ended = ended.map_err(|e| Error::Failed(e.to_string()))?;
                 let _ = self.stderr.await;
                 let stderr = Zeroizing::new(without_escapes(&self.asked.lock()));
                 let output = Output {
+                    success: ended.success(),
                     stdout: self.stdout.await.unwrap_or_default(),
                     stderr,
                 };

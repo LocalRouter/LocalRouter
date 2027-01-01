@@ -11,7 +11,9 @@ description = "Password managers: signing in, unlocking, looking up items, locki
 lr-config = { workspace = true }
 lr-utils = { workspace = true }
 async-trait = { workspace = true }
+dirs = { workspace = true }
 hmac = "0.12"
+keepass = "=0.18.14"
 parking_lot = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -32,6 +34,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+keepass = { version = "=0.18.14", features = ["save_kdbx4"] }
 tempfile = "3.8"
 
 [lints]

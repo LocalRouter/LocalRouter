@@ -6,7 +6,10 @@ use std::sync::Arc;
 
 use serde::Serialize;
 
-use crate::{bitwarden::Bitwarden, Error, PasswordManager, Result};
+use crate::{
+    bitwarden::Bitwarden, keepass::KeePass, onepassword::OnePassword, Error, PasswordManager,
+    Result,
+};
 
 /// One thing to fill in.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -87,7 +90,11 @@ pub struct Kind {
 }
 
 pub fn kinds() -> Vec<Kind> {
-    vec![crate::bitwarden::kind()]
+    vec![
+        crate::bitwarden::kind(),
+        crate::onepassword::kind(),
+        crate::keepass::kind(),
+    ]
 }
 
 pub fn kind(id: &str) -> Option<Kind> {
@@ -102,6 +109,8 @@ pub fn create(
 ) -> Result<Arc<dyn PasswordManager>> {
     match kind {
         "bitwarden" => Ok(Arc::new(Bitwarden::new(options, own_dir))),
+        "onepassword" => Ok(Arc::new(OnePassword::new(options))),
+        "keepass" => Ok(Arc::new(KeePass::new(options))),
         _ => Err(Error::Failed(format!(
             "This version of LocalRouter does not know the password manager \"{kind}\""
         ))),

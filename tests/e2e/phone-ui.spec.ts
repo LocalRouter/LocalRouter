@@ -269,7 +269,7 @@ test('a locked vault is unlocked where a client waits for it', async ({ page }, 
       ...approval('one'), tool_name: '', arguments_preview: '', server_name: '_password_unlock',
       password_unlock: {
         id: 'vault', name: 'Bitwarden', kind: 'bitwarden', account: 'me@example.com', server: 'https://vault.example.com',
-        app: 'Touch ID', password: true, note: null,
+        app: 'Touch ID', password: 'Password of the vault', note: null,
       },
     },
   })

@@ -1839,8 +1839,8 @@ export interface PasswordUnlockDetails {
   server: string | null
   /** What its own app unlocks it with, if that can be tried (again) */
   app: string | null
-  /** Whether a password unlocks it */
-  password: boolean
+  /** What can be typed in to unlock it, such as a password */
+  password: string | null
   /** Why it is not unlocked yet */
   note: string | null
 }
@@ -5924,6 +5924,10 @@ export interface PasswordManagerStatus {
   problem: string | null
   /** Seconds until it locks if nobody uses it */
   locks_in: number | null
+  /** Its own app can unlock it */
+  app: boolean
+  /** What can be typed in to unlock it, such as a password */
+  password: string | null
 }
 /** Rust: crates/lr-passwords/src/manager.rs - SignInStep enum */
 export type PasswordManagerSignInStep = { step: 'done' } | ({ step: 'form' } & PasswordManagerForm)

@@ -71,8 +71,8 @@ export function PasswordUnlockCard({ clientName, details, onUnlock, onDeny, onDi
         {!inactive && details.password && (
           <Input
             type="password"
-            aria-label="Password of the vault"
-            placeholder="Password of the vault"
+            aria-label={details.password}
+            placeholder={details.password}
             autoComplete="off"
             autoFocus
             value={password}

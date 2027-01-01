@@ -110,6 +110,11 @@ const ICON_MAP: Record<string, string | null> = {
 
   // Password managers (official assets; see public/icons/SOURCES.md)
   bitwarden: 'bitwarden.svg',
+  onepassword: 'onepassword.svg',
+  keepass: 'keepassxc.svg',
+  lastpass: 'lastpass.png',
+  protonpass: 'protonpass.svg',
+  keeper: 'keeper.png',
 
   // Databases
   postgres: 'postgres.png',

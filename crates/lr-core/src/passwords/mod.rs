@@ -373,7 +373,7 @@ impl Host for CoreHost {
                 .then(|| kind.and_then(|kind| kind.app_unlock))
                 .flatten()
                 .map(Into::into),
-            password,
+            password: password.map(Into::into),
             note,
         };
         let firewall = state.mcp_gateway.firewall_manager.clone();

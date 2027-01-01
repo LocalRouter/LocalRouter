@@ -23,6 +23,7 @@ pub struct Program {
 }
 
 pub struct Output {
+    pub success: bool,
     pub stdout: Zeroizing<String>,
     pub stderr: Zeroizing<String>,
 }
@@ -128,8 +129,9 @@ impl Program {
                 read(stderr.expect("piped")),
                 child.wait()
             );
-            ended.map_err(|e| Error::Failed(e.to_string()))?;
+            let ended = ended.map_err(|e| Error::Failed(e.to_string()))?;
             Ok(Output {
+                success: ended.success(),
                 stdout: stdout?,
                 stderr: stderr?,
             })
@@ -175,6 +177,7 @@ mod tests {
         let output = sh().run(input, LIMIT).await.unwrap();
         assert_eq!(output.stdout.trim(), "hello there");
         assert_eq!(output.problem(), "problem");
+        assert!(!output.success);
     }
 
     #[tokio::test]

@@ -411,7 +411,7 @@ fn passwords_reach_only_who_they_are_for() {
         let unlock = &prompt["password_unlock"];
         assert_eq!(unlock["name"], "Bitwarden");
         assert_eq!(unlock["account"], "me@example.com");
-        assert_eq!(unlock["password"], true);
+        assert_eq!(unlock["password"], "Password of the vault");
         assert!(unlock["note"].as_str().unwrap().contains("app"), "{unlock}");
         let unlock = |password: &str| json!({ "id": world.id, "password": password });
         let error = refused(&core, "unlock_password_manager", unlock("wrong"));

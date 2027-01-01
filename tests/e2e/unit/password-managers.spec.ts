@@ -37,7 +37,7 @@ test('only what can be changed is sent', () => {
 
 test('the status says when it locks', () => {
   const status = (more: Partial<PasswordManagerStatus>): PasswordManagerStatus =>
-    ({ state: 'unlocked', account: { name: null, server: null }, problem: null, locks_in: null, ...more })
+    ({ state: 'unlocked', account: { name: null, server: null }, problem: null, locks_in: null, app: false, password: null, ...more })
   expect(statusText(status({}))).toMatch(/^Unlocked/)
   expect(statusText(status({ locks_in: 600 }))).toContain('10 minutes')
   for (const state of ['not_installed', 'signed_out', 'locked', 'failed'] as const) {

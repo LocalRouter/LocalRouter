@@ -13,7 +13,7 @@ test('the names of a tool do not decide what an approval is about', () => {
   expect(getRequestType({ server_name: 'skill-provider', is_model_request: true })).toBe('model')
   expect(getRequestType({ server_name: MCP_SERVER, mcp_item: { kind: 'resource', uri: 'file:///a' } })).toBe('resource')
   const vault = { id: 'v', name: 'Bitwarden', kind: 'bitwarden' }
-  const unlock = { ...vault, account: null, server: null, app: null, password: true, note: null }
+  const unlock = { ...vault, account: null, server: null, app: null, password: 'Password of the vault', note: null }
   expect(getRequestType({ server_name: '_password_unlock', password_unlock: unlock })).toBe('password_unlock')
   expect(getRequestType({ server_name: '_password_use', password_use: { ...vault, item: 'i', field: 'f' } })).toBe('password_use')
 })

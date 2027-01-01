@@ -1,6 +1,6 @@
 # Password managers as built-in MCP servers
 
-Status: in progress. Phases 1 and 2 are done.
+Status: in progress. Phases 1 to 3 are done.
 
 ## Goal
 

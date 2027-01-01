@@ -69,9 +69,9 @@ pub trait PasswordManager: Send + Sync {
     fn unlocks_with_app(&self) -> bool {
         false
     }
-    /// Whether a password can unlock it.
-    fn unlocks_with_password(&self) -> bool {
-        true
+    /// What can be typed in to unlock it, such as a password.
+    fn asks_for(&self) -> Option<&'static str> {
+        Some("Password of the vault")
     }
     async fn unlock(&self, how: Unlock) -> Result<()>;
     /// Forget everything that was needed to read the vault.

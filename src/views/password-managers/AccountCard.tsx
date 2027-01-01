@@ -101,27 +101,31 @@ export function AccountCard({ manager, kind, onCheckInstalled }: AccountCardProp
         )}
         {state === "not_installed" && <InstallHelp kind={kind} onCheck={() => { onCheckInstalled(); void load() }} />}
         {state === "signed_out" && manager.enabled && <SignIn id={id} kind={kind} onDone={() => void load()} />}
-        {state === "locked" && manager.enabled && (
+        {status?.state === "locked" && manager.enabled && (
           <form className="flex flex-wrap items-center gap-2" onSubmit={submit}>
-            {kind.app_unlock && (
+            {status.app && kind.app_unlock && (
               <Button type="button" variant="outline" disabled={busy !== null} onClick={() => void unlock(null)}>
                 {busy === "app" ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : <Fingerprint className="h-4 w-4 mr-2" />}
                 Unlock with {kind.app_unlock}
               </Button>
             )}
-            <Input
-              type="password"
-              className="w-60"
-              aria-label="Password of the vault"
-              placeholder="Password of the vault"
-              autoComplete="off"
-              value={password}
-              disabled={busy !== null}
-              onChange={(event) => setPassword(event.target.value)}
-            />
-            <Button type="submit" disabled={busy !== null || !password}>
-              {busy === "password" && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}Unlock
-            </Button>
+            {status.password && (
+              <>
+                <Input
+                  type="password"
+                  className="w-60"
+                  aria-label={status.password}
+                  placeholder={status.password}
+                  autoComplete="off"
+                  value={password}
+                  disabled={busy !== null}
+                  onChange={(event) => setPassword(event.target.value)}
+                />
+                <Button type="submit" disabled={busy !== null || !password}>
+                  {busy === "password" && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}Unlock
+                </Button>
+              </>
+            )}
           </form>
         )}
         {error && <p role="alert" className="text-sm text-destructive break-words">{error}</p>}

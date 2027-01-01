@@ -33,7 +33,8 @@ function connect(id: string, kind: string, name: string, options: Record<string,
       lock: { after: { minutes: 15 }, on_idle: false, on_sleep: true, on_screen_lock: true },
       protect_all: false, ask_before_use: false, tools: known.tools,
     },
-    account: null,
+    // A file is opened without signing in.
+    account: kinds.find(({ id }) => id === kind)?.sign_in.length ? null : options.file || name,
     server: null,
   }
   connections.set(id, connection)
@@ -44,6 +45,17 @@ export const DEMO_PASSWORD_MANAGER = 'demo-bitwarden'
 Object.assign(connect(DEMO_PASSWORD_MANAGER, 'bitwarden', 'Bitwarden', {}), {
   account: 'you@example.com', server: 'https://vault.bitwarden.com',
 }).info.unlocked = true
+
+/** Whether a secret is typed in to unlock it, and not its own app asked. */
+const byToken = ({ options }: PasswordManagerInfo) => options?.login === 'service_account'
+
+function unlockedWith(info: PasswordManagerInfo): string | null {
+  switch (info.type) {
+    case 'onepassword': return byToken(info) ? 'Service account token' : null
+    case 'keepass': return 'Master password'
+    default: return 'Password of the vault'
+  }
+}
 
 function find(args?: { id: string }): Connection {
   const connection = args && connections.get(args.id)
@@ -62,6 +74,8 @@ export const mockPasswordManagers = {
       account: { name: account, server },
       problem: null,
       locks_in: info.unlocked && typeof after === 'object' ? after.minutes * 60 : null,
+      app: !!kinds.find(({ id }) => id === info.type)?.app_unlock && !byToken(info),
+      password: unlockedWith(info),
     }
   },
   'create_password_manager': (args?: CreatePasswordManagerParams): PasswordManagerInfo => {

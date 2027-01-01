@@ -210,8 +210,8 @@ pub struct PasswordUnlockDetails {
     pub server: Option<String>,
     /// What its own app unlocks it with, if that can be tried (again).
     pub app: Option<String>,
-    /// Whether a password unlocks it.
-    pub password: bool,
+    /// What can be typed in to unlock it, such as a password.
+    pub password: Option<String>,
     /// Why it is not unlocked yet.
     pub note: Option<String>,
 }

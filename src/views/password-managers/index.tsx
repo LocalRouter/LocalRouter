@@ -117,7 +117,7 @@ export function PasswordManagersView({ activeSubTab, onTabChange }: PasswordMana
       <Card>
         <CardHeader>
           <CardTitle className="text-sm">{managers?.length ? "Connect another" : "Connect a password manager"}</CardTitle>
-          <CardDescription>LocalRouter works with the official program of each one, and never stores a password.</CardDescription>
+          <CardDescription>LocalRouter reads them through their official programs, or opens the file of the vault. What is read is not stored.</CardDescription>
         </CardHeader>
         <CardContent>
           <ul className="divide-y">

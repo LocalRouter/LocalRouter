@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Locator, type Page } from '@playwright/test'
 
 const openPage = async (page: Page) => {
   await page.goto('/demo')
@@ -81,6 +81,37 @@ test('a second one is connected, signed in and removed', async ({ page }, testIn
   await page.getByRole('alertdialog').getByRole('button', { name: 'Remove', exact: true }).click()
   await expect(page.getByRole('heading', { name: 'Password managers' })).toBeVisible()
   await expect(page.locator('main')).not.toContainText('Work vault')
+})
+
+test('each one is unlocked in its own way', async ({ page }, testInfo) => {
+  await openPage(page)
+  const connect = async (name: string, fill: (dialog: Locator) => Promise<void>) => {
+    await page.getByRole('button', { name: `Connect ${name}` }).click()
+    const dialog = page.getByRole('dialog', { name: `Connect ${name}` })
+    await fill(dialog)
+    await page.screenshot({ path: testInfo.outputPath(`${name}.png`) })
+    await dialog.getByRole('button', { name: 'Connect', exact: true }).click()
+  }
+
+  await connect('KeePass', async (dialog) => {
+    await expect(dialog.getByRole('button', { name: 'Connect', exact: true })).toBeDisabled()
+    await dialog.getByLabel('File', { exact: true }).fill('~/Passwords.kdbx')
+  })
+  await expect(page.locator('main')).toContainText('~/Passwords.kdbx')
+  await expect(page.getByRole('button', { name: /^Unlock with/ })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Sign out' })).toHaveCount(0)
+  await page.getByLabel('Master password').fill('made up')
+  await page.screenshot({ path: testInfo.outputPath('keepass-locked.png') })
+  await page.getByRole('button', { name: 'Unlock', exact: true }).click()
+  await expect(page.getByRole('status').filter({ hasText: 'kdbx' })).toContainText('Unlocked')
+
+  await page.getByRole('button', { name: 'Back to password managers' }).click()
+  await connect('1Password', async () => {})
+  await page.getByRole('form', { name: 'Sign in to 1Password' }).getByRole('button', { name: 'Use the 1Password app' }).click()
+  await page.getByRole('button', { name: 'Lock now' }).click()
+  await expect(page.getByRole('button', { name: 'Unlock with the 1Password app' })).toBeVisible()
+  await expect(page.locator('main input[type=password]')).toHaveCount(0)
+  await page.screenshot({ path: testInfo.outputPath('1password-locked.png') })
 })
 
 test('a read password is listed under its password manager', async ({ page }) => {

@@ -256,7 +256,7 @@ async fn the_app_is_asked_first_and_then_the_user() {
         assert_eq!(asked[0].requester.client_name, "Client");
         assert_eq!(asked[0].account.name.as_deref(), Some("me@example.com"));
         assert_eq!(asked[0].note.as_deref(), Some("the app did not answer"));
-        assert!(asked[0].app && asked[0].password);
+        assert!(asked[0].app && asked[0].password.is_some());
     }
     let wrong = Unlock::Password(Zeroizing::new("wrong".into()));
     assert_eq!(s.connection.unlock(wrong).await, Err(Error::WrongPassword));

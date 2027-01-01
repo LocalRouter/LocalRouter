@@ -7,18 +7,32 @@ Every password that was read once is recognised from then on and redacted in the
 | Password manager | Through | Unlocked with |
 | --- | --- | --- |
 | Bitwarden, self-hosted Bitwarden, Vaultwarden | `bw`, the official command line program | Touch ID, Windows Hello or the Bitwarden app; master password |
+| 1Password | `op`, the official command line program | The 1Password app; service account token |
+| KeePass, KeePassXC and other apps with `.kdbx` files | The file itself, which LocalRouter only reads | Master password, with a key file if there is one |
 
 <!-- @entry password-managers-setup -->
 
 Open **MCPs → Passwords** and choose **Connect**. If the program it needs is missing, the page says how to install it. LocalRouter neither contains nor downloads it. Then sign in or unlock it.
 
-Passwords of a vault that you type into LocalRouter go to the program and are not stored.
+A password you type in to unlock a vault is not stored, unless the vault is set to lock **never** and cannot be opened again in another way. The page says so where that is the case.
 
 **Bitwarden**
 
 - By default LocalRouter uses the sign-in `bw` has in the terminal, and locking here locks it there too. With a sign-in of its own, `bw` in the terminal stays as it is, and a second account can be connected.
 - For a server of your own, enter its address when signing in. Two-step codes from an authenticator app or email, and codes for a new device, are asked for. Accounts that sign in with a passkey, a security key or Duo use their API key.
 - To unlock with a fingerprint, turn on **Unlock with Touch ID** (or Windows Hello) and **Allow browser integration** in the Bitwarden app. The app has to be open and signed in to the same account.
+
+**1Password**
+
+- In the 1Password app, turn on **Integrate with 1Password CLI** under **Settings → Developer**. The app then asks whether LocalRouter may read items, with a fingerprint or your account password, and asks again after 10 minutes without use.
+- If the app has several accounts, enter the address or email of the one to use.
+- For a machine without the app, or to offer only some vaults, choose **A service account**. LocalRouter asks for its token when it is unlocked.
+
+**KeePass**
+
+- Enter the path of the file on the machine LocalRouter runs on. Changes that KeePass, KeePassXC or a sync program write to it are read right away.
+- A key file is supported together with a master password. Files that open with only a key file, a YubiKey or a Windows account are not.
+- With **never**, LocalRouter keeps a hash of the master password in the credential store of the system. It is enough to open the file.
 
 <!-- @entry password-managers-clients -->
 
