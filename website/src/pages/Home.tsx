@@ -24,6 +24,7 @@ import {
   Coins,
   Database,
   Minimize2,
+  ArrowDown,
   ArrowRight,
   Zap,
   KeyRound,
@@ -408,289 +409,122 @@ export default function Home() {
         </div>
       </section>
 
-      {/* Feature: System One decisions */}
-      <section className="border-b py-16 sm:py-24">
+      {/* Feature: Password managers */}
+      <section className="border-b py-16 sm:py-24 bg-muted/30">
         <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
           <div className="grid gap-12 lg:grid-cols-2 lg:gap-16 items-center">
-            {/* Visual: state + questions → probability bars */}
-            <div className="relative order-2 lg:order-1 overflow-x-auto">
-              <div className="rounded-xl border-2 border-slate-700 bg-gradient-to-br from-slate-900 to-slate-950 p-4 shadow-2xl min-w-[420px]">
-                <svg viewBox="0 0 560 262" className="w-full" role="img" aria-label="A support ticket and three typed questions go into a System One model, which returns probability bars: department billing 85 percent, urgency mostly high, refund requested 95 percent">
-                  {/* State */}
-                  <text x="20" y="18" fill="#a78bfa" fontSize="9" fontWeight="700" letterSpacing="1.5">STATE</text>
-                  <rect x="20" y="26" width="190" height="72" rx="10" fill="rgba(255,255,255,0.04)" stroke="#475569" strokeWidth="1.5" />
-                  <text x="32" y="48" fill="#e2e8f0" fontSize="11">&ldquo;I was charged twice</text>
-                  <text x="32" y="65" fill="#e2e8f0" fontSize="11">this month and need a</text>
-                  <text x="32" y="82" fill="#e2e8f0" fontSize="11">refund before Friday.&rdquo;</text>
+            {/* Visual: vault item → reference for the model → real value in the command */}
+            <div className="relative order-2 lg:order-1">
+              <div className="rounded-xl border-2 border-slate-700 bg-gradient-to-br from-emerald-950 to-slate-900 p-4 sm:p-6 shadow-2xl">
+                <div className="grid grid-cols-3 sm:grid-cols-6 gap-3 mb-6">
+                  {[
+                    ['bitwarden.svg', 'Bitwarden'],
+                    ['onepassword.svg', '1Password'],
+                    ['keepassxc.svg', 'KeePass'],
+                    ['lastpass.png', 'LastPass'],
+                    ['protonpass.svg', 'Proton Pass'],
+                    ['keeper.png', 'Keeper'],
+                  ].map(([icon, name]) => (
+                    <div key={name} className="flex flex-col items-center gap-1.5">
+                      <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-white">
+                        <img src={`/icons/${icon}`} alt="" className="h-7 w-7 object-contain" />
+                      </div>
+                      <span className="text-[10px] text-slate-300 whitespace-nowrap">{name}</span>
+                    </div>
+                  ))}
+                </div>
 
-                  {/* Questions */}
-                  <text x="20" y="124" fill="#a78bfa" fontSize="9" fontWeight="700" letterSpacing="1.5">QUESTIONS</text>
-                  <rect x="20" y="132" width="190" height="26" rx="13" fill="#1e1b4b" stroke="#6d28d9" strokeWidth="1.2" />
-                  <text x="34" y="149" fill="#c4b5fd" fontSize="10" fontFamily="monospace">choice</text>
-                  <text x="82" y="149" fill="#e2e8f0" fontSize="10">which department?</text>
-                  <rect x="20" y="166" width="190" height="26" rx="13" fill="#1e1b4b" stroke="#6d28d9" strokeWidth="1.2" />
-                  <text x="34" y="183" fill="#c4b5fd" fontSize="10" fontFamily="monospace">score</text>
-                  <text x="82" y="183" fill="#e2e8f0" fontSize="10">how urgent?</text>
-                  <rect x="20" y="200" width="190" height="26" rx="13" fill="#1e1b4b" stroke="#6d28d9" strokeWidth="1.2" />
-                  <text x="34" y="217" fill="#c4b5fd" fontSize="10" fontFamily="monospace">noul</text>
-                  <text x="82" y="217" fill="#e2e8f0" fontSize="10">refund requested?</text>
+                {/* User message */}
+                <div className="flex gap-3 mb-4">
+                  <div className="h-7 w-7 rounded-full bg-blue-500/20 flex items-center justify-center shrink-0 mt-0.5">
+                    <span className="text-blue-400 text-[10px] font-bold">U</span>
+                  </div>
+                  <div className="rounded-lg bg-blue-500/10 border border-blue-500/20 px-3 py-2">
+                    <p className="text-white text-xs">Download a backup of my router&apos;s settings. The login is in Bitwarden.</p>
+                  </div>
+                </div>
 
-                  {/* inputs → model */}
-                  <path d="M210,62 C228,62 222,120 238,120" fill="none" stroke="#8b5cf6" strokeWidth="1.5" opacity="0.8" />
-                  <path d="M210,179 C228,179 222,140 238,140" fill="none" stroke="#8b5cf6" strokeWidth="1.5" opacity="0.8" />
+                {/* What the model sees */}
+                <div className="rounded-lg bg-slate-800/80 border border-slate-600 px-3 py-2">
+                  <div className="flex items-center gap-2 mb-1.5">
+                    <Eye className="h-3 w-3 text-orange-400" />
+                    <span className="text-orange-400 text-[10px] font-medium">What the model sees</span>
+                  </div>
+                  <code className="block text-[10px] leading-relaxed text-slate-300 font-mono break-words">
+                    username: admin<br />
+                    password: <span className="text-orange-300">&lt;localrouter-redacted id=&apos;7f3a&apos;/&gt;</span>
+                  </code>
+                </div>
+                <ArrowDown className="mx-auto my-2 h-4 w-4 text-slate-500" aria-hidden="true" />
 
-                  {/* System One model */}
-                  <rect x="238" y="98" width="82" height="64" rx="12" fill="#2e1065" stroke="#8b5cf6" strokeWidth="1.5" />
-                  <text x="279" y="120" textAnchor="middle" fill="#ede9fe" fontSize="11" fontWeight="600">System One</text>
-                  <text x="279" y="136" textAnchor="middle" fill="#a78bfa" fontSize="9">Jev · Ollaya · Kev</text>
-                  <text x="279" y="150" textAnchor="middle" fill="#64748b" fontSize="8">or any chat model</text>
+                {/* What the model writes */}
+                <div className="rounded-lg bg-slate-800/80 border border-slate-600 px-3 py-2">
+                  <div className="flex items-center gap-2 mb-1.5">
+                    <Terminal className="h-3 w-3 text-orange-400" />
+                    <span className="text-orange-400 text-[10px] font-medium">What the model writes</span>
+                  </div>
+                  <code className="block text-[10px] leading-relaxed text-slate-300 font-mono break-words">
+                    curl -u &quot;admin:<span className="text-orange-300">&lt;localrouter-redacted id=&apos;7f3a&apos;/&gt;</span>&quot; https://192.168.1.1/backup
+                  </code>
+                </div>
+                <ArrowDown className="mx-auto my-2 h-4 w-4 text-slate-500" aria-hidden="true" />
 
-                  {/* model → answers */}
-                  <path d="M320,122 C336,122 332,30 350,30" fill="none" stroke="#8b5cf6" strokeWidth="1.5" opacity="0.8" />
-                  <path d="M320,130 C336,130 332,108 350,108" fill="none" stroke="#8b5cf6" strokeWidth="1.5" opacity="0.8" />
-                  <path d="M320,138 C336,138 332,186 350,186" fill="none" stroke="#8b5cf6" strokeWidth="1.5" opacity="0.8" />
-
-                  {/* Answer 1: choice */}
-                  <text x="354" y="33" fill="#f8fafc" fontSize="10" fontWeight="600">department</text>
-                  <text x="354" y="50" fill="#e2e8f0" fontSize="9">billing</text>
-                  <rect x="410" y="43" width="104" height="8" rx="4" fill="#1e293b" />
-                  <rect x="410" y="43" width="88" height="8" rx="4" fill="#8b5cf6" />
-                  <text x="544" y="50" textAnchor="end" fill="#e2e8f0" fontSize="9">85%</text>
-                  <text x="354" y="65" fill="#64748b" fontSize="9">technical</text>
-                  <rect x="410" y="58" width="104" height="8" rx="4" fill="#1e293b" />
-                  <rect x="410" y="58" width="10" height="8" rx="4" fill="#475569" />
-                  <text x="544" y="65" textAnchor="end" fill="#64748b" fontSize="9">10%</text>
-                  <text x="354" y="80" fill="#64748b" fontSize="9">sales</text>
-                  <rect x="410" y="73" width="104" height="8" rx="4" fill="#1e293b" />
-                  <rect x="410" y="73" width="5" height="8" rx="4" fill="#475569" />
-                  <text x="544" y="80" textAnchor="end" fill="#64748b" fontSize="9">5%</text>
-
-                  {/* Answer 2: score */}
-                  <text x="354" y="111" fill="#f8fafc" fontSize="10" fontWeight="600">urgency</text>
-                  <text x="544" y="111" textAnchor="end" fill="#a78bfa" fontSize="9">score 1.6 / 2</text>
-                  <text x="354" y="128" fill="#64748b" fontSize="9">0 · can wait</text>
-                  <rect x="410" y="121" width="104" height="8" rx="4" fill="#1e293b" />
-                  <rect x="410" y="121" width="4" height="8" rx="4" fill="#475569" />
-                  <text x="544" y="128" textAnchor="end" fill="#64748b" fontSize="9">4%</text>
-                  <text x="354" y="143" fill="#64748b" fontSize="9">1 · normal</text>
-                  <rect x="410" y="136" width="104" height="8" rx="4" fill="#1e293b" />
-                  <rect x="410" y="136" width="31" height="8" rx="4" fill="#475569" />
-                  <text x="544" y="143" textAnchor="end" fill="#64748b" fontSize="9">30%</text>
-                  <text x="354" y="158" fill="#e2e8f0" fontSize="9">2 · today</text>
-                  <rect x="410" y="151" width="104" height="8" rx="4" fill="#1e293b" />
-                  <rect x="410" y="151" width="69" height="8" rx="4" fill="#8b5cf6" />
-                  <text x="544" y="158" textAnchor="end" fill="#e2e8f0" fontSize="9">66%</text>
-
-                  {/* Answer 3: yes/no */}
-                  <text x="354" y="189" fill="#f8fafc" fontSize="10" fontWeight="600">refund requested</text>
-                  <text x="354" y="206" fill="#e2e8f0" fontSize="9">yes</text>
-                  <rect x="410" y="199" width="104" height="8" rx="4" fill="#1e293b" />
-                  <rect x="410" y="199" width="99" height="8" rx="4" fill="#8b5cf6" />
-                  <text x="544" y="206" textAnchor="end" fill="#e2e8f0" fontSize="9">95%</text>
-
-                  <text x="449" y="244" textAnchor="middle" fill="#475569" fontSize="9">typed answers · calibrated probabilities</text>
-                </svg>
+                {/* What runs */}
+                <div className="rounded-lg bg-emerald-500/10 border border-emerald-500/40 px-3 py-2">
+                  <div className="flex items-center gap-2 mb-1.5">
+                    <KeyRound className="h-3 w-3 text-emerald-400" />
+                    <span className="text-emerald-400 text-[10px] font-medium">What runs on your computer</span>
+                  </div>
+                  <code className="block text-[10px] leading-relaxed text-slate-300 font-mono break-words">
+                    curl -u &quot;admin:<span className="text-emerald-300">demo-only-password</span>&quot; https://192.168.1.1/backup
+                  </code>
+                </div>
               </div>
             </div>
 
             {/* Text */}
             <div className="order-1 lg:order-2">
               <div className="flex items-center gap-2 mb-4">
-                <Scale className="h-5 w-5 text-violet-500" />
-                <span className="text-sm font-medium text-violet-500 uppercase tracking-wide">Typed decisions</span>
+                <KeyRound className="h-5 w-5 text-emerald-500" />
+                <span className="text-sm font-medium text-emerald-500 uppercase tracking-wide">Password Managers</span>
               </div>
               <h2 className="text-3xl font-bold tracking-tight sm:text-4xl">
-                System One decisions
+                Your AI uses your passwords without seeing them
               </h2>
               <p className="mt-4 text-lg text-muted-foreground">
-                Ask typed questions about a state (which option, what score, yes or no) and get calibrated probabilities back instead of text to parse. LocalRouter serves TypeSafe&apos;s System One API at <code className="text-sm bg-muted px-1 py-0.5 rounded">/v1/systemone</code>, so the TypeSafe SDK works by changing its base URL.
+                Connect Bitwarden, 1Password, KeePass, LastPass, Proton Pass or Keeper. The model finds the login it needs and gets a reference instead of the password. LocalRouter puts in the real one where the reference is used.
               </p>
               <ul className="mt-8 space-y-4">
                 <li className="flex gap-3">
-                  <Scale className="h-5 w-5 shrink-0 text-violet-500 mt-0.5" />
+                  <Check className="h-5 w-5 shrink-0 text-emerald-500 mt-0.5" />
                   <div>
-                    <span className="font-medium">Native decision models</span>
-                    <p className="text-sm text-muted-foreground">TypeSafe&apos;s hosted Jev, or Ollaya, Kev and Ollama decision models on your own machine</p>
+                    <span className="font-medium">Redacted from then on</span>
+                    <p className="text-sm text-muted-foreground">Once a password was read, LocalRouter recognizes it in every later request and redacts it, also after a restart</p>
                   </div>
                 </li>
                 <li className="flex gap-3">
-                  <MessagesSquare className="h-5 w-5 shrink-0 text-violet-500 mt-0.5" />
+                  <Check className="h-5 w-5 shrink-0 text-emerald-500 mt-0.5" />
                   <div>
-                    <span className="font-medium">Any chat model, translated</span>
-                    <p className="text-sm text-muted-foreground">Chat models answer too, with probabilities from token logprobs where the provider returns them and from JSON otherwise</p>
+                    <span className="font-medium">You decide who may use it</span>
+                    <p className="text-sm text-muted-foreground">Set every tool to Allow, Ask or Off for each client: search, read, one-time codes and, where supported, adding and deleting items</p>
                   </div>
                 </li>
                 <li className="flex gap-3">
-                  <ShieldCheck className="h-5 w-5 shrink-0 text-violet-500 mt-0.5" />
+                  <Check className="h-5 w-5 shrink-0 text-emerald-500 mt-0.5" />
                   <div>
-                    <span className="font-medium">Same protections as chat</span>
-                    <p className="text-sm text-muted-foreground">Guardrails, secret scanning, prompt compression and the Monitor all cover decision requests</p>
+                    <span className="font-medium">Locks the way you want</span>
+                    <p className="text-sm text-muted-foreground">After a while, when LocalRouter restarts, or never. Bitwarden opens with Touch ID or Windows Hello</p>
+                  </div>
+                </li>
+                <li className="flex gap-3">
+                  <Check className="h-5 w-5 shrink-0 text-emerald-500 mt-0.5" />
+                  <div>
+                    <span className="font-medium">Official programs only</span>
+                    <p className="text-sm text-muted-foreground">Vaults are opened through the official command line programs, such as <code className="text-xs bg-muted px-1 py-0.5 rounded">bw</code> and <code className="text-xs bg-muted px-1 py-0.5 rounded">op</code></p>
                   </div>
                 </li>
               </ul>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      {/* Feature: Free-Tier Mode */}
-      <section className="border-b py-16 sm:py-24 bg-muted/30">
-        <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
-          <div className="grid gap-12 lg:grid-cols-2 lg:gap-16 items-center">
-            {/* Visual: Provider Free Tier Status */}
-            <div className="relative order-2 lg:order-1 overflow-x-auto">
-              <div className="rounded-xl border-2 border-slate-700 bg-gradient-to-br from-teal-950 to-slate-900 p-6 shadow-2xl min-w-[420px]">
-                {/* Header */}
-                <div className="flex items-center gap-2 mb-4">
-                  <div className="h-2 w-2 rounded-full bg-teal-500 animate-pulse" />
-                  <span className="text-teal-400 text-xs font-medium uppercase tracking-wide">Free-Tier Only</span>
-                  <div className="ml-auto px-2 py-0.5 rounded bg-teal-500/20 border border-teal-500/30">
-                    <span className="text-teal-400 text-[10px] font-mono">enabled</span>
-                  </div>
-                </div>
-
-                {/* Provider list */}
-                <div className="space-y-2.5">
-                  {/* Ollama - always free */}
-                  <div className="flex items-center gap-3 px-3 py-2 rounded-lg bg-white/5 border border-slate-700">
-                    <div className="h-6 w-6 rounded bg-slate-700 flex items-center justify-center">
-                      <span className="text-white text-[9px] font-bold">O</span>
-                    </div>
-                    <div className="flex-1 min-w-0">
-                      <div className="flex items-center justify-between">
-                        <span className="text-white text-xs font-medium">Ollama</span>
-                        <span className="text-emerald-400 text-[10px]">Always Free</span>
-                      </div>
-                      <div className="mt-1 h-1.5 rounded-full bg-slate-700 overflow-hidden">
-                        <div className="h-full rounded-full bg-emerald-500" style={{ width: '100%' }} />
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Gemini - rate limited */}
-                  <div className="flex items-center gap-3 px-3 py-2 rounded-lg bg-white/5 border border-slate-700">
-                    <div className="h-6 w-6 rounded bg-blue-900/50 flex items-center justify-center">
-                      <span className="text-blue-400 text-[9px] font-bold">G</span>
-                    </div>
-                    <div className="flex-1 min-w-0">
-                      <div className="flex items-center justify-between">
-                        <span className="text-white text-xs font-medium">Gemini</span>
-                        <span className="text-teal-400 text-[10px]">RPD: 82/250</span>
-                      </div>
-                      <div className="mt-1 h-1.5 rounded-full bg-slate-700 overflow-hidden">
-                        <div className="h-full rounded-full bg-teal-500" style={{ width: '67%' }} />
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Groq - rate limited, low */}
-                  <div className="flex items-center gap-3 px-3 py-2 rounded-lg bg-white/5 border border-slate-700">
-                    <div className="h-6 w-6 rounded bg-orange-900/50 flex items-center justify-center">
-                      <span className="text-orange-400 text-[9px] font-bold">G</span>
-                    </div>
-                    <div className="flex-1 min-w-0">
-                      <div className="flex items-center justify-between">
-                        <span className="text-white text-xs font-medium">Groq</span>
-                        <span className="text-amber-400 text-[10px]">RPM: 2/30</span>
-                      </div>
-                      <div className="mt-1 h-1.5 rounded-full bg-slate-700 overflow-hidden">
-                        <div className="h-full rounded-full bg-amber-500" style={{ width: '7%' }} />
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* OpenRouter - credit based, exhausted */}
-                  <div className="flex items-center gap-3 px-3 py-2 rounded-lg bg-white/5 border border-red-900/50">
-                    <div className="h-6 w-6 rounded bg-violet-900/50 flex items-center justify-center">
-                      <span className="text-violet-400 text-[9px] font-bold">OR</span>
-                    </div>
-                    <div className="flex-1 min-w-0">
-                      <div className="flex items-center justify-between">
-                        <span className="text-white text-xs font-medium">OpenRouter</span>
-                        <span className="text-red-400 text-[10px]">$0.00 remaining</span>
-                      </div>
-                      <div className="mt-1 h-1.5 rounded-full bg-slate-700 overflow-hidden">
-                        <div className="h-full rounded-full bg-red-500" style={{ width: '0%' }} />
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* OpenAI - no free tier */}
-                  <div className="flex items-center gap-3 px-3 py-2 rounded-lg bg-white/5 border border-slate-800 opacity-40">
-                    <div className="h-6 w-6 rounded bg-slate-800 flex items-center justify-center">
-                      <span className="text-slate-500 text-[9px] font-bold">OA</span>
-                    </div>
-                    <div className="flex-1 min-w-0">
-                      <div className="flex items-center justify-between">
-                        <span className="text-slate-400 text-xs font-medium">OpenAI</span>
-                        <span className="text-slate-500 text-[10px]">No Free Tier</span>
-                      </div>
-                      <div className="mt-1 h-1.5 rounded-full bg-slate-800" />
-                    </div>
-                  </div>
-                </div>
-
-                {/* Footer legend */}
-                <div className="flex justify-center gap-4 mt-4 pt-3 border-t border-slate-700">
-                  <div className="flex items-center gap-1.5">
-                    <div className="h-2 w-2 rounded-full bg-emerald-500" />
-                    <span className="text-slate-500 text-[10px]">Available</span>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <div className="h-2 w-2 rounded-full bg-amber-500" />
-                    <span className="text-slate-500 text-[10px]">Low</span>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <div className="h-2 w-2 rounded-full bg-red-500" />
-                    <span className="text-slate-500 text-[10px]">Exhausted</span>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <div className="h-2 w-2 rounded-full bg-slate-600" />
-                    <span className="text-slate-500 text-[10px]">Skipped</span>
-                  </div>
-                </div>
-              </div>
-
-              {/* Exhaustion popup overlay */}
-              <div className="absolute bottom-3 right-3 z-10 transform scale-[0.8] origin-bottom-right">
-                <FreeTierFallbackDemo />
-              </div>
-            </div>
-            <div className="order-1 lg:order-2">
-              <div className="flex items-center gap-2 mb-4">
-                <Coins className="h-5 w-5 text-teal-500" />
-                <span className="text-sm font-medium text-teal-500 uppercase tracking-wide">Cost Control</span>
-              </div>
-              <h2 className="text-3xl font-bold tracking-tight sm:text-4xl">
-                Free-Tier Mode
-              </h2>
-              <p className="mt-4 text-lg text-muted-foreground">
-                Add all your providers and let LocalRouter use only free-tier resources until they're exhausted. No surprise bills — the router automatically tracks each provider's free tier and skips exhausted ones.
-              </p>
-              <ul className="mt-8 space-y-4">
-                <li className="flex gap-3">
-                  <Check className="h-5 w-5 shrink-0 text-teal-500 mt-0.5" />
-                  <div>
-                    <span className="font-medium">Provider-aware tracking</span>
-                    <p className="text-sm text-muted-foreground">Handles rate-limited (Gemini, Groq), credit-based (OpenRouter, xAI), and always-free (Ollama) providers with a single toggle</p>
-                  </div>
-                </li>
-                <li className="flex gap-3">
-                  <Check className="h-5 w-5 shrink-0 text-teal-500 mt-0.5" />
-                  <div>
-                    <span className="font-medium">Smart backoff</span>
-                    <p className="text-sm text-muted-foreground">Reads rate limit headers from every provider. When one hits 429, it's skipped instantly — no wasted round-trips</p>
-                  </div>
-                </li>
-                <li className="flex gap-3">
-                  <Check className="h-5 w-5 shrink-0 text-teal-500 mt-0.5" />
-                  <div>
-                    <span className="font-medium">Graceful exhaustion</span>
-                    <p className="text-sm text-muted-foreground">When all free providers are at capacity, returns 429 with a <code className="text-xs bg-muted px-1 py-0.5 rounded">retry-after</code> header so clients know when to try again</p>
-                  </div>
-                </li>
-              </ul>
-              <Link to="/docs/model-selection-routing#free-tier-mode" className="mt-6 inline-flex items-center gap-1 text-sm font-medium text-teal-500 hover:text-teal-400 transition-colors">
+              <Link to="/docs/password-managers" className="mt-6 inline-flex items-center gap-1 text-sm font-medium text-emerald-500 hover:text-emerald-400 transition-colors">
                 Learn more <span aria-hidden="true">&rarr;</span>
               </Link>
             </div>
@@ -2115,6 +1949,296 @@ export default function Home() {
                   </div>
                 </div>
               </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Feature: Free-Tier Mode */}
+      <section className="border-b py-16 sm:py-24 bg-muted/30">
+        <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
+          <div className="grid gap-12 lg:grid-cols-2 lg:gap-16 items-center">
+            {/* Visual: Provider Free Tier Status */}
+            <div className="relative order-2 lg:order-1 overflow-x-auto">
+              <div className="rounded-xl border-2 border-slate-700 bg-gradient-to-br from-teal-950 to-slate-900 p-6 shadow-2xl min-w-[420px]">
+                {/* Header */}
+                <div className="flex items-center gap-2 mb-4">
+                  <div className="h-2 w-2 rounded-full bg-teal-500 animate-pulse" />
+                  <span className="text-teal-400 text-xs font-medium uppercase tracking-wide">Free-Tier Only</span>
+                  <div className="ml-auto px-2 py-0.5 rounded bg-teal-500/20 border border-teal-500/30">
+                    <span className="text-teal-400 text-[10px] font-mono">enabled</span>
+                  </div>
+                </div>
+
+                {/* Provider list */}
+                <div className="space-y-2.5">
+                  {/* Ollama - always free */}
+                  <div className="flex items-center gap-3 px-3 py-2 rounded-lg bg-white/5 border border-slate-700">
+                    <div className="h-6 w-6 rounded bg-slate-700 flex items-center justify-center">
+                      <span className="text-white text-[9px] font-bold">O</span>
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-center justify-between">
+                        <span className="text-white text-xs font-medium">Ollama</span>
+                        <span className="text-emerald-400 text-[10px]">Always Free</span>
+                      </div>
+                      <div className="mt-1 h-1.5 rounded-full bg-slate-700 overflow-hidden">
+                        <div className="h-full rounded-full bg-emerald-500" style={{ width: '100%' }} />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Gemini - rate limited */}
+                  <div className="flex items-center gap-3 px-3 py-2 rounded-lg bg-white/5 border border-slate-700">
+                    <div className="h-6 w-6 rounded bg-blue-900/50 flex items-center justify-center">
+                      <span className="text-blue-400 text-[9px] font-bold">G</span>
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-center justify-between">
+                        <span className="text-white text-xs font-medium">Gemini</span>
+                        <span className="text-teal-400 text-[10px]">RPD: 82/250</span>
+                      </div>
+                      <div className="mt-1 h-1.5 rounded-full bg-slate-700 overflow-hidden">
+                        <div className="h-full rounded-full bg-teal-500" style={{ width: '67%' }} />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Groq - rate limited, low */}
+                  <div className="flex items-center gap-3 px-3 py-2 rounded-lg bg-white/5 border border-slate-700">
+                    <div className="h-6 w-6 rounded bg-orange-900/50 flex items-center justify-center">
+                      <span className="text-orange-400 text-[9px] font-bold">G</span>
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-center justify-between">
+                        <span className="text-white text-xs font-medium">Groq</span>
+                        <span className="text-amber-400 text-[10px]">RPM: 2/30</span>
+                      </div>
+                      <div className="mt-1 h-1.5 rounded-full bg-slate-700 overflow-hidden">
+                        <div className="h-full rounded-full bg-amber-500" style={{ width: '7%' }} />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* OpenRouter - credit based, exhausted */}
+                  <div className="flex items-center gap-3 px-3 py-2 rounded-lg bg-white/5 border border-red-900/50">
+                    <div className="h-6 w-6 rounded bg-violet-900/50 flex items-center justify-center">
+                      <span className="text-violet-400 text-[9px] font-bold">OR</span>
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-center justify-between">
+                        <span className="text-white text-xs font-medium">OpenRouter</span>
+                        <span className="text-red-400 text-[10px]">$0.00 remaining</span>
+                      </div>
+                      <div className="mt-1 h-1.5 rounded-full bg-slate-700 overflow-hidden">
+                        <div className="h-full rounded-full bg-red-500" style={{ width: '0%' }} />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* OpenAI - no free tier */}
+                  <div className="flex items-center gap-3 px-3 py-2 rounded-lg bg-white/5 border border-slate-800 opacity-40">
+                    <div className="h-6 w-6 rounded bg-slate-800 flex items-center justify-center">
+                      <span className="text-slate-500 text-[9px] font-bold">OA</span>
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-center justify-between">
+                        <span className="text-slate-400 text-xs font-medium">OpenAI</span>
+                        <span className="text-slate-500 text-[10px]">No Free Tier</span>
+                      </div>
+                      <div className="mt-1 h-1.5 rounded-full bg-slate-800" />
+                    </div>
+                  </div>
+                </div>
+
+                {/* Footer legend */}
+                <div className="flex justify-center gap-4 mt-4 pt-3 border-t border-slate-700">
+                  <div className="flex items-center gap-1.5">
+                    <div className="h-2 w-2 rounded-full bg-emerald-500" />
+                    <span className="text-slate-500 text-[10px]">Available</span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <div className="h-2 w-2 rounded-full bg-amber-500" />
+                    <span className="text-slate-500 text-[10px]">Low</span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <div className="h-2 w-2 rounded-full bg-red-500" />
+                    <span className="text-slate-500 text-[10px]">Exhausted</span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <div className="h-2 w-2 rounded-full bg-slate-600" />
+                    <span className="text-slate-500 text-[10px]">Skipped</span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Exhaustion popup overlay */}
+              <div className="absolute bottom-3 right-3 z-10 transform scale-[0.8] origin-bottom-right">
+                <FreeTierFallbackDemo />
+              </div>
+            </div>
+            <div className="order-1 lg:order-2">
+              <div className="flex items-center gap-2 mb-4">
+                <Coins className="h-5 w-5 text-teal-500" />
+                <span className="text-sm font-medium text-teal-500 uppercase tracking-wide">Cost Control</span>
+              </div>
+              <h2 className="text-3xl font-bold tracking-tight sm:text-4xl">
+                Free-Tier Mode
+              </h2>
+              <p className="mt-4 text-lg text-muted-foreground">
+                Add all your providers and let LocalRouter use only free-tier resources until they're exhausted. No surprise bills — the router automatically tracks each provider's free tier and skips exhausted ones.
+              </p>
+              <ul className="mt-8 space-y-4">
+                <li className="flex gap-3">
+                  <Check className="h-5 w-5 shrink-0 text-teal-500 mt-0.5" />
+                  <div>
+                    <span className="font-medium">Provider-aware tracking</span>
+                    <p className="text-sm text-muted-foreground">Handles rate-limited (Gemini, Groq), credit-based (OpenRouter, xAI), and always-free (Ollama) providers with a single toggle</p>
+                  </div>
+                </li>
+                <li className="flex gap-3">
+                  <Check className="h-5 w-5 shrink-0 text-teal-500 mt-0.5" />
+                  <div>
+                    <span className="font-medium">Smart backoff</span>
+                    <p className="text-sm text-muted-foreground">Reads rate limit headers from every provider. When one hits 429, it's skipped instantly — no wasted round-trips</p>
+                  </div>
+                </li>
+                <li className="flex gap-3">
+                  <Check className="h-5 w-5 shrink-0 text-teal-500 mt-0.5" />
+                  <div>
+                    <span className="font-medium">Graceful exhaustion</span>
+                    <p className="text-sm text-muted-foreground">When all free providers are at capacity, returns 429 with a <code className="text-xs bg-muted px-1 py-0.5 rounded">retry-after</code> header so clients know when to try again</p>
+                  </div>
+                </li>
+              </ul>
+              <Link to="/docs/model-selection-routing#free-tier-mode" className="mt-6 inline-flex items-center gap-1 text-sm font-medium text-teal-500 hover:text-teal-400 transition-colors">
+                Learn more <span aria-hidden="true">&rarr;</span>
+              </Link>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Feature: System One decisions */}
+      <section className="border-b py-16 sm:py-24">
+        <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
+          <div className="grid gap-12 lg:grid-cols-2 lg:gap-16 items-center">
+            {/* Visual: state + questions → probability bars */}
+            <div className="relative order-2 overflow-x-auto">
+              <div className="rounded-xl border-2 border-slate-700 bg-gradient-to-br from-slate-900 to-slate-950 p-4 shadow-2xl min-w-[420px]">
+                <svg viewBox="0 0 560 262" className="w-full" role="img" aria-label="A support ticket and three typed questions go into a System One model, which returns probability bars: department billing 85 percent, urgency mostly high, refund requested 95 percent">
+                  {/* State */}
+                  <text x="20" y="18" fill="#a78bfa" fontSize="9" fontWeight="700" letterSpacing="1.5">STATE</text>
+                  <rect x="20" y="26" width="190" height="72" rx="10" fill="rgba(255,255,255,0.04)" stroke="#475569" strokeWidth="1.5" />
+                  <text x="32" y="48" fill="#e2e8f0" fontSize="11">&ldquo;I was charged twice</text>
+                  <text x="32" y="65" fill="#e2e8f0" fontSize="11">this month and need a</text>
+                  <text x="32" y="82" fill="#e2e8f0" fontSize="11">refund before Friday.&rdquo;</text>
+
+                  {/* Questions */}
+                  <text x="20" y="124" fill="#a78bfa" fontSize="9" fontWeight="700" letterSpacing="1.5">QUESTIONS</text>
+                  <rect x="20" y="132" width="190" height="26" rx="13" fill="#1e1b4b" stroke="#6d28d9" strokeWidth="1.2" />
+                  <text x="34" y="149" fill="#c4b5fd" fontSize="10" fontFamily="monospace">choice</text>
+                  <text x="82" y="149" fill="#e2e8f0" fontSize="10">which department?</text>
+                  <rect x="20" y="166" width="190" height="26" rx="13" fill="#1e1b4b" stroke="#6d28d9" strokeWidth="1.2" />
+                  <text x="34" y="183" fill="#c4b5fd" fontSize="10" fontFamily="monospace">score</text>
+                  <text x="82" y="183" fill="#e2e8f0" fontSize="10">how urgent?</text>
+                  <rect x="20" y="200" width="190" height="26" rx="13" fill="#1e1b4b" stroke="#6d28d9" strokeWidth="1.2" />
+                  <text x="34" y="217" fill="#c4b5fd" fontSize="10" fontFamily="monospace">noul</text>
+                  <text x="82" y="217" fill="#e2e8f0" fontSize="10">refund requested?</text>
+
+                  {/* inputs → model */}
+                  <path d="M210,62 C228,62 222,120 238,120" fill="none" stroke="#8b5cf6" strokeWidth="1.5" opacity="0.8" />
+                  <path d="M210,179 C228,179 222,140 238,140" fill="none" stroke="#8b5cf6" strokeWidth="1.5" opacity="0.8" />
+
+                  {/* System One model */}
+                  <rect x="238" y="98" width="82" height="64" rx="12" fill="#2e1065" stroke="#8b5cf6" strokeWidth="1.5" />
+                  <text x="279" y="120" textAnchor="middle" fill="#ede9fe" fontSize="11" fontWeight="600">System One</text>
+                  <text x="279" y="136" textAnchor="middle" fill="#a78bfa" fontSize="9">Jev · Ollaya · Kev</text>
+                  <text x="279" y="150" textAnchor="middle" fill="#64748b" fontSize="8">or any chat model</text>
+
+                  {/* model → answers */}
+                  <path d="M320,122 C336,122 332,30 350,30" fill="none" stroke="#8b5cf6" strokeWidth="1.5" opacity="0.8" />
+                  <path d="M320,130 C336,130 332,108 350,108" fill="none" stroke="#8b5cf6" strokeWidth="1.5" opacity="0.8" />
+                  <path d="M320,138 C336,138 332,186 350,186" fill="none" stroke="#8b5cf6" strokeWidth="1.5" opacity="0.8" />
+
+                  {/* Answer 1: choice */}
+                  <text x="354" y="33" fill="#f8fafc" fontSize="10" fontWeight="600">department</text>
+                  <text x="354" y="50" fill="#e2e8f0" fontSize="9">billing</text>
+                  <rect x="410" y="43" width="104" height="8" rx="4" fill="#1e293b" />
+                  <rect x="410" y="43" width="88" height="8" rx="4" fill="#8b5cf6" />
+                  <text x="544" y="50" textAnchor="end" fill="#e2e8f0" fontSize="9">85%</text>
+                  <text x="354" y="65" fill="#64748b" fontSize="9">technical</text>
+                  <rect x="410" y="58" width="104" height="8" rx="4" fill="#1e293b" />
+                  <rect x="410" y="58" width="10" height="8" rx="4" fill="#475569" />
+                  <text x="544" y="65" textAnchor="end" fill="#64748b" fontSize="9">10%</text>
+                  <text x="354" y="80" fill="#64748b" fontSize="9">sales</text>
+                  <rect x="410" y="73" width="104" height="8" rx="4" fill="#1e293b" />
+                  <rect x="410" y="73" width="5" height="8" rx="4" fill="#475569" />
+                  <text x="544" y="80" textAnchor="end" fill="#64748b" fontSize="9">5%</text>
+
+                  {/* Answer 2: score */}
+                  <text x="354" y="111" fill="#f8fafc" fontSize="10" fontWeight="600">urgency</text>
+                  <text x="544" y="111" textAnchor="end" fill="#a78bfa" fontSize="9">score 1.6 / 2</text>
+                  <text x="354" y="128" fill="#64748b" fontSize="9">0 · can wait</text>
+                  <rect x="410" y="121" width="104" height="8" rx="4" fill="#1e293b" />
+                  <rect x="410" y="121" width="4" height="8" rx="4" fill="#475569" />
+                  <text x="544" y="128" textAnchor="end" fill="#64748b" fontSize="9">4%</text>
+                  <text x="354" y="143" fill="#64748b" fontSize="9">1 · normal</text>
+                  <rect x="410" y="136" width="104" height="8" rx="4" fill="#1e293b" />
+                  <rect x="410" y="136" width="31" height="8" rx="4" fill="#475569" />
+                  <text x="544" y="143" textAnchor="end" fill="#64748b" fontSize="9">30%</text>
+                  <text x="354" y="158" fill="#e2e8f0" fontSize="9">2 · today</text>
+                  <rect x="410" y="151" width="104" height="8" rx="4" fill="#1e293b" />
+                  <rect x="410" y="151" width="69" height="8" rx="4" fill="#8b5cf6" />
+                  <text x="544" y="158" textAnchor="end" fill="#e2e8f0" fontSize="9">66%</text>
+
+                  {/* Answer 3: yes/no */}
+                  <text x="354" y="189" fill="#f8fafc" fontSize="10" fontWeight="600">refund requested</text>
+                  <text x="354" y="206" fill="#e2e8f0" fontSize="9">yes</text>
+                  <rect x="410" y="199" width="104" height="8" rx="4" fill="#1e293b" />
+                  <rect x="410" y="199" width="99" height="8" rx="4" fill="#8b5cf6" />
+                  <text x="544" y="206" textAnchor="end" fill="#e2e8f0" fontSize="9">95%</text>
+
+                  <text x="449" y="244" textAnchor="middle" fill="#475569" fontSize="9">typed answers · calibrated probabilities</text>
+                </svg>
+              </div>
+            </div>
+
+            {/* Text */}
+            <div className="order-1">
+              <div className="flex items-center gap-2 mb-4">
+                <Scale className="h-5 w-5 text-violet-500" />
+                <span className="text-sm font-medium text-violet-500 uppercase tracking-wide">Typed decisions</span>
+              </div>
+              <h2 className="text-3xl font-bold tracking-tight sm:text-4xl">
+                System One decisions
+              </h2>
+              <p className="mt-4 text-lg text-muted-foreground">
+                Ask typed questions about a state (which option, what score, yes or no) and get calibrated probabilities back instead of text to parse. LocalRouter serves TypeSafe&apos;s System One API at <code className="text-sm bg-muted px-1 py-0.5 rounded">/v1/systemone</code>, so the TypeSafe SDK works by changing its base URL.
+              </p>
+              <ul className="mt-8 space-y-4">
+                <li className="flex gap-3">
+                  <Scale className="h-5 w-5 shrink-0 text-violet-500 mt-0.5" />
+                  <div>
+                    <span className="font-medium">Native decision models</span>
+                    <p className="text-sm text-muted-foreground">TypeSafe&apos;s hosted Jev, or Ollaya, Kev and Ollama decision models on your own machine</p>
+                  </div>
+                </li>
+                <li className="flex gap-3">
+                  <MessagesSquare className="h-5 w-5 shrink-0 text-violet-500 mt-0.5" />
+                  <div>
+                    <span className="font-medium">Any chat model, translated</span>
+                    <p className="text-sm text-muted-foreground">Chat models answer too, with probabilities from token logprobs where the provider returns them and from JSON otherwise</p>
+                  </div>
+                </li>
+                <li className="flex gap-3">
+                  <ShieldCheck className="h-5 w-5 shrink-0 text-violet-500 mt-0.5" />
+                  <div>
+                    <span className="font-medium">Same protections as chat</span>
+                    <p className="text-sm text-muted-foreground">Guardrails, secret scanning, prompt compression and the Monitor all cover decision requests</p>
+                  </div>
+                </li>
+              </ul>
             </div>
           </div>
         </div>
