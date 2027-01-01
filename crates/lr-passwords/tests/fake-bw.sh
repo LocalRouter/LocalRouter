@@ -25,7 +25,7 @@ ask() {
 }
 
 first='{"id":"11111111-aaaa","name":"First","type":1,"folderId":"f","notes":"a note","login":{"username":"me","password":"first password"}}'
-second='{"id":"22222222-bbbb","name":"Second","type":1,"login":{"username":"you","password":"second password"}}'
+second='{"id":"22222222-bbbb","name":"Second","type":1,"login":{"username":"you","password":"second password","totp":"JBSWY3DPEHPK3PXP"}}'
 
 case "$1 $2" in
 "status "*)
@@ -83,6 +83,7 @@ case "$1 $2" in
 "create item" | "edit item")
   unlocked
   base64 -d >"$dir/written" || base64 -D >"$dir/written" || fail "Error parsing the encoded request data."
+  [ -f "$dir/breaks" ] && fail "Connection reset"
   ok "$(cat "$dir/written" | sed 's/^{/{"id":"33333333-cccc",/')"
   ;;
 "get item")

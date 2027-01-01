@@ -1,6 +1,7 @@
 #!/bin/sh
 # Answers like `lpass`, the LastPass program, for the tests. The state is in
-# files next to it: "code" (asks for one), "expired" (the session has ended).
+# files next to it: "code" (asks for one), "expired" (the session has ended),
+# "slow" (signing in takes a moment).
 dir=$(dirname "$0")
 echo "$* agent=$LPASS_AGENT_DISABLE askpass=${LPASS_ASKPASS+set}" >> "$dir/calls"
 home=$LPASS_HOME
@@ -35,6 +36,7 @@ case $1 in
       problem="Aborted multifactor authentication."
     done
     rm -f "$dir/expired"
+    [ -e "$dir/slow" ] && sleep 1
     echo "$email" > "$home/username"
     touch "$home/verify" "$home/iterations"
     echo "Success: Logged in as $email." ;;

@@ -15,6 +15,8 @@ use zeroize::Zeroizing;
 
 use super::server::PasswordServer;
 
+/// Arguments that are secret. They can be references, the others cannot.
+pub(super) const SECRETS: [&str; 2] = ["password", "notes"];
 const LARGEST_FILE: u64 = 64 * 1024;
 /// More than any name or address; the user has to be able to read them.
 const LONGEST_TEXT: usize = 500;
@@ -40,6 +42,18 @@ fn text<'a>(arguments: &'a Value, key: &str) -> Result<Option<&'a str>, String> 
     }
 }
 
+/// Characters that could make the user see something else than what is written:
+/// line breaks, and those that change the direction of text or have no width.
+fn is_hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{feff}')
+}
+
+fn visible(text: &str) -> String {
+    text.replace(is_hidden, "\u{fffd}")
+}
+
 /// Text that is no secret, and is shown to the user and to clients.
 fn shown(arguments: &Value, key: &str) -> Result<Option<String>, String> {
     let Some(text) = text(arguments, key)?.map(str::trim) else {
@@ -48,10 +62,21 @@ fn shown(arguments: &Value, key: &str) -> Result<Option<String>, String> {
     if text.chars().count() > LONGEST_TEXT {
         return Err(format!("\"{key}\" is too long"));
     }
-    if text.contains(TAG) {
-        return Err(format!("\"{key}\" is not secret, so it cannot be a reference. Secrets belong in \"password\" or \"notes\""));
+    if text.chars().any(is_hidden) {
+        return Err(format!("\"{key}\" has characters that cannot be seen"));
     }
     Ok(Some(text.into()))
+}
+
+/// What the client sent, before its references are replaced: a one-time code or
+/// a short password could not be recognised after that.
+pub(super) fn check_references(sent: &Value) -> Result<(), String> {
+    for (key, value) in sent.as_object().into_iter().flatten() {
+        if !SECRETS.contains(&key.as_str()) && value.to_string().contains(TAG) {
+            return Err(format!("\"{key}\" is not secret, so it cannot be a reference. Secrets belong in \"password\" or \"notes\""));
+        }
+    }
+    Ok(())
 }
 
 fn secret(arguments: &Value, key: &str) -> Result<Option<SecretField>, String> {
@@ -85,7 +110,9 @@ fn generated(arguments: &Value) -> Result<SecretField, String> {
     generate_password(length, symbols).map_err(|e| e.to_string())
 }
 
-/// A file on this machine: where it really is, and its content.
+/// A file on this machine: where it really is, and its content. All that can
+/// be wrong with it gives one answer. The user was not asked yet, and a client
+/// must not find out what there is on the machine.
 async fn file(given: &str) -> Result<(PathBuf, Zeroizing<Vec<u8>>), String> {
     let given = given.trim();
     let path = match given.strip_prefix("~/") {
@@ -97,13 +124,21 @@ async fn file(given: &str) -> Result<(PathBuf, Zeroizing<Vec<u8>>), String> {
     if !path.is_absolute() {
         return Err("\"file\" has to be a full path, or start with ~/".into());
     }
-    let failed = || "The file could not be read".to_string();
+    // `//server/share` on Windows: looking for it signs in there.
+    let start = path.to_string_lossy();
+    if start.starts_with("//") || start.starts_with(r"\\") {
+        return Err("\"file\" has to be on the user's machine".into());
+    }
+    let failed = || {
+        let most = LARGEST_FILE / 1024;
+        format!("The file could not be used. It has to be one that can be read, with content, and of at most {most} KB")
+    };
     // The user is shown where links lead to.
     let path = tokio::fs::canonicalize(path).await.map_err(|_| failed())?;
     // Opening a pipe would wait for its other end.
     let found = tokio::fs::metadata(&path).await.map_err(|_| failed())?;
     if !found.is_file() {
-        return Err("\"file\" is not a file".into());
+        return Err(failed());
     }
     let opened = tokio::fs::File::open(&path).await.map_err(|_| failed())?;
     let mut content = Zeroizing::new(Vec::new());
@@ -113,13 +148,10 @@ async fn file(given: &str) -> Result<(PathBuf, Zeroizing<Vec<u8>>), String> {
         .await
         .map_err(|_| failed())?;
     if content.len() as u64 > LARGEST_FILE {
-        return Err(format!(
-            "The file is too large: at most {} KB fit into an item",
-            LARGEST_FILE / 1024
-        ));
+        return Err(failed());
     }
     if content.iter().all(u8::is_ascii_whitespace) {
-        return Err("The file is empty".into());
+        return Err(failed());
     }
     Ok((path, content))
 }
@@ -173,7 +205,7 @@ async fn wanted(arguments: &Value, new: Option<ItemKind>) -> Result<Wanted, Stri
 fn show(path: &Path) -> String {
     let path = path.to_string_lossy();
     // What Windows puts before a path without links.
-    path.strip_prefix(r"\\?\").unwrap_or(&path).to_string()
+    visible(path.strip_prefix(r"\\?\").unwrap_or(&path))
 }
 
 impl PasswordServer {
@@ -206,7 +238,7 @@ impl PasswordServer {
             new: existing.is_none(),
             note: kind == ItemKind::Note,
             item: existing
-                .map(Into::into)
+                .map(visible)
                 .or_else(|| named.clone())
                 .unwrap_or_default(),
             renamed: named.filter(|name| existing.is_some_and(|existing| existing != name)),
@@ -239,6 +271,7 @@ impl PasswordServer {
             Some("note") => ItemKind::Note,
             _ => return Err("\"kind\" has to be \"login\" or \"note\"".into()),
         };
+        check_references(arguments)?;
         let wanted = wanted(arguments, Some(kind)).await?;
         let draft = &wanted.draft;
         let name = draft.name.clone().ok_or("\"name\" is missing")?;
@@ -255,7 +288,15 @@ impl PasswordServer {
         self.refuse_secrets(draft)?;
         self.ask_to_write(&requester, &wanted, kind, None).await?;
         let created = self.connection.create(&requester, kind, draft).await;
-        let id = created.map_err(|e| self.explain(e))?;
+        let id = match created {
+            Ok(id) => id,
+            Err(error) => {
+                let hint = "Search for it before you try again";
+                return Err(self
+                    .not_written(error, hint, &requester, wanted, name)
+                    .await);
+            }
+        };
         self.written("created", requester, wanted, id, kind, name)
             .await
     }
@@ -266,6 +307,7 @@ impl PasswordServer {
         arguments: &Value,
         requester: Requester,
     ) -> Result<Value, String> {
+        check_references(arguments)?;
         let wanted = wanted(arguments, None).await?;
         let draft = &wanted.draft;
         if *draft == Draft::default() {
@@ -287,7 +329,11 @@ impl PasswordServer {
             .await?;
         drop(open);
         let updated = self.connection.update(&requester, id, draft).await;
-        updated.map_err(|e| self.explain(e))?;
+        if let Err(error) = updated {
+            let hint = "Read it before you try again";
+            let id = id.to_string();
+            return Err(self.not_written(error, hint, &requester, wanted, id).await);
+        }
         self.written(
             "changed",
             requester,
@@ -297,6 +343,37 @@ impl PasswordServer {
             found.name,
         )
         .await
+    }
+
+    /// Say why it failed. If it may have been written all the same, its
+    /// secrets are redacted like those of any other item, and a password that
+    /// was made for it is not lost.
+    async fn not_written(
+        &self,
+        error: lr_passwords::Error,
+        hint: &str,
+        requester: &Requester,
+        wanted: Wanted,
+        item: String,
+    ) -> String {
+        let uncertain = matches!(error, lr_passwords::Error::Failed(_));
+        let said = self.explain(error);
+        if !uncertain {
+            return said;
+        }
+        let mut text = format!("{said}. It may have been saved all the same. {hint}.");
+        let item = wanted.draft.into_item(item, ItemKind::Login, String::new());
+        let client = &requester.client_id;
+        match self.redactor.item(client, &self.id, &item).await {
+            Ok(shown) => {
+                let password = shown["fields"]["password"].as_str();
+                if let Some(password) = password {
+                    text.push_str(&format!(" The password it would have is {password}"));
+                }
+            }
+            Err(error) => tracing::warn!("Secrets that may have been written: {error}"),
+        }
+        text
     }
 
     /// What was written, with references in place of its secrets. Those are
@@ -363,6 +440,10 @@ mod tests {
     #[tokio::test]
     async fn what_makes_no_sense_is_refused() {
         let reference = format!("<{TAG} id='x'/>");
+        let sent = json!({ "password": reference, "notes": reference, "name": "x" });
+        assert_eq!(check_references(&sent), Ok(()));
+        let sent = json!({ "password": "x", "username": format!("a {reference}") });
+        assert!(check_references(&sent).unwrap_err().contains("username"));
         for (arguments, says) in [
             (
                 json!({ "password": "a", "generate_password": true }),
@@ -371,7 +452,6 @@ mod tests {
             (json!({ "password": 5 }), "has to be text"),
             (json!({ "password": reference }), "not one of this client"),
             (json!({ "notes": format!("a {reference}") }), "not one of"),
-            (json!({ "username": reference }), "is not secret"),
             (json!({ "name": "x".repeat(501) }), "too long"),
             (json!({ "generate_password": "yes" }), "true or false"),
             (json!({ "generate_password": true, "length": 3 }), "8 to"),
@@ -380,8 +460,12 @@ mod tests {
                 "number",
             ),
             (json!({ "file": "relative" }), "full path"),
-            (json!({ "file": "/no/such/file" }), "could not be read"),
-            (json!({ "file": "/" }), "not a file"),
+            (json!({ "file": "/no/such/file" }), "could not be used"),
+            (json!({ "file": "/" }), "could not be used"),
+            (json!({ "file": "//server/share/x" }), "user's machine"),
+            (json!({ "file": "~///server/share/x" }), "user's machine"),
+            (json!({ "name": "a\nb" }), "cannot be seen"),
+            (json!({ "username": "a\u{202e}b" }), "cannot be seen"),
             (json!({ "file": "/x", "notes": "x" }), "either"),
         ] {
             let error = want(arguments.clone(), None).await.unwrap_err();
@@ -406,9 +490,9 @@ mod tests {
         assert_eq!(binary.draft.notes, Some(SecretField::new("/wAQ")));
         assert!(binary.encoded);
         std::fs::write(&path, " \n").unwrap();
-        assert!(want().await.unwrap_err().contains("empty"));
+        assert!(want().await.unwrap_err().contains("could not be used"));
         std::fs::write(&path, vec![b'x'; 64 * 1024 + 1]).unwrap();
-        assert!(want().await.unwrap_err().contains("too large"));
+        assert!(want().await.unwrap_err().contains("could not be used"));
         #[cfg(unix)]
         {
             // The user sees where a link leads to.

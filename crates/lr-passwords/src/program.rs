@@ -224,6 +224,17 @@ pub(crate) mod tests {
         pub(crate) fn read(&self, file: &str) -> String {
             std::fs::read_to_string(self.dir.path().join(file)).unwrap_or_default()
         }
+        /// Until the program has removed it.
+        pub(crate) async fn gone(&self, file: &str) {
+            let file = self.dir.path().join(file);
+            for _ in 0..1000 {
+                if !file.exists() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("{} is still there", file.display());
+        }
     }
 
     const LIMIT: Duration = Duration::from_secs(10);

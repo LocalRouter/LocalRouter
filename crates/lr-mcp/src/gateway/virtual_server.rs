@@ -49,7 +49,17 @@ pub trait VirtualMcpServer: Send + Sync {
     /// Replace loose names in the arguments an approval popup shows by those
     /// of what the call will really use. A permanent answer is stored for the
     /// name shown.
-    fn name_what_is_asked(&self, _arguments: &mut Value) {}
+    async fn name_what_is_asked(&self, _arguments: &mut Value) {}
+
+    /// Refuse a call for the references to secrets in its arguments, which
+    /// are still as the client sent them.
+    fn check_references(&self, _tool_name: &str, _sent: &Value) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Take out of the arguments what the Monitor must not keep, even if
+    /// nothing else knows that it is secret.
+    fn hide_from_monitor(&self, _tool_name: &str, _arguments: &mut Value) {}
 
     /// Handle a tool call. Receives cloned state (owned) — can't hold session lock across await.
     async fn handle_tool_call(

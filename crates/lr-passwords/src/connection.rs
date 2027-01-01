@@ -554,6 +554,25 @@ impl Connection {
         })
     }
 
+    /// What an item is called, if the vault is unlocked. Nobody is asked.
+    pub async fn find_name(&self, id: &str) -> Option<String> {
+        if let Some(name) = self.name_of(id) {
+            return Some(name);
+        }
+        if !self.is_unlocked() {
+            return None;
+        }
+        let in_use = self.keep_open();
+        let items = self.manager.items().await;
+        drop(in_use);
+        let items = Arc::new(items.ok()?);
+        if !self.is_unlocked() {
+            return None;
+        }
+        *self.items.lock() = Some((self.system.now_ms(), items));
+        self.name_of(id)
+    }
+
     pub async fn item(&self, requester: &Requester, id: &str) -> Result<Item> {
         self.with_vault(requester, |manager| async move { manager.item(id).await })
             .await

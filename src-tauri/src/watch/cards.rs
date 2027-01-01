@@ -727,9 +727,6 @@ fn firewall(request: &ApprovalRequest, details: &Value, state: &State) -> About 
                 },
             ]),
             details: joined(&[
-                text(written, "renamed"),
-                text(written, "username"),
-                text(written, "url"),
                 match text(written, "password") {
                     "generated" => "New random password",
                     "given" => "Password from the client",
@@ -740,6 +737,9 @@ fn firewall(request: &ApprovalRequest, details: &Value, state: &State) -> About 
                 } else {
                     file
                 },
+                text(written, "renamed"),
+                text(written, "username"),
+                text(written, "url"),
             ]),
         };
     }

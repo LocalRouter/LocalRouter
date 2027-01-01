@@ -848,28 +848,7 @@ impl Vault {
         let Some(known) = self.known() else {
             return Ok(None);
         };
-        let longest = known.longest();
-        if longest == 0 {
-            return Ok(None);
-        }
-        let (masked, _) = crate::encoding::rewrite_mask(text, longest, &mut |source| {
-            let mut edits: Vec<crate::encoding::Edit> = Vec::new();
-            for range in known.find(source) {
-                if self.exempt(&source[range.clone()]) {
-                    continue;
-                }
-                match edits.last_mut().filter(|last| range.start < last.end) {
-                    Some(last) => last.end = last.end.max(range.end),
-                    None => edits.push(crate::encoding::Edit {
-                        start: range.start,
-                        end: range.end,
-                        value: crate::redaction::REDACTION_MESSAGE.into(),
-                    }),
-                }
-            }
-            Ok(edits)
-        })?;
-        Ok((masked != text).then_some(masked))
+        known.mask(text, &|value| self.exempt(value))
     }
     /// Say when known secrets cannot be looked for now; the request goes on.
     /// A lost key stays lost, and is not reported with every request.
@@ -2845,7 +2824,7 @@ impl SecretContext for Vault {
 
 /// Replace strings and, except at the root, keys for which `mask` has an
 /// answer.
-fn mask_strings(
+pub(crate) fn mask_strings(
     value: &mut Value,
     mask: &dyn Fn(&str) -> AppResult<Option<String>>,
     root: bool,

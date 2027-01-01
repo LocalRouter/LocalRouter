@@ -144,6 +144,21 @@ async fn with_a_token() {
 }
 
 #[tokio::test]
+async fn locked_while_it_signs_in_again() {
+    let (fake, proton) = setup(&[("login", TOKEN_LOGIN)]);
+    proton.unlock(given("pst_right::key")).await.unwrap();
+    fake.set("slow", "");
+    fake.set("expired", "");
+    let lock = async {
+        fake.gone("expired").await;
+        proton.lock().await.unwrap();
+    };
+    let (items, ()) = tokio::join!(proton.items(), lock);
+    assert_eq!(items.unwrap_err(), Error::Locked);
+    assert!(!proton.is_unlocked() && proton.session().is_none());
+}
+
+#[tokio::test]
 async fn items_and_their_secrets() {
     let (fake, proton) = signed_in().await;
     let items = proton.items().await.unwrap();

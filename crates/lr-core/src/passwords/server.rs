@@ -161,6 +161,11 @@ impl PasswordServer {
         self.tools.iter().find(|tool| tool.name == name)
     }
 
+    fn writes(&self, tool: &str) -> bool {
+        self.tool(tool)
+            .is_some_and(|tool| tool.writes > Writes::Nothing)
+    }
+
     fn permission(&self, state: &dyn VirtualSessionState, tool: &str) -> PermissionState {
         let Some(tool) = self.tool(tool) else {
             return PermissionState::Off;
@@ -391,9 +396,7 @@ impl VirtualMcpServer for PasswordServer {
         session_denied: bool,
     ) -> VirtualFirewallResult {
         let tool = tool_name.strip_prefix(&self.prefix).unwrap_or(tool_name);
-        let writes = self
-            .tool(tool)
-            .is_some_and(|tool| tool.writes > Writes::Nothing);
+        let writes = self.writes(tool);
         VirtualFirewallResult::Standard(match self.permission(state, tool) {
             PermissionState::Off => FirewallCheckResult::Deny,
             // It asks itself, once it is known what exactly changes.
@@ -405,15 +408,35 @@ impl VirtualMcpServer for PasswordServer {
         })
     }
 
-    fn name_what_is_asked(&self, arguments: &mut Value) {
-        let name = arguments["id"]
-            .as_str()
-            .and_then(|id| self.connection.name_of(id.trim()));
-        if let Some(arguments) = arguments.as_object_mut() {
-            // Only the vault says what it is called.
-            arguments.remove("item");
-            if let Some(name) = name {
-                arguments.insert("item".into(), name.into());
+    async fn name_what_is_asked(&self, arguments: &mut Value) {
+        let id = arguments["id"].as_str().unwrap_or_default().trim();
+        let name = match self.connection.find_name(id).await {
+            Some(name) => name,
+            None if self.connection.is_unlocked() => "There is none with this id".into(),
+            None => "Not known while the vault is locked".into(),
+        };
+        // Only the vault says what it is called, and nothing else the client
+        // wrote is shown as if it did.
+        *arguments = json!({ "id": id, "item": name });
+    }
+
+    fn check_references(&self, tool_name: &str, sent: &Value) -> Result<(), String> {
+        let tool = tool_name.strip_prefix(&self.prefix).unwrap_or(tool_name);
+        if self.writes(tool) {
+            super::write::check_references(sent)?;
+        }
+        Ok(())
+    }
+
+    fn hide_from_monitor(&self, tool_name: &str, arguments: &mut Value) {
+        let tool = tool_name.strip_prefix(&self.prefix).unwrap_or(tool_name);
+        if !self.writes(tool) {
+            return;
+        }
+        for key in super::write::SECRETS {
+            let secret = arguments.get_mut(key).filter(|value| !value.is_null());
+            if let Some(secret) = secret {
+                *secret = json!("(not shown)");
             }
         }
     }

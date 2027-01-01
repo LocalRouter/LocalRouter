@@ -155,6 +155,7 @@ async fn handle_websocket(
     // Forward notifications from broadcast to send channel
     let forward_tx = tx.clone();
     let forward_client = client_id.clone();
+    let outgoing = crate::secret_policies::Outgoing::new(&state, &client_id);
     let forward = async move {
         loop {
             match notification_rx.recv().await {
@@ -194,12 +195,8 @@ async fn handle_websocket(
                         "notification": notification,
                     });
 
-                    let text = match serde_json::to_string(&message) {
-                        Ok(t) => t,
-                        Err(e) => {
-                            tracing::error!("Failed to serialize notification: {}", e);
-                            continue;
-                        }
+                    let Some(text) = outgoing.json(&message) else {
+                        continue;
                     };
 
                     // Send to channel

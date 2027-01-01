@@ -4,6 +4,7 @@ use lr_secret_scanner::{
     dismissal::{DismissalCache, DismissedDigest},
     known::Origin,
     placeholders::Vault,
+    KnownSecrets,
 };
 use std::sync::Arc;
 use zeroize::Zeroizing;
@@ -65,6 +66,48 @@ pub fn attach(state: &crate::state::AppState, vault: &Vault, owner: &str) {
     vault.set_mask_exemptions(Arc::new(move |values| {
         exemptions(&config, &cache, &owner, values)
     }));
+}
+
+/// What a client gets besides the answers to its requests: notifications and
+/// requests of MCP servers. Those belong to no request whose references could
+/// be used, so known secrets are only taken out of them.
+pub(crate) struct Outgoing {
+    known: Arc<KnownSecrets>,
+    config: Arc<ConfigManager>,
+    cache: Arc<DismissalCache>,
+    client: String,
+}
+
+impl Outgoing {
+    pub fn new(state: &crate::state::AppState, client: &str) -> Self {
+        Self {
+            known: state.known_secrets.clone(),
+            config: state.config_manager.clone(),
+            cache: state.secret_dismissal_cache.clone(),
+            client: client.into(),
+        }
+    }
+
+    /// `message` as JSON, or `None` if it cannot be sent without its secrets.
+    pub fn json(&self, message: &impl serde::Serialize) -> Option<String> {
+        if !self.known.in_use() {
+            return serde_json::to_string(message).ok();
+        }
+        let value = self.value(serde_json::to_value(message).ok()?)?;
+        serde_json::to_string(&value).ok()
+    }
+
+    pub fn value(&self, mut value: serde_json::Value) -> Option<serde_json::Value> {
+        let exempt = |value: &str| {
+            let exempt = exemptions(&self.config, &self.cache, &self.client, &[value]);
+            exempt.first() == Some(&true)
+        };
+        if let Err(error) = self.known.mask_all(&mut value, &exempt) {
+            tracing::warn!("A message of an MCP server was not sent to its client: {error}");
+            return None;
+        }
+        Some(value)
+    }
 }
 
 pub struct RememberedValue {

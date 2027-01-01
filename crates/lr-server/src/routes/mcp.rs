@@ -339,6 +339,7 @@ pub async fn mcp_gateway_get_handler(
 
     // Create SSE stream that forwards both responses and notifications
     let notification_access = NotificationAccess::new(&state);
+    let outgoing = crate::secret_policies::Outgoing::new(&state, &client_id);
     let sse_stream = async_stream::stream! {
         // Cleanup runs however the stream ends, including the client going
         // away (axum then drops this stream mid-await).
@@ -394,15 +395,15 @@ pub async fn mcp_gateway_get_handler(
                                     }
                                 }
                                 SseMessage::Notification(notification) => {
-                                    if let Ok(json) = serde_json::to_string(&notification) {
+                                    if let Some(json) = outgoing.json(&notification) {
                                         tracing::debug!("SSE stream yielding notification for client {}", client_id);
                                         yield Ok::<_, Infallible>(Event::default().event("message").data(json));
                                     }
                                 }
                                 SseMessage::Request(request) => {
                                     // Server-initiated request (sampling, elicitation, roots/list)
-                                    match serde_json::to_string(&request) {
-                                        Ok(json) => {
+                                    match outgoing.json(&request) {
+                                        Some(json) => {
                                             tracing::info!(
                                                 "SSE stream yielding server-initiated request for client {}: method={}, id={:?}",
                                                 client_id,
@@ -411,10 +412,9 @@ pub async fn mcp_gateway_get_handler(
                                             );
                                             yield Ok::<_, Infallible>(Event::default().event("message").data(json));
                                         }
-                                        Err(e) => {
+                                        None => {
                                             tracing::error!(
-                                                "Failed to serialize request for SSE: {} (client={}, method={})",
-                                                e,
+                                                "A server request could not be sent over SSE (client={}, method={})",
                                                 client_id,
                                                 request.method
                                             );
@@ -446,7 +446,7 @@ pub async fn mcp_gateway_get_handler(
                             if keys.into_iter().any(|scope| {
                                 notification_access.allows(&client_id, scope, &key, &allowed_servers)
                             }) {
-                                if let Ok(json) = serde_json::to_string(&notification) {
+                                if let Some(json) = outgoing.json(&notification) {
                                     yield Ok::<_, Infallible>(Event::default().event("message").data(json));
                                 }
                             }
@@ -1446,17 +1446,18 @@ async fn run_stateless_with_mrtr(
         if !pending.is_empty() && !task.is_finished() {
             offered.extend(pending.iter().map(|d| d.request_id.clone()));
             let state_id = Uuid::new_v4().to_string();
+            let outgoing = crate::secret_policies::Outgoing::new(&state, &client_id);
             let input_requests: Vec<serde_json::Value> = pending
                 .iter()
-                .map(|d| {
-                    serde_json::json!({
+                .filter_map(|d| {
+                    outgoing.value(serde_json::json!({
                         "id": d.request_id,
                         "method": "elicitation/create",
                         "params": {
                             "message": d.message,
                             "requestedSchema": d.schema,
                         },
-                    })
+                    }))
                 })
                 .collect();
 
@@ -1744,6 +1745,7 @@ fn subscriptions_listen_response(
     let client_id = client_id.to_string();
     let session_key = session_key.to_string();
     let notification_access = NotificationAccess::new(state);
+    let outgoing = crate::secret_policies::Outgoing::new(state, &client_id);
 
     tracing::info!(
         "subscriptions/listen opened: client={}, subscription={}, notifications={:?}",
@@ -1791,7 +1793,7 @@ fn subscriptions_listen_response(
                         &push_opt_ins,
                         &subscription_id,
                     ) {
-                        if let Ok(json) = serde_json::to_string(&tagged) {
+                        if let Some(json) = outgoing.json(&tagged) {
                             yield Ok::<_, Infallible>(Event::default().event("message").data(json));
                         }
                     }
@@ -1846,6 +1848,7 @@ fn events_stream_response(
     );
     let gateway = state.mcp_gateway.clone();
     let secrets = mcp_secrets(&state, &client_id, &request);
+    let outgoing = crate::secret_policies::Outgoing::new(&state, &client_id);
     let task = tokio::spawn(secret_context::scope(secrets, async move {
         gateway
             .handle_request_with_client_cwd(
@@ -1884,7 +1887,7 @@ fn events_stream_response(
         let result = loop {
             tokio::select! {
                 Some(notification) = notifications.recv() => {
-                    if let Ok(json) = serde_json::to_string(&notification) {
+                    if let Some(json) = outgoing.json(&notification) {
                         yield Ok::<_, Infallible>(Event::default().event("message").data(json));
                     }
                 }
@@ -1892,7 +1895,7 @@ fn events_stream_response(
             }
         };
         while let Ok(notification) = notifications.try_recv() {
-            if let Ok(json) = serde_json::to_string(&notification) {
+            if let Some(json) = outgoing.json(&notification) {
                 yield Ok::<_, Infallible>(Event::default().event("message").data(json));
             }
         }

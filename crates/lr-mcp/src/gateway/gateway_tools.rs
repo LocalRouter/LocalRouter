@@ -476,11 +476,14 @@ impl McpGateway {
         request: JsonRpcRequest,
     ) -> AppResult<JsonRpcResponse> {
         let mut request = request;
+        // With references where the client sent them.
+        let mut sent = None;
         if let Some(context) = lr_types::secret_context::current() {
             let params = request.params.as_mut();
             let tool = params.as_ref().and_then(|p| p["name"].as_str());
             let tool = tool.unwrap_or_default().to_string();
             if let Some(arguments) = params.and_then(|p| p.get_mut("arguments")) {
+                sent = Some(arguments.clone());
                 context.restore_for_tool(arguments, &tool).await?;
             }
         }
@@ -516,7 +519,7 @@ impl McpGateway {
                 vs.display_name()
             );
             return self
-                .dispatch_virtual_tool_call(vs, session, &tool_name, request, cancellation)
+                .dispatch_virtual_tool_call(vs, session, &tool_name, request, sent, cancellation)
                 .await;
         }
 
@@ -632,6 +635,7 @@ impl McpGateway {
             edited_arguments: Some(new_args),
         } = firewall_result
         {
+            sent = None;
             if let Some(params) = transformed_request.params.as_mut() {
                 if let Some(obj) = params.as_object_mut() {
                     obj.insert("arguments".to_string(), new_args);
@@ -702,12 +706,9 @@ impl McpGateway {
                 s.monitor_session_id.clone(),
             )
         };
-        let arguments = transformed_request
-            .params
-            .as_ref()
-            .and_then(|p| p.get("arguments"))
-            .cloned()
-            .unwrap_or(Value::Null);
+        let accepted = transformed_request.params.as_ref();
+        let accepted = accepted.and_then(|p| p.get("arguments"));
+        let arguments = sent.or_else(|| accepted.cloned()).unwrap_or(Value::Null);
         let mon_event_id = self.emit_monitor_event(
             lr_monitor::MonitorEventType::McpToolCall,
             mon_client_id,
@@ -1244,9 +1245,21 @@ impl McpGateway {
         session: Arc<RwLock<GatewaySession>>,
         tool_name: &str,
         request: JsonRpcRequest,
+        sent: Option<Value>,
         cancellation: Option<super::session_lifecycle::RunningRequest>,
     ) -> AppResult<JsonRpcResponse> {
         use super::virtual_server::*;
+
+        if let Some(Err(refused)) = sent
+            .as_ref()
+            .map(|sent| vs.check_references(tool_name, sent))
+        {
+            let id = request.id.unwrap_or(Value::Null);
+            let result = json!({
+                "content": [{ "type": "text", "text": refused }], "isError": true,
+            });
+            return Ok(JsonRpcResponse::success(id, result));
+        }
 
         let protected_schema = if lr_types::secret_context::current()
             .is_some_and(|context| context.validates_arguments())
@@ -1337,7 +1350,7 @@ impl McpGateway {
                     .as_mut()
                     .and_then(|params| params.get_mut("arguments"))
                 {
-                    vs.name_what_is_asked(arguments);
+                    vs.name_what_is_asked(arguments).await;
                 }
                 let decision = unless_cancelled(
                     &cancellation,
@@ -1362,21 +1375,21 @@ impl McpGateway {
         };
 
         // Handle Blocked / ProceedWithEdits
-        let mut arguments = match decision {
+        let (mut arguments, sent) = match decision {
             FirewallDecisionResult::Blocked(resp) => return Ok(resp),
             FirewallDecisionResult::ProceedWithEdits {
                 edited_arguments: Some(new_args),
-            } => new_args,
-            _ => request
-                .params
-                .as_ref()
-                .and_then(|p| p.get("arguments"))
-                .cloned()
-                .unwrap_or(json!({})),
+            } => (new_args, None),
+            _ => {
+                let params = request.params.as_ref();
+                let arguments = params.and_then(|p| p.get("arguments")).cloned();
+                (arguments.unwrap_or(json!({})), sent)
+            }
         };
 
         // Keep the accepted arguments in their protected form for Monitor.
-        let mon_arguments = arguments.clone();
+        let mut mon_arguments = sent.unwrap_or_else(|| arguments.clone());
+        vs.hide_from_monitor(tool_name, &mut mon_arguments);
         if let Some(context) = lr_types::secret_context::current() {
             context.restore_for_tool(&mut arguments, tool_name).await?;
             if let Some(schema) = &protected_schema {

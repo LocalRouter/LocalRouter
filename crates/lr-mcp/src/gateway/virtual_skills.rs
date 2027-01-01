@@ -166,7 +166,7 @@ impl VirtualMcpServer for SkillsVirtualServer {
         VirtualFirewallResult::Standard(access_control::check_needs_approval(&ctx))
     }
 
-    fn name_what_is_asked(&self, arguments: &mut Value) {
+    async fn name_what_is_asked(&self, arguments: &mut Value) {
         let Some(asked) = extract_skill_name_from_arguments(Some(arguments)) else {
             return;
         };
@@ -322,8 +322,8 @@ mod tests {
             .catalog_indexed
     }
 
-    #[test]
-    fn a_nearly_right_name_needs_the_approval_of_the_skill_it_finds() {
+    #[tokio::test]
+    async fn a_nearly_right_name_needs_the_approval_of_the_skill_it_finds() {
         use crate::gateway::access_control::FirewallCheckResult;
         use lr_config::PermissionState;
 
@@ -388,7 +388,7 @@ mod tests {
                 serde_json::json!({ "name": "unrelated" }),
             ),
         ] {
-            vs.name_what_is_asked(&mut shown);
+            vs.name_what_is_asked(&mut shown).await;
             assert_eq!(shown, expected);
         }
     }

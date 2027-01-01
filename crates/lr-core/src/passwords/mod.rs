@@ -18,7 +18,6 @@ use lr_api_keys::KeychainStorage;
 use lr_config::{ConfigManager, PasswordManagerConfig};
 use lr_mcp::gateway::firewall::{FirewallApprovalAction, PasswordUnlockDetails};
 use lr_passwords::{Answer, Connection, Host, PasswordManager, System, UnlockRequest};
-use lr_secret_scanner::known::Origin;
 use lr_server::state::AppState;
 use parking_lot::RwLock;
 use zeroize::Zeroizing;
@@ -316,20 +315,9 @@ impl PasswordManagers {
             let config = connection.config();
             let result = match connection.secrets().await {
                 Ok(secrets) => tokio::task::spawn_blocking(move || {
-                    let secrets: Vec<_> = secrets
-                        .iter()
-                        .map(|(item, field, secret)| {
-                            (
-                                secret.expose_to_redact(),
-                                Origin {
-                                    source: config.id.clone(),
-                                    item: item.clone(),
-                                    field: field.clone(),
-                                },
-                            )
-                        })
-                        .collect();
-                    known.add(&secrets).map(|added| added.len())
+                    let secrets = secrets.iter();
+                    let secrets = secrets.map(|(item, field, secret)| (item, field, secret));
+                    answer::remember_all(&known, &config.id, secrets)
                 })
                 .await
                 .unwrap_or_else(|e| Err(e.to_string())),

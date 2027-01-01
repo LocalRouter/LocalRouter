@@ -249,3 +249,36 @@ async fn references_are_restored_while_a_password_manager_is_connected() {
     assert!(!forwarded.contains(PASSWORD));
     assert!(response.contains(PASSWORD), "{response}");
 }
+
+/// MCP servers also write to clients by themselves.
+#[tokio::test]
+async fn notifications_have_no_known_secret() {
+    let (_root, state, _) = state(Action::Off);
+    let owner = state.config_manager.get().clients[0].id.clone();
+    let notification = lr_mcp::protocol::JsonRpcNotification {
+        jsonrpc: "2.0".into(),
+        method: "notifications/message".into(),
+        params: Some(json!({ "level": "info", "data": { "line": format!("pw={PASSWORD};") } })),
+    };
+    let outgoing = crate::secret_policies::Outgoing::new(&state, &owner);
+    let sent = outgoing.json(&notification).unwrap();
+    assert!(!sent.contains(PASSWORD), "{sent}");
+    let sent: Value = serde_json::from_str(&sent).unwrap();
+    assert_eq!(sent["method"], "notifications/message");
+    assert_eq!(sent["params"]["level"], "info");
+
+    // Unless the client may see it.
+    let value = crate::secret_policies::RememberedValue::new(
+        PASSWORD.into(),
+        "rule".into(),
+        "Rule".into(),
+        "hint".into(),
+    );
+    let (config, cache) = (&state.config_manager, &state.secret_dismissal_cache);
+    crate::secret_policies::remember(config, cache, &owner, value, false)
+        .await
+        .unwrap();
+    assert!(outgoing.json(&notification).unwrap().contains(PASSWORD));
+    let other = crate::secret_policies::Outgoing::new(&state, "other");
+    assert!(!other.json(&notification).unwrap().contains(PASSWORD));
+}

@@ -11,6 +11,7 @@
 //! tags; only where that hits, and the last tag fits as well, is the HMAC
 //! calculated, for the lengths stored under that tag.
 use lr_api_keys::KeychainStorage;
+use lr_types::AppResult;
 use parking_lot::{Mutex, RwLock};
 use ring::{
     hmac,
@@ -38,6 +39,9 @@ const NARROW: usize = 6;
 const TAG_BITS: u32 = 24;
 /// Values easier to guess than this (10^n attempts) occur in ordinary text.
 const COMMON_GUESSES_LOG10: f64 = 4.0;
+/// Random letters take 10 attempts for each. Words, and what is made of
+/// them, take fewer.
+const WORD_GUESSES_LOG10: f64 = 0.7;
 /// zxcvbn's matching is superlinear in length; longer values are not common.
 const COMMON_MAX_CHARS: usize = 40;
 /// How exactly the last use of a secret is recorded.
@@ -268,6 +272,48 @@ fn unsuitable(value: &str) -> bool {
             && zxcvbn::zxcvbn(value, &[]).guesses_log10() < COMMON_GUESSES_LOG10)
 }
 
+/// An email address, a phone number, or a few plain words. People keep those
+/// in notes and hidden fields too, where not everything is a secret.
+pub fn is_ordinary(value: &str) -> bool {
+    let value = value.trim();
+    is_email(value) || is_phone(value) || are_plain_words(value)
+}
+
+fn is_email(value: &str) -> bool {
+    let Some((name, host)) = value.split_once('@') else {
+        return false;
+    };
+    let plain = |text: &str, more: &str| {
+        let allowed = |c: char| c.is_alphanumeric() || more.contains(c);
+        !text.is_empty() && text.chars().all(allowed)
+    };
+    let end = host.rsplit_once('.').map(|(_, end)| end);
+    plain(name, "._+-")
+        && plain(host, ".-")
+        && end.is_some_and(|end| end.len() >= 2 && end.chars().all(char::is_alphabetic))
+}
+
+fn is_phone(value: &str) -> bool {
+    let digits = value.chars().filter(char::is_ascii_digit).count();
+    let written = |c: char| c.is_ascii_digit() || "+-(). /".contains(c);
+    value.starts_with(['+', '(']) && value.chars().all(written) && (7..=15).contains(&digits)
+}
+
+fn are_plain_words(value: &str) -> bool {
+    let words: Vec<_> = value.split_whitespace().take(4).collect();
+    // A longer row of words may be a passphrase.
+    (1..=3).contains(&words.len())
+        && words.iter().all(|word| {
+            let mut letters = word.chars();
+            let length = word.chars().count();
+            letters.next().is_some_and(char::is_alphabetic)
+                && letters.all(char::is_lowercase)
+                && length <= COMMON_MAX_CHARS
+                && zxcvbn::zxcvbn(word, &[]).guesses_log10()
+                    < (WORD_GUESSES_LOG10 * length as f64).max(COMMON_GUESSES_LOG10)
+        })
+}
+
 enum State {
     Ready(Arc<Index>),
     /// No entries and no key yet.
@@ -403,12 +449,7 @@ impl KnownSecrets {
             return Ok(State::KeyLost(entries));
         };
         let mut index = Index::new(&key);
-        let check: Option<Vec<u8>> = connection
-            .query_row("SELECT value FROM meta WHERE name = 'check'", [], |row| {
-                row.get(0)
-            })
-            .optional()
-            .map_err(|e| e.to_string())?;
+        let check = check_of(&connection).map_err(|e| e.to_string())?;
         if check.as_deref() != Some(&index.check()) {
             return Ok(State::KeyLost(entries));
         }
@@ -592,10 +633,7 @@ impl KnownSecrets {
             if first {
                 // The entries of a lost key are of no use to anyone.
                 transaction.execute("DELETE FROM secrets", [])?;
-                transaction.execute(
-                    "INSERT OR REPLACE INTO meta (name, value) VALUES ('check', ?1)",
-                    [changed.check()],
-                )?;
+                start_with(&transaction, changed)?;
             }
             let mut outcome = Vec::with_capacity(secrets.len());
             for ((_, origin), value) in secrets.iter().zip(&suitable) {
@@ -642,6 +680,7 @@ impl KnownSecrets {
         };
         let index = Index::new(&key);
         let transaction = connection.transaction().map_err(|e| e.to_string())?;
+        start_with(&transaction, &index).map_err(|e| e.to_string())?;
         for (value, origin) in secrets {
             transaction
                 .execute(
@@ -656,37 +695,74 @@ impl KnownSecrets {
                 )
                 .map_err(|e| e.to_string())?;
         }
-        transaction.commit().map_err(|e| e.to_string())
+        transaction.commit().map_err(|e| e.to_string())?;
+        if matches!(*self.state.read(), State::KeyLost(_)) {
+            self.reload_locked();
+        }
+        Ok(())
     }
 
-    /// Where exactly this value came from.
+    /// Where this value came from, and the known secrets in it. An error if
+    /// there are entries, but they cannot be told apart without their key.
     pub fn origins_of(&self, value: &str) -> Result<Vec<Origin>, String> {
         let _database = self.database.lock();
         let Some(connection) = self.connect(false)? else {
             return Ok(Vec::new());
         };
-        let Some(key) = self.key()? else {
+        let text = |e: rusqlite::Error| e.to_string();
+        let entries: bool = connection
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM origins) OR EXISTS (SELECT 1 FROM unsuitable)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(text)?;
+        if !entries {
             return Ok(Vec::new());
+        }
+        let lost = "The key of the known secrets is gone";
+        let own = Index::new(&self.key()?.ok_or(lost)?);
+        if check_of(&connection).map_err(text)?.as_deref() != Some(&own.check()) {
+            return Err(lost.into());
+        }
+        let index = match &*self.state.read() {
+            State::Ready(index) => Some(index.clone()),
+            State::Empty => None,
+            State::KeyLost(_) => return Err(lost.into()),
+            State::Failed { reason, .. } => return Err(reason.clone()),
         };
-        let digest = Index::new(&key).digest(value.trim().as_bytes());
+        let mut digests = vec![own.digest(value.trim().as_bytes())];
+        digests.extend(index.iter().flat_map(|index| {
+            let found = index.find(value).into_iter();
+            found.map(|(_, digest)| digest)
+        }));
+        let mut seen = HashSet::new();
+        digests.retain(|digest| seen.insert(*digest));
         let mut statement = connection
             .prepare(
                 "SELECT source, item, field FROM origins WHERE digest = ?1
                  UNION SELECT source, item, field FROM unsuitable WHERE digest = ?1",
             )
-            .map_err(|e| e.to_string())?;
-        let origins = statement
-            .query_map([digest], |row| {
-                Ok(Origin {
-                    source: row.get(0)?,
-                    item: row.get(1)?,
-                    field: row.get(2)?,
+            .map_err(text)?;
+        let mut origins = Vec::new();
+        for digest in digests {
+            let found = statement
+                .query_map([digest], |row| {
+                    Ok(Origin {
+                        source: row.get(0)?,
+                        item: row.get(1)?,
+                        field: row.get(2)?,
+                    })
                 })
-            })
-            .map_err(|e| e.to_string())?;
-        origins
-            .collect::<rusqlite::Result<_>>()
-            .map_err(|e| e.to_string())
+                .map_err(text)?;
+            for origin in found {
+                let origin = origin.map_err(text)?;
+                if !origins.contains(&origin) {
+                    origins.push(origin);
+                }
+            }
+        }
+        Ok(origins)
     }
 
     /// Every entry, newest first.
@@ -742,19 +818,37 @@ impl KnownSecrets {
         Ok(removed)
     }
 
-    /// Stop recognising one entry, wherever it came from.
-    pub fn remove(&self, id: &str) -> Result<bool, String> {
+    /// Stop recognising one entry, wherever it came from. That it came from
+    /// one of `managers` is still known to [`origins_of`](Self::origins_of):
+    /// a client may have a reference to it, and the user wants to be asked.
+    pub fn remove(&self, id: &str, managers: &[String]) -> Result<bool, String> {
         let Some(digest) = unhex(id) else {
             return Ok(false);
         };
-        self.change(|t| t.execute("DELETE FROM secrets WHERE digest = ?1", [digest]))
-            .map(|removed| removed > 0)
+        self.change(|t| {
+            keep_origins(t, managers)?;
+            t.execute("DELETE FROM secrets WHERE digest = ?1", [digest])
+        })
+        .map(|removed| removed > 0)
     }
 
     /// Forget that secrets came from `source`, or from one item of it. What
-    /// has no other origin is no longer recognised.
-    pub fn remove_origin(&self, source: &str, item: Option<&str>) -> Result<usize, String> {
+    /// has no other origin is no longer recognised. For `managers` see
+    /// [`remove`](Self::remove).
+    pub fn remove_origin(
+        &self,
+        source: &str,
+        item: Option<&str>,
+        managers: &[String],
+    ) -> Result<usize, String> {
         self.change(|t| {
+            keep_origins(t, managers)?;
+            if !managers.iter().any(|manager| manager == source) {
+                t.execute(
+                    "DELETE FROM unsuitable WHERE source = ?1 AND (?2 IS NULL OR item = ?2)",
+                    params![source, item],
+                )?;
+            }
             t.execute(
                 "DELETE FROM origins WHERE source = ?1 AND (?2 IS NULL OR item = ?2)",
                 params![source, item],
@@ -780,19 +874,32 @@ impl KnownSecrets {
             .collect();
         let mut removed = 0;
         for item in gone {
-            removed += self.remove_origin(source, Some(&item))?;
+            removed += self.remove_origin(source, Some(&item), &[])?;
         }
         Ok(removed)
     }
 
-    /// Remove every entry, and the key they were made with.
-    pub fn clear(&self) -> Result<usize, String> {
+    /// Remove every entry, and the key they were made with if nothing is left.
+    /// For `managers` see [`remove`](Self::remove).
+    pub fn clear(&self, managers: &[String]) -> Result<usize, String> {
+        let mut left = false;
         let removed = self.change(|t| {
-            t.execute("DELETE FROM unsuitable", [])?;
+            keep_origins(t, managers)?;
+            let sources: Vec<String> = t
+                .prepare("SELECT DISTINCT source FROM unsuitable")?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            for source in sources {
+                if managers.contains(&source) {
+                    left = true;
+                } else {
+                    t.execute("DELETE FROM unsuitable WHERE source = ?1", [source])?;
+                }
+            }
             t.execute("DELETE FROM secrets", [])
         })?;
         let _database = self.database.lock();
-        if matches!(*self.state.read(), State::Empty) {
+        if !left && matches!(*self.state.read(), State::Empty) {
             if let Err(error) = self.storage.delete(SERVICE, ACCOUNT) {
                 // The next secret uses the key again; nothing was made with it.
                 tracing::warn!("Could not remove the key of the known secrets: {error}");
@@ -800,6 +907,82 @@ impl KnownSecrets {
         }
         Ok(removed)
     }
+
+    /// `text` without known secrets, except those that are `exempt`; `None`
+    /// if there are none. Nothing can be put back where they were.
+    pub(crate) fn mask(
+        &self,
+        text: &str,
+        exempt: &dyn Fn(&str) -> bool,
+    ) -> AppResult<Option<String>> {
+        let longest = self.longest();
+        if longest == 0 {
+            return Ok(None);
+        }
+        let (masked, _) = crate::encoding::rewrite_mask(text, longest, &mut |source| {
+            let mut edits: Vec<crate::encoding::Edit> = Vec::new();
+            for range in self.find(source) {
+                if exempt(&source[range.clone()]) {
+                    continue;
+                }
+                match edits.last_mut().filter(|last| range.start < last.end) {
+                    Some(last) => last.end = last.end.max(range.end),
+                    None => edits.push(crate::encoding::Edit {
+                        start: range.start,
+                        end: range.end,
+                        value: crate::redaction::REDACTION_MESSAGE.into(),
+                    }),
+                }
+            }
+            Ok(edits)
+        })?;
+        Ok((masked != text).then_some(masked))
+    }
+
+    /// Take known secrets out of every text in `value`.
+    pub fn mask_all(
+        &self,
+        value: &mut serde_json::Value,
+        exempt: &dyn Fn(&str) -> bool,
+    ) -> AppResult<()> {
+        if self.longest() == 0 {
+            return Ok(());
+        }
+        crate::placeholders::mask_strings(value, &|text| self.mask(text, exempt), true)
+    }
+}
+
+/// What tells whether a key is the one the entries were made with.
+fn check_of(connection: &Connection) -> rusqlite::Result<Option<Vec<u8>>> {
+    let value = "SELECT value FROM meta WHERE name = 'check'";
+    connection.query_row(value, [], |row| row.get(0)).optional()
+}
+
+/// Go on with the key of `index`. What was made with another one is of no use.
+fn start_with(transaction: &rusqlite::Transaction, index: &Index) -> rusqlite::Result<()> {
+    let check = index.check();
+    let before = check_of(transaction)?;
+    if before.as_deref() == Some(&check) {
+        return Ok(());
+    }
+    if before.is_some() {
+        transaction.execute("DELETE FROM secrets", [])?;
+        transaction.execute("DELETE FROM unsuitable", [])?;
+    }
+    let set = "INSERT OR REPLACE INTO meta (name, value) VALUES ('check', ?1)";
+    transaction.execute(set, [check])?;
+    Ok(())
+}
+
+fn keep_origins(t: &rusqlite::Transaction, managers: &[String]) -> rusqlite::Result<()> {
+    for manager in managers {
+        t.execute(
+            "INSERT OR IGNORE INTO unsuitable (digest, source, item, field)
+             SELECT digest, source, item, field FROM origins WHERE source = ?1",
+            [manager],
+        )?;
+    }
+    Ok(())
 }
 
 fn now() -> u64 {

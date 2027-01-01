@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use lr_passwords::{FieldValue, Item, SecretField};
-use lr_secret_scanner::known::{Added, KnownSecrets, Origin};
+use lr_secret_scanner::known::{is_ordinary, Added, KnownSecrets, Origin};
 use lr_types::secret_context::{self, SecretContext};
 use serde_json::{json, Map, Value};
 
@@ -18,6 +18,44 @@ pub(super) struct Redactor {
 /// Said instead of what went wrong in detail: nothing was shown.
 const FAILED: &str =
     "The item was read, but its secrets could not be replaced by references, so it is not shown";
+
+/// Redact these everywhere from now on, as far as ordinary text would not
+/// have them too. Where the others came from is noted.
+pub(super) fn remember_all<'a>(
+    known: &KnownSecrets,
+    source: &str,
+    secrets: impl Iterator<Item = (&'a String, &'a String, &'a SecretField)>,
+) -> Result<usize, String> {
+    let (mut wanted, mut others) = (Vec::new(), Vec::new());
+    for (item, field, secret) in secrets {
+        let value = secret.expose_to_redact();
+        let origin = Origin {
+            source: source.into(),
+            item: item.clone(),
+            field: field.clone(),
+        };
+        // A password is one, whatever it looks like. Notes and hidden fields
+        // often have an address or the name of an app.
+        if !field.contains("password") && is_ordinary(value) {
+            others.push((value, origin));
+        } else {
+            wanted.push((value, origin));
+        }
+    }
+    let added = known.add(&wanted)?;
+    let mut count = 0;
+    for (entry, added) in std::iter::zip(wanted, added) {
+        if added == Added::Unsuitable {
+            others.push(entry);
+        } else {
+            count += 1;
+        }
+    }
+    if !others.is_empty() {
+        known.note_unsuitable(&others)?;
+    }
+    Ok(count)
+}
 
 impl Redactor {
     /// References for `secrets`, which are redacted everywhere from now on.
@@ -46,23 +84,8 @@ impl Redactor {
         let (source, item) = (source.to_string(), item.to_string());
         let work = move || {
             if remember {
-                let origin = |field: &String| Origin {
-                    source: source.clone(),
-                    item: item.clone(),
-                    field: field.clone(),
-                };
-                let entries: Vec<_> = secrets
-                    .iter()
-                    .map(|(field, secret)| (secret.expose_to_redact(), origin(field)))
-                    .collect();
-                let added = known.add(&entries)?;
-                let unsuitable: Vec<_> = std::iter::zip(entries, added)
-                    .filter(|(_, added)| *added == Added::Unsuitable)
-                    .map(|(entry, _)| entry)
-                    .collect();
-                if !unsuitable.is_empty() {
-                    known.note_unsuitable(&unsuitable)?;
-                }
+                let fields = secrets.iter().map(|(field, secret)| (&item, field, secret));
+                remember_all(&known, &source, fields)?;
             }
             let values: Vec<_> = secrets
                 .iter()
@@ -117,5 +140,38 @@ impl Redactor {
         let secrets = vec![("code".to_string(), code)];
         let references = self.redact(client, source, item, secrets, false).await?;
         references.into_iter().next().ok_or_else(|| FAILED.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A note with an address in it must not make LocalRouter redact the
+    /// address everywhere for good.
+    #[test]
+    fn ordinary_text_is_not_redacted_everywhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(lr_api_keys::MockKeychain::new());
+        let known = KnownSecrets::open(dir.path().join("known.db"), storage);
+        let item = "1".to_string();
+        let fields = [
+            ("notes", "me@example.com"),
+            ("backup app", "Google Authenticator"),
+            ("password", "quiet marble"),
+            ("earlier password", "me@example.org"),
+            ("PIN", "1234"),
+            ("API key", "k3Jx-92hsQ-77aP"),
+        ];
+        let fields = fields.map(|(name, value)| (name.to_string(), SecretField::new(value)));
+        let secrets = fields.iter().map(|(name, value)| (&item, name, value));
+        assert_eq!(remember_all(&known, "bw", secrets), Ok(3));
+        for (name, value) in &fields {
+            let value = value.expose_to_redact();
+            let redacted = ["password", "earlier password", "API key"].contains(&name.as_str());
+            assert_eq!(known.found_in(value), redacted, "{name}");
+            let origins = known.origins_of(value).unwrap();
+            assert_eq!(origins[0].field, *name);
+        }
     }
 }

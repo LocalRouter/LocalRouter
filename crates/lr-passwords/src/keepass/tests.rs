@@ -139,6 +139,48 @@ fn made(title: &str, password: &str) -> Vec<u8> {
     bytes
 }
 
+/// Programs fill in `{REF:…}`. What it stands for is as secret as where it is.
+#[tokio::test]
+async fn a_reference_does_not_show_a_secret() {
+    let mut database = Database::new();
+    database.config.kdf_config = KdfConfig::Aes { rounds: 100 };
+    let mut root = database.root_mut();
+    let mut entry = root.add_entry();
+    entry.set(fields::TITLE, Value::unprotected("Real"));
+    entry.set(fields::USERNAME, Value::unprotected("me"));
+    entry.set(fields::PASSWORD, Value::protected("the password"));
+    let id = entry.id().uuid().simple().to_string().to_uppercase();
+    let to = |field: &str| Value::unprotected(format!("{{REF:{field}@I:{id}}}"));
+    let mut entry = root.add_entry();
+    entry.set(fields::TITLE, to("P"));
+    entry.set(fields::USERNAME, to("P"));
+    entry.set(fields::URL, to("P"));
+    entry.set("Region", to("P"));
+    entry.set("Owner", to("U"));
+    let mut entry = root.add_entry();
+    entry.set(fields::TITLE, Value::unprotected("Fine"));
+    entry.set(fields::USERNAME, to("U"));
+    entry.set(fields::PASSWORD, to("P"));
+    let mut bytes = Vec::new();
+    let key = DatabaseKey::new().with_password("right");
+    database.save(&mut bytes, key).unwrap();
+
+    let s = setup(&bytes, None);
+    s.keepass.unlock(password("right")).await.unwrap();
+    let items = s.keepass.items().await.unwrap();
+    let shown = serde_json::to_string(&items).unwrap();
+    assert!(!shown.contains("the password"), "{shown}");
+    let named = |start: &str| items.iter().find(|item| item.name.starts_with(start));
+    let item = s.keepass.item(&named("{REF").unwrap().id).await.unwrap();
+    let same = "the password";
+    assert_eq!(secrets(&item), [("username", same), ("Region", same)]);
+    let owner = item.fields.iter().find(|field| field.name == "Owner");
+    assert_eq!(owner.unwrap().value, FieldValue::Text("me".into()));
+    let item = s.keepass.item(&named("Fine").unwrap().id).await.unwrap();
+    assert_eq!(item.summary.username.as_deref(), Some("me"));
+    assert_eq!(secrets(&item), [("password", same)]);
+}
+
 #[tokio::test]
 async fn a_file_that_changes() {
     let s = setup(&made("first", "right"), None);

@@ -123,7 +123,10 @@ impl UseGuard for Guard {
             .managers
             .upgrade()
             .and_then(|m| m.get(&manager.id).ok());
-        let name = connection.and_then(|connection| connection.name_of(&origin.item));
+        let name = match connection {
+            Some(connection) => connection.find_name(&origin.item).await,
+            None => None,
+        };
         let details = PasswordUseDetails {
             id: manager.id,
             name: manager.name,

@@ -125,7 +125,6 @@ impl LastPass {
         let args = ["login", "--trust", "--color=never", "--", email];
         let output = self.run(&args, &answers).await?;
         if output.success {
-            *self.password.lock() = Some(password.clone());
             return Ok(SignInStep::Done);
         }
         let said = output.stderr.to_lowercase();
@@ -284,6 +283,8 @@ impl PasswordManager for LastPass {
         let step = self.sign_in_as(&email, &password, code).await?;
         if matches!(step, SignInStep::Form(_)) {
             *self.signing_in.lock() = Some((email, password));
+        } else {
+            *self.password.lock() = Some(password);
         }
         Ok(step)
     }

@@ -90,6 +90,7 @@ A client can add items, for example an account it just created for you or a key 
 - Everything that was written is always redacted from then on.
 - When an item is changed, what the client does not mention stays as it is. Bitwarden keeps the previous password in the history of the item.
 - New items go to your personal vault in Bitwarden, the default vault in 1Password, or the first vault in Proton Pass or of a service account.
+- If the password manager fails while it saves an item, the client is told that the item may be there all the same, and gets the reference to the password that was made for it.
 - Nothing can be deleted.
 
 <!-- @entry password-managers-use -->
@@ -98,7 +99,7 @@ A reference is replaced with its password when the answer of the model uses it, 
 
 - Each client has its own references. One client cannot use those of another.
 - If a client uses LocalRouter only for MCP and not for its model, LocalRouter does not see what the model writes. References then work in the arguments of MCP tools, but not in files or commands. The page shows this next to such clients.
-- **Ask before a password is used** is off by default. When it is on, you see the item and where its password goes before it is put in, and can allow it once, for an hour or until LocalRouter restarts. It is useful for models that read content of others, which could tell them to send a reference somewhere. If you deny it, the reference stays. One-time codes are not asked about.
+- **Ask before a password is used** is off by default. When it is on, you see the item and where its password goes before it is put in, and can allow it once, for an hour or until LocalRouter restarts. It is useful for models that read content of others, which could tell them to send a reference somewhere. If you deny it, the reference stays. One-time codes are not asked about. If LocalRouter cannot tell whose password it is, because the key of the list of known secrets is gone from the credential store of the system, the reference stays.
 - **Redact every password of this vault** also recognises passwords that no client has read, for example when one is in a file the model sees.
 
 <!-- @entry password-managers-locking -->
@@ -111,8 +112,9 @@ If a client needs an item while the vault is locked, LocalRouter asks you to unl
 
 <!-- @entry password-managers-limits -->
 
+- 1Password, LastPass, Proton Pass and Keeper are new. They were tested with programs that answer as theirs do, not yet with real accounts.
 - Only what goes through LocalRouter is redacted.
 - Once a password is in a file or a command, it is on that machine. If the model reads the file or the output of the command, the password is redacted again.
 - Parts of a password, or a changed form of it such as reversed text, are not recognised.
-- Passwords of five or fewer characters, and very common ones such as `12345678`, are replaced in the answer of the tool but are not redacted elsewhere, because they occur in ordinary text.
+- Passwords of five or fewer characters, and very common ones such as `12345678`, are replaced in the answer of the tool but are not redacted elsewhere, because they occur in ordinary text. The same goes for notes and hidden fields that only have an email address, a phone number or up to three plain words.
 - A server that runs on a phone has no password managers, because it cannot start other programs.

@@ -31,7 +31,8 @@ function Facts({ facts }: { facts: [label: string, value: ReactNode][] }) {
       {facts.filter(([, value]) => value).map(([label, value]) => (
         <div key={label} className="contents">
           <dt className="text-muted-foreground">{label}:</dt>
-          <dd className="min-w-0 break-words font-medium">{value}</dd>
+          {/* A long value must not push what comes after it out of sight. */}
+          <dd className="min-w-0 break-words font-medium line-clamp-3" title={typeof value === "string" ? value : undefined}>{value}</dd>
         </div>
       ))}
     </dl>
@@ -195,13 +196,13 @@ export function PasswordWriteCard({ clientName, details, onAction, onDismiss, su
           ["Client", clientName],
           ["Vault", details.name],
           [!isNew ? "Change" : note ? "New note" : "New login", item],
-          ["New name", details.renamed],
-          ["User name", details.username],
-          ["Address", details.url],
           ["Password", password && PASSWORD_SOURCES[password]],
           [note ? "Text" : "Notes", file
             ? <>The content of <code className="font-mono bg-muted px-1 py-0.5 rounded break-all">{file}</code></>
             : details.notes && "From the client"],
+          ["New name", details.renamed],
+          ["User name", details.username],
+          ["Address", details.url],
         ]} />
       </div>
       <div className="flex gap-2 pt-3 mt-auto flex-shrink-0">

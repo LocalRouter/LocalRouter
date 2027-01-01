@@ -101,6 +101,22 @@ async fn a_session_that_ended_is_renewed() {
 }
 
 #[tokio::test]
+async fn locked_while_it_signs_in_again() {
+    let (fake, lastpass) = setup();
+    let values = values("me@example.com", "the password");
+    lastpass.sign_in(SIGN_IN, values).await.unwrap();
+    fake.set("slow", "");
+    fake.set("expired", "");
+    let lock = async {
+        fake.gone("expired").await;
+        lastpass.lock().await.unwrap();
+    };
+    let (items, ()) = tokio::join!(lastpass.items(), lock);
+    assert_eq!(items.unwrap_err(), Error::Locked);
+    assert!(!lastpass.is_unlocked() && lastpass.session().is_none());
+}
+
+#[tokio::test]
 async fn items_and_their_secrets() {
     let (fake, lastpass) = setup();
     let values = values("me@example.com", "the password");

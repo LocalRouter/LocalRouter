@@ -283,7 +283,8 @@ control API.
   with asking on: denied, allowed once.
 - Locking: time, screen lock, sleep, restart, never, two clients at once, the program crashes, the
   account was changed elsewhere.
-- By hand with a real account for each manager before it is called supported.
+- By hand with a real account for each manager before it is called supported. Still
+  open for 1Password, LastPass, Proton Pass and Keeper, and the docs say so.
 
 ## Limits to state in the docs
 
@@ -296,6 +297,23 @@ control API.
   recognised.
 - A client needs the same LocalRouter identity for MCP and for its LLM traffic, or
   its references cannot be restored. Setup checks this.
+
+- An email address, a phone number or up to three plain words in notes or hidden
+  fields are replaced in the answer, but not redacted elsewhere. Passwords always are.
+
+## What the security review after phase 5 changed
+
+- "Ask before a password is used" keeps working for entries removed from the index, for
+  longer values that contain a password, and refuses when the key of the index is gone.
+- The Monitor shows arguments as the client sent them, with references, and never the
+  `password` and `notes` of a write.
+- Notifications and requests that MCP servers send by themselves are masked too.
+- Approvals show only the id and the name the vault has for it. Names with hidden
+  characters are refused, and the source of the secrets comes first.
+- A `{REF:…}` to a password in a public KeePass field stays a reference.
+- A write that failed halfway says so and gives the reference to the new password.
+- A file that cannot be used gives one answer, whatever is wrong with it.
+- Locking during a renewed sign-in of LastPass or Proton Pass wins.
 
 ## Decisions
 

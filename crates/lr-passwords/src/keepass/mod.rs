@@ -196,21 +196,32 @@ fn entries(database: &Database) -> impl Iterator<Item = EntryRef<'_>> {
         .filter(|entry| !is_deleted(entry))
 }
 
-/// The value of a field. A whole value may refer to another entry, as in
-/// `{REF:P@I:46C9B1FFBD4ABC4BBB260C6190BAD20C}`.
-fn value(entry: &EntryRef<'_>, name: &str) -> Option<String> {
+/// The value of a field, and whether it is a secret of another entry. A whole
+/// value may refer to one, as in `{REF:P@I:46C9B1FFBD4ABC4BBB260C6190BAD20C}`.
+fn value(entry: &EntryRef<'_>, name: &str) -> Option<(String, bool)> {
     let mut text = entry.get(name)?.to_string();
+    let mut secret = false;
     // One may refer to the next, and the last to the first.
     for _ in 0..5 {
-        let Some(next) = referred(entry.database(), &text) else {
+        let Some((next, hidden)) = referred(entry.database(), &text) else {
             break;
         };
         text = next;
+        secret |= hidden;
     }
-    Some(text)
+    Some((text, secret))
 }
 
-fn referred(database: &Database, text: &str) -> Option<String> {
+/// What everybody may see. A reference to a secret stays one.
+fn public(entry: &EntryRef<'_>, name: &str) -> Option<String> {
+    let text = match value(entry, name)? {
+        (_, true) => entry.get(name)?.to_string(),
+        (text, false) => text,
+    };
+    (!text.trim().is_empty()).then_some(text)
+}
+
+fn referred(database: &Database, text: &str) -> Option<(String, bool)> {
     let inner = text.trim().strip_prefix("{REF:")?.strip_suffix('}')?;
     let (field, id) = inner.split_once("@I:")?;
     let field = match field {
@@ -225,11 +236,13 @@ fn referred(database: &Database, text: &str) -> Option<String> {
         let own = entry.id().uuid().simple().to_string();
         own.eq_ignore_ascii_case(id)
     })?;
-    entry.get(field).map(Into::into)
+    let content = entry.fields.get(field)?;
+    let hidden = content.is_protected() || field == fields::PASSWORD || field == fields::NOTES;
+    Some((entry.get(field)?.to_string(), hidden))
 }
 
 fn summary(entry: &EntryRef<'_>) -> ItemSummary {
-    let text = |name: &str| value(entry, name).filter(|text| !text.trim().is_empty());
+    let text = |name: &str| public(entry, name);
     let has_login = [fields::USERNAME, fields::PASSWORD, fields::URL]
         .into_iter()
         .any(|name| text(name).is_some());
@@ -261,9 +274,13 @@ const SEEDS: [&str; 4] = [
 
 fn item(entry: &EntryRef<'_>) -> Item {
     let mut item = Item::new(summary(entry));
-    item.text("username", item.summary.username.clone().as_deref());
-    item.secret("password", value(entry, fields::PASSWORD).as_deref());
-    item.secret("notes", value(entry, fields::NOTES).as_deref());
+    let content = |name: &str| value(entry, name).map(|(text, _)| text);
+    match value(entry, fields::USERNAME) {
+        Some((secret, true)) => item.secret("username", Some(&secret)),
+        _ => item.text("username", item.summary.username.clone().as_deref()),
+    }
+    item.secret("password", content(fields::PASSWORD).as_deref());
+    item.secret("notes", content(fields::NOTES).as_deref());
     for name in SEEDS {
         let seed = entry.get(name);
         // The plain one is text, not base32.
@@ -282,9 +299,12 @@ fn item(entry: &EntryRef<'_>) -> Item {
         })
         .collect();
     others.sort_by_key(|(name, _)| name.as_str());
-    for (name, content) in others {
-        let hidden = content.is_protected() || name.starts_with("KPEX_PASSKEY");
-        item.custom(name, value(entry, name).as_deref(), hidden);
+    for (name, field) in others {
+        let Some((content, secret)) = value(entry, name) else {
+            continue;
+        };
+        let hidden = secret || field.is_protected() || name.starts_with("KPEX_PASSKEY");
+        item.custom(name, Some(&content), hidden);
     }
     let password = entry.get(fields::PASSWORD);
     let history = entry.history.as_ref().map(|history| history.get_entries());

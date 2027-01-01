@@ -264,29 +264,31 @@ fn entries_are_removed_one_by_one_by_origin_and_all_at_once() {
     assert_eq!(listed.iter().map(|e| e.origins.len()).sum::<usize>(), 4);
 
     let of_a = listed.iter().find(|e| e.origins[0].item == "a").unwrap();
-    assert!(known.remove(&of_a.id).unwrap());
-    assert!(!known.remove(&of_a.id).unwrap());
-    assert!(!known.remove("nonsense").unwrap());
+    assert!(known.remove(&of_a.id, &[]).unwrap());
+    assert!(!known.remove(&of_a.id, &[]).unwrap());
+    assert!(!known.remove("nonsense", &[]).unwrap());
     assert!(known.find(&a).is_empty());
 
     // Still marked by the user.
-    assert_eq!(known.remove_origin("bitwarden", None).unwrap(), 1);
+    assert_eq!(known.remove_origin("bitwarden", None, &[]).unwrap(), 1);
     assert!(known.find(&c).is_empty());
     assert_eq!(found(&known, &b), [b.as_str()]);
     assert_eq!(
-        known.remove_origin(Origin::MARKED, Some("other")).unwrap(),
+        known
+            .remove_origin(Origin::MARKED, Some("other"), &[])
+            .unwrap(),
         0
     );
     assert_eq!(
         known
-            .remove_origin(Origin::MARKED, Some("decision"))
+            .remove_origin(Origin::MARKED, Some("decision"), &[])
             .unwrap(),
         1
     );
     assert!(!known.in_use());
 
     known.add(&[(&c, origin("c"))]).unwrap();
-    assert_eq!(known.clear().unwrap(), 1);
+    assert_eq!(known.clear(&[]).unwrap(), 1);
     assert!(known.find(&c).is_empty());
     assert!(fixture.storage.get(SERVICE, ACCOUNT).unwrap().is_none());
     known.add(&[(&c, origin("c"))]).unwrap();
@@ -573,6 +575,125 @@ fn values_that_are_not_looked_for_still_have_an_origin() {
     let items: Vec<_> = known.origins_of(&secret).unwrap();
     assert_eq!(items, [origin("copy"), origin("login")]);
     assert_eq!(known.origins_of("12345").unwrap(), []);
-    known.clear().unwrap();
+    known.clear(&[]).unwrap();
     assert_eq!(known.origins_of("1234").unwrap(), []);
+}
+
+#[test]
+fn ordinary_text_is_told_from_secrets() {
+    for ordinary in [
+        "me@example.com",
+        "first.last+shop@mail.example.co.uk",
+        "+1 (555) 010-1234",
+        "(02) 5550 1234",
+        "Google Authenticator",
+        "old account",
+        "Business",
+    ] {
+        assert!(is_ordinary(ordinary), "{ordinary}");
+    }
+    for secret in [
+        "xkqjvbpalwm",
+        "correct horse battery staple",
+        "hunTer",
+        "p@ss:word.com",
+        "me:pw@example.com",
+        "1234-5678-9012-3456",
+        "078-05-1120",
+        "abc123",
+        "@example.com",
+        "",
+    ] {
+        assert!(!is_ordinary(secret), "{secret}");
+    }
+}
+
+/// Someone who wants to be asked before a password is used must not lose
+/// that because the index cannot say whose it is.
+#[test]
+fn an_origin_that_is_unknown_is_told_from_none() {
+    let fixture = Fixture::new();
+    let secret = made_up(21, 20);
+    let known = fixture.with(&[&secret]);
+    let inside = format!("user:{secret}@host");
+    assert_eq!(known.origins_of(&inside).unwrap(), [origin(&secret)]);
+    assert_eq!(known.origins_of("something else").unwrap(), []);
+
+    fixture.storage.delete(SERVICE, ACCOUNT).unwrap();
+    assert!(known.origins_of(&secret).is_err());
+    assert!(fixture.open().origins_of(&secret).is_err());
+    // Another key finds nothing, which says nothing.
+    known.create_key().unwrap();
+    assert!(known.origins_of(&secret).is_err());
+    assert!(fixture.open().origins_of(&secret).is_err());
+
+    // Without an entry that is looked for, as well.
+    let fixture = Fixture::new();
+    let known = fixture.open();
+    known.note_unsuitable(&[("1234", origin("card"))]).unwrap();
+    fixture.storage.delete(SERVICE, ACCOUNT).unwrap();
+    assert!(known.origins_of("1234").is_err());
+    known.note_unsuitable(&[("5678", origin("card"))]).unwrap();
+    assert_eq!(known.origins_of("1234").unwrap(), []);
+    assert_eq!(known.origins_of("5678").unwrap(), [origin("card")]);
+}
+
+#[test]
+fn a_lost_key_does_not_stop_notes_about_the_next_values() {
+    let fixture = Fixture::new();
+    fixture.with(&[&made_up(22, 20)]);
+    fixture.storage.delete(SERVICE, ACCOUNT).unwrap();
+    let known = fixture.open();
+    assert!(known.problem().is_some());
+    known.note_unsuitable(&[("1234", origin("card"))]).unwrap();
+    assert_eq!(known.problem(), None);
+    assert_eq!(known.origins_of("1234").unwrap(), [origin("card")]);
+}
+
+#[test]
+fn what_is_no_longer_looked_for_keeps_its_origin_in_a_manager() {
+    let managers = ["bitwarden".to_string()];
+    let removals: [fn(&KnownSecrets, &[String]); 3] = [
+        |known, managers| {
+            let id = known.list().unwrap()[0].id.clone();
+            assert!(known.remove(&id, managers).unwrap());
+        },
+        |known, managers| {
+            let removed = known.remove_origin("bitwarden", None, managers);
+            assert_eq!(removed.unwrap(), 1);
+        },
+        |known, managers| assert_eq!(known.clear(managers).unwrap(), 1),
+    ];
+    for remove in removals {
+        for keep in [&managers[..], &[]] {
+            let fixture = Fixture::new();
+            let secret = made_up(23, 20);
+            let known = fixture.with(&[&secret]);
+            remove(&known, keep);
+            assert!(known.find(&secret).is_empty() && !known.in_use());
+            assert_eq!(known.list().unwrap(), []);
+            let origins = known.origins_of(&secret).unwrap();
+            assert_eq!(origins.is_empty(), keep.is_empty());
+            // And it can be looked for again.
+            known.add(&[(&secret, origin(&secret))]).unwrap();
+            assert_eq!(found(&known, &secret), [secret.as_str()]);
+            // Once the manager is gone, nothing is left of it.
+            known.remove_origin("bitwarden", None, &[]).unwrap();
+            assert_eq!(known.origins_of(&secret).unwrap(), []);
+        }
+    }
+}
+
+#[test]
+fn known_secrets_are_taken_out_of_a_message() {
+    let fixture = Fixture::new();
+    let (secret, other) = (made_up(24, 20), made_up(25, 20));
+    let known = fixture.with(&[&secret, &other]);
+    let mut value = serde_json::json!({
+        "data": [format!("a {secret} b"), { "text": other.clone() }], "level": 1,
+    });
+    known.mask_all(&mut value, &|value| value == other).unwrap();
+    let text = value.to_string();
+    assert!(!text.contains(&secret) && text.contains(&other), "{text}");
+    assert_eq!(value["level"], 1);
 }

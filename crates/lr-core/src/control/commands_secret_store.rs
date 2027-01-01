@@ -272,11 +272,15 @@ pub async fn remove_known_secrets(
     app: AppHandle,
 ) -> Result<usize, String> {
     let known = state.known_secrets.clone();
+    // "Ask before a password is used" goes on for what clients have already.
+    let config = state.config_manager.get();
+    let managers = config.password_managers.iter();
+    let managers: Vec<_> = managers.map(|manager| manager.id.clone()).collect();
     let removed = tokio::task::spawn_blocking(move || match (id, source) {
         (Some(_), Some(_)) => Err("Choose one secret or one origin, not both".into()),
-        (Some(id), None) => known.remove(&id).map(usize::from),
-        (None, Some(source)) => known.remove_origin(&source, None),
-        (None, None) => known.clear(),
+        (Some(id), None) => known.remove(&id, &managers).map(usize::from),
+        (None, Some(source)) => known.remove_origin(&source, None, &managers),
+        (None, None) => known.clear(&managers),
     })
     .await
     .map_err(|e| e.to_string())??;

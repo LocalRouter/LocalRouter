@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -110,6 +111,8 @@ pub struct ProtonPass {
     /// The key of the session.
     key: Mutex<Option<Zeroizing<String>>>,
     token: Mutex<Option<Zeroizing<String>>>,
+    /// How often it was locked.
+    locked: AtomicU64,
     signing_in: tokio::sync::Mutex<Option<SigningIn>>,
     /// Two at once could both renew the session, and one of them lose it.
     running: tokio::sync::Mutex<()>,
@@ -209,6 +212,7 @@ impl ProtonPass {
             dir: own_dir,
             key: Mutex::default(),
             token: Mutex::default(),
+            locked: AtomicU64::new(0),
             signing_in: Default::default(),
             running: Default::default(),
         }
@@ -311,11 +315,16 @@ impl ProtonPass {
         if !token.starts_with("pst_") || !token.contains("::") {
             return Err(Error::WrongPassword);
         }
+        let locked = self.locked.load(Ordering::Acquire);
         self.forget().await?;
         let key = Zeroizing::new(random()?);
         let env = ("PROTON_PASS_PERSONAL_ACCESS_TOKEN", token.clone());
         self.run(&["login"], &key, Some(env), LIMIT).await?;
-        *self.key.lock() = Some(key);
+        let mut current = self.key.lock();
+        if self.locked.load(Ordering::Acquire) != locked {
+            return Err(Error::Locked);
+        }
+        *current = Some(key);
         *self.token.lock() = Some(token);
         Ok(())
     }
@@ -486,6 +495,7 @@ impl PasswordManager for ProtonPass {
     }
 
     async fn lock(&self) -> Result<()> {
+        self.locked.fetch_add(1, Ordering::AcqRel);
         *self.key.lock() = None;
         *self.token.lock() = None;
         Ok(())

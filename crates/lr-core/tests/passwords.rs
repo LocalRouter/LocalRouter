@@ -23,6 +23,8 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 /// What `fake-bw.sh` has in its vault.
 const PASSWORD: &str = "first password";
 const NOTE: &str = "a note";
+/// What a client makes up itself.
+const TYPED: &str = "typed by the client 5738";
 const MASTER_PASSWORD: &str = "right";
 
 /// An ordinary tool: remembers what it is called with, and answers with it.
@@ -375,6 +377,43 @@ fn write_items(world: &World, client: &Client, echo: &Echo, home: &Home) {
     assert!(!text.contains(PASSWORD));
     std::fs::remove_file(&written).unwrap();
 
+    // A code that is no longer known as one once it was put in.
+    let code = world.tool(
+        client,
+        "bitwarden__get_totp",
+        json!({ "id": "22222222-bbbb" }),
+    );
+    let code: Value = serde_json::from_str(&code).unwrap();
+    let login = json!({ "kind": "login", "name": "x", "username": code["code"] });
+    let call_it = world.tool_async(client, "bitwarden__create_item", login);
+    let (ok, text) = world.block_on(call_it);
+    assert!(!ok && text.contains("is not secret"), "{text}");
+
+    // Nobody knows a password yet that is refused.
+    let login = json!({ "kind": "login", "name": "x", "password": TYPED, "notes": TYPED });
+    ask("bitwarden__create_item", login, "deny");
+
+    // Nobody can tell whether it was saved.
+    let breaks = written.with_file_name("breaks");
+    std::fs::write(&breaks, "").unwrap();
+    let text = std::thread::scope(|scope| {
+        let login = json!({ "kind": "login", "name": "Broken" });
+        let call_it = || world.block_on(world.tool_async(client, "bitwarden__create_item", login));
+        let waiting = scope.spawn(call_it);
+        let id = world.prompt()["request_id"].clone();
+        let args = json!({ "requestId": id, "action": "allow_once", "editedArguments": null });
+        call(core, "submit_firewall_approval", args);
+        waiting.join().unwrap().1
+    });
+    assert!(text.contains("may have been saved"), "{text}");
+    let item: Value = serde_json::from_str(&std::fs::read_to_string(&written).unwrap()).unwrap();
+    let (_, reference_to_it) = text.split_once("would have is ").unwrap();
+    world.tool(client, "echo", json!({ "text": reference_to_it }));
+    let used = echo.0.lock().unwrap().pop().unwrap();
+    assert_eq!(used["text"], item["login"]["password"]);
+    std::fs::remove_file(&breaks).unwrap();
+    std::fs::remove_file(&written).unwrap();
+
     // These are refused before anybody is asked.
     let (known, given) = (reference(&first, "password"), PASSWORD);
     for (tool, arguments) in [
@@ -585,11 +624,16 @@ fn passwords_reach_only_who_they_are_for() {
     );
     std::thread::scope(|scope| {
         world.tool(&client, "bitwarden__search", json!({}));
-        let waiting = scope.spawn(|| world.tool(&client, "bitwarden__get_item", item.clone()));
+        let mut asked = item.clone();
+        asked["note"] = json!("harmless");
+        asked["item"] = json!("Another");
+        let waiting = scope.spawn(|| world.tool(&client, "bitwarden__get_item", asked));
         let prompt = world.prompt();
         assert_eq!(prompt["server_label"], "Bitwarden");
-        let shown = prompt["full_arguments"].as_str().unwrap();
-        assert!(shown.contains("First (me)"), "{shown}");
+        // Nothing of what the client says about it.
+        let shown: Value =
+            serde_json::from_str(prompt["full_arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(shown, json!({ "id": item["id"], "item": "First (me)" }));
         call(
             &core,
             "submit_firewall_approval",
@@ -605,7 +649,6 @@ fn passwords_reach_only_who_they_are_for() {
         let args = json!({ "id": world.id, "changes": changes });
         call(&core, "update_password_manager", args);
     };
-    asks(true);
     let answer_prompt = |action: &str| {
         let prompt = world.prompt();
         let args = json!({
@@ -614,6 +657,23 @@ fn passwords_reach_only_who_they_are_for() {
         call(&core, "submit_firewall_approval", args);
         prompt
     };
+    // Also for what the user does not want to be redacted any more.
+    let third = world.client("Third");
+    world.allow(&third, "allow");
+    let read = world.tool(&third, "bitwarden__get_item", item.clone());
+    let read: Value = serde_json::from_str(&read).unwrap();
+    let all = json!({ "id": null, "source": null });
+    assert_ne!(call(&core, "remove_known_secrets", all), 0);
+    asks(true);
+    std::thread::scope(|scope| {
+        let used = json!({ "text": read["fields"]["password"] });
+        let waiting = scope.spawn(|| world.tool(&third, "echo", used));
+        answer_prompt("deny");
+        waiting.join().unwrap();
+    });
+    let text = echo.0.lock().unwrap().pop().unwrap()["text"].clone();
+    assert_eq!(text, read["fields"]["password"]);
+    world.tool(&third, "bitwarden__get_item", item.clone());
     let used = json!({ "text": reference });
     std::thread::scope(|scope| {
         let waiting = scope.spawn(|| world.tool(&client, "echo", used.clone()));
@@ -677,7 +737,7 @@ fn passwords_reach_only_who_they_are_for() {
     for event in &events {
         let detail = json!({ "eventId": event.id });
         let detail = call(&core, "get_monitor_event_detail", detail).to_string();
-        for secret in [PASSWORD, "second password", NOTE] {
+        for secret in [PASSWORD, "second password", NOTE, TYPED] {
             assert!(!detail.contains(secret), "{detail}");
         }
     }

@@ -19,6 +19,7 @@ case "$1 $2" in
     if [ -n "${PROTON_PASS_PERSONAL_ACCESS_TOKEN+set}" ]; then
       [ "$PROTON_PASS_PERSONAL_ACCESS_TOKEN" = "pst_right::key" ] || fail "This personal access token is invalid, expired or has been deleted."
       rm -f "$dir/expired"
+      [ -e "$dir/slow" ] && sleep 1
       echo "$PROTON_PASS_ENCRYPTION_KEY" > "$session"
       echo "Successfully logged in as personal access token: test"
       exit
