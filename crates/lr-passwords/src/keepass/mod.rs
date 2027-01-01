@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 use crate::model::clean_url;
 use crate::{
     Account, Error, Field, FormValues, Item, ItemKind, ItemSummary, Kind, PasswordManager, Result,
-    SignInStep, Unlock, VaultSecret,
+    SignInStep, Unlock, VaultSecret, Writes,
 };
 
 /// No database of passwords is that large.
@@ -39,6 +39,8 @@ pub fn kind() -> Kind {
         ],
         sign_in: Vec::new(),
         app_unlock: None,
+        // KeePass and sync programs write to the file at the same time.
+        writes: Writes::Nothing,
         lock_note: Some("With \"Never\", a hash of the master password is kept in the credential store of the system. It is enough to open the file."),
     }
 }

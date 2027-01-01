@@ -6,6 +6,8 @@ import type {
   PasswordManagerSignInParams,
   PasswordManagerSignInStep,
   PasswordManagerStatus,
+  PasswordManagerTool,
+  PasswordManagerWrites,
   UnlockPasswordManagerParams,
   UpdatePasswordManagerParams,
 } from '@app/types/tauri-commands'
@@ -14,6 +16,13 @@ import { emit } from '@tauri-apps/api/event'
 import known from './passwordManagers.json'
 
 const kinds = known.kinds as unknown as Omit<PasswordManagerKind, 'installed'>[]
+
+const LEVELS: PasswordManagerWrites[] = ['nothing', 'new_items', 'everything']
+/** Those it can do, as `tools` in crates/lr-core/src/passwords/server.rs */
+function toolsOf(kind: string): PasswordManagerTool[] {
+  const level = LEVELS.indexOf(kinds.find(({ id }) => id === kind)?.writes ?? 'nothing')
+  return (known.tools as PasswordManagerTool[]).filter(({ writes }) => LEVELS.indexOf(writes) <= level)
+}
 
 /** A connection, and the account it is signed in to. */
 interface Connection {
@@ -31,7 +40,7 @@ function connect(id: string, kind: string, name: string, options: Record<string,
     info: {
       id, type: kind, name, options, slug: slug(name), enabled: true, unlocked: false,
       lock: { after: { minutes: 15 }, on_idle: false, on_sleep: true, on_screen_lock: true },
-      protect_all: false, ask_before_use: false, tools: known.tools,
+      protect_all: false, ask_before_use: false, tools: toolsOf(kind),
     },
     // A file is opened without signing in.
     account: kinds.find(({ id }) => id === kind)?.sign_in.length ? null : options.file || name,

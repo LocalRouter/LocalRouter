@@ -40,6 +40,7 @@ const TYPE_ICONS: Record<RequestType, ReactNode> = {
   push_event: <FEATURES.pushRelay.icon className={`h-5 w-5 ${FEATURES.pushRelay.color}`} />,
   password_unlock: <Vault className="h-5 w-5 text-indigo-500" />,
   password_use: <Vault className="h-5 w-5 text-indigo-500" />,
+  password_write: <Vault className="h-5 w-5 text-indigo-500" />,
   tool: <McpIcon className="h-5 w-5 text-blue-500" />,
   resource: <McpIcon className="h-5 w-5 text-blue-500" />,
   prompt: <McpIcon className="h-5 w-5 text-blue-500" />,

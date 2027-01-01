@@ -80,6 +80,11 @@ case "$1 $2" in
 "sync "*) signed_in; ok '{"object":"message"}' ;;
 "list items") unlocked; ok "{\"object\":\"list\",\"data\":[$first,$second]}" ;;
 "list folders") unlocked; ok '{"object":"list","data":[{"id":"f","name":"Work"},{"id":null,"name":"No Folder"}]}' ;;
+"create item" | "edit item")
+  unlocked
+  base64 -d >"$dir/written" || base64 -D >"$dir/written" || fail "Error parsing the encoded request data."
+  ok "$(cat "$dir/written" | sed 's/^{/{"id":"33333333-cccc",/')"
+  ;;
 "get item")
   unlocked
   case "$3" in

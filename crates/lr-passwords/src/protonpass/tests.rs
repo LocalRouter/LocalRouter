@@ -3,6 +3,7 @@
 use super::*;
 use crate::program::tests::Fake;
 use crate::{FieldValue, ItemKind};
+use ItemKind::{Login, Note};
 
 const PASSCODE: &str = "my own passcode";
 
@@ -147,7 +148,7 @@ async fn items_and_their_secrets() {
     let (fake, proton) = signed_in().await;
     let items = proton.items().await.unwrap();
     let kinds: Vec<_> = items.iter().map(|item| item.kind).collect();
-    use ItemKind::*;
+    use ItemKind::{Card, SshKey};
     assert_eq!(kinds, [Login, Note, Card, SshKey]);
     assert_eq!(items[0].id, "share1==/item1==");
     assert_eq!(items[0].folder.as_deref(), Some("Personal/Work/Team"));
@@ -210,4 +211,44 @@ async fn items_and_their_secrets() {
     }
     assert!(!fake.read("calls").contains("--help"));
     assert_eq!(proton.secrets().await.unwrap().len(), 11);
+}
+
+#[tokio::test]
+async fn new_items() {
+    let (fake, proton) = signed_in().await;
+    let created = || -> Value { serde_json::from_str(&fake.read("created")).unwrap() };
+    let mut draft = Draft {
+        name: Some("New".into()),
+        username: Some("me@example.com".into()),
+        url: Some("https://example.com".into()),
+        password: Some(crate::SecretField::new("new password")),
+        notes: Some(crate::SecretField::new("new note")),
+    };
+    let id = proton.create(Login, &draft).await.unwrap();
+    assert_eq!(id, "share1==/item5==");
+    let login = created();
+    assert_eq!(login["title"], "New");
+    assert_eq!(login["email"], "me@example.com");
+    assert_eq!(login["username"], Value::Null);
+    assert_eq!(login["password"], "new password");
+    assert_eq!(login["urls"], serde_json::json!(["https://example.com"]));
+    assert_eq!(login["extra_fields"][0]["value"], "new note");
+    draft.username = Some("me".into());
+    draft.notes = None;
+    proton.create(Login, &draft).await.unwrap();
+    assert_eq!(created()["username"], "me");
+    assert_eq!(created()["email"], Value::Null);
+
+    let note = Draft {
+        name: Some("Key".into()),
+        notes: Some(crate::SecretField::new("new note")),
+        ..Default::default()
+    };
+    proton.create(Note, &note).await.unwrap();
+    assert_eq!(created()["note"], "new note");
+    assert!(proton.update(&id, &draft).await.is_err());
+    let calls = fake.read("calls");
+    assert!(!calls.contains("new password") && !calls.contains("new note"));
+    proton.lock().await.unwrap();
+    assert_eq!(proton.create(Note, &note).await, Err(Error::Locked));
 }

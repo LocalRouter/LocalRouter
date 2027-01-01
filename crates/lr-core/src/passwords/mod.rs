@@ -6,6 +6,7 @@
 mod answer;
 mod guard;
 mod server;
+mod write;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
@@ -24,7 +25,9 @@ use zeroize::Zeroizing;
 
 use crate::host::AppHandle;
 use server::PasswordServer;
-pub(crate) use server::{reveals, TOOLS};
+#[cfg(test)]
+use server::TOOLS;
+pub(crate) use server::{reveals, tools, Tool};
 
 /// Emitted when a password manager was added, changed, locked or unlocked.
 pub const CHANGED: &str = "password-managers-changed";
@@ -268,6 +271,7 @@ impl PasswordManagers {
                 self.config.clone(),
                 state.known_secrets.clone(),
                 self.references_for(),
+                self.state.clone(),
             );
             state.mcp_gateway.register_virtual_server(Arc::new(server));
         }

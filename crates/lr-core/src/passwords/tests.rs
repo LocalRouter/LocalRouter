@@ -8,13 +8,7 @@ fn the_demo_knows_every_password_manager() {
         env!("CARGO_MANIFEST_DIR"),
         "/../../website/src/components/demo/passwordManagers.json"
     );
-    let tools: Vec<_> = super::TOOLS
-        .into_iter()
-        .map(|(name, description)| {
-            json!({ "name": name, "description": description, "reveals": super::reveals(name) })
-        })
-        .collect();
-    let mut expected = json!({ "kinds": lr_passwords::kinds(), "tools": tools });
+    let mut expected = json!({ "kinds": lr_passwords::kinds(), "tools": super::TOOLS });
     if std::env::var_os("UPDATE_DEMO").is_some() {
         let text = serde_json::to_string_pretty(&expected).unwrap();
         std::fs::write(file, text + "\n").unwrap();
@@ -30,4 +24,20 @@ fn the_demo_knows_every_password_manager() {
         }
     }
     assert_eq!(shown, expected, "see the comment of this test");
+}
+
+#[test]
+fn only_what_can_be_written_to_has_tools_for_it() {
+    let writing = |kind: &str| {
+        let tools = super::tools(kind).into_iter();
+        let writing = tools.filter(|tool| tool.writes > lr_passwords::Writes::Nothing);
+        writing.map(|tool| tool.name).collect::<Vec<_>>()
+    };
+    assert_eq!(writing("bitwarden"), ["create_item", "update_item"]);
+    assert_eq!(writing("onepassword"), ["create_item"]);
+    assert_eq!(writing("protonpass"), ["create_item"]);
+    for kind in ["keepass", "lastpass", "keeper", "unknown"] {
+        assert!(writing(kind).is_empty(), "{kind}");
+        assert_eq!(super::tools(kind).len(), 4);
+    }
 }

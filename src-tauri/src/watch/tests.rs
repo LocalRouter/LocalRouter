@@ -612,6 +612,22 @@ fn every_kind_of_request_says_what_it_is_about() {
     // A password is not typed into a notification.
     assert_eq!(labels(&locked), ["Don't Unlock"]);
     assert_eq!(locked.topic, Some("password_unlock"));
+    let written = firewall(json!({
+        "tool_name": "create_item", "server_name": "_password_write",
+        "password_write": {
+            "name": "Work", "new": true, "note": false, "item": "Deploy", "renamed": null,
+            "username": "bot", "url": null, "password": "generated", "notes": false,
+            "file": "/keys/a.pem",
+        },
+    }));
+    assert_eq!(written.title, "Write to Password Manager: Deploy");
+    assert!(
+        written.text.ends_with("Work · New login"),
+        "{}",
+        written.text
+    );
+    assert_eq!(written.details, "bot · New random password · /keys/a.pem");
+    assert_eq!(labels(&written), ["Deny Once", "Allow Once"]);
     let item = firewall(json!({ "server_name": "d2c3", "server_label": "Work" }));
     assert!(item.text.ends_with("Work"), "{}", item.text);
     let cut_off = json!({

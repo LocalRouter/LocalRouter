@@ -13,8 +13,8 @@ use zeroize::Zeroizing;
 
 use crate::program::{Input, Output, Program};
 use crate::{
-    Account, Error, Field, Form, FormValues, Item, ItemSummary, Kind, PasswordManager, Result,
-    SignInStep, Unlock, VaultSecret,
+    Account, Draft, Error, Field, Form, FormValues, Item, ItemKind, ItemSummary, Kind,
+    PasswordManager, Result, SignInStep, Unlock, VaultSecret, Writes,
 };
 
 mod items;
@@ -63,6 +63,9 @@ pub fn kind() -> Kind {
             url: None,
         }],
         app_unlock: Some("the 1Password app"),
+        // An item changed with JSON loses its passkey, and what `op` is given as
+        // arguments can be read by other programs.
+        writes: Writes::NewItems,
         lock_note: Some("The 1Password app has a lock of its own. It asks you again after 10 minutes without use, and after the app was locked. A service account has no such lock, but its token has to be entered each time it is unlocked."),
     }
 }
@@ -148,11 +151,15 @@ impl OnePassword {
 
     /// Ask `op` about an unlocked vault.
     async fn read(&self, args: &[&str]) -> Result<Value> {
+        self.read_with(args, None).await
+    }
+
+    async fn read_with(&self, args: &[&str], stdin: Option<&str>) -> Result<Value> {
         let token = self.token.lock().clone();
         if !self.is_unlocked() {
             return Err(Error::Locked);
         }
-        let output = self.run(args, token, None, LIMIT).await?;
+        let output = self.run(args, token, stdin, LIMIT).await?;
         parse(&output.stdout)
     }
 
@@ -377,17 +384,40 @@ impl PasswordManager for OnePassword {
 
     async fn item(&self, id: &str) -> Result<Item> {
         // `op` also takes names, links and options.
-        let plain =
-            |part: &str| !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric());
         let (vault, item) = id
             .split_once('/')
-            .filter(|(vault, item)| plain(vault) && plain(item))
+            .filter(|(vault, item)| items::is_plain(vault) && items::is_plain(item))
             .ok_or_else(|| Error::NotFound("There is no such item".into()))?;
         let vault = format!("--vault={vault}");
         let item = self
             .read(&["item", "get", item, &vault, "--reveal"])
             .await?;
         Ok(items::item(&item))
+    }
+
+    async fn create(&self, kind: ItemKind, draft: &Draft) -> Result<String> {
+        let item = Zeroizing::new(items::new_item(kind, draft).to_string());
+        let mut args = vec!["item", "create", "-"];
+        // Without one, `op` takes the vault of its own that the account has.
+        // A service account has none.
+        let vault;
+        if self.by_token {
+            let vaults = self.read(&["vault", "list"]).await?;
+            let id = vaults[0]["id"].as_str().unwrap_or_default();
+            if !items::is_plain(id) {
+                return Err(Error::Failed("The service account has no vault".into()));
+            }
+            vault = format!("--vault={id}");
+            args.push(&vault);
+        }
+        let created = self.read_with(&args, Some(&item)).await?;
+        let id = items::summary(&created).id;
+        if id.len() < 2 {
+            return Err(Error::Failed(
+                "\"op\" did not give the id of the new item".into(),
+            ));
+        }
+        Ok(id)
     }
 
     async fn secrets(&self) -> Result<Vec<VaultSecret>> {

@@ -14,8 +14,8 @@ use zeroize::Zeroizing;
 
 use crate::search::search;
 use crate::{
-    Account, Error, FormValues, Item, ItemSummary, PasswordManager, Result, SecretField,
-    SignInStep, System, Unlock, VaultSecret,
+    Account, Draft, Error, FormValues, Item, ItemKind, ItemSummary, PasswordManager, Result,
+    SecretField, SignInStep, System, Unlock, VaultSecret,
 };
 
 /// After the user said no, calls do not ask again for this long.
@@ -132,8 +132,9 @@ pub struct Connection {
     items: Mutex<Option<(u64, Arc<Vec<ItemSummary>>)>>,
 }
 
-/// A call that is using the vault.
-struct InUse<'a>(&'a Connection);
+/// A call that is using the vault. Until it ends, the vault does not lock for
+/// not being used.
+pub struct InUse<'a>(&'a Connection);
 
 impl Drop for InUse<'_> {
     fn drop(&mut self) {
@@ -466,6 +467,12 @@ impl Connection {
         }
     }
 
+    /// For what takes several calls.
+    pub fn keep_open(&self) -> InUse<'_> {
+        self.running.fetch_add(1, Ordering::AcqRel);
+        InUse(self)
+    }
+
     /// Do something with an unlocked vault.
     async fn with_vault<T, F>(
         &self,
@@ -477,8 +484,7 @@ impl Connection {
     {
         for attempt in 0.. {
             self.open(requester).await?;
-            self.running.fetch_add(1, Ordering::AcqRel);
-            let in_use = InUse(self);
+            let in_use = self.keep_open();
             self.lock.lock().last_used = self.system.now_ms();
             let generation = self.lock.lock().generation;
             let result = work(self.manager.clone()).await;
@@ -563,14 +569,40 @@ impl Connection {
         Ok((code.code, code.valid_for))
     }
 
+    /// Add an item, and give its id.
+    pub async fn create(
+        &self,
+        requester: &Requester,
+        kind: ItemKind,
+        draft: &Draft,
+    ) -> Result<String> {
+        let created = self
+            .with_vault(requester, |manager| async move {
+                manager.create(kind, draft).await
+            })
+            .await;
+        *self.items.lock() = None;
+        created
+    }
+
+    /// Change what the draft has about an item.
+    pub async fn update(&self, requester: &Requester, id: &str, draft: &Draft) -> Result<()> {
+        let updated = self
+            .with_vault(requester, |manager| async move {
+                manager.update(id, draft).await
+            })
+            .await;
+        *self.items.lock() = None;
+        updated
+    }
+
     /// Every secret of the vault, if it is unlocked. Nobody is asked.
     pub async fn secrets(&self) -> Result<Vec<VaultSecret>> {
         if !self.is_unlocked() {
             return Err(Error::Locked);
         }
-        self.running.fetch_add(1, Ordering::AcqRel);
         let last_used = self.lock.lock().last_used;
-        let in_use = InUse(self);
+        let in_use = self.keep_open();
         let secrets = self.manager.secrets().await;
         drop(in_use);
         // That was no use by anybody.

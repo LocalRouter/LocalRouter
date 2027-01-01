@@ -4,8 +4,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use lr_config::PasswordLockConfig;
 
 use super::*;
-use crate::ItemKind;
-
 const PASSWORD: &str = "right";
 
 /// A vault in memory.
@@ -120,6 +118,16 @@ impl PasswordManager for Fake {
     }
     async fn secrets(&self) -> Result<Vec<VaultSecret>> {
         Ok(vec![("1".into(), "password".into(), SecretField::new("x"))])
+    }
+    async fn create(&self, _: ItemKind, _: &Draft) -> Result<String> {
+        self.session.lock().as_ref().ok_or(Error::Locked)?;
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        Ok("new".into())
+    }
+    async fn update(&self, _: &str, _: &Draft) -> Result<()> {
+        self.session.lock().as_ref().ok_or(Error::Locked)?;
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
     fn is_unlocked(&self) -> bool {
         self.session.lock().is_some()
@@ -508,4 +516,34 @@ async fn one_time_codes() {
     assert_eq!((code.expose_to_redact(), valid_for), ("287082", 1));
     let none = s.connection.totp(&me(), "2").await;
     assert!(matches!(none, Err(Error::NotFound(_))));
+}
+
+#[tokio::test]
+async fn what_is_written_is_found_at_once() {
+    let s = setup(PasswordLockAfter::Minutes(15));
+    s.unlock().await;
+    let (draft, reads) = (Draft::default(), || s.fake.reads.load(Ordering::SeqCst));
+    s.connection.search(&me(), "", 10).await.unwrap();
+    let id = s.connection.create(&me(), ItemKind::Note, &draft).await;
+    assert_eq!(id.as_deref(), Ok("new"));
+    let before = reads();
+    s.connection.search(&me(), "", 10).await.unwrap();
+    assert_eq!(reads(), before + 1);
+    s.connection.update(&me(), "1", &draft).await.unwrap();
+    assert!(s.connection.name_of("1").is_none());
+}
+
+#[tokio::test]
+async fn stays_open_between_two_calls_of_one_task() {
+    let s = setup(PasswordLockAfter::Immediately);
+    s.fake.app.store(true, Ordering::SeqCst);
+    let open = s.connection.keep_open();
+    s.connection.item(&me(), "1").await.unwrap();
+    s.pass(60).await;
+    assert!(s.open());
+    drop(open);
+    let draft = Draft::default();
+    s.connection.update(&me(), "1", &draft).await.unwrap();
+    assert!(!s.open());
+    assert_eq!(s.fake.app_asked.load(Ordering::SeqCst), 1);
 }

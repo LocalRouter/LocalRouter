@@ -4868,6 +4868,7 @@ mod tests {
             mcp_item: None,
             password_unlock: None,
             password_use: None,
+            password_write: None,
             server_label: None,
         }
     }

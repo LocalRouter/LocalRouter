@@ -1,8 +1,9 @@
 //! What `pass-cli` says about items.
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::model::{clean_url, Item, ItemKind, ItemSummary};
+use crate::{Draft, SecretField};
 
 /// Ids are base64url, and must not pass for an option or a path.
 pub(super) fn is_id(text: &str) -> bool {
@@ -153,4 +154,35 @@ pub(super) fn item(answer: &Value) -> Item {
     let name = |attachment: &Value| text(&attachment["content"]["name"]);
     item.attachments = attachments.filter_map(name).collect();
     item
+}
+
+/// What `pass-cli item create` is told to make, and its template.
+pub(super) fn new_item(kind: ItemKind, draft: &Draft) -> (&'static str, Value) {
+    let secret = |secret: &Option<SecretField>| {
+        let secret = secret.as_ref();
+        secret.map(|secret| secret.expose_to_redact().to_string())
+    };
+    let notes = secret(&draft.notes);
+    if kind == ItemKind::Note {
+        return ("note", json!({ "title": draft.name, "note": notes }));
+    }
+    // Apps of Proton show an address as the email, and the rest as a user name.
+    let name = draft.username.as_deref();
+    let (email, username) = match name {
+        Some(name) if name.contains('@') => (Some(name), None),
+        name => (None, name),
+    };
+    let mut item = json!({
+        "title": draft.name,
+        "username": username,
+        "email": email,
+        "password": secret(&draft.password),
+        "totp_uri": null,
+        "urls": draft.url.iter().collect::<Vec<_>>(),
+    });
+    // The template of a login has no note.
+    if let Some(notes) = notes {
+        item["extra_fields"] = json!([{ "kind": "hidden", "title": "Notes", "value": notes }]);
+    }
+    ("login", item)
 }

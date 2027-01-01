@@ -11,6 +11,7 @@ description = "Password managers: signing in, unlocking, looking up items, locki
 lr-config = { workspace = true }
 lr-utils = { workspace = true }
 async-trait = { workspace = true }
+base64 = { workspace = true }
 dirs = { workspace = true }
 hmac = "0.12"
 keepass = "=0.18.14"

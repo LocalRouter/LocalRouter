@@ -711,6 +711,38 @@ fn firewall(request: &ApprovalRequest, details: &Value, state: &State) -> About 
             details: text(details, "arguments_preview").to_string(),
         };
     }
+    let written = &details["password_write"];
+    if written.is_object() {
+        let file = text(written, "file");
+        return About {
+            kind: "password_write",
+            subject: text(written, "item").to_string(),
+            text: joined(&[
+                client,
+                text(written, "name"),
+                match (written["new"] == true, written["note"] == true) {
+                    (true, true) => "New note",
+                    (true, false) => "New login",
+                    (false, _) => "Change",
+                },
+            ]),
+            details: joined(&[
+                text(written, "renamed"),
+                text(written, "username"),
+                text(written, "url"),
+                match text(written, "password") {
+                    "generated" => "New random password",
+                    "given" => "Password from the client",
+                    _ => "",
+                },
+                if written["notes"] == true {
+                    "Notes from the client"
+                } else {
+                    file
+                },
+            ]),
+        };
+    }
     if is("is_push_event_request") {
         let push = &details["push_event_details"];
         let is_url = push["kind"] == "webhook_url";

@@ -1,15 +1,17 @@
 //! One password manager as an MCP server.
 
 use std::any::Any;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use lr_config::{Client, ConfigManager, LlmMode, McpMode, McpPermissions, PermissionState};
 use lr_mcp::gateway::access_control::FirewallCheckResult;
 use lr_mcp::gateway::virtual_server::*;
 use lr_mcp::protocol::McpTool;
-use lr_passwords::{Connection, Requester, State};
+use lr_passwords::{Connection, Requester, State, Writes, PASSWORD_LENGTH, PASSWORD_LENGTHS};
 use lr_secret_scanner::KnownSecrets;
+use lr_server::state::AppState;
+use serde::Serialize;
 use serde_json::{json, Value};
 
 use super::answer::{Redactor, References};
@@ -18,32 +20,102 @@ const STATUS: &str = "status";
 const SEARCH: &str = "search";
 const GET_ITEM: &str = "get_item";
 const GET_TOTP: &str = "get_totp";
-/// What can be set a permission for. The names are part of settings.
-pub(crate) const TOOLS: [(&str, &str); 4] = [
-    (STATUS, "Whether it is locked, and which account it is"),
-    (SEARCH, "Find items by name, user name, address or folder"),
-    (GET_ITEM, "Read an item. Its secrets come as references"),
-    (
+const CREATE_ITEM: &str = "create_item";
+const UPDATE_ITEM: &str = "update_item";
+
+/// A tool, whatever the name of the password manager.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Tool {
+    /// Part of settings.
+    pub name: &'static str,
+    pub description: &'static str,
+    /// Answers with secrets: with "Ask" for the password manager, it asks.
+    pub reveals: bool,
+    /// What the password manager has to be able to do. A tool that writes
+    /// asks each time, whatever its permission.
+    pub writes: Writes,
+}
+
+const fn tool(
+    name: &'static str,
+    reveals: bool,
+    writes: Writes,
+    description: &'static str,
+) -> Tool {
+    Tool {
+        name,
+        description,
+        reveals,
+        writes,
+    }
+}
+
+pub(crate) const TOOLS: [Tool; 6] = [
+    tool(
+        STATUS,
+        false,
+        Writes::Nothing,
+        "Whether it is locked, and which account it is",
+    ),
+    tool(
+        SEARCH,
+        false,
+        Writes::Nothing,
+        "Find items by name, user name, address or folder",
+    ),
+    tool(
+        GET_ITEM,
+        true,
+        Writes::Nothing,
+        "Read an item. Its secrets come as references",
+    ),
+    tool(
         GET_TOTP,
+        true,
+        Writes::Nothing,
         "The current one-time code of an item, as a reference",
     ),
+    tool(
+        CREATE_ITEM,
+        true,
+        Writes::NewItems,
+        "Add a login or a note. You are asked each time",
+    ),
+    tool(
+        UPDATE_ITEM,
+        true,
+        Writes::Everything,
+        "Change an item. You are asked each time",
+    ),
 ];
+
+/// The tools of a kind of password manager.
+pub(crate) fn tools(kind: &str) -> Vec<Tool> {
+    let writes = lr_passwords::kind(kind).map_or(Writes::Nothing, |kind| kind.writes);
+    let tools = TOOLS.into_iter();
+    tools.filter(|tool| tool.writes <= writes).collect()
+}
 
 const FOUND: usize = 25;
 const MOST_FOUND: usize = 200;
 
 pub(crate) fn reveals(tool: &str) -> bool {
-    !matches!(tool, STATUS | SEARCH)
+    let mut tools = TOOLS.iter();
+    tools
+        .find(|known| known.name == tool)
+        .is_none_or(|tool| tool.reveals)
 }
 
 pub(super) struct PasswordServer {
-    id: String,
+    pub(super) id: String,
     name: String,
     /// `<slug>__`
     prefix: String,
-    connection: Arc<Connection>,
+    tools: Vec<Tool>,
+    pub(super) connection: Arc<Connection>,
     config: ConfigManager,
-    redactor: Redactor,
+    pub(super) redactor: Redactor,
+    pub(super) state: Weak<AppState>,
 }
 
 #[derive(Clone)]
@@ -70,30 +142,40 @@ impl PasswordServer {
         config: ConfigManager,
         known: Arc<KnownSecrets>,
         references: Arc<References>,
+        state: Weak<AppState>,
     ) -> Self {
         let settings = connection.config();
         Self {
             prefix: format!("{}__", settings.slug()),
+            tools: tools(&settings.kind),
             id: settings.id,
             name: settings.name,
             connection,
             config,
             redactor: Redactor { known, references },
+            state,
         }
     }
 
+    fn tool(&self, name: &str) -> Option<&Tool> {
+        self.tools.iter().find(|tool| tool.name == name)
+    }
+
     fn permission(&self, state: &dyn VirtualSessionState, tool: &str) -> PermissionState {
+        let Some(tool) = self.tool(tool) else {
+            return PermissionState::Off;
+        };
         state
             .as_any()
             .downcast_ref::<Session>()
             .map_or(PermissionState::Off, |session| {
                 let permissions = &session.permissions;
-                permissions.resolve_password_tool(&self.id, tool, reveals(tool))
+                permissions.resolve_password_tool(&self.id, tool.name, tool.reveals)
             })
     }
 
     fn allowed(&self, state: &dyn VirtualSessionState) -> Vec<&'static str> {
-        let names = TOOLS.iter().map(|(name, _)| *name);
+        let names = self.tools.iter().map(|tool| tool.name);
         names
             .filter(|name| self.permission(state, name).is_enabled())
             .collect()
@@ -119,6 +201,23 @@ impl PasswordServer {
             GET_ITEM => (
                 format!("Read one item of the password manager {name}. {}", self.use_of_references(client_id)),
                 json!({ "id": item }),
+                json!(["id"]),
+            ),
+            CREATE_ITEM => (
+                format!("Add a login or a note to the password manager {name}. The user is asked each time. Leave out the password of a login to have a random one made, which is best: nobody gets to see it, and the answer has a reference to it for where it is needed."),
+                writable(json!({
+                    "kind": {"type": "string", "enum": ["login", "note"]},
+                    "name": {"type": "string", "description": "What to call it"},
+                })),
+                json!(["kind", "name"]),
+            ),
+            UPDATE_ITEM => (
+                format!("Change an item of the password manager {name}. The user is asked each time. What is left out stays as it is."),
+                writable(json!({
+                    "id": item,
+                    "name": {"type": "string", "description": "A new name"},
+                    "generate_password": {"type": "boolean", "description": "Make a new random password"},
+                })),
                 json!(["id"]),
             ),
             _ => (
@@ -218,11 +317,13 @@ impl PasswordServer {
                 let code = self.redactor.code(&client, &self.id, id, code).await?;
                 Ok(json!({ "code": code, "valid_for_seconds": valid_for }))
             }
+            CREATE_ITEM => self.create(arguments, requester).await,
+            UPDATE_ITEM => self.update(id()?, arguments, requester).await,
             _ => Err("There is no such tool".into()),
         }
     }
 
-    fn explain(&self, error: lr_passwords::Error) -> String {
+    pub(super) fn explain(&self, error: lr_passwords::Error) -> String {
         use lr_passwords::Error;
         match error {
             Error::SignedOut => format!("Nobody is signed in to {}. The user can sign in in LocalRouter, under Password managers", self.name),
@@ -230,6 +331,24 @@ impl PasswordServer {
             error => error.to_string(),
         }
     }
+}
+
+/// What both tools that write take, and `more`.
+fn writable(mut more: Value) -> Value {
+    let (shortest, longest) = (PASSWORD_LENGTHS.start(), PASSWORD_LENGTHS.end());
+    let both = json!({
+        "username": {"type": "string"},
+        "url": {"type": "string", "description": "The web address of a login"},
+        "password": {"type": "string", "description": "For a password that exists already: a reference to it, or the password itself"},
+        "length": {"type": "integer", "minimum": shortest, "maximum": longest, "description": format!("Of a random password; {PASSWORD_LENGTH} if left out")},
+        "symbols": {"type": "boolean", "description": "Whether a random password has symbols besides letters and digits; true if left out"},
+        "notes": {"type": "string", "description": "Secret text, such as a key. In place of the notes there are"},
+        "file": {"type": "string", "description": "Instead of notes, the full path of a file on the user's machine, such as a key file. Its content becomes the notes without being shown to you"},
+    });
+    if let (Some(more), Value::Object(both)) = (more.as_object_mut(), both) {
+        more.extend(both);
+    }
+    more
 }
 
 #[async_trait]
@@ -272,8 +391,13 @@ impl VirtualMcpServer for PasswordServer {
         session_denied: bool,
     ) -> VirtualFirewallResult {
         let tool = tool_name.strip_prefix(&self.prefix).unwrap_or(tool_name);
+        let writes = self
+            .tool(tool)
+            .is_some_and(|tool| tool.writes > Writes::Nothing);
         VirtualFirewallResult::Standard(match self.permission(state, tool) {
             PermissionState::Off => FirewallCheckResult::Deny,
+            // It asks itself, once it is known what exactly changes.
+            _ if writes => FirewallCheckResult::Allow,
             PermissionState::Allow => FirewallCheckResult::Allow,
             PermissionState::Ask if session_denied => FirewallCheckResult::Deny,
             PermissionState::Ask if session_approved => FirewallCheckResult::Allow,
@@ -285,8 +409,12 @@ impl VirtualMcpServer for PasswordServer {
         let name = arguments["id"]
             .as_str()
             .and_then(|id| self.connection.name_of(id.trim()));
-        if let (Some(name), Some(arguments)) = (name, arguments.as_object_mut()) {
-            arguments.insert("item".into(), name.into());
+        if let Some(arguments) = arguments.as_object_mut() {
+            // Only the vault says what it is called.
+            arguments.remove("item");
+            if let Some(name) = name {
+                arguments.insert("item".into(), name.into());
+            }
         }
     }
 
@@ -359,7 +487,7 @@ impl VirtualMcpServer for PasswordServer {
     }
 
     fn all_tool_names(&self) -> Vec<String> {
-        let names = TOOLS.iter().map(|(name, _)| *name);
+        let names = self.tools.iter().map(|tool| tool.name);
         names.map(|name| format!("{}{name}", self.prefix)).collect()
     }
 

@@ -10,7 +10,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 
-use lr_passwords::{Error, FormValues, PasswordManager, SignInStep, Unlock};
+use lr_passwords::{
+    Draft, Error, FormValues, ItemKind, PasswordManager, SecretField, SignInStep, Unlock,
+};
 use zeroize::Zeroizing;
 
 const EMAIL: &str = "me@example.com";
@@ -183,4 +185,75 @@ async fn codes_are_asked_for() {
         }
         assert!(!w.bw.items().await.unwrap().is_empty());
     }
+}
+
+#[tokio::test]
+#[ignore = "needs the real bw"]
+async fn items_are_added_and_changed() {
+    let w = world("");
+    let bw = &w.bw;
+    w.sign_in(PASSWORD).await.unwrap();
+    let all = |item: &lr_passwords::Item| -> Vec<(String, String)> {
+        let secrets = item.secrets();
+        secrets
+            .map(|(name, secret)| (name.into(), secret.expose_to_redact().into()))
+            .collect()
+    };
+    let pair = |name: &str, value: &str| (name.to_string(), value.to_string());
+
+    let draft = Draft {
+        name: Some("New login".into()),
+        username: Some("somebody".into()),
+        url: Some("https://new.example.com/login".into()),
+        password: Some(SecretField::new("made-up-new-password")),
+        notes: Some(SecretField::new("line 1\nline \u{1f511}")),
+    };
+    let id = bw.create(ItemKind::Login, &draft).await.unwrap();
+    let item = bw.item(&id).await.unwrap();
+    assert_eq!(item.summary.name, "New login");
+    assert_eq!(item.summary.username.as_deref(), Some("somebody"));
+    assert_eq!(item.summary.urls, ["https://new.example.com/login"]);
+    let (password, notes) = ("made-up-new-password", "line 1\nline \u{1f511}");
+    assert_eq!(
+        all(&item),
+        [pair("password", password), pair("notes", notes)]
+    );
+
+    let key = "-----BEGIN PRIVATE KEY-----\n".to_string() + &"made+up/".repeat(400);
+    let note = Draft {
+        name: Some("New note".into()),
+        notes: Some(SecretField::new(key.as_str())),
+        ..Default::default()
+    };
+    let note = bw.create(ItemKind::Note, &note).await.unwrap();
+    let note = bw.item(&note).await.unwrap();
+    assert_eq!(note.summary.kind, ItemKind::Note);
+    assert_eq!(all(&note), [pair("notes", &key)]);
+
+    // Nothing else of an item changes, and the old password is kept.
+    let items = bw.items().await.unwrap();
+    assert!(items.iter().any(|item| item.id == id));
+    let mail = items.iter().find(|item| item.name == "Mail").unwrap();
+    let before = bw.item(&mail.id).await.unwrap();
+    let change = Draft {
+        password: Some(SecretField::new("made-up-changed")),
+        ..Default::default()
+    };
+    bw.update(&mail.id, &change).await.unwrap();
+    let after = bw.item(&mail.id).await.unwrap();
+    assert_eq!(after.summary, before.summary);
+    assert!(after.totp.is_some());
+    assert!(all(&after).contains(&pair("passkey", "made-up-passkey")));
+    let mut expected = all(&before);
+    expected[0].1 = "made-up-changed".into();
+    let old = expected.iter().position(|(name, _)| name == "old_password");
+    let old = old.unwrap();
+    expected.insert(old, pair("old_password", "Tr0ub4dor&3-made-up"));
+    expected[old + 1].0 = "old_password (2)".into();
+    assert_eq!(all(&after), expected);
+
+    // The server got none of it in the clear.
+    let sent = std::fs::read_to_string(w.dir.path().join("requests")).unwrap();
+    assert_eq!(sent.lines().count(), 3);
+    assert!(!sent.contains("made") && !sent.contains("New login"));
 }

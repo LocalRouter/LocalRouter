@@ -1858,6 +1858,30 @@ export interface PasswordUseDetails {
 }
 
 /**
+ * What is about to be written to a password manager (`password_write` of an
+ * approval). It never has the secrets themselves.
+ * Rust: crates/lr-mcp/src/gateway/firewall.rs - PasswordWriteDetails struct
+ */
+export interface PasswordWriteDetails {
+  id: string
+  name: string
+  kind: string
+  /** A new item, or a change of one there is */
+  new: boolean
+  note: boolean
+  /** What the item is called, as the vault has it if it is there already */
+  item: string
+  renamed: string | null
+  username: string | null
+  url: string | null
+  password: 'generated' | 'given' | null
+  /** Notes from the client */
+  notes: boolean
+  /** The file whose content becomes the notes */
+  file: string | null
+}
+
+/**
  * Push Relay details on a firewall approval (`push_event_details`).
  * Rust: crates/lr-mcp/src/gateway/firewall.rs - PushEventApprovalDetails struct
  */
@@ -5883,9 +5907,22 @@ export interface PasswordManagerKind {
   sign_in: PasswordManagerForm[]
   /** What unlocks it besides a password, such as "Touch ID" */
   app_unlock: string | null
+  /** What clients can change in it */
+  writes: PasswordManagerWrites
   /** What is different about locking this one */
   lock_note: string | null
   installed: boolean
+}
+/** Rust: crates/lr-passwords/src/draft.rs - Writes enum */
+export type PasswordManagerWrites = 'nothing' | 'new_items' | 'everything'
+/** Rust: crates/lr-core/src/passwords/server.rs - Tool struct */
+export interface PasswordManagerTool {
+  name: string
+  description: string
+  /** Answers with secrets: with "Ask" for the password manager, it asks */
+  reveals: boolean
+  /** What it has to be able to change. If anything, the tool asks each time */
+  writes: PasswordManagerWrites
 }
 /** Rust: crates/lr-config/src/password_managers.rs - PasswordLockAfter enum */
 export type PasswordLockAfter = 'immediately' | { minutes: number } | 'restart' | 'never'
@@ -5916,7 +5953,7 @@ export interface PasswordManagerInfo extends Omit<PasswordManagerChanges, 'optio
   /** What its tools start with, before the two underscores */
   slug: string
   unlocked: boolean
-  tools: { name: string; description: string; reveals: boolean }[]
+  tools: PasswordManagerTool[]
 }
 /** Rust: crates/lr-passwords/src/connection.rs - Status struct */
 export interface PasswordManagerStatus {

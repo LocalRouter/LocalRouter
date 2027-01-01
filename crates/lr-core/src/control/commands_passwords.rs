@@ -24,21 +24,13 @@ pub struct PasswordManagerKind {
 }
 
 #[derive(Serialize)]
-pub struct PasswordManagerTool {
-    pub name: &'static str,
-    pub description: &'static str,
-    /// Reads secrets: with "Ask" for the password manager, this one asks.
-    pub reveals: bool,
-}
-
-#[derive(Serialize)]
 pub struct PasswordManagerInfo {
     #[serde(flatten)]
     pub config: PasswordManagerConfig,
     /// What its tools start with, before the two underscores.
     pub slug: String,
     pub unlocked: bool,
-    pub tools: Vec<PasswordManagerTool>,
+    pub tools: Vec<passwords::Tool>,
 }
 
 /// What can be changed about a password manager.
@@ -58,14 +50,7 @@ fn info(managers: &PasswordManagers, config: PasswordManagerConfig) -> PasswordM
         unlocked: managers
             .get(&config.id)
             .is_ok_and(|connection| connection.is_unlocked()),
-        tools: passwords::TOOLS
-            .iter()
-            .map(|(name, description)| PasswordManagerTool {
-                name,
-                description,
-                reveals: passwords::reveals(name),
-            })
-            .collect(),
+        tools: passwords::tools(&config.kind),
         config,
     }
 }

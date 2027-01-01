@@ -228,6 +228,38 @@ pub struct PasswordUseDetails {
     pub field: String,
 }
 
+/// Something that is about to be written to a password manager. It never has
+/// what is secret, only where that comes from.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PasswordWriteDetails {
+    /// The id of the password manager in the configuration.
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    /// A new item, or a change of one there is.
+    pub new: bool,
+    pub note: bool,
+    /// What the item is called, as the vault has it if it is there already.
+    pub item: String,
+    pub renamed: Option<String>,
+    pub username: Option<String>,
+    pub url: Option<String>,
+    pub password: Option<PasswordSource>,
+    /// Notes from the client.
+    pub notes: bool,
+    /// The file whose content becomes the notes.
+    pub file: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PasswordSource {
+    /// Made by LocalRouter. Nobody has seen it.
+    Generated,
+    /// From the client, in the clear or as a reference.
+    Given,
+}
+
 /// The resource or prompt an approval is about, where it is not a tool.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -350,6 +382,7 @@ pub struct FirewallApprovalSession {
 
     /// Set if this asks whether a password may be used
     pub password_use: Option<PasswordUseDetails>,
+    pub password_write: Option<PasswordWriteDetails>,
 }
 
 impl FirewallApprovalSession {
@@ -422,6 +455,7 @@ pub struct PendingApprovalInfo {
     /// Set if this asks whether a password may be used
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password_use: Option<PasswordUseDetails>,
+    pub password_write: Option<PasswordWriteDetails>,
 }
 
 /// Category of requests to intercept from the monitor page
@@ -473,6 +507,9 @@ pub const PASSWORD_UNLOCK_ID: &str = "_password_unlock";
 /// Reserved server name for the use of a password of a password manager.
 pub const PASSWORD_USE_ID: &str = "_password_use";
 
+/// Reserved server name for writing to a password manager.
+pub const PASSWORD_WRITE_ID: &str = "_password_write";
+
 /// A request about a password manager, still without what it asks.
 fn password_session(
     about: &str,
@@ -506,6 +543,7 @@ fn password_session(
         mcp_item: None,
         password_unlock: None,
         password_use: None,
+        password_write: None,
     }
 }
 
@@ -514,7 +552,11 @@ fn password_session(
 pub fn is_one_shot(server_name: &str) -> bool {
     matches!(
         server_name,
-        ADMIN_MCP_SERVER_ID | CODING_AGENT_TOOLS_ID | PASSWORD_UNLOCK_ID | PASSWORD_USE_ID
+        ADMIN_MCP_SERVER_ID
+            | CODING_AGENT_TOOLS_ID
+            | PASSWORD_UNLOCK_ID
+            | PASSWORD_USE_ID
+            | PASSWORD_WRITE_ID
     )
 }
 
@@ -766,6 +808,7 @@ impl FirewallManager {
             mcp_item: None,
             password_unlock: None,
             password_use: None,
+            password_write: None,
         };
         self.pending.insert(request_id.clone(), session);
         let _pending_guard = self.guard(&request_id);
@@ -841,6 +884,25 @@ impl FirewallManager {
             ..session
         };
         self.ask_about_password(session, timeout).await
+    }
+
+    /// Ask whether something may be written to a password manager. Each time:
+    /// nothing about it is remembered.
+    pub async fn request_password_write(
+        &self,
+        client_id: String,
+        client_name: String,
+        tool_name: String,
+        details: PasswordWriteDetails,
+        timeout: Duration,
+    ) -> bool {
+        let session = password_session(PASSWORD_WRITE_ID, client_id, client_name, tool_name);
+        let session = FirewallApprovalSession {
+            password_write: Some(details),
+            ..session
+        };
+        let answer = self.ask_about_password(session, timeout).await;
+        answer == FirewallApprovalAction::AllowOnce
     }
 
     async fn ask_about_password(
@@ -1095,6 +1157,7 @@ impl FirewallManager {
             mcp_item: None,
             password_unlock: None,
             password_use: None,
+            password_write: None,
         };
         self.pending.insert(request_id.clone(), session);
 
@@ -1274,6 +1337,7 @@ impl FirewallManager {
             mcp_item,
             password_unlock: None,
             password_use: None,
+            password_write: None,
         };
 
         // Store session
@@ -1449,6 +1513,7 @@ impl FirewallManager {
                     mcp_item: session.mcp_item.clone(),
                     password_unlock: session.password_unlock.clone(),
                     password_use: session.password_use.clone(),
+                    password_write: session.password_write.clone(),
                 }
             })
             .collect()
@@ -2022,6 +2087,7 @@ mod tests {
             mcp_item: None,
             password_unlock: None,
             password_use: None,
+            password_write: None,
         };
         assert!(session.is_expired());
     }
@@ -2054,6 +2120,7 @@ mod tests {
             mcp_item: None,
             password_unlock: None,
             password_use: None,
+            password_write: None,
         };
         assert!(!session.is_expired());
     }

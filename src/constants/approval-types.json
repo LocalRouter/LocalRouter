@@ -29,6 +29,11 @@
     "description": "A password of your vault is about to be handed out",
     "actions": { "deny": "Deny Once", "allow_once": "Allow Once" }
   },
+  "password_write": {
+    "title": "Write to Password Manager",
+    "description": "A client wants to add or change an item of your vault",
+    "actions": { "deny": "Deny Once", "allow_once": "Allow Once" }
+  },
   "skill": {
     "title": "Skill Execution",
     "description": "A skill is requesting permission to run",

@@ -288,6 +288,140 @@ fn set_up<'a>(core: &'a Core, home: &Home, program: &Path) -> World<'a> {
     }
 }
 
+/// Items are added and changed after the user agreed, each time, and the
+/// client gets no secret of them.
+fn write_items(world: &World, client: &Client, echo: &Echo, home: &Home) {
+    let core = world.core;
+    let written = home
+        .dir
+        .join("password-managers")
+        .join(&world.id)
+        .join("written");
+    let ask = |tool: &str, arguments: Value, action: &str| {
+        let _ = std::fs::remove_file(&written);
+        std::thread::scope(|scope| {
+            let call_it = || world.block_on(world.tool_async(client, tool, arguments));
+            let waiting = scope.spawn(call_it);
+            let prompt = world.prompt();
+            let args = json!({
+                "requestId": prompt["request_id"], "action": action, "editedArguments": null,
+            });
+            call(core, "submit_firewall_approval", args);
+            let (ok, text) = waiting.join().unwrap();
+            let item = std::fs::read_to_string(&written).ok();
+            let item: Option<Value> = item.map(|text| serde_json::from_str(&text).unwrap());
+            assert_eq!(ok, item.is_some(), "{text}");
+            (prompt, text, item.unwrap_or_default())
+        })
+    };
+    let reference = |answer: &str, field: &str| {
+        let answer: Value = serde_json::from_str(answer).unwrap();
+        answer["fields"][field].as_str().unwrap().to_string()
+    };
+
+    // No other answer than once counts as a yes.
+    let login = json!({ "kind": "login", "name": "Deploy", "username": "bot" });
+    for no in ["deny", "allow_session", "allow_1_hour", "allow_permanent"] {
+        let (_, text, _) = ask("bitwarden__create_item", login.clone(), no);
+        assert!(text.contains("did not allow"), "{text}");
+    }
+    let (prompt, text, item) = ask("bitwarden__create_item", login, "allow_once");
+    let details = &prompt["password_write"];
+    assert_eq!(prompt["client_name"], "Agent");
+    assert_eq!(
+        (&details["new"], &details["item"]),
+        (&json!(true), &json!("Deploy"))
+    );
+    assert_eq!(details["password"], "generated");
+    let made = item["login"]["password"].as_str().unwrap().to_string();
+    assert_eq!(made.len(), 24);
+    assert!(!text.contains(&made) && !prompt.to_string().contains(&made));
+    let used = json!({ "text": reference(&text, "password") });
+    world.tool(client, "echo", used);
+    assert_eq!(echo.0.lock().unwrap().pop().unwrap()["text"], made);
+
+    let files = tempfile::tempdir().unwrap();
+    let file = files.path().join("key.pem");
+    let key = "-----BEGIN KEY-----\nmade up key content\n";
+    std::fs::write(&file, key).unwrap();
+    let note = json!({ "kind": "note", "name": "Key", "file": file });
+    let (prompt, text, item) = ask("bitwarden__create_item", note, "allow_once");
+    let shown = prompt["password_write"]["file"].as_str().unwrap();
+    assert!(shown.ends_with("key.pem"));
+    assert_eq!(item["notes"], key);
+    assert!(!text.contains("made up") && !prompt.to_string().contains("made up"));
+    assert!(reference(&text, "notes").contains("localrouter-redacted"));
+
+    world.allow(client, "allow");
+    // The user sees the name in the vault, and the password goes from one
+    // item to another without anyone seeing it.
+    let first = world.tool(
+        client,
+        "bitwarden__get_item",
+        json!({ "id": "11111111-aaaa" }),
+    );
+    let change = json!({
+        "id": "22222222-bbbb", "item": "Something else", "password": reference(&first, "password"),
+    });
+    let (prompt, text, item) = ask("bitwarden__update_item", change, "allow_once");
+    let details = &prompt["password_write"];
+    assert_eq!(details["item"], "Second (you)");
+    assert_eq!(
+        (&details["new"], &details["password"]),
+        (&json!(false), &json!("given"))
+    );
+    assert_eq!(item["login"]["password"], PASSWORD);
+    assert_eq!(item["login"]["username"], "you");
+    assert!(!text.contains(PASSWORD));
+    std::fs::remove_file(&written).unwrap();
+
+    // These are refused before anybody is asked.
+    let (known, given) = (reference(&first, "password"), PASSWORD);
+    for (tool, arguments) in [
+        (
+            "create_item",
+            json!({ "kind": "login", "name": "x", "username": known }),
+        ),
+        (
+            "create_item",
+            json!({ "kind": "note", "name": given, "notes": "x" }),
+        ),
+        ("create_item", json!({ "kind": "note", "name": "x" })),
+        (
+            "create_item",
+            json!({ "kind": "note", "name": "x", "notes": "x", "username": "x" }),
+        ),
+        ("create_item", json!({ "kind": "login" })),
+        ("create_item", json!({ "kind": "card", "name": "x" })),
+        ("update_item", json!({ "id": "11111111-aaaa" })),
+        ("update_item", json!({ "id": "33333333", "name": "x" })),
+    ] {
+        let tool = format!("bitwarden__{tool}");
+        let (ok, text) = world.block_on(world.tool_async(client, &tool, arguments.clone()));
+        assert!(
+            !ok && !text.contains("did not allow"),
+            "{arguments}: {text}"
+        );
+    }
+    assert!(!written.exists());
+
+    let set = |state: &str, clear: bool| {
+        let key = format!("{}__create_item", world.id);
+        let args = json!({
+            "clientId": client.id, "level": "tool", "key": key, "state": state, "clear": clear,
+        });
+        call(core, "set_client_mcp_permission", args);
+    };
+    set("off", false);
+    assert!(!world
+        .tools(client)
+        .contains(&"bitwarden__create_item".into()));
+    let arguments = json!({ "kind": "note", "name": "x", "notes": "x" });
+    let (ok, _) = world.block_on(world.tool_async(client, "bitwarden__create_item", arguments));
+    assert!(!ok && !written.exists());
+    set("allow", true);
+}
+
 #[test]
 fn passwords_reach_only_who_they_are_for() {
     let programs = tempfile::tempdir().unwrap();
@@ -512,6 +646,8 @@ fn passwords_reach_only_who_they_are_for() {
     asks(false);
     world.tool(&client, "echo", used);
     assert_eq!(echo.0.lock().unwrap().pop().unwrap()["text"], PASSWORD);
+
+    write_items(&world, &client, &echo, &home);
 
     // Every secret at once.
     let known = || {

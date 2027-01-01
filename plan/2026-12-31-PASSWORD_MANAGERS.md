@@ -1,6 +1,6 @@
 # Password managers as built-in MCP servers
 
-Status: in progress. Phases 1 to 4 are done.
+Status: phases 1 to 5 are done. Phase 6 is for later.
 
 ## Goal
 
@@ -133,7 +133,24 @@ name only.
 Permissions are the usual ones per client and tool. New clients have no access; once
 given, "Ask" allows `search` and asks for `get_item`, and "Allow" allows both.
 
-The first version only reads. See phase 5 for writing.
+Two more tools write, and ask each time, whatever their permission (only "Off"
+counts). The approval shows the client, the item as the vault calls it, and where its
+secrets come from. It can only be allowed once.
+
+| Tool | Does | Where |
+| --- | --- | --- |
+| `create_item` | Adds a login or a note. Without a password, LocalRouter makes one, and the answer has a reference to it | Bitwarden, 1Password, Proton Pass |
+| `update_item` | Changes what is given and nothing else | Bitwarden |
+
+Both take the path of a file instead of notes: LocalRouter reads it, and its content
+becomes the notes. The name, user name and address may not have a known password in
+them, as they are shown.
+
+A secret is given to a program only through its input, because other programs can
+read arguments. That decides what can be written: `op` and `pass-cli` take changes
+only as arguments, or lose the passkey of the item. `lpass` uploads in the background
+and does not say if that failed, `keeper` has no way for values of several lines, and
+a KeePass file may be written by another program at the same time.
 
 ### 5. Signing in and locking
 

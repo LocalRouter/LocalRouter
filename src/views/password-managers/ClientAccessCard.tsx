@@ -4,12 +4,18 @@ import { toast } from "sonner"
 import { PermissionStateButton } from "@/components/permissions/PermissionStateButton"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/Card"
 import { listenSafe } from "@/hooks/useTauriListener"
-import type { ClientInfo, PasswordManagerInfo, PermissionState, SetClientMcpPermissionParams } from "@/types/tauri-commands"
+import type { ClientInfo, PasswordManagerInfo, PasswordManagerWrites, PermissionState, SetClientMcpPermissionParams } from "@/types/tauri-commands"
 import { errorMessage } from "@/utils/errors"
 
 interface ClientAccessCardProps {
   manager: PasswordManagerInfo
   onOpenClient: (clientId: string) => void
+}
+
+const WRITES: Record<PasswordManagerWrites, string> = {
+  nothing: "",
+  new_items: " They can also add items. You are asked each time.",
+  everything: " They can also add and change items. You are asked each time.",
 }
 
 /** Which clients get the tools. None has them by itself. */
@@ -44,12 +50,15 @@ export function ClientAccessCard({ manager, onOpenClient }: ClientAccessCardProp
     }
   }
 
+  const can = (level: PasswordManagerWrites) => manager.tools.some((tool) => tool.writes === level)
+  const writes = can("everything") ? "everything" : can("new_items") ? "new_items" : "nothing"
+
   return (
     <Card>
       <CardHeader>
         <CardTitle className="text-sm">Clients</CardTitle>
         <CardDescription>
-          Only the clients you choose here can search the vault, also if they may use all MCP servers. With &quot;Ask&quot;, they can search, and you are asked before an item is read.
+          Only the clients you choose here can search the vault, also if they may use all MCP servers. With &quot;Ask&quot;, they can search, and you are asked before an item is read.{WRITES[writes]}
         </CardDescription>
       </CardHeader>
       <CardContent>

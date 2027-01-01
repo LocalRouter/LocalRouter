@@ -24,8 +24,8 @@ use zeroize::Zeroizing;
 
 use crate::program::{create_private, take, Input, Output, Program};
 use crate::{
-    stored, Account, Error, Field, Form, FormValues, Item, ItemSummary, Kind, PasswordManager,
-    Result, SignInStep, Unlock, VaultSecret,
+    stored, Account, Draft, Error, Field, Form, FormValues, Item, ItemKind, ItemSummary, Kind,
+    PasswordManager, Result, SignInStep, Unlock, VaultSecret, Writes,
 };
 
 mod items;
@@ -77,6 +77,9 @@ pub fn kind() -> Kind {
             url: None,
         }],
         app_unlock: None,
+        // For changes, `pass-cli` takes values only as arguments, which other
+        // programs can read.
+        writes: Writes::NewItems,
         lock_note: Some("It is unlocked with the passcode you chose when you signed in, or with the access token. With \"Never\", the key made of the passcode, or the token, is kept in the credential store of the system."),
     }
 }
@@ -252,11 +255,12 @@ impl ProtonPass {
         more: Option<(&'static str, Zeroizing<String>)>,
         limit: Duration,
     ) -> Result<Output> {
+        self.start(self.input(args, key, more)?, limit).await
+    }
+
+    async fn start(&self, input: Input<'_>, limit: Duration) -> Result<Output> {
         let _running = self.running.lock().await;
-        let output = self
-            .program
-            .run(self.input(args, key, more)?, limit)
-            .await?;
+        let output = self.program.run(input, limit).await?;
         if output.success {
             Ok(output)
         } else {
@@ -275,14 +279,17 @@ impl ProtonPass {
 
     /// Ask `pass-cli` about an unlocked vault.
     async fn read(&self, args: &[&str], limit: Duration) -> Result<Value> {
+        let output = self.ask(args, None, limit).await?;
+        serde_json::from_str(&output.stdout)
+            .map_err(|_| Error::Failed("\"pass-cli\" gave an answer of another form".into()))
+    }
+
+    async fn ask(&self, args: &[&str], stdin: Option<&str>, limit: Duration) -> Result<Output> {
         for attempt in 0.. {
             let key = self.key.lock().clone().ok_or(Error::Locked)?;
-            match self.run(args, &key, None, limit).await {
-                Ok(output) => {
-                    return serde_json::from_str(&output.stdout).map_err(|_| {
-                        Error::Failed("\"pass-cli\" gave an answer of another form".into())
-                    })
-                }
+            let input = self.input(args, &key, None)?;
+            match self.start(Input { stdin, ..input }, limit).await {
+                Ok(output) => return Ok(output),
                 Err(Error::SignedOut) if self.by_token && attempt == 0 => {
                     // The session of a token lasts for two hours.
                     let token = self.token.lock().clone().ok_or(Error::Locked)?;
@@ -550,6 +557,27 @@ impl PasswordManager for ProtonPass {
 
     async fn item(&self, id: &str) -> Result<Item> {
         Ok(items::item(&self.view(id).await?))
+    }
+
+    async fn create(&self, kind: ItemKind, draft: &Draft) -> Result<String> {
+        let vaults = self.vaults().await?;
+        let (_, share) = vaults
+            .first()
+            .ok_or_else(|| Error::Failed("There is no vault in Proton Pass".into()))?;
+        let (kind, item) = items::new_item(kind, draft);
+        let item = Zeroizing::new(item.to_string());
+        let in_share = format!("--share-id={share}");
+        let args = ["item", "create", kind, "--from-template=-", &in_share];
+        let output = self.ask(&args, Some(&item), LIMIT).await?;
+        let id = output
+            .stdout
+            .lines()
+            .map(str::trim)
+            .rfind(|l| !l.is_empty());
+        let id = id.filter(|id| items::is_id(id)).ok_or_else(|| {
+            Error::Failed("\"pass-cli\" did not give the id of the new item".into())
+        })?;
+        Ok(format!("{share}/{id}"))
     }
 
     async fn secrets(&self) -> Result<Vec<VaultSecret>> {

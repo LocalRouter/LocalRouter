@@ -13,7 +13,7 @@ import {
   type ApprovalAction,
   type MarketplaceListingInfo,
 } from "@/components/shared/FirewallApprovalCard"
-import { PasswordUnlockCard, PasswordUseCard } from "@/components/shared/PasswordApprovalCards"
+import { PasswordUnlockCard, PasswordUseCard, PasswordWriteCard } from "@/components/shared/PasswordApprovalCards"
 import {
   CODING_AGENTS_SERVER,
   MARKETPLACE_SERVER,
@@ -33,7 +33,7 @@ import {
   type ArgumentField,
   type MessageField,
 } from "@/utils/firewall-edit"
-import type { HealthCacheState, DecodedSecretJwt, DecodeSecretScanJwtParams, ModelInfo, ClientInfo, ModelPermissions, SafetyVerdict, CategoryActionRequired, McpServerListing, SkillListing, SecretFindingSummary, RedactSecretPermanentlyParams, PushEventApprovalDetails, RequestPreview, PendingPushApproval, ListPendingPushApprovalsParams, SubmitPushApprovalParams, McpItem, PasswordUnlockDetails, PasswordUseDetails, UnlockPasswordManagerParams } from "@/types/tauri-commands"
+import type { HealthCacheState, DecodedSecretJwt, DecodeSecretScanJwtParams, ModelInfo, ClientInfo, ModelPermissions, SafetyVerdict, CategoryActionRequired, McpServerListing, SkillListing, SecretFindingSummary, RedactSecretPermanentlyParams, PushEventApprovalDetails, RequestPreview, PendingPushApproval, ListPendingPushApprovalsParams, SubmitPushApprovalParams, McpItem, PasswordUnlockDetails, PasswordUseDetails, PasswordWriteDetails, UnlockPasswordManagerParams } from "@/types/tauri-commands"
 
 interface ApprovalDetails {
   request_id: string
@@ -74,6 +74,7 @@ interface ApprovalDetails {
   mcp_item?: McpItem | null
   password_unlock?: PasswordUnlockDetails | null
   password_use?: PasswordUseDetails | null
+  password_write?: PasswordWriteDetails | null
 }
 
 /** Window size for a Push Relay popup: room for the payload view. */
@@ -104,6 +105,7 @@ function popupSize(details: ApprovalDetails): LogicalSize | null {
     return new LogicalSize(420, 220 + (note ? 56 : 0) + (password ? 48 : 0) + (app ? 48 : 0) + (server ? 20 : 0))
   }
   if (type === "password_use") return new LogicalSize(440, 360)
+  if (type === "password_write") return new LogicalSize(440, 340)
   if (type === "marketplace") return new LogicalSize(440, 380)
   if (type === "free_tier_fallback") return new LogicalSize(400, 280)
   if (type === "guardrail") {
@@ -997,7 +999,7 @@ export function FirewallApproval() {
     : details.server_name === CODING_AGENTS_SERVER ? "Coding Agents"
     : details.server_label ?? mcpServerName
 
-  if (details.password_unlock || details.password_use) {
+  if (details.password_unlock || details.password_use || details.password_write) {
     const common = {
       className: "flex flex-col flex-1 p-4 overflow-hidden",
       clientName: details.client_name,
@@ -1021,6 +1023,12 @@ export function FirewallApproval() {
             details={details.password_use}
             toolName={details.tool_name}
             context={details.arguments_preview}
+            onAction={buttonsReady ? handleAction : undefined}
+          />
+        ) : details.password_write ? (
+          <PasswordWriteCard
+            {...common}
+            details={details.password_write}
             onAction={buttonsReady ? handleAction : undefined}
           />
         ) : null}

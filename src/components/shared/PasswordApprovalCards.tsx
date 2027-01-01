@@ -1,6 +1,6 @@
 /**
- * What a password manager asks the user for: to unlock it, and whether one of
- * its passwords may be used. Without Tauri, so the website can show them too.
+ * What a password manager asks the user for: to unlock it, whether one of its
+ * passwords may be used, and whether something may be written to it. Without Tauri, so the website can show them too.
  */
 import { useState, type FormEvent, type ReactNode } from "react"
 import { ChevronDown, Fingerprint, Loader2 } from "lucide-react"
@@ -9,10 +9,10 @@ import { Input } from "@/components/ui/Input"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { ServiceIcon } from "@/components/ServiceIcon"
 import { APPROVAL_TYPES } from "@/constants/approval-types"
-import type { PasswordUnlockDetails, PasswordUseDetails } from "@/types/tauri-commands"
+import type { PasswordUnlockDetails, PasswordUseDetails, PasswordWriteDetails } from "@/types/tauri-commands"
 import { SectionedText } from "./SectionedText"
 
-function Header({ type, kind, inactive }: { type: "password_unlock" | "password_use"; kind: string; inactive?: boolean }) {
+function Header({ type, kind, inactive }: { type: "password_unlock" | "password_use" | "password_write"; kind: string; inactive?: boolean }) {
   const { title, description } = APPROVAL_TYPES[type]
   return (
     <div className="mb-3 flex-shrink-0">
@@ -161,6 +161,60 @@ export function PasswordUseCard({ clientName, details, toolName, context, onActi
                 </DropdownMenuContent>
               </DropdownMenu>
             </div>
+          </>
+        )}
+      </div>
+    </div>
+  )
+}
+
+interface PasswordWriteCardProps {
+  clientName: string
+  details: PasswordWriteDetails
+  onAction?: (action: "deny" | "allow_once") => void
+  onDismiss?: () => void
+  submitting?: boolean
+  inactive?: boolean
+  className?: string
+}
+
+const PASSWORD_SOURCES = {
+  generated: "A new random one, which the client does not see",
+  given: "From the client",
+}
+
+export function PasswordWriteCard({ clientName, details, onAction, onDismiss, submitting, inactive, className }: PasswordWriteCardProps) {
+  const disabled = !onAction || submitting
+  const { actions } = APPROVAL_TYPES.password_write
+  const { new: isNew, note, item, password, file } = details
+  return (
+    <div className={className}>
+      <Header type="password_write" kind={details.kind} inactive={inactive} />
+      <div className="flex-1 overflow-auto min-h-0">
+        <Facts facts={[
+          ["Client", clientName],
+          ["Vault", details.name],
+          [!isNew ? "Change" : note ? "New note" : "New login", item],
+          ["New name", details.renamed],
+          ["User name", details.username],
+          ["Address", details.url],
+          ["Password", password && PASSWORD_SOURCES[password]],
+          [note ? "Text" : "Notes", file
+            ? <>The content of <code className="font-mono bg-muted px-1 py-0.5 rounded break-all">{file}</code></>
+            : details.notes && "From the client"],
+        ]} />
+      </div>
+      <div className="flex gap-2 pt-3 mt-auto flex-shrink-0">
+        {inactive ? (
+          <Button className="flex-1 h-10" onClick={onDismiss}>Dismiss</Button>
+        ) : (
+          <>
+            <Button variant="destructive" className="flex-1 h-10 font-bold" disabled={disabled} onClick={() => onAction?.("deny")}>
+              {actions.deny}
+            </Button>
+            <Button className="flex-1 h-10 bg-emerald-600 hover:bg-emerald-700 text-white font-bold" disabled={disabled} onClick={() => onAction?.("allow_once")}>
+              {actions.allow_once}
+            </Button>
           </>
         )}
       </div>

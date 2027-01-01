@@ -10,6 +10,7 @@
 
 mod bitwarden;
 mod connection;
+mod draft;
 mod keepass;
 mod keeper;
 mod kinds;
@@ -28,6 +29,7 @@ mod totp;
 pub use connection::{
     Answer, Connection, Host, Requester, SearchResult, State, Status, UnlockRequest,
 };
+pub use draft::{generate_password, Draft, Writes, PASSWORD_LENGTH, PASSWORD_LENGTHS};
 pub use kinds::{create, kind, kinds, Field, Form, Kind};
 pub use manager::{
     Account, Error, FormValues, PasswordManager, Result, SignInStep, Unlock, VaultSecret,

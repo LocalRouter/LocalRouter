@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 use crate::program::{create_private, take, Input, Output, Program};
 use crate::{
     Account, Error, Field, Form, FormValues, Item, ItemSummary, Kind, PasswordManager, Result,
-    SignInStep, Unlock, VaultSecret,
+    SignInStep, Unlock, VaultSecret, Writes,
 };
 
 mod items;
@@ -60,6 +60,8 @@ pub fn kind() -> Kind {
             url: None,
         }],
         app_unlock: None,
+        // `lpass` uploads in the background, and does not say if that failed.
+        writes: Writes::Nothing,
         lock_note: Some("With \"Never\", the master password is kept in the credential store of the system: \"lpass\" has nothing else that opens the vault again."),
     }
 }

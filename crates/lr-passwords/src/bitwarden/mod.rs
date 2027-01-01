@@ -10,14 +10,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use parking_lot::Mutex;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
 use crate::program::{create_private, Input, Output, Program};
 use crate::{
-    Account, Error, Field, FormValues, Item, ItemSummary, Kind, PasswordManager, Result,
-    SignInStep, Unlock, VaultSecret,
+    Account, Draft, Error, Field, FormValues, Item, ItemKind, ItemSummary, Kind, PasswordManager,
+    Result, SignInStep, Unlock, VaultSecret, Writes,
 };
 
 const LABEL: &str = "The Bitwarden program \"bw\"";
@@ -59,6 +60,7 @@ pub fn kind() -> Kind {
         } else {
             "the Bitwarden app"
         }),
+        writes: Writes::Everything,
         lock_note: None,
     }
 }
@@ -99,13 +101,20 @@ impl Bitwarden {
 
     /// Run `bw`, which answers in JSON.
     async fn bw(&self, args: &[&str]) -> Result<Value> {
+        self.bw_with(args, None).await
+    }
+
+    /// Run `bw` with an item for its input.
+    async fn bw_with(&self, args: &[&str], item: Option<Value>) -> Result<Value> {
+        let text = item.map(|item| Zeroizing::new(item.to_string()));
+        let encoded = text.map(|text| Zeroizing::new(BASE64.encode(text.as_bytes())));
         let mut args = args.to_vec();
         args.extend(["--response", "--nointeraction"]);
         let input = Input {
             args: &args,
             env: self.env()?,
             unset: &[],
-            stdin: None,
+            stdin: encoded.as_ref().map(|encoded| encoded.as_str()),
         };
         answer(&self.program.run(input, LIMIT).await?)
     }
@@ -182,6 +191,14 @@ impl Bitwarden {
             })
             .collect()
     }
+}
+
+/// `bw get` also takes search words, and options.
+fn check_id(id: &str) -> Result<()> {
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+        return Err(Error::NotFound("There is no such item".into()));
+    }
+    Ok(())
 }
 
 /// The `data` of an answer, or the error it reports.
@@ -320,15 +337,32 @@ impl PasswordManager for Bitwarden {
     }
 
     async fn item(&self, id: &str) -> Result<Item> {
-        // `bw get` also takes search words, and options.
-        if id.is_empty() || !id.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
-            return Err(Error::NotFound("There is no such item".into()));
-        }
+        check_id(id)?;
         let (item, folders) = tokio::join!(
             async { self.bw(&["get", "item", id]).await },
             self.folders()
         );
         Ok(items::item(&item?, &folders))
+    }
+
+    async fn create(&self, kind: ItemKind, draft: &Draft) -> Result<String> {
+        let item = items::with_draft(items::empty(kind), draft);
+        let created = self.bw_with(&["create", "item"], Some(item)).await?;
+        created["id"]
+            .as_str()
+            .map(Into::into)
+            .ok_or_else(|| Error::Failed("\"bw\" did not give the id of the new item".into()))
+    }
+
+    async fn update(&self, id: &str, draft: &Draft) -> Result<()> {
+        check_id(id)?;
+        // What another device changed meanwhile must not be undone.
+        self.bw(&["sync"]).await?;
+        *self.synced.lock() = Some(Instant::now());
+        let item = self.bw(&["get", "item", id]).await?;
+        let item = items::with_draft(item, draft);
+        self.bw_with(&["edit", "item", id], Some(item)).await?;
+        Ok(())
     }
 
     async fn secrets(&self) -> Result<Vec<VaultSecret>> {

@@ -66,10 +66,31 @@ No client has access by itself, also not one that may use all MCP servers. Turn 
 | `search` | Names, user names, web addresses and folders of items |
 | `get_item` | One item, with references in place of its secrets |
 | `get_totp` | The current one-time code, as a reference |
+| `create_item` | The new login or note, with references in place of its secrets |
+| `update_item` | What was changed, with references in place of its secrets |
 
-With **Ask**, a client can search, and you are asked before an item is read.
+With **Ask**, a client can search, and you are asked before an item is read. Before something is written, you are asked each time, also with **Allow**.
 
-Secrets are passwords and earlier passwords, one-time code keys, hidden fields, private keys, card numbers and codes, ID numbers, and the whole text of notes. Attachments are listed by name only. Clients can only read: nothing in the vault is changed.
+Secrets are passwords and earlier passwords, one-time code keys, hidden fields, private keys, card numbers and codes, ID numbers, and the whole text of notes. Attachments are listed by name only.
+
+<!-- @entry password-managers-writing -->
+
+A client can add items, for example an account it just created for you or a key file it made. The prompt shows which client it is, what the item is called, its user name and address, and where its secrets come from. It can be allowed only once.
+
+| Password manager | Add items | Change items |
+| --- | --- | --- |
+| Bitwarden, Vaultwarden | Yes | Yes |
+| 1Password | Yes | No: changing an item through `op` can delete its passkey |
+| Proton Pass | Yes | No: `pass-cli` takes new values only in a way other programs can read |
+| KeePass, LastPass, Keeper | No | No |
+
+- If the client gives no password for a login, LocalRouter makes a random one of 24 characters. The client gets a reference to it, and can use it like any other, for example in a configuration file.
+- A reference to one password can be used for another item, so a password can be copied without the client seeing it.
+- The client can give the path of a file, such as a private key. LocalRouter reads it and stores its content in the notes, without showing it to the client. The path is on the machine LocalRouter runs on, and a file can have up to 64 KB. Files that are not text are stored as base64. Bitwarden takes about 7 KB in the notes.
+- Everything that was written is always redacted from then on.
+- When an item is changed, what the client does not mention stays as it is. Bitwarden keeps the previous password in the history of the item.
+- New items go to your personal vault in Bitwarden, the default vault in 1Password, or the first vault in Proton Pass or of a service account.
+- Nothing can be deleted.
 
 <!-- @entry password-managers-use -->
 

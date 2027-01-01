@@ -461,6 +461,7 @@ impl Held {
                 mcp_item: None,
                 password_unlock: None,
                 password_use: None,
+                password_write: None,
             },
         );
     }

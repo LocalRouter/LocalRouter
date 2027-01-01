@@ -156,11 +156,16 @@ export function McpPermissionTree({ clientId, permissions, onUpdate }: McpPermis
     await fetchCapabilities(serverId)
   }
 
+  /** Tools that write to a password manager ask each time, even if allowed. */
+  const asksEachTime = (manager: PasswordManagerInfo, tool: string) =>
+    (manager.tools.find(({ name }) => name === tool)?.writes ?? "nothing") !== "nothing"
+
   /** What a tool of a password manager does without a setting of its own.
    *  "Ask" is about reading secrets; looking for an item does not ask.
    *  Rust: McpPermissions::resolve_password_tool */
   const inheritedPasswordTool = (manager: PasswordManagerInfo, tool: string): PermissionState => {
     const state = permissions.servers?.[manager.id] ?? "off"
+    if (asksEachTime(manager, tool)) return state === "off" ? "off" : "ask"
     const reveals = manager.tools.find(({ name }) => name === tool)?.reveals ?? true
     return state === "ask" && !reveals ? "allow" : state
   }
@@ -373,6 +378,13 @@ export function McpPermissionTree({ clientId, permissions, onUpdate }: McpPermis
     return map
   }
 
+  const allowedStates = (nodeId?: string): PermissionState[] | undefined => {
+    if (nodeId?.startsWith(`${LOCALROUTER_MCP_ID}:`)) return ["allow", "off"]
+    const manager = passwordManagers.find(({ id }) => nodeId?.startsWith(`${id}__tool__`))
+    const tool = manager && nodeId?.slice(`${manager.id}__tool__`.length)
+    return manager && tool && asksEachTime(manager, tool) ? ["ask", "off"] : undefined
+  }
+
   return (
     <PermissionTreeSelector
       nodes={buildTree()}
@@ -383,7 +395,7 @@ export function McpPermissionTree({ clientId, permissions, onUpdate }: McpPermis
       renderButton={({ nodeId, ...props }) => (
         <PermissionStateButton
           {...props}
-          allowedStates={nodeId?.startsWith(`${LOCALROUTER_MCP_ID}:`) ? ["allow", "off"] : undefined}
+          allowedStates={allowedStates(nodeId)}
         />
       )}
       disabled={saving}

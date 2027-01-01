@@ -16,6 +16,8 @@ test('the names of a tool do not decide what an approval is about', () => {
   const unlock = { ...vault, account: null, server: null, app: null, password: 'Password of the vault', note: null }
   expect(getRequestType({ server_name: '_password_unlock', password_unlock: unlock })).toBe('password_unlock')
   expect(getRequestType({ server_name: '_password_use', password_use: { ...vault, item: 'i', field: 'f' } })).toBe('password_use')
+  const written = { new: true, note: false, item: 'i', renamed: null, username: null, url: null, password: null, notes: false, file: null }
+  expect(getRequestType({ server_name: '_password_write', password_write: { ...vault, ...written } })).toBe('password_write')
 })
 
 test('arguments that are no complete object are shown as they are', () => {

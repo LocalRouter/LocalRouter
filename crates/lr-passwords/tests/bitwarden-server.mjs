@@ -19,7 +19,7 @@ const AccountKeys={publicKeyEncryptionKeyPair:{wrappedPrivateKey:PrivateKey,publ
 const uid=c.randomUUID(), folder=c.randomUUID(), now=new Date().toISOString()
 const cipher=()=>({organizationId:null,folderId:null,favorite:false,reprompt:0,edit:true,viewPassword:true,permissions:{delete:true,restore:true},organizationUseTotp:false,collectionIds:[],creationDate:now,revisionDate:now,deletedDate:null,archivedDate:null,key:null,attachments:null,passwordHistory:null,fields:null,notes:null,login:null,card:null,identity:null,secureNote:null,sshKey:null,object:'cipherDetails'})
 const ciphers=[
- {...cipher(),id:c.randomUUID(),type:1,name:e('Mail'),folderId:folder,notes:e('recovery words: alpha beta gamma'),login:{username:e('me'),password:e('Tr0ub4dor&3-made-up'),totp:e('JBSWY3DPEHPK3PXP'),uri:e('https://mail.example.com'),uris:[{uri:e('https://mail.example.com'),match:null,uriChecksum:null}],passwordRevisionDate:null,autofillOnPageLoad:null,fido2Credentials:null},fields:[{type:0,name:e('plan'),value:e('family'),linkedId:null},{type:1,name:e('pin'),value:e('made-up-hidden-42'),linkedId:null}],passwordHistory:[{password:e('older-made-up-pw'),lastUsedDate:now}]},
+ {...cipher(),id:c.randomUUID(),type:1,name:e('Mail'),folderId:folder,notes:e('recovery words: alpha beta gamma'),login:{username:e('me'),password:e('Tr0ub4dor&3-made-up'),totp:e('JBSWY3DPEHPK3PXP'),uri:e('https://mail.example.com'),uris:[{uri:e('https://mail.example.com'),match:null,uriChecksum:null}],passwordRevisionDate:null,autofillOnPageLoad:null,fido2Credentials:[{credentialId:e('made-up-credential'),keyType:e('public-key'),keyAlgorithm:e('ECDSA'),keyCurve:e('P-256'),keyValue:e('made-up-passkey'),rpId:e('mail.example.com'),rpName:e('Mail'),userHandle:e('aGk'),userName:e('me'),userDisplayName:e('Me'),counter:e('0'),discoverable:e('true'),creationDate:now}]},fields:[{type:0,name:e('plan'),value:e('family'),linkedId:null},{type:1,name:e('pin'),value:e('made-up-hidden-42'),linkedId:null}],passwordHistory:[{password:e('older-made-up-pw'),lastUsedDate:now}]},
  {...cipher(),id:c.randomUUID(),type:2,name:e('Deploy note'),notes:e('token made-up-note-token-9931'),secureNote:{type:0}},
  {...cipher(),id:c.randomUUID(),type:3,name:e('Visa'),card:{cardholderName:e('M E'),brand:e('Visa'),number:e('4111111111111111'),expMonth:e('4'),expYear:e('2031'),code:e('123')}},
  {...cipher(),id:c.randomUUID(),type:5,name:e('Server key'),sshKey:{privateKey:e('-----BEGIN OPENSSH PRIVATE KEY-----\nmadeup\n-----END OPENSSH PRIVATE KEY-----'),publicKey:e('ssh-ed25519 AAAA made-up'),keyFingerprint:e('SHA256:made-up')}},
@@ -39,6 +39,14 @@ const server=https.createServer({key:fs.readFileSync(dir+'/key.pem'),cert:fs.rea
   if(asks==='device'&&f.get('grant_type')==='password'&&f.get('newDeviceOtp')!=='654321')return send({error:'device_error',error_description:'New device verification required',DeviceVerified:false,ErrorModel:{Message:'new device verification required',Object:'error'}},400)
   return send({access_token:jwt(),expires_in:7200,token_type:'Bearer',refresh_token:'refresh',scope:'api offline_access',Key,PrivateKey,AccountKeys,Kdf:0,KdfIterations:iterations,KdfMemory:null,KdfParallelism:null,ResetMasterPassword:false,ForcePasswordReset:false,MasterPasswordPolicy:{Object:'masterPasswordPolicy'},UserDecryptionOptions:{HasMasterPassword:true,MasterPasswordUnlock:Unlock,Object:'userDecryptionOptions'}})}
  if(path==='/api/sync')return send({profile,folders:[{id:folder,name:e('Work'),revisionDate:now,object:'folder'}],collections:[],ciphers,domains:{equivalentDomains:[],globalEquivalentDomains:[],object:'domains'},policies:[],sends:[],userDecryption:{masterPasswordUnlock:unlock},object:'sync'})
+ const write=path.match(/^\/api\/ciphers(?:\/([0-9a-f-]+))?$/)
+ if(write&&(q.method==='POST'||q.method==='PUT')){const given=JSON.parse(body), made=new Date().toISOString()
+  const fields={...given}; for(const key of ['encryptedFor','attachments','lastKnownRevisionDate','collectionIds'])delete fields[key]
+  const at=ciphers.findIndex(item=>item.id===write[1]), old=ciphers[at]
+  const item={...cipher(),...old,...fields,id:old?.id??c.randomUUID(),revisionDate:made,creationDate:old?.creationDate??made}
+  if(old)ciphers[at]=item;else ciphers.push(item)
+  fs.appendFileSync(dir+'/requests',body+'\n')
+  return send(item)}
  if(path==='/api/accounts/profile')return send(profile)
  if(path==='/api/accounts/revision-date')return send(Date.now())
  if(path==='/api/config')return send({version:'2026.10.0',gitHash:'x',server:null,environment:{cloudRegion:'self-hosted',vault:base()+'',api:base()+'/api',identity:base()+'/identity',notifications:null,sso:''},featureStates:{},object:'config'})

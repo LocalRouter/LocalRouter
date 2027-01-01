@@ -1,8 +1,14 @@
 //! What `op` says about an item.
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::model::{clean_url, Item, ItemKind, ItemSummary};
+use crate::{Draft, SecretField};
+
+/// Whether it can only be an id.
+pub(super) fn is_plain(part: &str) -> bool {
+    !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric())
+}
 
 fn kind(category: &str) -> ItemKind {
     match category {
@@ -94,5 +100,40 @@ pub(super) fn item(value: &Value) -> Item {
     item.attachments = files
         .filter_map(|file| Some(file["name"].as_str()?.to_string()))
         .collect();
+    item
+}
+
+/// What `op item create -` takes, as `op item template get` shows it.
+pub(super) fn new_item(kind: ItemKind, draft: &Draft) -> Value {
+    let secret = |secret: &Option<SecretField>| {
+        let secret = secret.as_ref().map(SecretField::expose_to_redact);
+        json!(secret.unwrap_or_default())
+    };
+    let notes = json!({
+        "id": "notesPlain", "type": "STRING", "purpose": "NOTES", "label": "notesPlain",
+        "value": secret(&draft.notes),
+    });
+    let title = json!(draft.name);
+    if kind == ItemKind::Note {
+        return json!({ "title": title, "category": "SECURE_NOTE", "fields": [notes] });
+    }
+    let mut item = json!({
+        "title": title,
+        "category": "LOGIN",
+        "fields": [
+            {
+                "id": "username", "type": "STRING", "purpose": "USERNAME", "label": "username",
+                "value": draft.username.as_deref().unwrap_or_default(),
+            },
+            {
+                "id": "password", "type": "CONCEALED", "purpose": "PASSWORD", "label": "password",
+                "value": secret(&draft.password),
+            },
+            notes,
+        ],
+    });
+    if let Some(url) = &draft.url {
+        item["urls"] = json!([{ "label": "website", "primary": true, "href": url }]);
+    }
     item
 }

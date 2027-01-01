@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 use crate::program::{take, Input, Output, Program};
 use crate::{
     stored, Account, Error, Field, Form, FormValues, Item, ItemSummary, Kind, PasswordManager,
-    Result, SignInStep, Unlock, VaultSecret,
+    Result, SignInStep, Unlock, VaultSecret, Writes,
 };
 
 mod items;
@@ -50,6 +50,8 @@ pub fn kind() -> Kind {
             url: None,
         }],
         app_unlock: None,
+        // Values of several lines do not fit in its commands.
+        writes: Writes::Nothing,
         lock_note: Some("With \"Never\", the master password is kept in the credential store of the system: Commander has nothing else that opens the vault again. Signing out here leaves Commander signed in, as it is in the terminal."),
     }
 }

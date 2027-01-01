@@ -254,7 +254,7 @@ async function recordAnswers(page: Page, commands: string[], fail?: string) {
       value: (cmd: string, args: { password?: string }) => {
         if (!commands.includes(cmd)) return handler(cmd, args)
         w.answers.push([cmd, args])
-        if (args.password === fail) throw 'Wrong password'
+        if (fail && args.password === fail) throw 'Wrong password'
         return null
       },
     })
@@ -310,6 +310,30 @@ test('a password is used after the user agrees', async ({ page }, testInfo) => {
   await page.getByRole('menuitem', { name: 'Allow this item for 1 hour' }).click()
   await expect(card).toBeHidden()
   expect(await answers()).toEqual([['submit_firewall_approval', expect.objectContaining({ requestId: 'one', action: 'allow_1_hour' })]])
+})
+
+test('an item is written after the user agrees', async ({ page }, testInfo) => {
+  await asPhoneApp(page, {
+    list_pending_approvals: [{ kind: 'firewall', request_id: 'one', notify_only: false }],
+    get_firewall_approval_details: {
+      ...approval('one'), server_name: '_password_write', arguments_preview: '',
+      password_write: {
+        id: 'vault', name: 'Bitwarden', kind: 'bitwarden', new: true, note: false, item: 'Android signing key', renamed: null,
+        username: 'release', url: 'https://example.com', password: 'generated', notes: false, file: '/Users/me/keys/release.jks',
+      },
+    },
+  })
+  await page.goto('/demo')
+  const card = page.getByRole('alertdialog', { name: 'Approval required' })
+  for (const text of ['Android signing key', 'New login', 'release', 'https://example.com', 'A new random one', '/Users/me/keys/release.jks']) {
+    await expect(card).toContainText(text)
+  }
+  await expect(card.getByRole('button', { name: 'More allow options' })).toBeHidden()
+  await page.screenshot({ path: testInfo.outputPath('write.png') })
+  const answers = await recordAnswers(page, ['submit_firewall_approval'])
+  await card.getByRole('button', { name: 'Allow Once' }).click()
+  await expect(card).toBeHidden()
+  expect(await answers()).toEqual([['submit_firewall_approval', expect.objectContaining({ requestId: 'one', action: 'allow_once' })]])
 })
 
 test('a tapped notification opens its approval first', async ({ page }) => {

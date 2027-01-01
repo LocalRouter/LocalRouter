@@ -2,10 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::model::clean_url;
-use crate::{Item, ItemKind, ItemSummary};
+use crate::{Draft, Item, ItemKind, ItemSummary, SecretField};
 
 fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value[key].as_str()
@@ -101,6 +101,47 @@ pub fn item(value: &Value, folders: &BTreeMap<String, String>) -> Item {
     item.attachments = each(&value["attachments"])
         .filter_map(|file| text(file, "fileName").map(Into::into))
         .collect();
+    item
+}
+
+/// A new item, as `bw get template item` gives it.
+pub fn empty(kind: ItemKind) -> Value {
+    let mut item = json!({
+        "organizationId": null, "collectionIds": null, "folderId": null,
+        "name": "", "notes": null, "favorite": false, "fields": [], "reprompt": 0,
+    });
+    if kind == ItemKind::Note {
+        item["type"] = json!(2);
+        item["secureNote"] = json!({ "type": 0 });
+    } else {
+        item["type"] = json!(1);
+        item["login"] = json!({ "uris": [], "username": null, "password": null, "totp": null });
+    }
+    item
+}
+
+/// The item with what the draft changes about it.
+pub fn with_draft(mut item: Value, draft: &Draft) -> Value {
+    let secret = |secret: &SecretField| json!(secret.expose_to_redact());
+    if let Some(name) = &draft.name {
+        item["name"] = json!(name);
+    }
+    if let Some(notes) = &draft.notes {
+        item["notes"] = secret(notes);
+    }
+    let login = &mut item["login"];
+    if let Some(username) = &draft.username {
+        login["username"] = json!(username);
+    }
+    if let Some(password) = &draft.password {
+        login["password"] = secret(password);
+    }
+    if let Some(url) = &draft.url {
+        match login["uris"].as_array_mut() {
+            Some(uris) if !uris.is_empty() => uris[0]["uri"] = json!(url),
+            _ => login["uris"] = json!([{ "match": null, "uri": url }]),
+        }
+    }
     item
 }
 

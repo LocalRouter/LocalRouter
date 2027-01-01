@@ -325,6 +325,7 @@ export const sections: DocSection[] = [
       { id: 'password-managers-overview', title: 'Overview' },
       { id: 'password-managers-setup', title: 'Setup' },
       { id: 'password-managers-clients', title: 'Clients and Tools' },
+      { id: 'password-managers-writing', title: 'Adding and Changing Items' },
       { id: 'password-managers-use', title: 'Where a Password Is Used' },
       { id: 'password-managers-locking', title: 'Locking' },
       { id: 'password-managers-limits', title: 'Limits' },

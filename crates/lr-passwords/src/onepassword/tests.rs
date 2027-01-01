@@ -191,3 +191,50 @@ async fn never_locking_leaves_it_to_the_app() {
     after_a_restart.op.resume(session).await.unwrap();
     assert_eq!(after_a_restart.op.items().await.unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn new_items() {
+    for (options, unlock) in [
+        (&[][..], Unlock::App),
+        (&[("login", "service_account")][..], token("ops_right")),
+    ] {
+        let s = setup(options);
+        let draft = Draft {
+            name: Some("New".into()),
+            username: Some("me".into()),
+            url: Some("https://example.com".into()),
+            password: Some(crate::SecretField::new("new password")),
+            notes: Some(crate::SecretField::new("new note")),
+        };
+        let locked = s.op.create(ItemKind::Login, &draft).await;
+        assert_eq!(locked, Err(Error::Locked));
+        s.op.unlock(unlock).await.unwrap();
+        let id = s.op.create(ItemKind::Login, &draft).await.unwrap();
+        assert_eq!(id, "vault1/item3");
+        let created = || -> Value {
+            let text = std::fs::read_to_string(s.dir.path().join("created")).unwrap();
+            serde_json::from_str(&text).unwrap()
+        };
+        let login = created();
+        assert_eq!(login["category"], "LOGIN");
+        assert_eq!(login["urls"][0]["href"], "https://example.com");
+        // It is read as it was written.
+        let read = items::item(&login);
+        assert_eq!(read.summary.username.as_deref(), Some("me"));
+        let secrets: Vec<_> = read.secrets().map(|(name, _)| name).collect();
+        assert_eq!(secrets, ["password", "notes"]);
+
+        let note = Draft {
+            name: Some("Key".into()),
+            notes: Some(crate::SecretField::new("new note")),
+            ..Default::default()
+        };
+        s.op.create(ItemKind::Note, &note).await.unwrap();
+        assert_eq!(created()["category"], "SECURE_NOTE");
+        assert_eq!(created()["fields"][0]["value"], "new note");
+        assert!(s.op.update(&id, &draft).await.is_err());
+        let calls = s.calls();
+        assert!(!calls.contains("new password") && !calls.contains("new note"));
+        assert_eq!(calls.contains("--vault=vault1"), !options.is_empty());
+    }
+}

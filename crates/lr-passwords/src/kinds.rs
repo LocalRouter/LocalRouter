@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use crate::{
     bitwarden::Bitwarden, keepass::KeePass, keeper::Keeper, lastpass::LastPass,
-    onepassword::OnePassword, protonpass::ProtonPass, Error, PasswordManager, Result,
+    onepassword::OnePassword, protonpass::ProtonPass, Error, PasswordManager, Result, Writes,
 };
 
 /// One thing to fill in.
@@ -87,6 +87,8 @@ pub struct Kind {
     pub sign_in: Vec<Form>,
     /// What unlocks it besides a password, such as "Touch ID".
     pub app_unlock: Option<&'static str>,
+    /// What clients can change in it.
+    pub writes: Writes,
     /// What is different about locking this one.
     pub lock_note: Option<&'static str>,
 }

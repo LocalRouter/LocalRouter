@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use serde::Serialize;
 use zeroize::Zeroizing;
 
-use crate::{Form, Item, ItemSummary, SecretField};
+use crate::{Draft, Form, Item, ItemKind, ItemSummary, SecretField};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
@@ -95,6 +95,18 @@ pub trait PasswordManager: Send + Sync {
 
     async fn items(&self) -> Result<Vec<ItemSummary>>;
     async fn item(&self, id: &str) -> Result<Item>;
+
+    /// Add a login or a note, and give its id. Its [`Kind`](crate::Kind) says
+    /// whether that is possible. Secrets of it must not be arguments of a
+    /// program: other programs can read those.
+    async fn create(&self, _kind: ItemKind, _draft: &Draft) -> Result<String> {
+        Err(Error::Failed("New items cannot be added here".into()))
+    }
+    /// Change what the draft has, and nothing else.
+    async fn update(&self, _id: &str, _draft: &Draft) -> Result<()> {
+        Err(Error::Failed("Items cannot be changed here".into()))
+    }
+
     /// Every secret there is, for the option to redact all of them.
     async fn secrets(&self) -> Result<Vec<VaultSecret>>;
 
