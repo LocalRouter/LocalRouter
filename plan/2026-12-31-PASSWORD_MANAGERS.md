@@ -1,0 +1,223 @@
+# Password managers as built-in MCP servers
+
+Status: proposed, not started.
+
+## Goal
+
+Sign in to a password manager in LocalRouter and it becomes an MCP server that
+clients can be given access to. The model never sees a password: it gets a
+reference from the existing redaction. Every password that was fetched once is
+redacted in all later traffic, permanently.
+
+## What exists, and what is missing
+
+| Needed | Today |
+| --- | --- |
+| References instead of secrets | `Vault` in `lr-secret-scanner/src/placeholders.rs`: `<localrouter-redacted id='…'/>`, per client, originals in the OS credential store, 14 days of inactivity |
+| Restoring them | In LLM responses (gateway, HTTPS proxy, streams) and in tool arguments when LocalRouter runs the tool for an LLM request |
+| Redacting tool results | Only once they are in an LLM request. A client that uses LocalRouter for MCP alone gets originals, and so do the tool-call events in Monitor and the response index |
+| "Always redact this secret" | A salted PBKDF2 hash per client. It is compared only with values the scanner already found, so an ordinary password without a label near it is never recognised |
+| Built-in MCP servers | `VirtualMcpServer` (skills, memory, marketplace, coding agents) |
+
+So two parts are new besides the password managers: recognising a known password
+anywhere in a text from its hash alone, and redacting at the MCP boundary.
+
+## Design
+
+### 1. Permanent index of known secrets
+
+New module `lr-secret-scanner/src/known.rs`, stored in `known-secrets.db`
+(SQLite, as `lr-context` uses) in the config directory.
+
+- A random 256-bit key is created once and kept in the OS credential store, never
+  in the database.
+- For each secret the database holds: HMAC-SHA256 of the value, its length, a
+  24-bit keyed tag of its first 8 bytes, the password manager and item id it came
+  from, and the dates it was added and last seen. No value, no preview.
+- Without the key the database says nothing about a password, not even a weak one.
+  A plain or only salted hash would not do that: short passwords can be guessed.
+- Searching: one pass over the text with a keyed rolling hash of 8 bytes finds
+  candidates by their tag. Each candidate is checked with the HMAC for the lengths
+  stored under that tag. The cost does not grow with the number of passwords in a
+  noticeable way. Target: under 10 ms per MB with 5,000 entries; a benchmark
+  decides, before anything is built on it.
+- A match gives the value from the text itself, so it goes through the existing
+  `Vault` and gets an ordinary reference.
+- It is one more finder in `SecretScanEngine`, next to the rules. The gateway,
+  HTTPS proxy, WebSockets, streams and batches then all have it. Nested JSON, URL
+  and base64 encodings use the decoding in `encoding.rs`.
+- It applies to every client, also where secret scanning is Off or Notify.
+  "Not a secret" still makes an exception for one client.
+- Short values: 6 or 7 characters match only as a whole word. 5 or fewer, and the
+  most common passwords (`password`, `12345678`), are redacted in the tool's answer
+  but not added, or ordinary text would be full of references.
+- A changed password is a new entry. The old one stays, as it may still be in use
+  somewhere.
+- If the key is lost, the index cannot be used. LocalRouter says so and fills a new
+  one as passwords are fetched.
+
+### 2. Redaction at the MCP boundary
+
+- A password manager hands over `SecretField`s, a type without `Serialize`,
+  `Display` or a revealing `Debug`. Only the redaction can turn one into text, so
+  forgetting it does not compile.
+- On every fetch, in this order: add it to the index, register it in the client's
+  `Vault`, answer with the reference. If one of them fails, the answer is an error.
+  This differs on purpose from scanning, which lets content through on failure.
+- This happens before Monitor, MCP logs, the response index and compression.
+- `/mcp` requests get the client's `SecretContext`, as LLM requests have now.
+  References in the arguments of any tool are restored before the tool runs, and
+  results are redacted again.
+- **For other MCP servers** there is a switch "Returns passwords": fields such as
+  `password`, `totp`, `privateKey` and `notes` in its results are treated the same.
+  This protects a Bitwarden MCP server that is already set up, before phase 3.
+
+### 3. Where a password may go
+
+A reference is only worth something if it can be used, and then a manipulated model
+could ask to send it elsewhere. Passwords from a password manager therefore have a
+rule of their own when they are restored:
+
+| Use | Default |
+| --- | --- |
+| Reference in an argument of an MCP tool | Ask: "Use the password of *GitHub* in *tool* of *server*?" Once, this session, or always for this item and tool |
+| Reference in a tool call the client runs itself (shell, file) | Ask once per item and client |
+| Reference in plain response text | Not restored |
+
+It uses the existing approval dialog with a new type, which then also works on the
+phone. URLs in the arguments are shown next to the item's own web address, with a
+warning if they do not match.
+
+### 4. The MCP servers
+
+New crate `lr-passwords`, without Tauri:
+
+```rust
+trait PasswordManager {
+    async fn status(&self) -> Status;             // not installed, signed out, locked, ready; account and server
+    async fn sign_in(&self, step: SignInStep) -> Result<SignInStep>;
+    async fn unlock(&self, method: Unlock) -> Result<()>;
+    async fn lock(&self) -> Result<()>;
+    async fn search(&self, query: &Query) -> Result<Vec<ItemSummary>>;   // never secrets
+    async fn get(&self, id: &ItemId, fields: &[Field]) -> Result<Item>;  // SecretField
+}
+```
+
+Each connection is a `VirtualMcpServer` named after it, for example
+`bitwarden_personal`. Virtual servers are only added at startup now; the gateway
+learns to add and remove them while it runs, with `tools/list_changed`.
+
+| Tool | Answer |
+| --- | --- |
+| `status` | Locked or not, and which account on which server |
+| `search` | Names, user names, web addresses, folders. No passwords, also no references |
+| `get_item` | One item, secrets as references |
+| `get_totp` | The current code as a reference, not added to the index: it expires |
+
+Secrets are: passwords and old passwords, TOTP seeds, hidden fields, passkeys, SSH
+and other private keys, card numbers and codes, ID numbers, and **the whole text of
+notes**, since keys and passwords are often stored there. Attachments are listed by
+name only.
+
+Permissions are the usual ones per client and tool. New clients have no access; once
+given, `search` is allowed and `get_item` asks.
+
+The first version only reads. See phase 6 for writing.
+
+### 5. Signing in and locking
+
+- A page "Password managers" next to MCP servers: pick one, see whether its program
+  is installed (and how to install it), sign in, unlock.
+- It always shows the account and server, and says so if the manager's own app is on
+  another account.
+- Master passwords are typed into LocalRouter's window or the manager's own prompt,
+  handed to the program through its environment or standard input, and never saved.
+- Sessions are only in memory. Lock after a time, when the screen locks, when the
+  computer sleeps, after each use, or never. Default: 15 minutes, screen lock, sleep.
+- A tool call on a locked manager brings up the unlock prompt. With a remote server
+  it appears in the connected UI; fingerprints only work on the server's machine.
+- On phones the page is left out: they cannot start other programs.
+
+LocalRouter does not bundle or download these programs.
+
+### 6. Which ones
+
+| Manager | How | Unlock | Phase |
+| --- | --- | --- | --- |
+| Bitwarden, also self-hosted and Vaultwarden | `bw` | Touch ID through the desktop app, or master password. Design taken from our Bitwarden MCP fork | 3 |
+| 1Password | `op` | Its app asks: fingerprint or password. Service account token for machines without one | 4 |
+| KeePass, KeePassXC | The `.kdbx` file itself, read only, with the `keepass` crate (MIT) | Master password, key file | 4 |
+| Proton Pass | `pass-cli` | Sign-in in the browser | 5 |
+| Dashlane | `dcli` | Touch ID on macOS, master password | 5 |
+| NordPass | `np`; its output for programs has to be checked first | Master password | 5 |
+| LastPass | `lpass`; the project is hardly developed any more | Master password | 5 |
+| Keeper | Commander; its sign-in for programs has to be checked first | Master password, biometrics | 5 |
+
+Apple offers other apps its saved passwords only for their own websites and with
+Apple's approval, so Apple Passwords cannot be added. For Google Password Manager I
+found no interface for other apps. Both can export to one of the above.
+
+## Phases
+
+Each one can be released by itself.
+
+1. **Index.** Key, database, search, benchmark, hook into the scan engine, its page
+   under Secret Scanning: number of entries by origin, remove one, remove all.
+   "Always redact this secret" uses it too, which fixes that it misses values the
+   rules do not find. Existing entries stay valid as they are.
+2. **MCP boundary.** `SecretContext` for `/mcp`, restoring and redacting, "Returns
+   passwords" for other servers, the new approval.
+3. **Bitwarden**, with the crate, the gateway changes, the page, setup, locking.
+4. **1Password and KeePass.**
+5. **Proton Pass, Dashlane, NordPass, LastPass, Keeper**, one at a time. One that
+   has no reliable output for programs is left out and named as such.
+6. **Writing.** Create an item with a password LocalRouter generates, so that the
+   model never has it; store a file's content as a secret by its path; update.
+   Always asks.
+
+Every new command also gets its TypeScript types, demo mock and grant: a remote
+caller needs `Manage` to connect a manager and never gets a password over the
+control API.
+
+## Tests
+
+- No test password may appear in tool results, Monitor, logs, the response index,
+  the database, or the request the model gets. One end-to-end test checks all of them
+  for every manager, against programs that stand in for the real ones.
+- Index: every position, overlapping values, all encodings, chunk borders in
+  streams, short and common values, a lost key, 5,000 entries on 16 MB.
+- The same password is redacted in a later conversation, by another client, after a
+  restart, and with scanning off.
+- Restoring: denied, allowed once, another web address, a reference of another
+  client.
+- Locking: time, screen lock, sleep, two clients at once, the program crashes, the
+  account was changed elsewhere.
+- By hand with a real account for each manager before it is called supported.
+
+## Limits to state in the docs
+
+- Only traffic through LocalRouter is covered. A client that talks to its model
+  directly, with MCP alone through LocalRouter, still gets references from the
+  password tools, but what it reads elsewhere is not checked.
+- Once restored for a local command, the password is on that machine. If the command
+  prints it, the next request is redacted.
+- Parts of a password, or a changed form (reversed, split over two messages), are not
+  recognised.
+- A client needs the same LocalRouter identity for MCP and for its LLM traffic, or
+  its references cannot be restored. Setup checks this.
+
+## Decisions
+
+Recommended answers are what the plan above assumes.
+
+1. Ask before a password is used, the first time for each item and place.
+   Alternative: restore without asking, as detected secrets are today.
+2. The index covers every client, also those with secret scanning off.
+3. Only fetched passwords are added. An option "Protect the whole vault" adds all
+   of them right after unlocking; off by default.
+4. Read only first, writing in phase 6.
+
+## Steps for the work itself
+
+First: a todo list for the phase. Last, for each phase: review against this plan,
+review test coverage, hunt for bugs with fresh eyes, then commit and push.
