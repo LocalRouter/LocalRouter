@@ -8,7 +8,7 @@ import { listenSafe } from "@/hooks/useTauriListener"
 import type { PasswordManagerInfo, PasswordManagerKind, PasswordManagerParams, PasswordManagerStatus, UnlockPasswordManagerParams } from "@/types/tauri-commands"
 import { errorMessage } from "@/utils/errors"
 import { statusText } from "@/utils/password-managers"
-import { InstallHelp } from "./AddDialog"
+import { InstallHelp } from "./InstallHelp"
 import { SignIn } from "./SignIn"
 
 interface AccountCardProps {

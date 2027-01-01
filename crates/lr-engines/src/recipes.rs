@@ -61,6 +61,19 @@ pub enum RecipeId {
     SdCpp,
     /// Ollaya's `ollaya` (serves many decision models)
     Ollaya,
+    /// The official programs of password managers, named as they are
+    #[serde(rename = "bw")]
+    Bitwarden,
+    #[serde(rename = "op")]
+    OnePassword,
+    #[serde(rename = "keepassxc-cli")]
+    KeePassXc,
+    #[serde(rename = "lpass")]
+    LastPass,
+    #[serde(rename = "pass-cli")]
+    ProtonPass,
+    #[serde(rename = "keeper")]
+    Keeper,
 }
 
 impl RecipeId {
@@ -74,6 +87,12 @@ impl RecipeId {
             RecipeId::Decider => "decider",
             RecipeId::SdCpp => "sdcpp",
             RecipeId::Ollaya => "ollaya",
+            RecipeId::Bitwarden => "bw",
+            RecipeId::OnePassword => "op",
+            RecipeId::KeePassXc => "keepassxc-cli",
+            RecipeId::LastPass => "lpass",
+            RecipeId::ProtonPass => "pass-cli",
+            RecipeId::Keeper => "keeper",
         }
     }
 
@@ -87,6 +106,12 @@ impl RecipeId {
             "decider" => Some(RecipeId::Decider),
             "sdcpp" => Some(RecipeId::SdCpp),
             "ollaya" => Some(RecipeId::Ollaya),
+            "bw" => Some(RecipeId::Bitwarden),
+            "op" => Some(RecipeId::OnePassword),
+            "keepassxc-cli" => Some(RecipeId::KeePassXc),
+            "lpass" => Some(RecipeId::LastPass),
+            "pass-cli" => Some(RecipeId::ProtonPass),
+            "keeper" => Some(RecipeId::Keeper),
             _ => None,
         }
     }
@@ -198,7 +223,7 @@ pub struct EngineRecipe {
     pub allow_own_binary: bool,
 }
 
-fn opt(
+pub(crate) fn opt(
     id: &'static str,
     label: &'static str,
     command: impl Into<String>,
@@ -306,6 +331,12 @@ pub fn recipe(id: RecipeId, platform: &Platform) -> EngineRecipe {
         RecipeId::Decider => decider(platform),
         RecipeId::SdCpp => sdcpp(platform),
         RecipeId::Ollaya => ollaya(platform),
+        RecipeId::Bitwarden
+        | RecipeId::OnePassword
+        | RecipeId::KeePassXc
+        | RecipeId::LastPass
+        | RecipeId::ProtonPass
+        | RecipeId::Keeper => crate::password_managers::recipe(id, platform),
     }
 }
 

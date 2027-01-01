@@ -15,8 +15,6 @@ use serde_json::{json, Value};
 struct Case {
     kind: &'static str,
     file: &'static str,
-    /// The option that has the path of the file.
-    option: &'static str,
     /// Steps of the sign-in.
     sign_in: Vec<(&'static str, Value)>,
     password: Option<&'static str>,
@@ -35,17 +33,13 @@ fn cases() -> Vec<Case> {
     let program = |kind, file, sign_in, password| Case {
         kind,
         file,
-        option: "program",
         sign_in,
         password,
     };
     let account = |password: &str| json!({ "email": "me@example.com", "password": password });
     vec![
         program("onepassword", "fake-op.sh", vec![], None),
-        Case {
-            option: "file",
-            ..program("keepass", "keepassxc.kdbx", vec![], Some("right"))
-        },
+        program("keepass", "fake-keepassxc-cli.sh", vec![], Some("right")),
         program(
             "lastpass",
             "fake-lpass.sh",
@@ -106,7 +100,10 @@ fn no_secret_leaves_any_of_them() {
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(dir.join("browser"), "").unwrap();
 
-        let options = json!({ case.option: file });
+        let mut options = json!({ "program": file });
+        if kind == "keepass" {
+            options["file"] = json!(files.join("keepassxc.xml"));
+        }
         let args = json!({ "kind": kind, "name": null, "options": options });
         let created = call(&core, "create_password_manager", args);
         let (id, slug) = (&created["id"], created["slug"].as_str().unwrap());

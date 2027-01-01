@@ -52,6 +52,29 @@ pub struct Input<'a> {
     pub stdin: Option<&'a str>,
 }
 
+/// Where a program is: where the terminal finds it, or in an app that brings
+/// it along.
+pub(crate) fn find(name: &str) -> Option<PathBuf> {
+    if let Some(path) = lr_utils::binary::find_binary(name) {
+        return Some(path);
+    }
+    if name != crate::keepass::PROGRAM {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    let apps = [
+        Some("/Applications".into()),
+        dirs::home_dir().map(|home| home.join("Applications")),
+    ]
+    .map(|dir| dir.map(|dir: PathBuf| dir.join("KeePassXC.app/Contents/MacOS")));
+    #[cfg(not(target_os = "macos"))]
+    let apps = ["ProgramFiles", "ProgramW6432"]
+        .map(|name| std::env::var_os(name).map(|dir| PathBuf::from(dir).join("KeePassXC")));
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let found = apps.into_iter().flatten().map(|dir| dir.join(&file));
+    found.into_iter().find(|path| path.is_file())
+}
+
 impl Program {
     pub fn new(label: &'static str, name: &'static str, path: Option<String>) -> Self {
         let path = path.filter(|path| !path.trim().is_empty());
@@ -70,7 +93,7 @@ impl Program {
         }
         let name = self.name;
         // The first search asks the login shell for its PATH.
-        tokio::task::spawn_blocking(move || lr_utils::binary::find_binary(name))
+        tokio::task::spawn_blocking(move || find(name))
             .await
             .ok()
             .flatten()
@@ -218,8 +241,11 @@ pub(crate) mod tests {
         pub(crate) fn own_dir(&self) -> PathBuf {
             self.dir.path().join("own")
         }
+        pub(crate) fn path(&self, file: &str) -> String {
+            self.dir.path().join(file).to_string_lossy().into_owned()
+        }
         pub(crate) fn set(&self, file: &str, text: &str) {
-            std::fs::write(self.dir.path().join(file), text).unwrap();
+            std::fs::write(self.path(file), text).unwrap();
         }
         pub(crate) fn read(&self, file: &str) -> String {
             std::fs::read_to_string(self.dir.path().join(file)).unwrap_or_default()

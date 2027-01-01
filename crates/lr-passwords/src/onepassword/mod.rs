@@ -36,9 +36,7 @@ pub fn kind() -> Kind {
         id: "onepassword",
         name: "1Password",
         description: "Through the 1Password app on the same machine, or a service account.",
-        program: Some("op"),
-        install: "brew install 1password-cli, winget install AgileBits.1Password.CLI, or download it from 1Password.",
-        install_url: "https://developer.1password.com/docs/cli/get-started/",
+        program: "op",
         options: vec![
             Field::text("login", "Sign-in")
                 .optional()

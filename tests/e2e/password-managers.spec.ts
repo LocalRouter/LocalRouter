@@ -127,6 +127,25 @@ test('each one is unlocked in its own way', async ({ page }, testInfo) => {
   await expect(page.getByLabel('Passcode you chose for LocalRouter')).toBeVisible()
 })
 
+test('a missing program is installed with a click', async ({ page }, testInfo) => {
+  await openPage(page)
+  const keeper = page.getByRole('listitem').filter({ has: page.getByRole('button', { name: 'Connect Keeper' }) })
+  await expect(keeper).toContainText('Its program is not installed yet.')
+  await keeper.getByRole('button', { name: 'Connect Keeper' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Connect Keeper' })
+  const connect = dialog.getByRole('button', { name: 'Connect', exact: true })
+  await expect(dialog).toContainText('brew install keeper-commander')
+  await expect(connect).toBeDisabled()
+  await page.screenshot({ path: testInfo.outputPath('missing.png') })
+  await dialog.getByRole('button', { name: 'Install', exact: true }).click()
+  await expect(dialog).toContainText('Running…')
+  await page.screenshot({ path: testInfo.outputPath('installing.png') })
+  await expect(connect).toBeEnabled()
+  await expect(dialog).not.toContainText('needs its official program')
+  await connect.click()
+  await expect(page.getByRole('form', { name: 'Sign in to Keeper' })).toBeVisible()
+})
+
 test('a read password is listed under its password manager', async ({ page }) => {
   await openPage(page)
   await page.locator('main').getByRole('listitem').getByRole('button', { name: /logo Bitwarden/ }).click()

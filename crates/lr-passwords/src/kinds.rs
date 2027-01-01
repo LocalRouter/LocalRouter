@@ -77,10 +77,9 @@ pub struct Kind {
     pub id: &'static str,
     pub name: &'static str,
     pub description: &'static str,
-    /// The program it needs, if it needs one.
-    pub program: Option<&'static str>,
-    pub install: &'static str,
-    pub install_url: &'static str,
+    /// The official program it is used through. `lr-engines` knows how to
+    /// install it.
+    pub program: &'static str,
     /// Settings of the connection.
     pub options: Vec<Field>,
     /// The ways to sign in; the user picks one.
@@ -117,7 +116,7 @@ pub fn create(
     match kind {
         "bitwarden" => Ok(Arc::new(Bitwarden::new(options, own_dir))),
         "onepassword" => Ok(Arc::new(OnePassword::new(options))),
-        "keepass" => Ok(Arc::new(KeePass::new(options))),
+        "keepass" => Ok(Arc::new(KeePass::new(options, own_dir))),
         "lastpass" => Ok(Arc::new(LastPass::new(options, own_dir))),
         "protonpass" => Ok(Arc::new(ProtonPass::new(options, own_dir))),
         "keeper" => Ok(Arc::new(Keeper::new(options, own_dir))),

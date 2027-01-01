@@ -50,9 +50,7 @@ pub fn kind() -> Kind {
         id: "protonpass",
         name: "Proton Pass",
         description: "With a sign-in of its own in the browser, or a personal access token.",
-        program: Some("pass-cli"),
-        install: "brew install proton-pass-cli, or download it from Proton. It needs a plan that includes the Proton Pass CLI.",
-        install_url: "https://protonpass.github.io/pass-cli/get-started/installation/",
+        program: "pass-cli",
         options: vec![
             Field::text("login", "Sign-in")
                 .optional()

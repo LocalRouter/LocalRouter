@@ -19,7 +19,7 @@ use crate::passwords::{self, PasswordManagers};
 pub struct PasswordManagerKind {
     #[serde(flatten)]
     pub kind: Kind,
-    /// Whether the program it needs was found.
+    /// Whether its program was found.
     pub installed: bool,
 }
 
@@ -89,10 +89,7 @@ fn known_kind(id: &str) -> Result<Kind, String> {
 pub async fn list_password_manager_kinds() -> Result<Vec<PasswordManagerKind>, String> {
     let mut kinds = Vec::new();
     for kind in lr_passwords::kinds() {
-        let installed = match kind.program {
-            Some(program) => lr_passwords::is_installed(program).await,
-            None => true,
-        };
+        let installed = lr_passwords::is_installed(kind.program).await;
         kinds.push(PasswordManagerKind { kind, installed });
     }
     Ok(kinds)

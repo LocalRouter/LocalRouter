@@ -117,7 +117,7 @@ export function PasswordManagersView({ activeSubTab, onTabChange }: PasswordMana
       <Card>
         <CardHeader>
           <CardTitle className="text-sm">{managers?.length ? "Connect another" : "Connect a password manager"}</CardTitle>
-          <CardDescription>LocalRouter reads them through their official programs, or opens the file of the vault. What is read is not stored.</CardDescription>
+          <CardDescription>LocalRouter reads them only through their official programs. What is read is not stored.</CardDescription>
         </CardHeader>
         <CardContent>
           <ul className="divide-y">
@@ -126,7 +126,7 @@ export function PasswordManagersView({ activeSubTab, onTabChange }: PasswordMana
                 <ServiceIcon service={kind.id} size={22} />
                 <div className="min-w-0 flex-1">
                   <p className="text-sm font-medium">{kind.name}</p>
-                  <p className="text-xs text-muted-foreground">{kind.description}{!kind.installed && ` Needs the program "${kind.program}".`}</p>
+                  <p className="text-xs text-muted-foreground">{kind.description}{!kind.installed && " Its program is not installed yet."}</p>
                 </div>
                 <Button variant="outline" size="sm" aria-label={`Connect ${kind.name}`} onClick={() => setAdding(kind.id)}>
                   <Plus className="h-3.5 w-3.5 mr-1" />Connect

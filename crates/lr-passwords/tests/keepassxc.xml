@@ -1,0 +1,234 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<KeePassFile>
+  <Meta>
+    <Generator>KeePassXC</Generator>
+    <DatabaseName>Test</DatabaseName>
+    <RecycleBinEnabled>True</RecycleBinEnabled>
+    <RecycleBinUUID>AAAAAAAAAAAAAAAAAAAACQ==</RecycleBinUUID>
+  </Meta>
+  <Root>
+    <Group>
+      <UUID>AAAAAAAAAAAAAAAAAAAAAQ==</UUID>
+      <Name>Passwords</Name>
+      <Entry>
+        <UUID>AAAAAAAAAAAAAAAAAAAAEg==</UUID>
+        <String>
+          <Key>Notes</Key>
+          <Value />
+        </String>
+        <String>
+          <Key>Password</Key>
+          <Value ProtectInMemory="True">{REF:P@I:00000000000000000000000000000011}</Value>
+        </String>
+        <String>
+          <Key>Title</Key>
+          <Value>Same login</Value>
+        </String>
+        <String>
+          <Key>URL</Key>
+          <Value />
+        </String>
+        <String>
+          <Key>UserName</Key>
+          <Value>{REF:U@I:00000000000000000000000000000011}</Value>
+        </String>
+        <History />
+      </Entry>
+      <Entry>
+        <UUID>AAAAAAAAAAAAAAAAAAAAEw==</UUID>
+        <String>
+          <Key>Notes</Key>
+          <Value>note of its own</Value>
+        </String>
+        <String>
+          <Key>Password</Key>
+          <Value ProtectInMemory="True" />
+        </String>
+        <String>
+          <Key>TimeOtp-Secret-Base32</Key>
+          <Value ProtectInMemory="True">GEZDGNBVGY3TQOJQ</Value>
+        </String>
+        <String>
+          <Key>Title</Key>
+          <Value>Only a note</Value>
+        </String>
+        <String>
+          <Key>URL</Key>
+          <Value />
+        </String>
+        <String>
+          <Key>UserName</Key>
+          <Value />
+        </String>
+        <History />
+      </Entry>
+      <Group>
+        <UUID>AAAAAAAAAAAAAAAAAAAAAg==</UUID>
+        <Name>Work</Name>
+        <Group>
+          <UUID>AAAAAAAAAAAAAAAAAAAAAw==</UUID>
+          <Name>Servers</Name>
+          <Entry>
+            <UUID>AAAAAAAAAAAAAAAAAAAAEQ==</UUID>
+            <String>
+              <Key>API token</Key>
+              <Value>plain token</Value>
+            </String>
+            <String>
+              <Key>Door</Key>
+              <Value ProtectInMemory="True">hidden value</Value>
+            </String>
+            <String>
+              <Key>Notes</Key>
+              <Value>a note</Value>
+            </String>
+            <String>
+              <Key>Password</Key>
+              <Value ProtectInMemory="True">mail password</Value>
+            </String>
+            <String>
+              <Key>Region</Key>
+              <Value>eu</Value>
+            </String>
+            <String>
+              <Key>Title</Key>
+              <Value>Mail</Value>
+            </String>
+            <String>
+              <Key>URL</Key>
+              <Value>https://me@mail.example.com/login?x=1</Value>
+            </String>
+            <String>
+              <Key>UserName</Key>
+              <Value>me</Value>
+            </String>
+            <String>
+              <Key>otp</Key>
+              <Value ProtectInMemory="True">otpauth://totp/Mail:me?secret=JBSWY3DPEHPK3PXP&amp;period=30&amp;digits=6</Value>
+            </String>
+            <Binary>
+              <Key>codes.txt</Key>
+              <Value Ref="0" />
+            </Binary>
+            <History>
+              <Entry>
+                <UUID>AAAAAAAAAAAAAAAAAAAAEQ==</UUID>
+                <String>
+                  <Key>Notes</Key>
+                  <Value />
+                </String>
+                <String>
+                  <Key>Password</Key>
+                  <Value ProtectInMemory="True">older password</Value>
+                </String>
+                <String>
+                  <Key>Title</Key>
+                  <Value>Mail</Value>
+                </String>
+                <String>
+                  <Key>URL</Key>
+                  <Value />
+                </String>
+                <String>
+                  <Key>UserName</Key>
+                  <Value />
+                </String>
+              </Entry>
+              <Entry>
+                <UUID>AAAAAAAAAAAAAAAAAAAAEQ==</UUID>
+                <String>
+                  <Key>Notes</Key>
+                  <Value />
+                </String>
+                <String>
+                  <Key>Password</Key>
+                  <Value ProtectInMemory="True">mail password</Value>
+                </String>
+                <String>
+                  <Key>Title</Key>
+                  <Value>Mail</Value>
+                </String>
+                <String>
+                  <Key>URL</Key>
+                  <Value />
+                </String>
+                <String>
+                  <Key>UserName</Key>
+                  <Value />
+                </String>
+              </Entry>
+              <Entry>
+                <UUID>AAAAAAAAAAAAAAAAAAAAEQ==</UUID>
+                <String>
+                  <Key>API token</Key>
+                  <Value>plain token</Value>
+                </String>
+                <String>
+                  <Key>Door</Key>
+                  <Value ProtectInMemory="True">hidden value</Value>
+                </String>
+                <String>
+                  <Key>Notes</Key>
+                  <Value>a note</Value>
+                </String>
+                <String>
+                  <Key>Password</Key>
+                  <Value ProtectInMemory="True">mail password</Value>
+                </String>
+                <String>
+                  <Key>Region</Key>
+                  <Value>eu</Value>
+                </String>
+                <String>
+                  <Key>Title</Key>
+                  <Value>Mail</Value>
+                </String>
+                <String>
+                  <Key>URL</Key>
+                  <Value>https://me@mail.example.com/login?x=1</Value>
+                </String>
+                <String>
+                  <Key>UserName</Key>
+                  <Value>me</Value>
+                </String>
+                <String>
+                  <Key>otp</Key>
+                  <Value ProtectInMemory="True">otpauth://totp/Mail:me?secret=JBSWY3DPEHPK3PXP&amp;period=30&amp;digits=6</Value>
+                </String>
+              </Entry>
+            </History>
+          </Entry>
+        </Group>
+      </Group>
+      <Group>
+        <UUID>AAAAAAAAAAAAAAAAAAAACQ==</UUID>
+        <Name>Recycle Bin</Name>
+        <Entry>
+          <UUID>AAAAAAAAAAAAAAAAAAAAFA==</UUID>
+          <String>
+            <Key>Notes</Key>
+            <Value />
+          </String>
+          <String>
+            <Key>Password</Key>
+            <Value ProtectInMemory="True">deleted password</Value>
+          </String>
+          <String>
+            <Key>Title</Key>
+            <Value>Deleted</Value>
+          </String>
+          <String>
+            <Key>URL</Key>
+            <Value />
+          </String>
+          <String>
+            <Key>UserName</Key>
+            <Value />
+          </String>
+          <History />
+        </Entry>
+      </Group>
+    </Group>
+    <DeletedObjects />
+  </Root>
+</KeePassFile>

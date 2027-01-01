@@ -175,18 +175,21 @@ a KeePass file may be written by another program at the same time.
   asks the app first (2026.10). `bw` uses its sign-in of the terminal, or one of its own
   that LocalRouter keeps, which allows a second account.
 
-LocalRouter does not bundle or download these programs.
+LocalRouter does not bundle these programs. Where one is missing, the page shows the
+commands that install it and runs one on a click, with the installer of the local
+engines (`lr-engines`, `password_managers.rs`). The commands are compiled in, and
+those that need `sudo` are only shown.
 
 ### 6. Which ones, and why
 
-**First, in this order** (decided). All have an official program that answers in JSON,
-or an open file format.
+**First, in this order** (decided). All have an official command line
+program.
 
 | Manager | Through | Unlock | Phase |
 | --- | --- | --- | --- |
 | Bitwarden, self-hosted, Vaultwarden | `bw` | Touch ID through its app, master password | 2 |
 | 1Password | `op` | Its app: fingerprint or password. Service account token without the app | 3 |
-| KeePass, KeePassXC | The `.kdbx` file, read only, `keepass` crate (MIT) | Master password, key file | 3 |
+| KeePass, KeePassXC | `keepassxc-cli export`, read only | Master password, key file | 3 |
 | LastPass | `lpass show --json` | Master password, given on its standard input for each call | 4 |
 | Proton Pass | `pass-cli … --output json` | Sign-in in the browser with a passcode for LocalRouter, or an access token | 4 |
 | Keeper | Commander (MIT), `get --format json` | Master password; Touch ID too, once registered in Commander | 4 |
@@ -199,52 +202,23 @@ Notes on Proton Pass: its own session lock ends after 15 minutes at most. Instea
 key that encrypts the session comes from a passcode the user chooses, and LocalRouter
 has it only while the vault is unlocked.
 
-**Later:** the ones built into phones and browsers, then Dashlane (`dcli`, official).
-One estimate gives Apple, Google and Microsoft about 55% of all users, but none has an
-official way for another program to look up a password. Each has a live way that is not
-official, and a transfer that is, but is a copy.
+Decided: LocalRouter never reads a vault file itself, and only uses official command
+line programs. So KeePass goes through `keepassxc-cli export`, which answers with
+everything at once, and again after the file changed.
 
-| Manager | Live | Transfer |
+**Later, in this order:** others with an official program.
+
+| Manager | Program | Note |
 | --- | --- | --- |
-| Google Password Manager (Chrome) | Mac and Linux: Chrome's own file, with its key from the keychain, which the system asks you about. Not on Windows, where Chrome locks the file to itself | Export file from Chrome; on Android the official credential transfer |
-| Apple Passwords | Mac: through Apple's own extension in a supported browser, paired with a 6-digit code. Experimental | Export file from Passwords; on macOS 26 and later the official transfer between apps |
-| Edge, Brave | As Chrome, the same file format | Export file |
-| Firefox | Its own file, with the primary password if there is one | Export file |
+| Dashlane | `dcli` | Answers in JSON, read only; Touch ID on macOS |
+| NordPass | `nordpass` CLI, announced in its blog | Not looked at in detail yet |
+| Zoho Vault | `zv` | Reads and writes |
+| Passbolt | `passbolt` | For teams; JSON; a private key and its password |
+| Psono | `psonoci` | For servers: an API key instead of an unlock |
 
-**Only if someone asks:** NordPass, pass and gopass, RoboForm, Enpass. Few people use
-them or their interfaces are unclear. Secret stores of servers, such as HashiCorp Vault
-and Doppler, are another feature.
-
-**Apple, in detail**
-
-- Apple's helper program answers its browser extension. It lists logins for a web
-  address and gives a password after Touch ID. Since macOS 15.4 the system only lets
-  browsers on Apple's list start it, so LocalRouter cannot talk to it directly.
-- The open-source `apw` (GPL-3.0, active, used on macOS 27) gets there by running such
-  a browser in the background with Apple's extension in it. LocalRouter would do the
-  same with a browser that is already installed and a profile of its own.
-- Its limits: it looks up by web address, there is no search over everything; the code
-  has to be typed again after each restart; an update of macOS or the browser can break
-  it. The connection to the background browser must be a pipe, not an open port, or
-  other programs could use it.
-- The official transfer (`ASCredentialImportManager`) goes from Passwords to LocalRouter
-  without a file. It needs a password extension in our app with Apple's entitlement. A
-  signed release is there already. Not tried yet on a Mac.
-
-**Google, in detail**
-
-- Chrome keeps the synced passwords in its profile, encrypted with a key that is in the
-  login keychain ("Chrome Safe Storage"). Reading it is local, always current and
-  covers every password in that profile.
-- Programs that steal passwords do the same, so a virus scanner may complain, and
-  Google may close it as it did on Windows. LocalRouter only does it after the user
-  turned it on for a profile, and only reads.
-- Chrome has no lock of its own there, so LocalRouter's lock is the only one.
-
-**Transferred passwords** are copies. They go into an encrypted KeePass file that
-LocalRouter keeps, with its key in the OS credential store and the same locking. The
-page shows how old the copy is and replaces it with the next transfer. An export file
-is unencrypted: LocalRouter offers to delete it right after reading it.
+**Left out, without an official program:** Google Password Manager, Apple Passwords,
+Edge, Brave, Firefox, Enpass and RoboForm. `apw` for Apple Passwords and
+`enpass-cli` are of others.
 
 ## Phases
 
@@ -262,9 +236,7 @@ Each one can be released by itself.
 5. **Writing.** Create an item with a password LocalRouter generates, so that the
    model never has it; store a file's content as a secret by its path; update.
    Always asks.
-6. **Later: Google and Apple**, then Edge, Brave, Firefox and Dashlane. First a test of
-   both live ways on a real Mac; what does not hold up comes as transfer only. The
-   KeePass file for transferred passwords is part of this.
+6. **Later:** Dashlane, then the others with an official program.
 
 Every new command also gets its TypeScript types, demo mock and grant: a remote
 caller needs `Manage` to connect a manager and never gets a password over the
@@ -326,6 +298,7 @@ What is not marked as decided is a recommendation, and what the plan assumes.
    of them right after unlocking; off by default.
 4. Read only first, writing in phase 5.
 5. Decided: locking as in Bitwarden, with "when LocalRouter restarts" and "never".
+6. Decided: no direct reading of vault files, only official command line programs.
 
 ## Steps for the work itself
 

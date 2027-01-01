@@ -12,6 +12,7 @@ pub mod detect;
 pub mod download;
 pub mod install;
 pub mod managed;
+mod password_managers;
 pub mod platform;
 pub mod process;
 pub mod recipes;

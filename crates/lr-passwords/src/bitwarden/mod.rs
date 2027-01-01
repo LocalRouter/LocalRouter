@@ -37,9 +37,7 @@ pub fn kind() -> Kind {
         id: "bitwarden",
         name: "Bitwarden",
         description: "Bitwarden, self-hosted Bitwarden and Vaultwarden.",
-        program: Some("bw"),
-        install: "brew install bitwarden-cli, npm install -g @bitwarden/cli, or download it from Bitwarden.",
-        install_url: "https://bitwarden.com/help/cli/#download-and-install",
+        program: "bw",
         options: vec![
             Field::text("login", "Sign-in")
                 .optional()

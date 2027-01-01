@@ -10,7 +10,7 @@ import { usePendingSave } from "@/hooks/use-pending-save"
 import { formChange, type FormOwner } from "@/utils/pending-save"
 import { toast } from "sonner"
 import { pickPath } from "@/lib/pick-path"
-import { Plus, CheckCircle, XCircle, Loader2, RefreshCw, FlaskConical, Grid, Store, ArrowLeft, Settings2, Copy, Trash2, Brain } from "lucide-react"
+import { Plus, CheckCircle, XCircle, Loader2, RefreshCw, FlaskConical, Grid, Store, ArrowLeft, Settings2, Copy, Trash2, Brain, Vault } from "lucide-react"
 import { TAB_ICONS, TAB_ICON_CLASS } from "@/constants/tab-icons"
 import { McpServerPushCard } from "./mcp-server-push-card"
 import McpServerIcon from "@/components/McpServerIcon"
@@ -1132,11 +1132,12 @@ export function McpServersPanel({
               const builtInItems = [
                 { id: 'skills' as const, name: 'Skills', icon: SkillsIcon, view: 'skills' },
                 { id: 'coding-agents' as const, name: 'Coding Agents', icon: CodingAgentsIcon, view: 'coding-agents' },
+                { id: 'password-managers' as const, name: 'Passwords', icon: Vault, view: 'password-managers' },
                 { id: 'memory' as const, name: 'Memory', icon: Brain, view: 'memory' },
                 { id: 'marketplace' as const, name: 'Marketplace', icon: StoreIcon, view: 'marketplace' },
                 { id: LOCALROUTER_MCP_ID, name: LOCALROUTER_MCP_NAME, icon: Logo, view: 'mcp-servers' },
               ].filter(item =>
-                (item.id !== 'coding-agents' || !serverOnPhone) &&
+                (!['coding-agents', 'password-managers'].includes(item.id) || !serverOnPhone) &&
                 (!search || item.name.toLowerCase().includes(search.toLowerCase()))
               )
               return builtInItems.map((item) => {

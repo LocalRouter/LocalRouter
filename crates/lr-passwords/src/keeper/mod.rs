@@ -33,9 +33,7 @@ pub fn kind() -> Kind {
         id: "keeper",
         name: "Keeper",
         description: "Through Keeper Commander, after you signed in with it once.",
-        program: Some("keeper"),
-        install: "brew install keeper-commander, pip install keepercommander, or download it from Keeper.",
-        install_url: "https://docs.keeper.io/en/keeperpam/commander-cli/commander-installation-setup",
+        program: "keeper",
         options: vec![Field::text("program", "Path of \"keeper\"")
             .optional()
             .placeholder("Found automatically")],

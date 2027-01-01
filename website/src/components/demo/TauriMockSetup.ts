@@ -29,7 +29,7 @@ import type { MemoryCompactComplete, MemoryRecompactComplete, MemoryReindexCompl
 import type { CancelElicitationParams, ElicitationDetails, GetElicitationDetailsParams, GetSamplingApprovalDetailsParams, SamplingApprovalDetails, ServerStatus, SubmitElicitationResponseParams, SubmitSamplingApprovalParams } from '@app/types/tauri-commands'
 import { toast } from 'sonner'
 import { mockReplay } from './mockReplay'
-import { DEMO_PASSWORD_MANAGER, mockPasswordManagers } from './mockPasswordManagers'
+import { DEMO_PASSWORD_MANAGER, installedPrograms, mockPasswordManagers } from './mockPasswordManagers'
 import { mockServers } from './mockServers'
 import { mockData } from './mockData'
 import { clientPush, mockClaudeCodeTransport, mockClientPushSettings, mockPendingPushApprovals, mockPushRelayConfig, mockPushSourcesFor, mockPushStatusFor, mockReceivesPush } from './mockPushRelay'
@@ -816,6 +816,20 @@ interface MockEngineRecipe {
 const DEMO_PROGRAMS_ON_PATH = new Set(['brew', 'curl', 'uv'])
 
 const mockEngineRecipes: Record<string, MockEngineRecipe> = {
+  keeper: {
+    display_name: 'Keeper Commander',
+    requires: [],
+    install: [
+      { id: 'brew', label: 'Homebrew', command: 'brew install keeper-commander', program: 'brew', needs_sudo: false, notes: null },
+      { id: 'uv', label: 'uv', command: 'uv tool install keepercommander', program: 'uv', needs_sudo: false, notes: null },
+    ],
+    docs_url: 'https://docs.keeper.io/en/keeperpam/commander-cli/commander-installation-setup',
+    path: null,
+    binary: 'keeper',
+    version: null,
+    build: null,
+    installs_to: '/opt/homebrew/bin/keeper',
+  },
   ollaya: {
     display_name: 'Ollaya',
     requires: [],
@@ -998,6 +1012,8 @@ function mockInstallOutput(recipeId: string): string[] {
   switch (recipeId) {
     case 'llamacpp':
       return ['==> Fetching llama.cpp', '==> Pouring llama.cpp--0.5.0.arm64_sequoia.bottle.tar.gz', '/opt/homebrew/Cellar/llama.cpp/0.5.0: 118 files, 42.1MB']
+    case 'keeper':
+      return ['==> Fetching keeper-commander', '==> Pouring keeper-commander--18.2.1.arm64_tahoe.bottle.tar.gz']
     case 'uv':
       return ['==> Fetching uv', '==> Pouring uv--0.12.18.arm64_sequoia.bottle.tar.gz', '/opt/homebrew/Cellar/uv/0.12.18: 16 files, 41.3MB']
     case 'ollaya': {
@@ -1047,6 +1063,7 @@ function finishMockInstall(runId: string, payload: Omit<EngineInstallFinishedEve
   if (!payload.cancelled && payload.exit_code === 0) {
     const recipe = mockEngineRecipes[run.recipeId]
     if (recipe && recipe.path === null && recipe.installs_to) recipe.path = recipe.installs_to
+    installedPrograms.add(run.recipeId)
   }
   const event: EngineInstallFinishedEvent = { run_id: runId, ...payload }
   emit('engine-install-finished', event)

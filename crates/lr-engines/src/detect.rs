@@ -295,6 +295,13 @@ async fn probe_version(id: RecipeId, path: &Path) -> Option<(String, Option<u64>
         // laya-serve has no version flag and starts the server when run;
         // `von --version` is hard-coded upstream, so it says nothing.
         RecipeId::Laya | RecipeId::Von => None,
+        // Not needed, and some of them contact their server.
+        RecipeId::Bitwarden
+        | RecipeId::OnePassword
+        | RecipeId::KeePassXc
+        | RecipeId::LastPass
+        | RecipeId::ProtonPass
+        | RecipeId::Keeper => None,
     }
 }
 

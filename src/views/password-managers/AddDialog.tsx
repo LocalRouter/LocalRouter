@@ -1,34 +1,15 @@
 import { useState, type FormEvent } from "react"
 import { invoke } from "@tauri-apps/api/core"
-import { ExternalLink, Loader2, RefreshCw } from "lucide-react"
+import { Loader2 } from "lucide-react"
 import { Button } from "@/components/ui/Button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/Input"
 import { Label } from "@/components/ui/label"
 import type { CreatePasswordManagerParams, PasswordManagerInfo, PasswordManagerKind } from "@/types/tauri-commands"
-import { openLink } from "@/lib/open-link"
 import { errorMessage } from "@/utils/errors"
 import { missingFields, startValues } from "@/utils/password-managers"
 import { FormFields } from "./FormFields"
-
-/** How to get the program a password manager needs. */
-export function InstallHelp({ kind, onCheck }: { kind: PasswordManagerKind; onCheck: () => void }) {
-  return (
-    <div className="space-y-3 rounded-md border border-amber-500/40 p-3 text-sm">
-      <p>
-        {kind.name} needs its official program <code className="text-xs">{kind.program}</code> on the computer LocalRouter runs on. {kind.install}
-      </p>
-      <div className="flex flex-wrap gap-2">
-        <Button type="button" variant="outline" size="sm" onClick={() => void openLink(kind.install_url)}>
-          <ExternalLink className="h-3.5 w-3.5 mr-1.5" />Instructions
-        </Button>
-        <Button type="button" variant="outline" size="sm" onClick={onCheck}>
-          <RefreshCw className="h-3.5 w-3.5 mr-1.5" />Check again
-        </Button>
-      </div>
-    </div>
-  )
-}
+import { InstallHelp } from "./InstallHelp"
 
 interface AddDialogProps {
   kind: PasswordManagerKind

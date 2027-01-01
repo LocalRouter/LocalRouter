@@ -40,7 +40,7 @@ pub use system::{RealSystem, System};
 
 /// Whether a program is where programs usually are.
 pub async fn is_installed(program: &'static str) -> bool {
-    tokio::task::spawn_blocking(move || lr_utils::binary::find_binary(program).is_some())
+    tokio::task::spawn_blocking(move || program::find(program).is_some())
         .await
         .unwrap_or(false)
 }

@@ -8,14 +8,16 @@ Every password that was read once is recognised from then on and redacted in the
 | --- | --- | --- |
 | Bitwarden, self-hosted Bitwarden, Vaultwarden | `bw`, the official command line program | Touch ID, Windows Hello or the Bitwarden app; master password |
 | 1Password | `op`, the official command line program | The 1Password app; service account token |
-| KeePass, KeePassXC and other apps with `.kdbx` files | The file itself, which LocalRouter only reads | Master password, with a key file if there is one |
+| KeePass, KeePassXC and other apps with `.kdbx` files | `keepassxc-cli`, the official command line program of KeePassXC | Master password, with a key file if there is one |
 | LastPass, on macOS and Linux | `lpass`, the official command line program | Master password |
 | Proton Pass | `pass-cli`, the official command line program | A passcode you choose; personal access token |
 | Keeper | `keeper`, the official command line program | Master password |
 
 <!-- @entry password-managers-setup -->
 
-Open **MCPs → Passwords** and choose **Connect**. If the program it needs is missing, the page says how to install it. LocalRouter neither contains nor downloads it. Then sign in or unlock it.
+Open **MCPs → Passwords** and choose **Connect**. Then sign in or unlock it. From the app on a phone this works too, when it is connected to the LocalRouter on your computer.
+
+LocalRouter does not contain the programs. If one is missing, the page shows the command that installs it, for example with Homebrew or WinGet. **Install** runs it on the machine of LocalRouter and shows its output. Commands that need `sudo` are only shown for copying. For 1Password on Linux, follow its own instructions.
 
 A password you type in to unlock a vault is not stored, unless the vault is set to lock **never** and cannot be opened again in another way. The page says so where that is the case.
 
@@ -33,9 +35,10 @@ A password you type in to unlock a vault is not stored, unless the vault is set 
 
 **KeePass**
 
+- `keepassxc-cli` is part of KeePassXC. It also opens files of KeePass and other apps, which do not need to be installed.
 - Enter the path of the file on the machine LocalRouter runs on. Changes that KeePass, KeePassXC or a sync program write to it are read right away.
 - A key file is supported together with a master password. Files that open with only a key file, a YubiKey or a Windows account are not.
-- With **never**, LocalRouter keeps a hash of the master password in the credential store of the system. It is enough to open the file.
+- With **never**, LocalRouter keeps the master password in the credential store of the system.
 
 **LastPass**
 
@@ -112,6 +115,7 @@ If a client needs an item while the vault is locked, LocalRouter asks you to unl
 
 <!-- @entry password-managers-limits -->
 
+- LocalRouter uses password managers only through their official command line programs. Google Password Manager, Apple Passwords, Firefox and Enpass have none.
 - 1Password, LastPass, Proton Pass and Keeper are new. They were tested with programs that answer as theirs do, not yet with real accounts.
 - Only what goes through LocalRouter is redacted.
 - Once a password is in a file or a command, it is on that machine. If the model reads the file or the output of the command, the password is redacted again.

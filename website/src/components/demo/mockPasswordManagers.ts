@@ -16,6 +16,8 @@ import { emit } from '@tauri-apps/api/event'
 import known from './passwordManagers.json'
 
 const kinds = known.kinds as unknown as Omit<PasswordManagerKind, 'installed'>[]
+/** All but one, to show how it is installed */
+export const installedPrograms = new Set(kinds.map(({ program }) => program).filter((program) => program !== 'keeper'))
 
 const LEVELS: PasswordManagerWrites[] = ['nothing', 'new_items', 'everything']
 /** Those it can do, as `tools` in crates/lr-core/src/passwords/server.rs */
@@ -76,7 +78,7 @@ function find(args?: { id: string }): Connection {
 }
 
 export const mockPasswordManagers = {
-  'list_password_manager_kinds': (): PasswordManagerKind[] => kinds.map(kind => ({ ...kind, installed: true })),
+  'list_password_manager_kinds': (): PasswordManagerKind[] => kinds.map(kind => ({ ...kind, installed: installedPrograms.has(kind.program) })),
   'list_password_managers': (): PasswordManagerInfo[] => [...connections.values()].map(({ info }) => structuredClone(info)),
   'get_password_manager_status': (args?: PasswordManagerParams): PasswordManagerStatus => {
     const { info, account, server } = find(args)

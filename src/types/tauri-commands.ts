@@ -5897,10 +5897,8 @@ export interface PasswordManagerKind {
   id: string
   name: string
   description: string
-  /** The program it needs, if it needs one */
-  program: string | null
-  install: string
-  install_url: string
+  /** The official program it is used through, and its id for `engine_status` and `engine_install` */
+  program: string
   /** Settings of the connection */
   options: PasswordManagerField[]
   /** The ways to sign in; the user picks one */

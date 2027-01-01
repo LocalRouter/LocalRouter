@@ -43,9 +43,7 @@ pub fn kind() -> Kind {
         id: "lastpass",
         name: "LastPass",
         description: "On macOS and Linux, with a sign-in of its own.",
-        program: Some("lpass"),
-        install: "brew install lastpass-cli, or the package lastpass-cli of your Linux distribution. There is none for Windows.",
-        install_url: "https://github.com/lastpass/lastpass-cli#installing-on-linux",
+        program: "lpass",
         options: vec![Field::text("program", "Path of \"lpass\"")
             .optional()
             .placeholder("Found automatically")],
