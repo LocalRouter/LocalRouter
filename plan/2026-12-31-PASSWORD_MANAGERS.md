@@ -71,11 +71,6 @@ New module `lr-secret-scanner/src/known.rs`, stored in `known-secrets.db`
 - `/mcp` requests get the client's `SecretContext`, as LLM requests have now.
   References in the arguments of any tool are restored before the tool runs, and
   results are redacted again.
-- **MCP servers that are not built in** answer LocalRouter with the plain password.
-  With the switch "Contains passwords" on such a server, fields such as `password`,
-  `totp`, `privateKey` and `notes` in its results are treated the same before they go
-  on to the client. This protects a Bitwarden MCP server that is already set up,
-  before phase 3.
 
 ### 3. Where a password is revealed
 
@@ -158,60 +153,78 @@ LocalRouter does not bundle or download these programs.
 
 ### 6. Which ones, and why
 
-The rule: it has an official program or an open file format that gives one item to
-another program in a form that can be read reliably. Scraping an app's private
-database is out: it breaks with updates and goes around the manager's own lock.
+Chosen by how many people use them. The ones built into phones and browsers come
+first there: one estimate gives Apple, Google and Microsoft together about 55% of all
+users. None of these three has an official way for another program to look up a
+password, so each has two ways in: a live one, and a transfer that is official but a
+copy.
 
 **Included**
 
-| Manager | Why | Through | Unlock | Phase |
-| --- | --- | --- | --- | --- |
-| Bitwarden, self-hosted, Vaultwarden | Asked for; official program with JSON; works in our MCP fork | `bw` | Touch ID through the desktop app, master password | 3 |
-| 1Password | Official program with JSON, unlocked by its app | `op` | Its app: fingerprint or password. Service account token without the app | 4 |
-| KeePass, KeePassXC | Open file format, no other program needed | The `.kdbx` file, read only, `keepass` crate (MIT) | Master password, key file | 4 |
-| Proton Pass | Official program with JSON, documented for agents | `pass-cli` | Sign-in in the browser | 5 |
-| Dashlane | Official program with JSON | `dcli` | Touch ID on macOS, master password | 5 |
-| LastPass | Widely used, official program. The last change to it I found is from April 2025, so last in line | `lpass` | Master password | 5 |
-| pass, gopass | Open format, simple programs | `pass`, `gopass` | GPG key | 5 |
+| Manager | Live | Transfer | Phase |
+| --- | --- | --- | --- |
+| Bitwarden, self-hosted, Vaultwarden | `bw`, official, Touch ID through its app | not needed | 2 |
+| Google Password Manager (Chrome) | Mac and Linux: Chrome's own file, with its key from the keychain, which the system asks you about. Not on Windows, where Chrome locks the file to itself | Export file from Chrome; on Android the official credential transfer | 3 |
+| Apple Passwords | Mac: through Apple's own extension in a supported browser, paired with a 6-digit code. Experimental | Export file from Passwords; on macOS 26 and later the official transfer between apps | 3 |
+| Edge, Brave | As Chrome, the same file format | Export file | 3 |
+| Firefox | Its own file, with the primary password if there is one | Export file | 3 |
+| 1Password | `op`, official, unlocked by its app | not needed | 4 |
+| KeePass, KeePassXC | The `.kdbx` file, `keepass` crate (MIT) | not needed | 4 |
+| LastPass | `lpass`, official, last change found April 2025 | not needed | 5 |
+| Dashlane | `dcli`, official, Touch ID on macOS | not needed | 5 |
+| Proton Pass | `pass-cli`, official | not needed | 5 |
 
-**Only if a test shows that it works**
+**Only if someone asks:** NordPass, Keeper, pass and gopass, RoboForm, Enpass. Few
+people use them or their interfaces are unclear. Secret stores of servers, such as
+HashiCorp Vault and Doppler, are another feature.
 
-| Manager | What is open | Phase |
-| --- | --- | --- |
-| NordPass | Has an official program (`np`), but I found no documented way to get one password in a readable form | 5 |
-| Keeper | Official program (Commander) with JSON, but a sign-in without questions needs a registered device and ends after 30 days at most | 5 |
+**Apple, in detail**
 
-**Not included**
+- Apple's helper program answers its browser extension. It lists logins for a web
+  address and gives a password after Touch ID. Since macOS 15.4 the system only lets
+  browsers on Apple's list start it, so LocalRouter cannot talk to it directly.
+- The open-source `apw` (GPL-3.0, active, used on macOS 27) gets there by running such
+  a browser in the background with Apple's extension in it. LocalRouter would do the
+  same with a browser that is already installed and a profile of its own.
+- Its limits: it looks up by web address, there is no search over everything; the code
+  has to be typed again after each restart; an update of macOS or the browser can break
+  it. The connection to the background browser must be a pipe, not an open port, or
+  other programs could use it.
+- The official transfer (`ASCredentialImportManager`) goes from Passwords to LocalRouter
+  without a file. It needs a password extension in our app with Apple's entitlement. A
+  signed release is there already. Not tried yet on a Mac.
 
-| Manager | Why |
-| --- | --- |
-| Apple Passwords | Apple gives an app only the passwords of its own websites, with an entitlement |
-| Google Password Manager, Chrome | I found only the export to an unencrypted file |
-| Enpass | I found no official program, only tools by others that read its database |
-| RoboForm | I found no official documentation of a program or interface, and contradicting claims elsewhere |
-| Firefox, Edge and other browsers | Not looked into. They keep passwords for themselves, like Chrome |
+**Google, in detail**
 
-**Later, as a group of its own:** HashiCorp Vault, Doppler, Infisical and the secret
-stores of AWS, Google Cloud and Azure. They fit technically, but hold secrets of
-servers and have tokens and paths instead of sign-ins and items.
+- Chrome keeps the synced passwords in its profile, encrypted with a key that is in the
+  login keychain ("Chrome Safe Storage"). Reading it is local, always current and
+  covers every password in that profile.
+- Programs that steal passwords do the same, so a virus scanner may complain, and
+  Google may close it as it did on Windows. LocalRouter only does it after the user
+  turned it on for a profile, and only reads.
+- Chrome has no lock of its own there, so LocalRouter's lock is the only one.
 
-Anything left out can still be connected as an ordinary MCP server with "Contains
-passwords" on, which gives it the same redaction.
+**Transferred passwords** are copies. They go into an encrypted KeePass file that
+LocalRouter keeps, with its key in the OS credential store and the same locking. The
+page shows how old the copy is and replaces it with the next transfer. An export file
+is unencrypted: LocalRouter offers to delete it right after reading it.
 
 ## Phases
 
 Each one can be released by itself.
 
-1. **Index.** Key, database, search, benchmark, hook into the scan engine, its page
-   under Secret Scanning: number of entries by origin, remove one, remove all.
-   "Always redact this secret" uses it too, which fixes that it misses values the
-   rules do not find. Existing entries stay valid as they are.
-2. **MCP boundary.** `SecretContext` for `/mcp`, restoring and redacting, "Contains
-   passwords" for other servers, the option to ask.
-3. **Bitwarden**, with the crate, the gateway changes, the page, setup, locking.
+1. **Index.** Key, database, search, hook into the scan engine, its page under Secret
+   Scanning: number of entries by origin, remove one, remove all. "Always redact this
+   secret" uses it too, which fixes that it misses values the rules do not find.
+   Existing entries stay valid as they are.
+2. **Bitwarden**, with everything the others need: the crate, redaction at the MCP
+   boundary, restoring for `/mcp`, the page, setup, locking. It replaces the Bitwarden
+   MCP server that is set up by hand.
+3. **Google and Apple**, then Edge, Brave and Firefox. First a test of both live ways on
+   a real Mac; what does not hold up comes as transfer only. The KeePass file for
+   transferred passwords is part of this.
 4. **1Password and KeePass.**
-5. **Proton Pass, Dashlane, pass and gopass, LastPass**, one at a time. Then test
-   NordPass and Keeper, and add them if they pass.
+5. **LastPass, Dashlane, Proton Pass.**
 6. **Writing.** Create an item with a password LocalRouter generates, so that the
    model never has it; store a file's content as a secret by its path; update.
    Always asks.
