@@ -156,22 +156,47 @@ The first version only reads. See phase 6 for writing.
 
 LocalRouter does not bundle or download these programs.
 
-### 6. Which ones
+### 6. Which ones, and why
 
-| Manager | How | Unlock | Phase |
-| --- | --- | --- | --- |
-| Bitwarden, also self-hosted and Vaultwarden | `bw` | Touch ID through the desktop app, or master password. Design taken from our Bitwarden MCP fork | 3 |
-| 1Password | `op` | Its app asks: fingerprint or password. Service account token for machines without one | 4 |
-| KeePass, KeePassXC | The `.kdbx` file itself, read only, with the `keepass` crate (MIT) | Master password, key file | 4 |
-| Proton Pass | `pass-cli` | Sign-in in the browser | 5 |
-| Dashlane | `dcli` | Touch ID on macOS, master password | 5 |
-| NordPass | `np`; its output for programs has to be checked first | Master password | 5 |
-| LastPass | `lpass`; the project is hardly developed any more | Master password | 5 |
-| Keeper | Commander; its sign-in for programs has to be checked first | Master password, biometrics | 5 |
+The rule: it has an official program or an open file format that gives one item to
+another program in a form that can be read reliably. Scraping an app's private
+database is out: it breaks with updates and goes around the manager's own lock.
 
-Apple offers other apps its saved passwords only for their own websites and with
-Apple's approval, so Apple Passwords cannot be added. For Google Password Manager I
-found no interface for other apps. Both can export to one of the above.
+**Included**
+
+| Manager | Why | Through | Unlock | Phase |
+| --- | --- | --- | --- | --- |
+| Bitwarden, self-hosted, Vaultwarden | Asked for; official program with JSON; works in our MCP fork | `bw` | Touch ID through the desktop app, master password | 3 |
+| 1Password | Official program with JSON, unlocked by its app | `op` | Its app: fingerprint or password. Service account token without the app | 4 |
+| KeePass, KeePassXC | Open file format, no other program needed | The `.kdbx` file, read only, `keepass` crate (MIT) | Master password, key file | 4 |
+| Proton Pass | Official program with JSON, documented for agents | `pass-cli` | Sign-in in the browser | 5 |
+| Dashlane | Official program with JSON | `dcli` | Touch ID on macOS, master password | 5 |
+| LastPass | Widely used, official program. The last change to it I found is from April 2025, so last in line | `lpass` | Master password | 5 |
+| pass, gopass | Open format, simple programs | `pass`, `gopass` | GPG key | 5 |
+
+**Only if a test shows that it works**
+
+| Manager | What is open | Phase |
+| --- | --- | --- |
+| NordPass | Has an official program (`np`), but I found no documented way to get one password in a readable form | 5 |
+| Keeper | Official program (Commander) with JSON, but a sign-in without questions needs a registered device and ends after 30 days at most | 5 |
+
+**Not included**
+
+| Manager | Why |
+| --- | --- |
+| Apple Passwords | Apple gives an app only the passwords of its own websites, with an entitlement |
+| Google Password Manager, Chrome | I found only the export to an unencrypted file |
+| Enpass | I found no official program, only tools by others that read its database |
+| RoboForm | I found no official documentation of a program or interface, and contradicting claims elsewhere |
+| Firefox, Edge and other browsers | Not looked into. They keep passwords for themselves, like Chrome |
+
+**Later, as a group of its own:** HashiCorp Vault, Doppler, Infisical and the secret
+stores of AWS, Google Cloud and Azure. They fit technically, but hold secrets of
+servers and have tokens and paths instead of sign-ins and items.
+
+Anything left out can still be connected as an ordinary MCP server with "Contains
+passwords" on, which gives it the same redaction.
 
 ## Phases
 
@@ -185,8 +210,8 @@ Each one can be released by itself.
    passwords" for other servers, the option to ask.
 3. **Bitwarden**, with the crate, the gateway changes, the page, setup, locking.
 4. **1Password and KeePass.**
-5. **Proton Pass, Dashlane, NordPass, LastPass, Keeper**, one at a time. One that
-   has no reliable output for programs is left out and named as such.
+5. **Proton Pass, Dashlane, pass and gopass, LastPass**, one at a time. Then test
+   NordPass and Keeper, and add them if they pass.
 6. **Writing.** Create an item with a password LocalRouter generates, so that the
    model never has it; store a file's content as a secret by its path; update.
    Always asks.
