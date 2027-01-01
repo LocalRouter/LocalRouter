@@ -18,8 +18,8 @@ use serde_json::{json, Value};
 use std::{borrow::Cow, sync::Arc};
 
 tokio::task_local! {
-    /// The vault of a multipart request in Redact/Ask, set by the secret
-    /// boundary around the handler.
+    /// The vault of a multipart request, set by the secret boundary around the
+    /// handler in Redact/Ask and when there are known secrets to mask.
     static FORM_VAULT: Arc<Vault>;
 }
 
@@ -217,7 +217,7 @@ pub(crate) fn masks(action: &lr_config::SecretScanAction) -> bool {
 
 /// Scan the text fields of a multipart request before it is dispatched,
 /// with the inference routes' policy; in Redact/Ask the fields are masked in
-/// place. Redact/Ask without the boundary's vault ([`with_form_vault`]) is
+/// place, and known secrets whatever the action. Redact/Ask without the boundary's vault ([`with_form_vault`]) is
 /// refused: the request could not be masked.
 pub(crate) async fn scan_form_fields(
     state: &AppState,
@@ -226,17 +226,15 @@ pub(crate) async fn scan_form_fields(
     fields: &mut [&mut String],
 ) -> Result<(), ApiErrorResponse> {
     let action = effective_action(state, owner);
-    if action == lr_config::SecretScanAction::Off {
-        return Ok(());
-    }
-    let vault = if masks(&action) {
-        match FORM_VAULT.try_with(Arc::clone) {
-            Ok(vault) => Some(vault),
-            Err(_) => return Err(unmaskable()),
+    let vault = FORM_VAULT.try_with(Arc::clone).ok();
+    if vault.is_none() {
+        if masks(&action) {
+            return Err(unmaskable());
         }
-    } else {
-        None
-    };
+        if action == lr_config::SecretScanAction::Off {
+            return Ok(());
+        }
+    }
     let mut value = json!({
         "messages": fields
             .iter()
@@ -270,8 +268,10 @@ pub(crate) async fn scan_form_fields(
         secret_context::protect(&context, &mut value)
             .await
             .map_err(ApiErrorResponse::from)?;
-        verify_masked(state, owner, &vault, &value).await?;
-        vault.mark_scanned();
+        if masks(&action) {
+            verify_masked(state, owner, &vault, &value).await?;
+            vault.mark_scanned();
+        }
     }
     for (field, message) in fields.iter_mut().zip(
         value["messages"]

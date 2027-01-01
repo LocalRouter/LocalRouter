@@ -43,6 +43,9 @@ pub enum Remembered {
     Redact,
     /// Ignore it.
     Ignore,
+    /// It is a known secret, which the vault masks without asking or
+    /// notifying anyone.
+    Known,
     /// No decision: handle it with the configured action.
     New,
 }
@@ -168,6 +171,19 @@ impl SecretScanPolicy {
             .is_dismissed(client_id, salt, &ignore, secret)
         {
             return Remembered::Ignore;
+        }
+        // A Redact scan asks nobody, and may have found more around it.
+        if self.action != lr_config::SecretScanAction::Redact {
+            let known: usize = state
+                .known_secrets
+                .find(secret)
+                .iter()
+                .map(|range| range.len())
+                .max()
+                .unwrap_or(0);
+            if known * 2 >= secret.len() && known > 0 {
+                return Remembered::Known;
+            }
         }
         Remembered::New
     }
@@ -637,7 +653,7 @@ impl StreamSecretScan {
             match remembered {
                 Remembered::Redact => self.redaction.add(&raw),
                 Remembered::Ignore => self.dismissed += 1,
-                Remembered::New => {}
+                Remembered::Known | Remembered::New => {}
             }
             self.seen.push(Seen {
                 label: text.label.clone(),

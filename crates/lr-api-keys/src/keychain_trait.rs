@@ -126,6 +126,14 @@ impl KeychainStorage for LazySecretStorage {
         self.backend()?.delete(s, a)
     }
 }
+/// The storage of other credentials, opened when it is first used. A failure
+/// is an error, never a value that is only in memory.
+pub fn lazy_credential_storage() -> Arc<dyn KeychainStorage> {
+    Arc::new(LazySecretStorage {
+        backend: parking_lot::Mutex::new(None),
+        factory: Box::new(|| Ok(Arc::new(CachedKeychain::auto()?))),
+    })
+}
 fn durable_redacted_secret_storage() -> AppResult<Arc<dyn KeychainStorage>> {
     let in_file = match std::env::var("LOCALROUTER_KEYCHAIN").as_deref() {
         Ok("file") => true,

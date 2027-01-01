@@ -3,7 +3,10 @@ use crate::host::{AppHandle, State};
 use lr_api_keys::{keychain_trait::redacted_secret_storage, KeychainStorage};
 use lr_config::ConfigManager;
 use lr_core_macros::command;
-use lr_secret_scanner::placeholders::{StoredSecret, Vault, RETENTION_SECS};
+use lr_secret_scanner::{
+    known::KnownSecret,
+    placeholders::{StoredSecret, Vault, RETENTION_SECS},
+};
 use serde::Serialize;
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -230,9 +233,55 @@ pub async fn mark_redacted_secret_not_secret(
         false,
     )
     .await?;
+    lr_server::secret_policies::forget_removed_decisions(&state).await;
     let _ = app.emit("clients-changed", ());
     let _ = app.emit("secret-store-changed", ());
     Ok(())
+}
+
+#[derive(Serialize)]
+pub struct KnownSecretsOverview {
+    /// Newest first. Neither values nor previews: they are not stored.
+    pub entries: Vec<KnownSecret>,
+    /// Why they are not recognised at the moment
+    pub problem: Option<String>,
+}
+
+/// The secrets that are redacted for every client.
+#[command]
+pub async fn get_known_secrets(
+    state: State<'_, Arc<lr_server::state::AppState>>,
+) -> Result<KnownSecretsOverview, String> {
+    let known = state.known_secrets.clone();
+    tokio::task::spawn_blocking(move || {
+        Ok(KnownSecretsOverview {
+            entries: known.list()?,
+            problem: known.problem().map(|problem| problem.message()),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Stop recognising one secret (`id`), those of one origin (`source`), or all.
+#[command]
+pub async fn remove_known_secrets(
+    id: Option<String>,
+    source: Option<String>,
+    state: State<'_, Arc<lr_server::state::AppState>>,
+    app: AppHandle,
+) -> Result<usize, String> {
+    let known = state.known_secrets.clone();
+    let removed = tokio::task::spawn_blocking(move || match (id, source) {
+        (Some(_), Some(_)) => Err("Choose one secret or one origin, not both".into()),
+        (Some(id), None) => known.remove(&id).map(usize::from),
+        (None, Some(source)) => known.remove_origin(&source, None),
+        (None, None) => known.clear(),
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let _ = app.emit("secret-store-changed", ());
+    Ok(removed)
 }
 
 #[command]

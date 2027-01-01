@@ -5787,6 +5787,26 @@ export interface RevealRedactedSecretParams { clientId: string; referenceId: str
 /** Params for purge_redacted_secrets; null client selects all clients. */
 export interface PurgeRedactedSecretsParams { clientId: string | null; referenceId: string | null }
 
+/** Rust: crates/lr-secret-scanner/src/known.rs - Origin struct */
+export interface KnownSecretOrigin {
+  /** 'marked', or the id of a password manager connection */
+  source: string
+  /** Id of the item there, or of the "Always redact" decision */
+  item: string
+  field: string
+}
+/** Rust: crates/lr-secret-scanner/src/known.rs - KnownSecret struct. The value is not stored. */
+export interface KnownSecret {
+  id: string
+  origins: KnownSecretOrigin[]
+  added_at: number
+  last_seen_at: number | null
+}
+/** Rust: crates/lr-core/src/control/commands_secret_store.rs - KnownSecretsOverview struct */
+export interface KnownSecretsOverview { entries: KnownSecret[]; problem: string | null }
+/** Params for remove_known_secrets: one secret, one origin, or all when both are null */
+export interface RemoveKnownSecretsParams { id: string | null; source: string | null }
+
 /** Params for mark_redacted_secret_not_secret; retain issued references for restoration. */
 export interface MarkRedactedSecretNotSecretParams { clientId: string; referenceId: string }
 /** Params for unmark_redacted_secret_not_secret (undo "Not a secret") */

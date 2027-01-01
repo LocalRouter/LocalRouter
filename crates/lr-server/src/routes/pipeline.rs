@@ -1918,6 +1918,58 @@ pub async fn scan_request_for_secrets_fresh(
     source_hint: Option<&str>,
     session_id: Option<&str>,
 ) -> SecretScanOutcome {
+    let outcome = scan_by_policy(state, client_id, model, body, source_hint, session_id).await;
+    // Where nothing can be restored later (batches), the request has no vault
+    // to mask known secrets: they are taken out instead.
+    if lr_types::secret_context::current().is_some() || !state.known_secrets.in_use() {
+        return outcome;
+    }
+    let known = known_secrets_in(state, client_id, body);
+    match outcome {
+        SecretScanOutcome::Allow if !known.is_empty() => SecretScanOutcome::Redact(known),
+        SecretScanOutcome::Redact(mut redaction) => {
+            redaction.extend(known);
+            SecretScanOutcome::Redact(redaction)
+        }
+        outcome => outcome,
+    }
+}
+
+/// The known secrets in the text of `body`, without those the client marked
+/// as not a secret.
+fn known_secrets_in(
+    state: &AppState,
+    client_id: &str,
+    body: &serde_json::Value,
+) -> lr_secret_scanner::redaction::Redaction {
+    let mut redaction = lr_secret_scanner::redaction::Redaction::default();
+    for text in lr_guardrails::text_extractor::extract_request_text(body) {
+        for range in state.known_secrets.find(&text.text) {
+            let value = &text.text[range];
+            let exempt = crate::secret_policies::exemptions(
+                &state.config_manager,
+                &state.secret_dismissal_cache,
+                client_id,
+                &[value],
+            );
+            if exempt != [true] {
+                redaction.add(value);
+            }
+        }
+    }
+    redaction
+}
+
+/// Detect secrets and carry out the client's Secret Scan action. Known
+/// secrets are left to the caller's vault.
+pub(crate) async fn scan_by_policy(
+    state: &AppState,
+    client_id: &str,
+    model: &str,
+    body: &serde_json::Value,
+    source_hint: Option<&str>,
+    session_id: Option<&str>,
+) -> SecretScanOutcome {
     // Standalone scans still need one identity shared by the scan and all of
     // its approval decisions. Gateway/proxy callers supply the parent request.
     let fallback_session = uuid::Uuid::new_v4().to_string();
@@ -2198,6 +2250,7 @@ fn inspect_for_secrets(
                 dismissed_count += 1;
                 false
             }
+            stream_scan::Remembered::Known => false,
             stream_scan::Remembered::New => true,
         }
     });

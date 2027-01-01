@@ -2975,7 +2975,8 @@ async fn store_secret_policy(
         .secret_finding_at(&request_id, finding_index)
         .ok_or_else(|| "This secret is no longer available".to_string())?;
 
-    lr_server::secret_policies::remember(
+    let value = zeroize::Zeroizing::new(finding.raw_text.clone());
+    let decision = lr_server::secret_policies::remember(
         config_manager,
         &state.secret_dismissal_cache,
         &client_id,
@@ -2988,6 +2989,13 @@ async fn store_secret_policy(
         redact,
     )
     .await?;
+    if redact {
+        // The decision is saved and applies either way.
+        if let Err(error) = lr_server::secret_policies::add_known(state, decision, value).await {
+            tracing::warn!("A marked secret is only recognised by the rules: {error}");
+        }
+    }
+    lr_server::secret_policies::forget_removed_decisions(state).await;
     let _ = app.emit("clients-changed", ());
     let _ = app.emit("secret-store-changed", ());
     Ok(())
@@ -3042,6 +3050,7 @@ pub async fn remove_client_dismissed_secret(
     state
         .secret_dismissal_cache
         .invalidate(&format!("redact:{client_id}"));
+    lr_server::secret_policies::forget_removed_decisions(&state).await;
     let _ = app.emit("secret-store-changed", ());
     let _ = app.emit("clients-changed", ());
     Ok(())

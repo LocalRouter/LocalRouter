@@ -873,6 +873,11 @@ pub struct AppState {
     /// scanning can say so. `None` after a successful build.
     pub secret_scanner_error: Arc<RwLock<Option<String>>>,
 
+    /// Secrets that are redacted for every client, whatever its Secret Scan
+    /// action: passwords fetched from a password manager, and values the user
+    /// marked as always to redact.
+    pub known_secrets: Arc<lr_secret_scanner::KnownSecrets>,
+
     /// Memoized "has the user permanently ignored this secret?" verdicts.
     /// The digest KDF is deliberately slow, and a dismissed secret recurs on
     /// every later request carrying it, so verdicts must not be recomputed
@@ -1004,6 +1009,12 @@ impl AppState {
         let batch_root = config_manager.config_path().with_extension("batch-store");
         let batch_store = Arc::new(lr_batches::BatchStore::new(batch_root));
         rate_limiter.set_batch_store(batch_store.clone());
+        let known_secrets = Arc::new(lr_secret_scanner::KnownSecrets::open(
+            config_manager
+                .config_path()
+                .with_file_name("known-secrets.db"),
+            lr_api_keys::keychain_trait::lazy_credential_storage(),
+        ));
         let result = Self {
             batch_store,
             responses_store: Default::default(),
@@ -1039,6 +1050,7 @@ impl AppState {
             secret_scan_approval_tracker: Arc::new(SecretScanApprovalTracker::new()),
             secret_scanner: Arc::new(RwLock::new(None)),
             secret_scanner_error: Arc::new(RwLock::new(None)),
+            known_secrets,
             secret_dismissal_cache: Arc::new(lr_secret_scanner::dismissal::DismissalCache::new()),
             safety_engine: Arc::new(RwLock::new(None)),
             compression_service: Arc::new(RwLock::new(None)),

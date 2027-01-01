@@ -113,14 +113,16 @@ async fn run_scoped(
         );
     // Non-inference routes whose user text reaches a provider follow the
     // same policy (`content_scan`).
-    let scanning = *action != lr_config::SecretScanAction::Off;
+    // Known secrets are masked, and references restored, for every action.
+    let known = state.known_secrets.in_use();
+    let scanning = known || *action != lr_config::SecretScanAction::Off;
     let content = if inference || control || !scanning {
         None
     } else {
         crate::content_scan::classify(request.method(), &path, request.headers())
     };
     if content == Some(crate::content_scan::ContentRoute::Form) {
-        return run_form(state, request, next, storage, owner, masking).await;
+        return run_form(state, request, next, storage, owner, masking, known).await;
     }
     let content = content.is_some();
     if !inference && !control && !content {
@@ -227,10 +229,11 @@ async fn run_scoped(
     // pipeline's own scan, which follows access and model approval as on chat.
     if content && !masking && !crate::content_scan::scanned_in_turn_pipeline(&path) {
         // Notify: popup and monitor event, remembered redactions applied;
-        // nothing is masked. (Inference routes notify in their handlers.)
+        // nothing is masked but known secrets, below. (Inference routes
+        // notify in their handlers.)
         let model = request_model(&value);
         let session = monitor_request_session();
-        let outcome = crate::routes::pipeline::scan_request_for_secrets_with_source(
+        let outcome = crate::routes::pipeline::scan_by_policy(
             &state,
             &owner,
             &model,
@@ -269,7 +272,7 @@ async fn run_scoped(
         lr_secret_scanner::placeholders::RETENTION_SECS,
     ) {
         Ok(vault) => vault,
-        Err(_) if !masking || (control && parts.method != axum::http::Method::GET) => {
+        Err(_) if (!masking && !known) || (control && parts.method != axum::http::Method::GET) => {
             return Ok(next.run(forward(parts, value, original)).await)
         }
         Err(_) => {
@@ -282,7 +285,7 @@ async fn run_scoped(
             None
         }
     };
-    if !masking && continuation.is_none() {
+    if !masking && !known && continuation.is_none() {
         return Ok(next.run(forward(parts, value, original)).await);
     }
     let session = monitor_request_session();
@@ -292,12 +295,20 @@ async fn run_scoped(
         if !masking {
             vault.set_restore_only();
         }
+        let context: Arc<dyn SecretContext> = vault.clone();
         if !control {
+            if known {
+                crate::documents::protect_text_files_async(&mut value, &context)
+                    .await
+                    .map_err(ApiErrorResponse::from)?;
+                secret_context::protect(&context, &mut value)
+                    .await
+                    .map_err(ApiErrorResponse::from)?;
+            }
             vault
                 .set_request_contract(&value)
                 .map_err(ApiErrorResponse::from)?;
         }
-        let context: Arc<dyn SecretContext> = vault.clone();
         return secret_context::scope(Some(context), async move {
             let request = if control {
                 Request::from_parts(parts, Body::empty())
@@ -460,7 +471,7 @@ fn request_model(value: &Value) -> String {
 
 /// A multipart content route: the body is not read here. In Redact/Ask the
 /// handler scans and masks its text fields ([`crate::content_scan::scan_form_fields`])
-/// inside this vault scope; Notify needs no vault.
+/// inside this vault scope; Off and Notify only need it for known secrets.
 async fn run_form(
     state: AppState,
     request: Request,
@@ -468,8 +479,9 @@ async fn run_form(
     storage: Arc<dyn lr_api_keys::KeychainStorage>,
     owner: String,
     masking: bool,
+    known: bool,
 ) -> Result<Response, ApiErrorResponse> {
-    if !masking {
+    if !masking && !known {
         return Ok(next.run(request).await);
     }
     let continuation = match Vault::find_client(
@@ -491,6 +503,9 @@ async fn run_form(
     let session = monitor_request_session();
     let vault = Arc::new(continuation.unwrap_or_else(|| Vault::for_client(storage, &owner)));
     attach_monitor(&state, &vault, &owner, Some(&session));
+    if !masking {
+        vault.set_restore_only();
+    }
     let response = crate::content_scan::with_form_vault(vault.clone(), next.run(request)).await;
     restore_text_response(response, vault).await
 }
@@ -1922,6 +1937,10 @@ mod storage_event_tests {
 #[cfg(test)]
 #[path = "secret_placeholders_content_tests.rs"]
 mod content_tests;
+
+#[cfg(test)]
+#[path = "secret_placeholders_known_tests.rs"]
+mod known_tests;
 
 #[cfg(test)]
 #[path = "secret_placeholders_access_tests.rs"]

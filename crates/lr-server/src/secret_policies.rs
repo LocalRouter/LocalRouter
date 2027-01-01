@@ -2,6 +2,7 @@
 use lr_config::{ConfigManager, DismissedSecret};
 use lr_secret_scanner::{
     dismissal::{DismissalCache, DismissedDigest},
+    known::Origin,
     placeholders::Vault,
 };
 use std::sync::Arc;
@@ -52,7 +53,9 @@ pub fn exemptions(
         .collect()
 }
 
+/// Give `vault` the client's decisions and the secrets that are always masked.
 pub fn attach(state: &crate::state::AppState, vault: &Vault, owner: &str) {
+    vault.set_known(state.known_secrets.clone());
     let config = state.config_manager.clone();
     let cache = state.secret_dismissal_cache.clone();
     let owner = owner.to_owned();
@@ -79,13 +82,15 @@ impl RememberedValue {
     }
 }
 
+/// Remember the client's decision about a value. Returns the id of the
+/// decision.
 pub async fn remember(
     config: &ConfigManager,
     cache: &DismissalCache,
     owner: &str,
     finding: RememberedValue,
     redact: bool,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let fresh_salt = lr_secret_scanner::new_salt()?;
     let mut salt = None;
     config
@@ -181,7 +186,53 @@ pub async fn remember(
     }
     cache.invalidate(owner);
     cache.invalidate(&format!("redact:{owner}"));
+    Ok(entry_id)
+}
+
+/// Recognise a value the user marked with "Always redact this secret"
+/// wherever it occurs. The decision alone only applies to what a rule finds.
+pub async fn add_known(
+    state: &crate::state::AppState,
+    decision: String,
+    value: Zeroizing<String>,
+) -> Result<(), String> {
+    let known = state.known_secrets.clone();
+    tokio::task::spawn_blocking(move || {
+        known.add(&[(
+            value.as_str(),
+            Origin {
+                source: Origin::MARKED.into(),
+                item: decision,
+                field: "value".into(),
+            },
+        )])
+    })
+    .await
+    .map_err(|_| "Could not add the value to the known secrets".to_string())??;
     Ok(())
+}
+
+/// Forget marked values whose decision is gone: removed, replaced by "Not a
+/// secret", or of a client that was deleted.
+pub async fn forget_removed_decisions(state: &crate::state::AppState) {
+    if !state.known_secrets.in_use() {
+        return;
+    }
+    let (known, config) = (state.known_secrets.clone(), state.config_manager.get());
+    let outcome = tokio::task::spawn_blocking(move || {
+        let decisions = config
+            .clients
+            .iter()
+            .flat_map(|client| &client.secret_scanning.dismissed_secrets)
+            .filter(|entry| entry.redact)
+            .map(|entry| entry.id.clone())
+            .collect();
+        known.keep_items(Origin::MARKED, &decisions)
+    })
+    .await;
+    if !matches!(outcome, Ok(Ok(_))) {
+        tracing::warn!("Could not remove values that are no longer marked as secret");
+    }
 }
 
 /// Remove the client's "not a secret" decisions for `value`, so it is detected

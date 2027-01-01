@@ -1,6 +1,6 @@
 # Password managers as built-in MCP servers
 
-Status: proposed, not started.
+Status: in progress. Phase 1 is done.
 
 ## Goal
 
@@ -46,11 +46,15 @@ New module `lr-secret-scanner/src/known.rs`, stored in `known-secrets.db`
   and nothing else.
 - A match gives the value from the text itself, so it goes through the existing
   `Vault` and gets an ordinary reference.
-- It is one more finder in `SecretScanEngine`, next to the rules. The gateway,
-  HTTPS proxy, WebSockets, streams and batches then all have it. Nested JSON, URL
-  and base64 encodings use the decoding in `encoding.rs`.
+- It is part of the `Vault`, not of `SecretScanEngine`: that one only runs when
+  scanning is on, and every place that puts in references goes through a vault. The
+  gateway, HTTPS proxy, WebSockets and streams then all have it. Nested JSON, URL and
+  base64 encodings use the decoding in `encoding.rs`.
+- Where nothing could restore a reference (batches) or the credential store fails, the
+  password is removed for good instead.
 - It applies to every client, also where secret scanning is Off or Notify.
-  "Not a secret" still makes an exception for one client.
+  "Not a secret" still makes an exception for one client. A known secret is not asked
+  about or notified: what happens with it is already decided.
 - Short values: 6 or 7 characters match only as a whole word. 5 or fewer, and the
   most common passwords (`password`, `12345678`), are redacted in the tool's answer
   but not added, or ordinary text would be full of references.

@@ -23,6 +23,8 @@ tokio = { workspace = true }
 regex = { workspace = true }
 aho-corasick = "1"
 ring = { workspace = true }
+rusqlite = { workspace = true }
+parking_lot = { workspace = true }
 base64 = { workspace = true }
 percent-encoding = "2"
 

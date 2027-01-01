@@ -19,7 +19,7 @@ import type { CacheStatus, MarketplaceConfig, MarketplacePreviewSkillFileParams,
  * See AGENTS.md "Adding/Modifying Tauri Commands" for full checklist.
  */
 
-import type { DismissedSecret, SecretRuleMetadata, MarkRedactedSecretNotSecretParams, UnmarkRedactedSecretNotSecretParams, RedactedSecretIsNotSecretParams, RedactedSecretInventory, RedactedSecretEntry, ListRedactedSecretsParams, RevealRedactedSecretParams, PurgeRedactedSecretsParams, SecretScanResult, TestSecretScanParams, DecodedSecretJwt, DiscoveredResourceIcon, LaunchResult } from '@app/types/tauri-commands'
+import type { DismissedSecret, SecretRuleMetadata, MarkRedactedSecretNotSecretParams, UnmarkRedactedSecretNotSecretParams, RedactedSecretIsNotSecretParams, RedactedSecretInventory, RedactedSecretEntry, ListRedactedSecretsParams, RevealRedactedSecretParams, PurgeRedactedSecretsParams, KnownSecret, KnownSecretsOverview, RemoveKnownSecretsParams, SecretScanResult, TestSecretScanParams, DecodedSecretJwt, DiscoveredResourceIcon, LaunchResult } from '@app/types/tauri-commands'
 
 import { mockIPC, mockWindows, clearMocks } from '@tauri-apps/api/mocks'
 import { emit } from '@tauri-apps/api/event'
@@ -1562,6 +1562,10 @@ function mockMcpAccess(client: { mcp_permissions?: { global?: string; servers?: 
 }
 
 let demoSecretStore: RedactedSecretEntry[] | null = null
+let demoKnownSecrets: KnownSecret[] = [
+  { id: '1'.repeat(64), origins: [{ source: 'marked', item: 'demo-decision', field: 'value' }], added_at: 1798600000, last_seen_at: 1798680000 },
+  { id: '2'.repeat(64), origins: [{ source: 'marked', item: 'demo-decision-2', field: 'value' }], added_at: 1798500000, last_seen_at: null },
+]
 const demoSecretOriginals = new Map<string, string>()
 const demoSecretDecisions = new Map<string, { clientId: string; referenceId: string; decision: DismissedSecret }>()
 function storedDemoSecrets(): RedactedSecretEntry[] {
@@ -5604,6 +5608,15 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
     const entry = storedDemoSecrets().find(entry => entry.client_id === args?.clientId && entry.reference_id === args.referenceId)
     if (!entry || entry.revoked || entry.expired) throw new Error('Secret mapping has expired or was purged')
     return entry.ignored
+  },
+  'get_known_secrets': (): KnownSecretsOverview => ({ entries: demoKnownSecrets, problem: null }),
+  'remove_known_secrets': (args?: RemoveKnownSecretsParams): number => {
+    const before = demoKnownSecrets.length
+    demoKnownSecrets = args?.id ? demoKnownSecrets.filter(entry => entry.id !== args.id)
+      : args?.source ? demoKnownSecrets.filter(entry => entry.origins.some(origin => origin.source !== args.source))
+        : []
+    void emit('secret-store-changed')
+    return before - demoKnownSecrets.length
   },
   'purge_redacted_secrets': (args?: PurgeRedactedSecretsParams): number => {
     const entries = storedDemoSecrets()

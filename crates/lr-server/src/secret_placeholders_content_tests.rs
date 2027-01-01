@@ -13,13 +13,13 @@ fn secret() -> String {
     format!("aws_secret_access_key={VALUE}")
 }
 
-type Seen = Arc<std::sync::Mutex<Vec<String>>>;
+pub(super) type Seen = Arc<std::sync::Mutex<Vec<String>>>;
 
 /// Every JSON content route behind the ingress policy gate and the boundary,
 /// in the order the server runs them. The endpoint records the
 /// body it receives and echoes it back as JSON; `/v1/audio/speech` answers
 /// with audio bytes that contain the received text.
-fn app(
+pub(super) fn app(
     state: AppState,
     storage: Arc<dyn lr_api_keys::KeychainStorage>,
     seen: Seen,
@@ -165,7 +165,7 @@ fn cases() -> Vec<(&'static str, Value)> {
     ]
 }
 
-fn post_json(path: &str, body: &Value) -> Request {
+pub(super) fn post_json(path: &str, body: &Value) -> Request {
     Request::builder()
         .method("POST")
         .uri(path)
@@ -174,13 +174,13 @@ fn post_json(path: &str, body: &Value) -> Request {
         .unwrap()
 }
 
-async fn text(response: Response) -> (axum::http::StatusCode, String) {
+pub(super) async fn text(response: Response) -> (axum::http::StatusCode, String) {
     let status = response.status();
     let bytes = to_bytes(response.into_body(), LIMIT).await.unwrap();
     (status, String::from_utf8(bytes.to_vec()).unwrap())
 }
 
-fn with_action(action: lr_config::SecretScanAction) -> (tempfile::TempDir, AppState) {
+pub(super) fn with_action(action: lr_config::SecretScanAction) -> (tempfile::TempDir, AppState) {
     let root = tempfile::tempdir().unwrap();
     let state = super::boundary_tests::state(root.path());
     state

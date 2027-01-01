@@ -398,6 +398,8 @@ impl lr_proxy::active::Firewall for AppFirewall {
         // Ask masks what the user chose to replace, as Redact masks every
         // finding.
         let masking = matches!(expected, StreamMasking::Redact | StreamMasking::Ask);
+        // Known secrets are masked whatever the action.
+        let known = self.state.known_secrets.in_use();
         let storage = self.secret_storage.clone();
         let continuation = match Vault::find_client(
             storage.clone(),
@@ -405,7 +407,7 @@ impl lr_proxy::active::Firewall for AppFirewall {
             lr_secret_scanner::placeholders::RETENTION_SECS,
         ) {
             Ok(vault) => vault,
-            Err(_) if !masking => None,
+            Err(_) if !masking && !known => None,
             Err(_) => {
                 lr_server::routes::pipeline::secret_scan_warning(
                     &self.state,
@@ -416,7 +418,7 @@ impl lr_proxy::active::Firewall for AppFirewall {
                 None
             }
         };
-        let vault = if masking {
+        let vault = if masking || known {
             Some(continuation.unwrap_or_else(|| Vault::for_client(storage, &req.client_id)))
         } else {
             continuation
@@ -453,6 +455,7 @@ impl lr_proxy::active::Firewall for AppFirewall {
         // remembered "always redact" decision may apply: forward the
         // original bytes as they arrive and inspect a copy.
         let tee = !masking
+            && !known
             && scan
                 .as_ref()
                 .is_none_or(|scan| !scan.remembers_redactions());
@@ -462,7 +465,7 @@ impl lr_proxy::active::Firewall for AppFirewall {
             req.session_id.clone(),
             scan,
             vault.clone(),
-            masking,
+            masking || known,
         );
         if guardrails {
             session = session
@@ -487,11 +490,11 @@ impl lr_proxy::active::Firewall for AppFirewall {
             lr_config::SecretScanAction::Redact | lr_config::SecretScanAction::Ask
         )
     }
-    /// Secret Scan Off forwards (and records) a request as it is, so its
-    /// refusal is kept as it is too. Any other action masks every finding of
-    /// the scanner and every original the client's vault protects: Notify
-    /// and findings an Ask/Redact decision would have let through are
-    /// masked as well, because the request was never sent and no decision
+    /// Secret Scan Off forwards (and records) a request as it is except for
+    /// known secrets, so its refusal is kept like that too. Any other action
+    /// masks every finding of the scanner and every original the client's
+    /// vault protects: Notify and findings an Ask/Redact decision would have
+    /// let through are masked as well, because the request was never sent and no decision
     /// was taken on it. Without a scanner or a readable vault nothing can be
     /// masked, and only the length is kept.
     fn mask_for_monitor(&self, client_id: &str, content: &mut Vec<u8>) -> bool {
@@ -502,20 +505,21 @@ impl lr_proxy::active::Firewall for AppFirewall {
             .find(|c| c.id == client_id)
             .and_then(|c| c.secret_scanning.action.as_ref())
             .unwrap_or(&config.secret_scanning.action);
-        if matches!(action, lr_config::SecretScanAction::Off) {
+        let off = matches!(action, lr_config::SecretScanAction::Off);
+        if off && !self.state.known_secrets.in_use() {
             return true;
         }
-        let Some(scanner) = self.state.secret_scanner.read().as_ref().cloned() else {
+        let scanner = self.state.secret_scanner.read().as_ref().cloned();
+        if scanner.is_none() && !off {
+            return false;
+        }
+        let Ok(vault) = self.monitor_vault(client_id) else {
             return false;
         };
-        let Ok(vault) = lr_secret_scanner::placeholders::Vault::find_client(
-            self.secret_storage.clone(),
-            client_id,
-            lr_secret_scanner::placeholders::RETENTION_SECS,
-        ) else {
-            return false;
-        };
-        mask_monitor_content(&scanner, vault.as_ref(), content)
+        if let Some(vault) = vault.as_ref().filter(|_| off) {
+            vault.set_restore_only();
+        }
+        mask_monitor_content(scanner.as_deref().filter(|_| !off), vault.as_ref(), content)
     }
     async fn evaluate(
         &self,
@@ -540,6 +544,8 @@ impl lr_proxy::active::Firewall for AppFirewall {
             action,
             lr_config::SecretScanAction::Redact | lr_config::SecretScanAction::Ask
         );
+        // Known secrets are masked whatever the action.
+        let known = self.state.known_secrets.in_use();
         let retrieval = is_retrieval(&req.method, &req.path);
         if retrieval {
             let Some(strategy) = config
@@ -571,7 +577,7 @@ impl lr_proxy::active::Firewall for AppFirewall {
         ) {
             Ok(vault) => vault,
             Err(_) if retrieval && req.method != "GET" => return RequestAction::Forward,
-            Err(_) if !masking => {
+            Err(_) if !masking && (retrieval || !known) => {
                 return if retrieval {
                     RequestAction::Forward
                 } else {
@@ -602,7 +608,7 @@ impl lr_proxy::active::Firewall for AppFirewall {
                 vault: Arc::new(vault),
             };
         }
-        if !masking {
+        if !masking && !known {
             let Some(vault) = continuation else {
                 return self.evaluate_policy(req).await;
             };
@@ -643,6 +649,9 @@ impl lr_proxy::active::Firewall for AppFirewall {
         }
         let vault = continuation.unwrap_or_else(|| Vault::for_client(storage, &req.client_id));
         let vault = Arc::new(vault);
+        if !masking {
+            vault.set_restore_only();
+        }
         lr_server::attach_secret_monitor(
             &self.state,
             &vault,
@@ -780,13 +789,13 @@ impl lr_proxy::interceptor::AdmissionGuard for ProxyAdmission {
     }
 }
 
-/// Mask `content` for the monitor: every secret `scanner` finds and every
-/// original `vault` protects. A JSON body is scanned string by string
-/// (decoded text attachments included) and keeps its structure; anything
+/// Mask `content` for the monitor: every secret `scanner` finds, and every
+/// original and known secret `vault` protects. A JSON body is scanned string
+/// by string (decoded text attachments included) and keeps its structure; anything
 /// else (a capture's head, an error) is scanned as one text. False when it
 /// cannot be done.
 fn mask_monitor_content(
-    scanner: &lr_secret_scanner::SecretScanEngine,
+    scanner: Option<&lr_secret_scanner::SecretScanEngine>,
     vault: Option<&lr_secret_scanner::placeholders::Vault>,
     content: &mut Vec<u8>,
 ) -> bool {
@@ -806,7 +815,7 @@ fn mask_monitor_content(
     }
     let findings = |texts: &[ExtractedText]| {
         let mut redaction = Redaction::default();
-        for finding in scanner.scan(texts).findings {
+        for finding in scanner.into_iter().flat_map(|s| s.scan(texts).findings) {
             redaction.add(&finding.raw_text);
         }
         redaction
@@ -872,6 +881,23 @@ fn masking_for(action: &lr_config::SecretScanAction) -> lr_proxy::interceptor::S
 }
 
 impl AppFirewall {
+    /// What masks the originals of a client, and known secrets, in content
+    /// that is only shown.
+    fn monitor_vault(
+        &self,
+        client_id: &str,
+    ) -> lr_types::AppResult<Option<lr_secret_scanner::placeholders::Vault>> {
+        use lr_secret_scanner::placeholders::{Vault, RETENTION_SECS};
+        let storage = self.secret_storage.clone();
+        let vault = Vault::find_client(storage.clone(), client_id, RETENTION_SECS)?;
+        let known = self.state.known_secrets.in_use();
+        let vault = vault.or_else(|| known.then(|| Vault::for_client(storage, client_id)));
+        if let Some(vault) = &vault {
+            vault.set_known(self.state.known_secrets.clone());
+        }
+        Ok(vault)
+    }
+
     /// The beginning of a streamed request for the model approval popup,
     /// with every secret the scanner finds in it, and every original the
     /// client's vault already protects, masked.
@@ -902,11 +928,7 @@ impl AppFirewall {
             }
             text = mask.apply_text(&text);
         }
-        if let Ok(Some(vault)) = lr_secret_scanner::placeholders::Vault::find_client(
-            self.secret_storage.clone(),
-            client_id,
-            lr_secret_scanner::placeholders::RETENTION_SECS,
-        ) {
+        if let Ok(Some(vault)) = self.monitor_vault(client_id) {
             let mut value = serde_json::Value::String(text);
             if vault.redact_monitor(&mut value).is_err() {
                 value = serde_json::Value::String(String::new());
@@ -3109,6 +3131,10 @@ mod guardrails_tests;
 #[cfg(test)]
 #[path = "proxy_admission_tests.rs"]
 mod admission_tests;
+
+#[cfg(test)]
+#[path = "proxy_known_secrets_tests.rs"]
+mod known_secrets_tests;
 
 #[cfg(test)]
 #[path = "proxy_monitor_mask_tests.rs"]

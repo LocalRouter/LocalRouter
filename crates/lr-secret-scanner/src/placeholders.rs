@@ -1,5 +1,6 @@
 //! Self-describing secret references and scoped native credential storage.
 //! Originals use OS credentials in release builds and explicit development storage in debug builds.
+use crate::known::KnownSecrets;
 use aho_corasick::{AhoCorasick, AhoCorasickKind};
 use lr_api_keys::KeychainStorage;
 use lr_types::{secret_context::SecretContext, AppError, AppResult};
@@ -661,6 +662,8 @@ struct Masking {
     /// Without those the user exempted, and with those added since.
     masking: Originals,
     finder: Finder,
+    /// Secrets that are masked whether or not this client has used them.
+    known: Option<Arc<KnownSecrets>>,
 }
 
 struct RestoredText {
@@ -688,6 +691,7 @@ pub struct Vault {
     identity_unmasked: AtomicBool,
     scanned: AtomicBool,
     restore_only: AtomicBool,
+    known: Mutex<Option<Arc<KnownSecrets>>>,
     detector: Mutex<Option<Arc<Detector>>>,
     async_detector: Mutex<Option<Arc<AsyncDetector>>>,
     contract: Mutex<crate::schema::ResponseContract>,
@@ -718,14 +722,70 @@ impl Vault {
             identity_unmasked: AtomicBool::new(false),
             scanned: AtomicBool::new(false),
             restore_only: AtomicBool::new(false),
+            known: Mutex::new(None),
             detector: Mutex::new(None),
             async_detector: Mutex::new(None),
             contract: Mutex::new(crate::schema::ResponseContract::default()),
         }
     }
-    /// Continue resolving issued references without masking new outbound data.
+    /// Continue resolving issued references without masking new outbound data,
+    /// except for [known secrets](Self::set_known).
     pub fn set_restore_only(&self) {
         self.restore_only.store(true, Ordering::Release);
+    }
+    /// Mask these wherever they occur, also when only restoring.
+    pub fn set_known(&self, known: Arc<KnownSecrets>) {
+        *self.known.lock().expect("known secrets") = Some(known);
+    }
+    /// The known secrets, if there are any to look for.
+    fn known(&self) -> Option<Arc<KnownSecrets>> {
+        let known = self.known.lock().ok()?.clone()?;
+        known.in_use().then_some(known)
+    }
+    /// Nothing in a request is to be masked.
+    fn masks_nothing(&self) -> bool {
+        self.restore_only.load(Ordering::Acquire) && self.known().is_none()
+    }
+    fn exempt(&self, value: &str) -> bool {
+        let policy = self.mask_exemptions.lock().ok().and_then(|p| p.clone());
+        policy.is_some_and(|policy| policy(&[value]).first() == Some(&true))
+    }
+    /// Take known secrets out of a text without leaving a reference; `None`
+    /// if there are none.
+    fn remove_known(&self, text: &str) -> AppResult<Option<String>> {
+        let Some(known) = self.known() else {
+            return Ok(None);
+        };
+        let longest = known.longest();
+        if longest == 0 {
+            return Ok(None);
+        }
+        let (masked, _) = crate::encoding::rewrite_mask(text, longest, &mut |source| {
+            let mut edits: Vec<crate::encoding::Edit> = Vec::new();
+            for range in known.find(source) {
+                if self.exempt(&source[range.clone()]) {
+                    continue;
+                }
+                match edits.last_mut().filter(|last| range.start < last.end) {
+                    Some(last) => last.end = last.end.max(range.end),
+                    None => edits.push(crate::encoding::Edit {
+                        start: range.start,
+                        end: range.end,
+                        value: crate::redaction::REDACTION_MESSAGE.into(),
+                    }),
+                }
+            }
+            Ok(edits)
+        })?;
+        Ok((masked != text).then_some(masked))
+    }
+    /// Say when known secrets cannot be looked for now; the request goes on.
+    /// A lost key stays lost, and is not reported with every request.
+    fn report_known_problem(&self) {
+        let problem = self.known().and_then(|known| known.problem());
+        if let Some(problem @ crate::known::Problem::Unavailable { .. }) = problem {
+            self.protection_diagnostic(&problem.message());
+        }
     }
     pub fn set_detector(&self, detector: Arc<Detector>) {
         *self.detector.lock().expect("detector lock") = Some(detector);
@@ -1799,14 +1859,21 @@ impl Vault {
         }
         self.save_index(&index)
     }
-    fn transform(&self, text: &str, entries: &mut Originals, finder: &Finder) -> AppResult<String> {
-        if entries.is_empty() {
+    fn transform(&self, text: &str, known: &mut Masking) -> AppResult<String> {
+        let longest = known.known.as_ref().map_or(0, |known| known.longest());
+        if longest == 0 && known.finder.0.is_none() {
             return Ok(text.into());
         }
         let (masked, limited) = crate::encoding::rewrite_mask(
             text,
-            entries.values().map(|s| s.len()).max().unwrap_or(0),
-            &mut |source| self.transform_plain(source, entries, finder),
+            known
+                .masking
+                .values()
+                .map(|s| s.len())
+                .max()
+                .unwrap_or(0)
+                .max(longest),
+            &mut |source| self.transform_plain(source, known),
         )?;
         if limited {
             self.protection_limited.store(true, Ordering::Release);
@@ -1816,14 +1883,28 @@ impl Vault {
     fn transform_plain(
         &self,
         text: &str,
-        entries: &mut Originals,
-        finder: &Finder,
+        known: &mut Masking,
     ) -> AppResult<Vec<crate::encoding::Edit>> {
         // Those added since the finder was made consist of ones it knows.
-        let mut spans = finder.all(text);
+        let mut spans: Vec<_> = known
+            .finder
+            .all(text)
+            .into_iter()
+            .map(|(start, end, _)| (start, end))
+            .collect();
+        if let Some(index) = &known.known {
+            spans.extend(
+                index
+                    .find(text)
+                    .into_iter()
+                    .filter(|range| !self.exempt(&text[range.clone()]))
+                    .map(|range| (range.start, range.end)),
+            );
+        }
         if spans.is_empty() {
             return Ok(Vec::new());
         }
+        let entries = &mut known.masking;
         let preserved: Vec<_> = text
             .match_indices('<')
             .filter_map(|(start, _)| {
@@ -1832,10 +1913,10 @@ impl Vault {
                     .map(|(end, _)| (start, end))
             })
             .collect();
-        spans.retain(|(start, end, _)| !preserved.iter().any(|(a, b)| start < b && end > a));
+        spans.retain(|(start, end)| !preserved.iter().any(|(a, b)| start < b && end > a));
         spans.sort_unstable();
         let mut merged: Vec<(usize, usize)> = Vec::new();
-        for (a, b, _) in spans {
+        for (a, b) in spans {
             if let Some(last) = merged.last_mut().filter(|last| a < last.1) {
                 last.1 = last.1.max(b);
             } else {
@@ -1848,8 +1929,20 @@ impl Vault {
             let id = match entries.iter().find(|(_, s)| s.as_str() == original) {
                 Some((id, _)) => id.clone(),
                 None => {
-                    self.check_original(&self.index()?, original)?;
-                    Self::insert(entries, original)?
+                    match self.check_original(&self.index()?, original) {
+                        Ok(()) => Self::insert(entries, original)?,
+                        // Purged while this request was on its way: no new
+                        // reference, but a known secret still has to go.
+                        Err(_) if known.known.is_some() => {
+                            out.push(crate::encoding::Edit {
+                                start: a,
+                                end: b,
+                                value: crate::redaction::REDACTION_MESSAGE.into(),
+                            });
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
             };
             self.allowed
@@ -1904,7 +1997,7 @@ impl Vault {
                 Ok(None)
             })?;
         }
-        let masked = self.transform(text, &mut known.masking, &known.finder)?;
+        let masked = self.transform(text, known)?;
         if masked != text {
             let before = reference_counts(text);
             let mut excerpts = reference_excerpts(&masked);
@@ -1943,16 +2036,23 @@ impl Vault {
             entries
         };
         let exempt = self.exemption_ids(&entries);
+        // Their references are needed, but they are not looked for.
+        let restore_only = self.restore_only.load(Ordering::Acquire);
         let masking: Originals = entries
             .iter()
             .filter(|(id, _)| !exempt.contains(*id))
             .map(|(id, value)| (id.clone(), value.clone()))
             .collect();
-        let finder = Finder::new(masking.values().map(|value| value.as_str()))?;
+        let finder = if restore_only {
+            Finder(None)
+        } else {
+            Finder::new(masking.values().map(|value| value.as_str()))?
+        };
         Ok(Masking {
             entries,
             masking,
             finder,
+            known: self.known(),
         })
     }
     /// Save the originals that were added while masking.
@@ -1973,11 +2073,11 @@ impl Vault {
         self.save(&entries)
     }
     fn protect_inner(&self, value: &mut Value) -> AppResult<()> {
-        if self.restore_only.load(Ordering::Acquire) {
+        if self.masks_nothing() {
             return Ok(());
         }
-
         let detector = self.detector.lock().map_err(|_| storage_error())?.clone();
+        let detector = detector.filter(|_| !self.restore_only.load(Ordering::Acquire));
         if let Some(detector) = detector {
             let secrets = detector(value)?;
             self.register_all(&secrets.iter().map(|s| s.as_str()).collect::<Vec<_>>())?;
@@ -2051,7 +2151,7 @@ impl Vault {
         state: &mut StreamProtect,
         units: &mut [(StreamUnitScope, &mut Value)],
     ) -> AppResult<()> {
-        if self.restore_only.load(Ordering::Acquire) || units.is_empty() {
+        if self.masks_nothing() || units.is_empty() {
             return Ok(());
         }
         let opaque = units.iter().flat_map(|(_, value)| opaque_values(value));
@@ -2120,7 +2220,7 @@ impl Vault {
     /// Close a streamed protection: report what was masked and the same
     /// diagnostics [`SecretContext::protect`] reports.
     pub fn finish_stream_protect(&self, state: StreamProtect) {
-        if self.active() && !self.restore_only.load(Ordering::Acquire) {
+        if self.active() && !self.masks_nothing() {
             // As the whole-document path does for a request that used
             // references: record the scope as active.
             if self.record_activity().is_err() {
@@ -2137,6 +2237,7 @@ impl Vault {
             self.protection_diagnostic("A known original occurs in signed or opaque provider content; that content was forwarded unchanged");
         }
         self.report_persistence_events();
+        self.report_known_problem();
         if state.identity {
             self.protection_diagnostic("A known original overlaps provider protocol identities; those fields were forwarded unchanged to preserve the request");
         }
@@ -2202,16 +2303,24 @@ impl SecretContext for Vault {
         if self.restore_only.load(Ordering::Acquire) {
             context.set_restore_only();
         }
+        if let Some(known) = self.known() {
+            context.set_known(known);
+        }
         Some(Arc::new(context))
     }
     fn redact_monitor(&self, value: &mut Value) -> AppResult<()> {
-        if self.restore_only.load(Ordering::Acquire) {
+        if self.masks_nothing() {
             return Ok(());
         }
-        let entries = {
+        let known = self.known();
+        let mut entries = {
             let _lock = STORE_LOCK.lock().map_err(|_| storage_error())?;
             self.load()?
         };
+        let ids: HashSet<_> = entries.keys().cloned().collect();
+        if self.restore_only.load(Ordering::Acquire) {
+            entries.retain(|_, secret| known.as_ref().is_some_and(|known| known.found_in(secret)));
+        }
         let exempt = self.exemption_ids(&entries);
         let mut replacements = Vec::new();
         for (id, secret) in &entries {
@@ -2231,7 +2340,6 @@ impl SecretContext for Vault {
             replacements.push((secret.to_string(), tag));
         }
         replacements.sort_by_key(|(secret, _)| std::cmp::Reverse(secret.len()));
-        let ids: HashSet<_> = entries.keys().cloned().collect();
         let finder = Finder::new(replacements.iter().map(|(original, _)| original.as_str()))?;
         fn mask(
             text: &str,
@@ -2297,6 +2405,10 @@ impl SecretContext for Vault {
             }
         }
         walk(value, &finder, &replacements, &ids, true);
+        // Those this client has no reference for.
+        if self.known().is_some() {
+            mask_strings(value, &|text| self.remove_known(text), true)?;
+        }
         Ok(())
     }
     fn register(&self, secret: &str) -> AppResult<()> {
@@ -2335,9 +2447,18 @@ impl SecretContext for Vault {
         let mut candidate = value.clone();
         match self.protect_inner(&mut candidate) {
             Ok(()) => *value = candidate,
-            Err(_) => self.protection_diagnostic(
-                "Secret masking could not safely complete; original content forwarded",
-            ),
+            Err(_) => {
+                self.protection_diagnostic(
+                    "Secret masking could not safely complete; original content forwarded",
+                );
+                // Known secrets go all the same, without a reference.
+                let mut candidate = value.clone();
+                let mut remove =
+                    |text: &str, _| Ok(self.remove_known(text)?.unwrap_or_else(|| text.into()));
+                if visit_with_mode(&mut candidate, &mut remove, false, true).is_ok() {
+                    *value = candidate;
+                }
+            }
         }
         if self.protection_limited.swap(false, Ordering::AcqRel) {
             self.protection_diagnostic("Secret masking reached its processing limit; coverage is incomplete and remaining content was forwarded");
@@ -2346,6 +2467,7 @@ impl SecretContext for Vault {
             self.protection_diagnostic("A known original occurs in signed or opaque provider content; that content was forwarded unchanged");
         }
         self.report_persistence_events();
+        self.report_known_problem();
         if self.identity_unmasked.swap(false, Ordering::AcqRel) {
             self.protection_diagnostic("A known original overlaps provider protocol identities; those fields were forwarded unchanged to preserve the request");
         }
@@ -2474,6 +2596,35 @@ impl SecretContext for Vault {
     }
 }
 
+/// Replace strings and, except at the root, keys for which `mask` has an
+/// answer.
+fn mask_strings(
+    value: &mut Value,
+    mask: &dyn Fn(&str) -> AppResult<Option<String>>,
+    root: bool,
+) -> AppResult<()> {
+    match value {
+        Value::String(text) => {
+            if let Some(masked) = mask(text)? {
+                *text = masked;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                mask_strings(item, mask, false)?;
+            }
+        }
+        Value::Object(map) => {
+            for (key, mut value) in std::mem::take(map) {
+                mask_strings(&mut value, mask, false)?;
+                let masked = if root { None } else { mask(&key)? };
+                map.insert(masked.unwrap_or(key), value);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
 fn signed_secret(value: &Value, finder: &Finder) -> bool {
     fn contains(value: &Value, finder: &Finder) -> bool {
         match value {

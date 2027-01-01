@@ -2,7 +2,7 @@ import { useState, useEffect, useCallback } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { toast } from "sonner"
 import { MachineName } from "@/components/servers/ServerHostNotice"
-import { ExternalLink, KeyRound } from "lucide-react"
+import { ExternalLink, KeyRound, ShieldCheck } from "lucide-react"
 import { FEATURES } from "@/constants/features"
 import { TAB_ICONS, TAB_ICON_CLASS } from "@/constants/tab-icons"
 import { Badge } from "@/components/ui/Badge"
@@ -15,6 +15,7 @@ import { listenSafe } from "@/hooks/useTauriListener"
 import { InfoTooltip } from "@/components/ui/info-tooltip"
 import { SecretScanPlayground } from "@/components/shared/SecretScanPlayground"
 import { RedactedSecretsStore } from "@/components/shared/RedactedSecretsStore"
+import { KnownSecretsStore } from "@/components/shared/KnownSecretsStore"
 import { SamplePopupButton } from "@/components/shared/SamplePopupButton"
 import type {
   SecretScanningConfig,
@@ -160,6 +161,7 @@ export function SecretScanningView({ activeSubTab, onTabChange }: SecretScanning
           <TabsTrigger value="info"><TAB_ICONS.info className={TAB_ICON_CLASS} />Overview</TabsTrigger>
           <TabsTrigger value="try-it-out"><TAB_ICONS.tryItOut className={TAB_ICON_CLASS} />Try It Out</TabsTrigger>
           <TabsTrigger value="redacted-secrets"><KeyRound className={TAB_ICON_CLASS} />Stored secrets</TabsTrigger>
+          <TabsTrigger value="known-secrets"><ShieldCheck className={TAB_ICON_CLASS} />Always redacted</TabsTrigger>
           <TabsTrigger value="settings"><TAB_ICONS.settings className={TAB_ICON_CLASS} />Settings</TabsTrigger>
         </TabsList>
 
@@ -393,6 +395,7 @@ export function SecretScanningView({ activeSubTab, onTabChange }: SecretScanning
           </div>
         </TabsContent>
         <TabsContent value="redacted-secrets" className="flex-1 min-h-0 mt-4 overflow-y-auto"><RedactedSecretsStore /></TabsContent>
+        <TabsContent value="known-secrets" className="flex-1 min-h-0 mt-4 overflow-y-auto"><KnownSecretsStore /></TabsContent>
       </Tabs>
     </div>
   )
