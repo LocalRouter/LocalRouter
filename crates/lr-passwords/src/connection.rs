@@ -10,6 +10,7 @@ use lr_config::{PasswordLockAfter, PasswordManagerConfig};
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 use tokio::sync::watch;
+use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 use crate::search::search;
@@ -127,6 +128,8 @@ pub struct Connection {
     /// Locking and unlocking, one after the other.
     changing: tokio::sync::Mutex<()>,
     unlocked: watch::Sender<bool>,
+    /// How long the user may take, once they have begun to unlock it.
+    answer_by: watch::Sender<Option<Instant>>,
     /// The session may be in the credential store.
     stored: AtomicBool,
     items: Mutex<Option<(u64, Arc<Vec<ItemSummary>>)>>,
@@ -169,6 +172,7 @@ impl Connection {
             prompt: tokio::sync::Mutex::new(()),
             changing: tokio::sync::Mutex::new(()),
             unlocked: watch::Sender::new(false),
+            answer_by: watch::Sender::new(None),
             items: Mutex::new(None),
         }
     }
@@ -277,6 +281,7 @@ impl Connection {
     pub async fn sign_in(&self, form: &str, values: FormValues) -> Result<SignInStep> {
         let _changing = self.changing.lock().await;
         let step = self.manager.sign_in(form, values).await?;
+        self.wait_for_answer(&step);
         if step == SignInStep::Done {
             if self.manager.is_unlocked() {
                 self.set_unlocked();
@@ -296,6 +301,7 @@ impl Connection {
             return Ok(SignInStep::Done);
         }
         let step = self.manager.start_unlock(how).await?;
+        self.wait_for_answer(&step);
         if step == SignInStep::Done {
             self.set_unlocked();
             self.keep_session();
@@ -315,6 +321,29 @@ impl Connection {
 
     pub async fn cancel_sign_in(&self) {
         self.manager.cancel_sign_in().await;
+        // Time to begin again.
+        let answer_by = Instant::now() + Self::ASK_FOR;
+        self.answer_by.send_replace(Some(answer_by));
+    }
+
+    /// Whoever waits for the vault waits while the user answers a step.
+    fn wait_for_answer(&self, step: &SignInStep) {
+        let answer_by =
+            matches!(step, SignInStep::Form(_)).then(|| Instant::now() + Self::ANSWER_FOR);
+        self.answer_by.send_replace(answer_by);
+    }
+
+    /// Ends when the user took too long to unlock it.
+    async fn gave_up(&self) {
+        let mut answer_by = self.answer_by.subscribe();
+        let ask_until = Instant::now() + Self::ASK_FOR;
+        loop {
+            let until = answer_by.borrow_and_update().unwrap_or(ask_until);
+            tokio::select! {
+                _ = tokio::time::sleep_until(until.max(ask_until)) => return,
+                _ = answer_by.changed() => {}
+            }
+        }
     }
 
     pub async fn sign_out(&self) -> Result<()> {
@@ -478,6 +507,7 @@ impl Connection {
                 biased;
                 _ = unlocked.wait_for(|unlocked| *unlocked) => return Ok(()),
                 answer = self.host.ask_unlock(request) => answer,
+                _ = self.gave_up() => Answer::Refused,
             };
             match answer {
                 Answer::UseApp if app => use_app = true,
@@ -650,6 +680,10 @@ impl Connection {
 
     /// How long a person may take to answer.
     pub const ASK_FOR: Duration = Duration::from_secs(120);
+
+    /// How long they may take for one step of unlocking, such as a code or an
+    /// email that has to arrive first.
+    pub const ANSWER_FOR: Duration = Duration::from_secs(600);
 }
 
 #[cfg(test)]

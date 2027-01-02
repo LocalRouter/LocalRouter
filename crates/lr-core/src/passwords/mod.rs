@@ -344,7 +344,8 @@ impl Host for CoreHost {
                 requester.client_name,
                 requester.tool,
                 details,
-                Connection::ASK_FOR,
+                // The connection ends it, later if the user is at it.
+                Duration::from_secs(1800),
             )
             .await;
         match answer {

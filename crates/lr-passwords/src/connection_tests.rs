@@ -309,6 +309,51 @@ async fn unlocking_takes_a_code() {
     assert_eq!(step, Ok(SignInStep::Done));
 }
 
+#[tokio::test(start_paused = true)]
+async fn waits_longer_for_a_user_who_has_begun() {
+    let s = setup(PasswordLockAfter::Minutes(15));
+    let wait = || {
+        let connection = s.connection.clone();
+        tokio::spawn(async move { connection.item(&me(), "1").await })
+    };
+    let minutes = |minutes: u64| tokio::time::sleep(Duration::from_secs(minutes * 60));
+    let password = || Unlock::Password(Zeroizing::new(PASSWORD.into()));
+    let refused = |result: Result<Item>| matches!(result.err(), Some(Error::Refused(_)));
+
+    // Nobody is there.
+    let waiting = wait();
+    minutes(1).await;
+    assert!(!waiting.is_finished());
+    minutes(2).await;
+    assert!(refused(waiting.await.unwrap()));
+    s.jump(61).await;
+
+    // An email takes a while, and so does the next step.
+    s.fake.wants_code.store(true, Ordering::SeqCst);
+    let waiting = wait();
+    minutes(1).await;
+    s.connection.start_unlock(password()).await.unwrap();
+    minutes(9).await;
+    s.connection.start_unlock(password()).await.unwrap();
+    minutes(9).await;
+    assert!(!waiting.is_finished());
+    let step = s.connection.continue_unlock("code", FormValues::new());
+    assert_eq!(step.await, Ok(SignInStep::Done));
+    assert!(waiting.await.unwrap().is_ok());
+
+    // They stop in the middle of it.
+    s.connection.lock("test").await.unwrap();
+    let waiting = wait();
+    minutes(1).await;
+    s.connection.start_unlock(password()).await.unwrap();
+    minutes(5).await;
+    s.connection.cancel_sign_in().await;
+    minutes(1).await;
+    assert!(!waiting.is_finished());
+    minutes(2).await;
+    assert!(refused(waiting.await.unwrap()));
+}
+
 #[tokio::test]
 async fn one_prompt_for_everyone_who_waits() {
     let s = setup(PasswordLockAfter::Minutes(15));
