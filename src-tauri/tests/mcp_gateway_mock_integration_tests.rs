@@ -243,6 +243,8 @@ async fn setup_gateway_with_two_servers() -> (
         oauth_config: None,
         enabled: true,
         created_at: Utc::now(),
+        share_connection: false,
+        sleep_after_minutes: None,
         capability_snapshot: None,
     };
 
@@ -259,6 +261,8 @@ async fn setup_gateway_with_two_servers() -> (
         oauth_config: None,
         enabled: true,
         created_at: Utc::now(),
+        share_connection: false,
+        sleep_after_minutes: None,
         capability_snapshot: None,
     };
 

@@ -46,6 +46,8 @@ async fn start(clients: Vec<lr_config::Client>, upstream: Option<String>) -> Ser
             oauth_config: None,
             enabled: true,
             created_at: chrono::Utc::now(),
+            share_connection: false,
+            sleep_after_minutes: None,
             capability_snapshot: None,
         })
         .collect();

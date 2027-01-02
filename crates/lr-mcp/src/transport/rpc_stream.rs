@@ -128,6 +128,8 @@ pub struct RpcStream {
     receiver: mpsc::Receiver<RpcStreamMessage>,
     cancel: Option<CancelFn>,
     done: bool,
+    /// Kept until the stream ends.
+    held: Option<Box<dyn std::any::Any + Send>>,
 }
 
 impl RpcStream {
@@ -145,6 +147,7 @@ impl RpcStream {
                 receiver,
                 cancel,
                 done: false,
+                held: None,
             },
             StreamSink {
                 sender,
@@ -155,6 +158,11 @@ impl RpcStream {
 
     pub(crate) fn set_cancel(&mut self, cancel: CancelFn) {
         self.cancel = Some(cancel);
+    }
+
+    /// Keep `value` until the stream ends.
+    pub(crate) fn hold(&mut self, value: Box<dyn std::any::Any + Send>) {
+        self.held = Some(value);
     }
 
     /// The caller's request id (also the subscription id on notifications).
@@ -189,12 +197,14 @@ impl Stream for RpcStream {
                 if matches!(message, RpcStreamMessage::Result(_)) {
                     self.done = true;
                     self.cancel = None;
+                    self.held = None;
                 }
                 Poll::Ready(Some(Ok(message)))
             }
             Poll::Ready(None) => {
                 self.done = true;
                 self.cancel = None;
+                self.held = None;
                 Poll::Ready(Some(Err(AppError::Mcp(
                     "Upstream connection ended before the stream completed".to_string(),
                 ))))
@@ -206,6 +216,7 @@ impl Stream for RpcStream {
 
 impl Drop for RpcStream {
     fn drop(&mut self) {
+        // Before what is held: it may be what the cancellation goes to.
         self.run_cancel();
     }
 }

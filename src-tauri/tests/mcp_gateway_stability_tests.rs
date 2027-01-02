@@ -97,6 +97,8 @@ fn http_server(id: &str, name: &str, url: String, enabled: bool) -> McpServerCon
         oauth_config: None,
         enabled,
         created_at: Utc::now(),
+        share_connection: false,
+        sleep_after_minutes: None,
         capability_snapshot: None,
     }
 }
@@ -4603,4 +4605,122 @@ async fn servers_named_alike_keep_their_tools_apart() {
             );
         }
     }
+}
+
+/// A stdio server that notes each start and end in `log`.
+#[cfg(unix)]
+fn logged_server(log: &std::path::Path) -> McpServerConfig {
+    let script = r#"
+echo start >> "$LOG"
+trap 'echo end >> "$LOG"' EXIT
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  [ -n "$id" ] || continue
+  case "$line" in
+    *'"method":"initialize"'*) answer='"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"logged","version":"1"}}' ;;
+    *'"method":"tools/list"'*) answer='"result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}' ;;
+    *'"method":"tools/call"'*) answer='"result":{"content":[{"type":"text","text":"done"}]}' ;;
+    *) answer='"error":{"code":-32601,"message":"Method not found"}' ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,%s}\n' "$id" "$answer"
+done
+"#;
+    let mut config = McpServerConfig::new(
+        "Logged".into(),
+        McpTransportType::Stdio,
+        McpTransportConfig::Stdio {
+            command: format!("/bin/sh -c '{}'", script.replace('\'', r"'\''")),
+            args: vec![],
+            env: [("LOG".to_string(), log.to_string_lossy().into_owned())].into(),
+            cwd: None,
+        },
+    );
+    config.id = "logged-id".into();
+    config
+}
+
+/// Connect three clients, let each look at the tools, and call one. Returns
+/// the number of starts before and after the calls.
+#[cfg(unix)]
+async fn starts(change: impl FnOnce(&mut McpServerConfig), check_first: bool) -> (usize, usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    let count = || {
+        let log = std::fs::read_to_string(&log).unwrap_or_default();
+        log.matches("start").count()
+    };
+    let mut config = logged_server(&log);
+    change(&mut config);
+    let manager = Arc::new(McpServerManager::new());
+    manager.add_config(config);
+    if check_first {
+        let health = manager.get_server_health("logged-id").await;
+        assert_eq!(
+            health.status,
+            localrouter::mcp::manager::HealthStatus::Ready,
+            "{:?}",
+            health.error
+        );
+        assert_eq!(count(), 1);
+        // A server that sleeps is not started to look at it.
+        manager.get_server_health("logged-id").await;
+    }
+    let gateway = McpGateway::new(manager, GatewayConfig::default(), test_router());
+    let sessions = ["one", "two", "three"];
+    let allowed = ["logged-id"];
+    for session in sessions {
+        initialize(&gateway, session, &allowed, &allow_all(), None).await;
+        let list = send(
+            &gateway,
+            session,
+            &allowed,
+            &allow_all(),
+            None,
+            "tools/list",
+            None,
+        )
+        .await;
+        assert!(tool_names(&list).contains(&"logged__echo".to_string()));
+    }
+    let before = count();
+    for session in sessions {
+        let call = send(
+            &gateway,
+            session,
+            &allowed,
+            &allow_all(),
+            None,
+            "tools/call",
+            Some(json!({"name": "logged__echo", "arguments": {}})),
+        )
+        .await;
+        assert_eq!(call.result.unwrap()["content"][0]["text"], "done");
+    }
+    (before, count())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn each_client_has_its_own_server_by_default() {
+    assert_eq!(starts(|_| {}, false).await, (3, 3));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn clients_share_a_server_when_it_is_set_to() {
+    let share = |config: &mut McpServerConfig| config.share_connection = true;
+    assert_eq!(starts(share, false).await, (1, 1));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_sleeping_server_starts_for_a_tool_call_only() {
+    let sleep = |config: &mut McpServerConfig| config.sleep_after_minutes = Some(5);
+    assert_eq!(starts(sleep, true).await, (1, 4));
+    let both = |config: &mut McpServerConfig| {
+        config.sleep_after_minutes = Some(5);
+        config.share_connection = true;
+    };
+    // The check leaves the shared one running until it sleeps.
+    assert_eq!(starts(both, true).await, (1, 1));
 }

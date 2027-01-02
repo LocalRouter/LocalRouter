@@ -379,6 +379,10 @@ pub struct McpServerInfo {
     pub transport_config: McpTransportConfig,
     pub auth_config: Option<McpAuthConfig>,
     pub enabled: bool,
+    /// One process or connection for all clients.
+    pub share_connection: bool,
+    /// The server stops after this many minutes without use.
+    pub sleep_after_minutes: Option<u32>,
     pub running: bool,
     pub created_at: String,
     /// The individual proxy endpoint URL for this server (e.g., http://localhost:3625/mcp/{server_id})
@@ -420,6 +424,8 @@ pub async fn list_mcp_servers(
             transport_config: config.transport_config.clone(),
             auth_config: config.auth_config.clone(),
             enabled: config.enabled,
+            share_connection: config.share_connection,
+            sleep_after_minutes: config.sleep_after_minutes,
             running: mcp_manager.is_running(&config.id),
             created_at: config.created_at.to_rfc3339(),
             proxy_url,
@@ -496,6 +502,8 @@ pub async fn create_mcp_server(
         transport_config: config.transport_config.clone(),
         auth_config: config.auth_config.clone(),
         enabled: config.enabled,
+        share_connection: config.share_connection,
+        sleep_after_minutes: config.sleep_after_minutes,
         running: false,
         created_at: config.created_at.to_rfc3339(),
         proxy_url,
@@ -637,6 +645,8 @@ pub async fn clone_mcp_server(
         oauth_config: source.oauth_config.clone(),
         enabled: source.enabled,
         created_at: chrono::Utc::now(),
+        share_connection: source.share_connection,
+        sleep_after_minutes: source.sleep_after_minutes,
         capability_snapshot: None,
     };
 
@@ -673,6 +683,8 @@ pub async fn clone_mcp_server(
         id: new_server.id,
         name: new_server.name,
         enabled: new_server.enabled,
+        share_connection: new_server.share_connection,
+        sleep_after_minutes: new_server.sleep_after_minutes,
         transport: format!("{:?}", new_server.transport),
         transport_config: new_server.transport_config,
         auth_config: new_server.auth_config,
@@ -954,6 +966,19 @@ pub async fn check_single_mcp_health(
     Ok(())
 }
 
+/// Null or a time of up to a day.
+fn parse_sleep_minutes(value: &serde_json::Value) -> Result<Option<u32>, String> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    value
+        .as_u64()
+        .and_then(|minutes| u32::try_from(minutes).ok())
+        .filter(|minutes| (1..=24 * 60).contains(minutes))
+        .map(Some)
+        .ok_or_else(|| "The time until the server sleeps must be 1 to 1440 minutes".to_string())
+}
+
 /// The name a server gets when it is saved as `name`: one with a tool prefix
 /// of its own. A name that did not change stays, so that saving other settings
 /// never renames the server's tools.
@@ -1000,6 +1025,18 @@ pub async fn update_mcp_server(
             return Err("MCP server name cannot be empty".to_string());
         }
     }
+    let share_update = updates_obj
+        .get("share_connection")
+        .map(|share| {
+            share
+                .as_bool()
+                .ok_or("share_connection must be true or false")
+        })
+        .transpose()?;
+    let sleep_update = updates_obj
+        .get("sleep_after_minutes")
+        .map(parse_sleep_minutes)
+        .transpose()?;
 
     // Parse transport config if provided
     let parsed_transport_config = if let Some(tc) = transport_config_update {
@@ -1041,6 +1078,12 @@ pub async fn update_mcp_server(
                 // Update auth config if provided (even if it's None to clear it)
                 if auth_config_update.is_some() {
                     server.auth_config = parsed_auth_config.clone();
+                }
+                if let Some(share) = share_update {
+                    server.share_connection = share;
+                }
+                if let Some(minutes) = sleep_update {
+                    server.sleep_after_minutes = minutes;
                 }
             }
         })
@@ -1710,6 +1753,16 @@ pub async fn set_mcp_gateway_settings(
 mod auth_update_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_server_sleeps_after_a_minute_to_a_day_or_never() {
+        assert_eq!(parse_sleep_minutes(&json!(null)), Ok(None));
+        assert_eq!(parse_sleep_minutes(&json!(1)), Ok(Some(1)));
+        assert_eq!(parse_sleep_minutes(&json!(1440)), Ok(Some(1440)));
+        for value in [json!(0), json!(1441), json!(-1), json!(1.5), json!("5")] {
+            assert!(parse_sleep_minutes(&value).is_err(), "{value}");
+        }
+    }
 
     fn oauth_value(kind: &str) -> serde_json::Value {
         json!({"type": kind, "client_id": "updated-client", "client_secret": "",

@@ -4155,6 +4155,17 @@ pub struct McpServerConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
 
+    /// One process or connection for all clients, instead of one for each.
+    /// For servers that keep nothing per client.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub share_connection: bool,
+
+    /// Stop the server after this many minutes without use and start it when
+    /// a tool is called. Clients see its tools meanwhile. `None`: it runs for
+    /// as long as clients are connected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sleep_after_minutes: Option<u32>,
+
     /// Creation timestamp
     pub created_at: DateTime<Utc>,
 
@@ -5569,8 +5580,16 @@ impl McpServerConfig {
             oauth_config: None,
             enabled: true,
             created_at: Utc::now(),
+            share_connection: false,
+            sleep_after_minutes: None,
             capability_snapshot: None,
         }
+    }
+
+    /// How long the server may be unused before it is stopped, if it sleeps.
+    pub fn sleep_after(&self) -> Option<std::time::Duration> {
+        self.sleep_after_minutes
+            .map(|minutes| std::time::Duration::from_secs(u64::from(minutes.max(1)) * 60))
     }
 
     /// Whether two configurations describe the same connection: everything
@@ -5614,6 +5633,33 @@ mod tests {
         }))
         .unwrap();
         assert!(discovery.grant_types_supported.is_empty());
+    }
+
+    #[test]
+    fn mcp_servers_neither_share_nor_sleep_unless_told_to() {
+        let mut server = McpServerConfig::new(
+            "s".into(),
+            McpTransportType::Stdio,
+            McpTransportConfig::Stdio {
+                command: "s".into(),
+                args: vec![],
+                env: Default::default(),
+                cwd: None,
+            },
+        );
+        let saved = serde_yaml::to_string(&server).unwrap();
+        assert!(!saved.contains("share_connection") && !saved.contains("sleep_after"));
+        assert_eq!(server, serde_yaml::from_str(&saved).unwrap());
+        assert_eq!(server.sleep_after(), None);
+        let before = server.clone();
+        server.sleep_after_minutes = Some(5);
+        assert_eq!(
+            server.sleep_after(),
+            Some(std::time::Duration::from_secs(300))
+        );
+        assert!(!server.same_connection(&before));
+        let saved = serde_yaml::to_string(&server).unwrap();
+        assert_eq!(server, serde_yaml::from_str(&saved).unwrap());
     }
 
     #[test]

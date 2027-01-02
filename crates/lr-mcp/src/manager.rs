@@ -4,6 +4,7 @@
 
 use crate::oauth::McpOAuthManager;
 use crate::protocol::{JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, StreamingChunk};
+use crate::transport::pool::{Connector, Lease, ServerPool};
 use crate::transport::{SseTransport, StdioTransport, Transport, WebSocketTransport};
 use dashmap::DashMap;
 use futures_util::stream::Stream;
@@ -111,6 +112,9 @@ pub struct McpServerManager {
 
     /// Optional monitor event callback
     monitor_emit: Arc<parking_lot::RwLock<Option<MonitorEmitFn>>>,
+
+    /// Servers that share a connection or sleep until they are used.
+    pool: Arc<ServerPool>,
 }
 
 /// Health status for an MCP server
@@ -171,6 +175,7 @@ impl McpServerManager {
             monitor_emit: Arc::new(parking_lot::RwLock::new(None)),
             session_failures: Arc::new(DashMap::new()),
             health_cache: Arc::new(parking_lot::RwLock::new(None)),
+            pool: Arc::default(),
         }
     }
 
@@ -194,6 +199,7 @@ impl McpServerManager {
             monitor_emit: Arc::new(parking_lot::RwLock::new(None)),
             session_failures: Arc::new(DashMap::new()),
             health_cache: Arc::new(parking_lot::RwLock::new(None)),
+            pool: Arc::default(),
         }
     }
 
@@ -353,6 +359,13 @@ impl McpServerManager {
     /// remembered here when it still describes the server: the copy may have
     /// been read before a recent snapshot was persisted.
     pub fn add_config(&self, mut config: McpServerConfig) {
+        if self
+            .configs
+            .get(&config.id)
+            .is_some_and(|existing| !existing.same_connection(&config))
+        {
+            self.pool.forget(&config.id);
+        }
         if config.capability_snapshot.is_none() {
             if let Some(existing) = self.configs.get(&config.id) {
                 config.capability_snapshot = existing
@@ -382,11 +395,15 @@ impl McpServerManager {
 
     /// Remove a server configuration
     pub fn remove_config(&self, server_id: &str) {
+        self.pool.forget(server_id);
         self.configs.remove(server_id);
     }
 
     /// Update a specific field in a server configuration
     pub fn set_config_enabled(&self, server_id: &str, enabled: bool) -> bool {
+        if !enabled {
+            self.pool.forget(server_id);
+        }
         if let Some(mut config) = self.configs.get_mut(server_id) {
             config.enabled = enabled;
             true
@@ -642,6 +659,25 @@ impl McpServerManager {
         server_id: &str,
         client_cwd: Option<&std::path::Path>,
     ) -> AppResult<(Arc<dyn Transport>, McpServerConfig)> {
+        self.connect(server_id, client_cwd, false).await
+    }
+
+    /// A connection on which the server is expected to speak up by itself, so
+    /// it must not sleep meanwhile.
+    pub(crate) async fn create_listening_transport(
+        &self,
+        server_id: &str,
+    ) -> AppResult<Arc<dyn Transport>> {
+        let (transport, _) = self.connect(server_id, None, true).await?;
+        Ok(transport)
+    }
+
+    async fn connect(
+        &self,
+        server_id: &str,
+        client_cwd: Option<&std::path::Path>,
+        awake: bool,
+    ) -> AppResult<(Arc<dyn Transport>, McpServerConfig)> {
         let mut config = self
             .configs
             .get(server_id)
@@ -655,24 +691,51 @@ impl McpServerManager {
         // Keep the saved snapshot for configuration-change detection. The
         // session retains its client directory separately for recovery.
         let saved_config = config.clone();
+        // A server for all clients has no place in the directory of one.
+        let client_cwd = client_cwd.filter(|_| !config.share_connection);
         if let McpTransportConfig::Stdio { cwd, .. } = &mut config.transport_config {
             if let Some(dir) = client_cwd.filter(|dir| dir.is_absolute() && dir.is_dir()) {
                 *cwd = Some(dir.to_string_lossy().into_owned());
             }
         }
 
+        let transport: Arc<dyn Transport> = if ServerPool::handles(&saved_config) {
+            self.lease(&saved_config, config, awake)
+        } else {
+            self.open(&config).await?
+        };
+        Ok((transport, saved_config))
+    }
+
+    /// `started_as` is the configuration with the directory to start it in.
+    fn lease(
+        &self,
+        config: &McpServerConfig,
+        started_as: McpServerConfig,
+        awake: bool,
+    ) -> Arc<Lease> {
+        let manager = self.clone();
+        let connector: Connector = Arc::new(move || {
+            let (manager, config) = (manager.clone(), started_as.clone());
+            Box::pin(async move { manager.open(&config).await })
+        });
+        let sign_in = self.oauth_manager.browser_login_generation(&config.id);
+        self.pool.lease(config, sign_in, connector, awake)
+    }
+
+    /// Start the process or open the connection.
+    async fn open(&self, config: &McpServerConfig) -> AppResult<Arc<dyn Transport>> {
         #[allow(deprecated)]
-        let transport = match config.transport {
-            McpTransportType::Stdio => self.create_stdio_transport_impl(server_id, &config).await,
+        match config.transport {
+            McpTransportType::Stdio => self.create_stdio_transport_impl(&config.id, config).await,
             McpTransportType::Sse | McpTransportType::HttpSse => {
-                self.create_sse_transport_impl(server_id, &config).await
+                self.create_sse_transport_impl(&config.id, config).await
             }
             McpTransportType::WebSocket => {
-                self.create_websocket_transport_impl(server_id, &config)
+                self.create_websocket_transport_impl(&config.id, config)
                     .await
             }
-        }?;
-        Ok((transport, saved_config))
+        }
     }
 
     /// Create transports for multiple servers in parallel.
@@ -1157,9 +1220,10 @@ impl McpServerManager {
     }
 
     /// Stop the connection this manager holds to a server, if there is one, so
-    /// that nothing goes on with settings that no longer apply. Sessions of
-    /// clients have connections of their own.
+    /// that nothing goes on with settings that no longer apply. The one that
+    /// clients share ends too. Other sessions have connections of their own.
     pub async fn stop_if_running(&self, server_id: &str) {
+        self.pool.forget(server_id);
         if !self.is_running(server_id) {
             return;
         }
@@ -1388,6 +1452,12 @@ impl McpServerManager {
         &self,
         server_id: &str,
     ) -> (HealthStatus, Option<u64>, Option<String>) {
+        if let Some(config) = self
+            .get_config(server_id)
+            .filter(|config| config.enabled && ServerPool::handles(config))
+        {
+            return self.check_pooled(&config).await;
+        }
         let start = std::time::Instant::now();
         // Owning the temporary transport in a set guarantees cleanup even
         // when the outer deadline cancels the handshake/discovery future.
@@ -1517,6 +1587,48 @@ impl McpServerManager {
                 Some(format!(
                     "Authenticated MCP health check timed out after 20s during {operation}"
                 )),
+            ),
+        }
+    }
+
+    /// A server that sleeps is left alone if its last start went well. Else
+    /// the check is what starts it, which also tells clients its tools.
+    async fn check_pooled(
+        &self,
+        config: &McpServerConfig,
+    ) -> (HealthStatus, Option<u64>, Option<String>) {
+        let sign_in = self.oauth_manager.browser_login_generation(&config.id);
+        if self.pool.may_sleep_on(config, sign_in) {
+            let message = "Starts when one of its tools is used";
+            return (HealthStatus::Ready, None, Some(message.into()));
+        }
+        let start = std::time::Instant::now();
+        let lease = self.lease(config, config.clone(), false);
+        let limit = std::time::Duration::from_secs(60);
+        let result = tokio::time::timeout(limit, async {
+            match ServerPool::check(&lease).await? {
+                Some(tools) => validate_health_tools_response(&tools),
+                None => Ok(()),
+            }
+        })
+        .await;
+        let elapsed = start.elapsed().as_millis() as u64;
+        let _ = lease.close().await;
+        match result {
+            Ok(Ok(())) => (
+                HealthStatus::Ready,
+                Some(elapsed),
+                Some("MCP handshake verified".into()),
+            ),
+            Ok(Err(error)) => (
+                HealthStatus::Unhealthy,
+                Some(elapsed),
+                Some(format!("Authenticated MCP health check failed: {error}")),
+            ),
+            Err(_) => (
+                HealthStatus::Unhealthy,
+                None,
+                Some("Authenticated MCP health check timed out after 60s".into()),
             ),
         }
     }

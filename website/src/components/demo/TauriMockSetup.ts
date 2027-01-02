@@ -2701,7 +2701,8 @@ const mockHandlers: Record<string, (args?: any) => unknown> = {
   // MCP Servers
   // ============================================================================
   // A copy: React ignores an array it has already seen.
-  'list_mcp_servers': () => [...mockData.mcpServers],
+  'list_mcp_servers': () =>
+    mockData.mcpServers.map(server => ({ share_connection: false, sleep_after_minutes: null, ...server })),
   'create_mcp_server': (args) => {
     const serverId = `mcp-${generateId()}`
     const newServer = {

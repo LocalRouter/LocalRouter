@@ -1417,6 +1417,10 @@ export interface McpServerInfo {
   transport_config: McpTransportConfig
   auth_config?: McpAuthConfig | null
   enabled: boolean
+  /** One process or connection for all clients. */
+  share_connection: boolean
+  /** The server stops after this many minutes without use. Null: it never sleeps. */
+  sleep_after_minutes: number | null
   running: boolean
   created_at: string
   proxy_url: string
@@ -3465,6 +3469,7 @@ export interface CheckSingleMcpHealthParams {
 /** Params for update_mcp_server. OAuth updates accept `oauth` or legacy `o_auth`;
  * an empty client_secret preserves the existing pre-generated OAuth secret.
  * Omitting auth_config preserves authentication; null or { type: "none" } clears it.
+ * `share_connection` is a boolean, `sleep_after_minutes` 1 to 1440 or null.
  * Returns void. */
 export interface UpdateMcpServerParams {
   serverId: string

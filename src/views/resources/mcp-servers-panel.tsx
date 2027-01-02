@@ -13,6 +13,7 @@ import { pickPath } from "@/lib/pick-path"
 import { Plus, CheckCircle, XCircle, Loader2, RefreshCw, FlaskConical, Grid, Store, ArrowLeft, Settings2, Copy, Trash2, Brain, Vault } from "lucide-react"
 import { TAB_ICONS, TAB_ICON_CLASS } from "@/constants/tab-icons"
 import { McpServerPushCard } from "./mcp-server-push-card"
+import { McpServerRunningCard } from "./mcp-server-running-card"
 import McpServerIcon from "@/components/McpServerIcon"
 import { SkillsIcon, CodingAgentsIcon, StoreIcon } from "@/components/icons/category-icons"
 import { Badge } from "@/components/ui/Badge"
@@ -62,6 +63,8 @@ interface McpServer {
   id: string
   name: string
   enabled: boolean
+  share_connection: boolean
+  sleep_after_minutes: number | null
   transport: string
   transport_config: unknown
   auth_config: McpAuthConfig | null
@@ -1022,6 +1025,13 @@ export function McpServersPanel({
                         </div>
                       </CardContent>
                     </Card>
+
+                    <McpServerRunningCard
+                      key={selectedServer.id}
+                      server={selectedServer}
+                      local={selectedServer.transport === "Stdio"}
+                      onSaved={loadServersOnly}
+                    />
 
                     {/* OAuth Status */}
                     {selectedServer.auth_config?.type === "oauth_browser" && (

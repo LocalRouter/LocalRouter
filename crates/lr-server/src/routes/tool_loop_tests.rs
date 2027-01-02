@@ -640,6 +640,8 @@ async fn library_harness(
         oauth_config: None,
         enabled: true,
         created_at: chrono::Utc::now(),
+        share_connection: false,
+        sleep_after_minutes: None,
         capability_snapshot: None,
     };
     h.state

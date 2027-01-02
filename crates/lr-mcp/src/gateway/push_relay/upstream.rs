@@ -189,7 +189,7 @@ pub async fn connect_relay_upstream(
     known: Option<ProtocolRevision>,
     on_notification: crate::transport::NotificationCallback,
 ) -> AppResult<(Arc<dyn Transport>, ProtocolRevision)> {
-    let transport = manager.create_transport(server_id).await?;
+    let transport = manager.create_listening_transport(server_id).await?;
     transport.set_notification_callback(on_notification);
 
     let stateless = match known {

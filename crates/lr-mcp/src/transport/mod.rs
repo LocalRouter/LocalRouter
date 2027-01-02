@@ -6,6 +6,7 @@
 //! - WebSocket: Bidirectional WebSocket connection
 
 pub mod param_headers;
+pub(crate) mod pool;
 mod process_tree;
 pub mod rpc_stream;
 pub mod session_transport_set;

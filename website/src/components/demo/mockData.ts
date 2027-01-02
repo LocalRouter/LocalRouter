@@ -32,6 +32,8 @@ interface McpServer {
     headers?: Record<string, string>
   }
   auth_config: { type: string } | null
+  share_connection?: boolean
+  sleep_after_minutes?: number | null
   description?: string
   tools_count?: number
 }

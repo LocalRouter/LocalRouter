@@ -187,6 +187,8 @@ async fn start_with(mut client: lr_config::Client, provider: Option<String>) -> 
         oauth_config: None,
         enabled: true,
         created_at: Utc::now(),
+        share_connection: false,
+        sleep_after_minutes: None,
         capability_snapshot: None,
     };
     let config = AppConfig {
