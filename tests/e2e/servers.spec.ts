@@ -129,6 +129,8 @@ test('adding a server confirms its fingerprint, then it can be renamed and remov
   await dialog.getByLabel('Name').fill('Rack')
   await dialog.getByRole('button', { name: 'Add server' }).click()
   await expect(dialog).toBeHidden()
+  // The app opens the new server by itself.
+  await expect(switcher(page)).toHaveAccessibleName(/Rack.*Connected/)
   const list = page.getByRole('list', { name: 'Servers' })
   await expect(list).toContainText('Rack')
 
@@ -136,6 +138,11 @@ test('adding a server confirms its fingerprint, then it can be renamed and remov
   await dialog.getByLabel('Name').fill('Rack 2')
   await dialog.getByRole('button', { name: 'Save' }).click()
   await expect(list).toContainText('Rack 2')
+  // The one in use cannot be removed.
+  await expect(page.getByRole('button', { name: 'Remove Rack 2' })).toBeDisabled()
+  await switcher(page).click()
+  await page.getByRole('menuitem', { name: /Built-in server/ }).click()
+  await expect(switcher(page)).toHaveAccessibleName(/Built-in server.*Connected/)
   await page.getByRole('button', { name: 'Remove Rack 2' }).click()
   await page.getByRole('alertdialog').getByRole('button', { name: 'Remove' }).click()
   await expect(list).not.toContainText('Rack')

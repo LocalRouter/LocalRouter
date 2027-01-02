@@ -62,11 +62,11 @@ function ServerFormContent({ form }: { form: ServerForm }) {
     const saved = await form.save()
     if (saved === false) return
     serverConnection.closeForm()
-    void serverConnection.refresh()
+    await serverConnection.refresh()
     if (typeof saved === "object") {
-      toast.success(`${saved.name} added`, {
-        action: { label: "Switch to it", onClick: () => void serverConnection.requestSwitch(saved) },
-      })
+      // The app shows the new server at once.
+      toast.success(`${saved.name} added`)
+      await serverConnection.requestSwitch(saved)
     } else {
       toast.success("Server updated")
     }

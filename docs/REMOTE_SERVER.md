@@ -169,7 +169,7 @@ keeps its own.
    or under **Settings → Servers → Remote control**. If they are the same,
    choose **They match, continue**. The app does not send the token before
    this.
-4. Choose **Add server**, then **Switch to it**.
+4. Choose **Add server**. The app opens the new server right away.
 
 The top of the sidebar shows **LocalRouter** and the server that the app
 controls. Open it to switch to another server. Once you have added a server, you
