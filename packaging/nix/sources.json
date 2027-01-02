@@ -1,11 +1,11 @@
 {
-  "version": "0.0.214",
+  "version": "0.0.215",
   "sha256": {
-    "x86_64-linux": "0c4f84cc7c5acbc25726dcf1ac02bc02dd370828d5972a1aa7994c7ab111ae74",
-    "aarch64-linux": "97458cc8c5a1bf14e9c86820922702946b25af62400bcb07ad66315286828a15"
+    "x86_64-linux": "a8a66a7de7978f9aa55f7aa590f61332d5dc7cdd36bf8d6fc74a86e28f9cb7f3",
+    "aarch64-linux": "a7e766faedf635c7162bd1e65142339dfca8079d3e7466f57164850f9aa7494f"
   },
   "localrouterdSha256": {
-    "x86_64-linux": "a55abe9b0c165f5e78a00f860c50bb522266d6f22af99eb891d81b030f66b467",
-    "aarch64-linux": "6da2a4cc07a0aa17f5b9d3648f5a0a20fac2ca2d01dd12d3fe91872478b3b481"
+    "x86_64-linux": "94a783249a5c3d9ec20eec8e75394c32c64f19c4f0976c8c8f4c77008ee0ebdf",
+    "aarch64-linux": "4a79bf1468998da825af94e0b357ba5a277a00e33491c189af3dedeb9f10cd8b"
   }
 }
